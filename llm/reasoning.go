@@ -108,6 +108,18 @@ func (c *Client) applyReasoningWith(body map[string]any, opts *ChatOpts, caps Ca
 		if eff != EffortUnset {
 			body["reasoning_effort"] = string(eff)
 		}
+		// The explicit budget, as sent: llama.cpp behind a proxy (corrallm)
+		// takes reasoning_budget_tokens next to the effort, and the level
+		// alone does not limit thinking. No level table here: the dialect has
+		// none. Not at none; non-positive sends nothing (-1 is "server
+		// default" there). A server that does not take the field refuses it by
+		// name and translateWith drops it once the record learns that.
+		if n, ok := openAIBudget(opts, eff); ok {
+			body["reasoning_budget_tokens"] = n
+			if opts.ReasoningBudgetMessage != "" {
+				body["reasoning_budget_message"] = opts.ReasoningBudgetMessage
+			}
+		}
 		return
 	}
 	anth := dialect == DialectAnthropic
@@ -153,6 +165,14 @@ func (c *Client) applyReasoningWith(body map[string]any, opts *ChatOpts, caps Ca
 		// this message is the only thing telling the model what happened.
 		body["reasoning_budget_message"] = opts.ReasoningBudgetMessage
 	}
+}
+
+// openAIBudget is the explicit budget the openai dialect sends for eff.
+func openAIBudget(opts *ChatOpts, eff Effort) (int, bool) {
+	if opts == nil || eff == EffortNone || opts.ReasoningBudgetTokens == nil || *opts.ReasoningBudgetTokens <= 0 {
+		return 0, false
+	}
+	return *opts.ReasoningBudgetTokens, true
 }
 
 // budgetPlan is the token budget a budget dialect (llama.cpp, anthropic-compat)

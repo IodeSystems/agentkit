@@ -1986,6 +1986,19 @@ func (c *Client) chatBody(ctx context.Context, messages []Message, tools []ToolD
 				reason += plan.note
 			}
 		}
+		if c.dialect() == DialectOpenAI && !c.usesMessagesAPI() && sent != EffortUnset {
+			// Written by applyReasoningWith for this dialect; reported so a
+			// host can log it. A record that refuses the field drops it in
+			// translateWith, and that drop is its own Translation.
+			if n, ok := openAIBudget(opts, sent); ok {
+				if !budgetFieldsRefused(caps) {
+					if reason != "" {
+						reason += "; "
+					}
+					reason += fmt.Sprintf("reasoning_budget_tokens %d sent", n)
+				}
+			}
+		}
 		if sent != ch.Wanted || reason != "" {
 			trs = append(trs, Translation{Key: "effort", Sent: string(sent), Wanted: string(ch.Wanted), Reason: reason})
 		}

@@ -172,7 +172,7 @@ resent once at `xhigh` (then `high` if `xhigh` is refused too), and later reques
 there directly. A 200 records `max` as accepted. `ProbeCapabilities` tries `max` too.
 
 A Messages API model that predates the effort field gets nothing. `ReasoningBudgetTokens`
-is an explicit cap: with a level it sends min(level budget, explicit); with no level, the explicit budget alone; at `none`, nothing. Anthropic-compat keeps the budget below `max_tokens` (or sends no thinking block if under 1024). The record's refusals and `reasoning.off` bind only openai, openrouter and the Messages API; llama.cpp and anthropic-compat ignore them, while `thinking_only` binds all.
+is an explicit cap: with a level it sends min(level budget, explicit); with no level, the explicit budget alone; at `none`, nothing. The openai dialect sends `reasoning_budget_tokens` (and `reasoning_budget_message` when set) only for an explicit budget above 0 at a level above `none`; there is no level table, and the effort Translation's `Reason` reports the budget sent. An endpoint that refuses either field by name is learned and both are dropped. Anthropic-compat keeps the budget below `max_tokens` (or sends no thinking block if under 1024). The record's refusals and `reasoning.off` bind only openai, openrouter and the Messages API; llama.cpp and anthropic-compat ignore them, while `thinking_only` binds all.
 
 **Clamp.** If the capability record refuses a level, the client sends the nearest
 lower level that is allowed. If none is lower, it sends the nearest higher one. It never

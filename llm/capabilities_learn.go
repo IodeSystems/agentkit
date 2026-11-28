@@ -108,6 +108,13 @@ func (c *Client) translateWith(body map[string]any, opts *ChatOpts, caps Capabil
 				Reason: EffortFor("", false, "", caps, Effort(want)).Reason})
 		}
 	}
+	// A server that refused either budget field by name gets neither: the
+	// message means nothing without the budget, and one 400 should teach both.
+	if n, has := body["reasoning_budget_tokens"]; has && budgetFieldsRefused(caps) {
+		delete(body, "reasoning_budget_tokens")
+		delete(body, "reasoning_budget_message")
+		out = append(out, Translation{Key: "reasoning_budget_tokens", Wanted: fmt.Sprint(n)})
+	}
 	if only, ok := caps.ThinkingOnly(); ok && only {
 		out = append(out, translateOffForms(body, caps)...)
 	}
@@ -131,6 +138,17 @@ func (c *Client) translateWith(body map[string]any, opts *ChatOpts, caps Capabil
 		}
 	}
 	return out
+}
+
+// budgetFieldsRefused: the record says the endpoint refused the budget field or
+// its message.
+func budgetFieldsRefused(caps Capabilities) bool {
+	for _, f := range []string{"reasoning_budget_tokens", "reasoning_budget_message"} {
+		if v, _ := caps.fact(CapSamplingPrefix + f); v == "refused" {
+			return true
+		}
+	}
+	return false
 }
 
 // translateOffForms removes the "thinking off" forms other than

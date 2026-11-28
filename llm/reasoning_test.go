@@ -246,8 +246,8 @@ func TestApplyReasoning_OpenRouter(t *testing.T) {
 	}
 }
 
-// A named dialect wins over detection: the openai one sends only an
-// effort, a LiteLLM proxy's address names nothing.
+// A named dialect wins over detection: the openai one sends the effort and an
+// explicit budget, no chat_template_kwargs; a LiteLLM proxy's address names nothing.
 func TestReasoningDialect_Named(t *testing.T) {
 	n := 4096
 	c := NewClient("https://litellm.corp.example/v1", "", "deepseek-1017")
@@ -259,7 +259,7 @@ func TestReasoningDialect_Named(t *testing.T) {
 	c.SetReasoningDialect(DialectOpenAI)
 	body = map[string]any{}
 	c.applyReasoning(body, &ChatOpts{Effort: EffortMedium, ReasoningBudgetTokens: &n})
-	if body["reasoning_effort"] != "medium" || len(body) != 1 {
+	if body["reasoning_effort"] != "medium" || body["reasoning_budget_tokens"] != 4096 || len(body) != 2 {
 		t.Errorf("openai: %v", body)
 	}
 	c.SetReasoningDialect(DialectOpenRouter)

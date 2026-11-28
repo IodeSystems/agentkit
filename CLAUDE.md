@@ -135,7 +135,7 @@ plan/     living plan. plan.md = current state + active work + decisions;
   real-server check.
 - **One effort path.** `ChatOpts.Effort` (none..max) → `EffortFor` clamp (record
   refusals, lower level first, never down to `none`) → the dialect's fields.
-  `ReasoningBudgetTokens` is a cap: min(level budget, explicit); with no Effort it is sent as before. Refusals (`reasoning.efforts.refused`, `reasoning.off`) bind only dialects that send an effort field; `thinking_only` binds all. Anthropic-compat budgets stay below max_tokens.
+  `ReasoningBudgetTokens` is a cap: min(level budget, explicit); with no Effort it is sent as before. Refusals (`reasoning.efforts.refused`, `reasoning.off`) bind only dialects that send an effort field; `thinking_only` binds all. Anthropic-compat budgets stay below max_tokens. The openai dialect sends `reasoning_budget_tokens` (+ `_message`) only for an explicit positive budget at a level above none, no table; a 400 naming either field is learned (`sampling.<field>`) and both are dropped after.
   The change is reported via `OnTranslate` with `Key` "effort" and a `Reason`.
   `ReasoningEffort`/`EnableThinking` no longer exist.
   openai and openrouter have NO static max row: max is sent as asked and sensed
