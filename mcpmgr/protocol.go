@@ -43,6 +43,9 @@ type toolDesc struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
+	// Kept raw and un-normalized; see MCPTool.
+	OutputSchema json.RawMessage `json:"outputSchema,omitempty"`
+	Annotations  json.RawMessage `json:"annotations,omitempty"`
 }
 
 type listToolsResult struct {
@@ -157,22 +160,86 @@ func (c mcpClient) listTools(ctx context.Context, serverName string) ([]toolDesc
 	return all, nil
 }
 
-// callTool invokes one tool.
-func (c mcpClient) callTool(ctx context.Context, name string, args map[string]any) (*callToolResult, error) {
+// callToolWire sends tools/call and returns the result bytes untouched. Both
+// callTool (rendered) and callToolRaw decode from it, so there is one request
+// path: thread scoping, secrets and cancellation apply to both.
+func (c mcpClient) callToolWire(ctx context.Context, name string, args map[string]any) (json.RawMessage, error) {
 	if args == nil {
 		// Send an empty object, not null: servers that unmarshal arguments
 		// into a struct reject null, and a caller passing no arguments is
 		// indistinguishable from one passing {}.
 		args = map[string]any{}
 	}
-	var res callToolResult
+	var raw json.RawMessage
 	if err := c.call(ctx, "tools/call", map[string]any{
 		"name":      name,
 		"arguments": args,
-	}, &res); err != nil {
+	}, &raw); err != nil {
 		return nil, err
 	}
+	return raw, nil
+}
+
+// callTool invokes one tool.
+func (c mcpClient) callTool(ctx context.Context, name string, args map[string]any) (*callToolResult, error) {
+	raw, err := c.callToolWire(ctx, name, args)
+	if err != nil {
+		return nil, err
+	}
+	var res callToolResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, fmt.Errorf("decode tools/call result: %w", err)
+	}
 	return &res, nil
+}
+
+// ContentBlock is one entry of a tools/call result's content. The typed
+// fields cover text, image, audio, resource (embedded: Resource) and
+// resource_link (uri, name, mimeType, title, description); Raw is the block's
+// JSON as sent, so a type this package does not know survives intact.
+type ContentBlock struct {
+	Type        string           `json:"type"`
+	Text        string           `json:"text,omitempty"`
+	Data        string           `json:"data,omitempty"`
+	MimeType    string           `json:"mimeType,omitempty"`
+	URI         string           `json:"uri,omitempty"`
+	Name        string           `json:"name,omitempty"`
+	Title       string           `json:"title,omitempty"`
+	Description string           `json:"description,omitempty"`
+	Resource    *ResourceContent `json:"resource,omitempty"`
+	Raw         json.RawMessage  `json:"-"`
+}
+
+// CallToolResult is a tools/call reply, unrendered. Raw is the whole result.
+type CallToolResult struct {
+	Content           []ContentBlock
+	StructuredContent json.RawMessage
+	IsError           bool
+	Raw               json.RawMessage
+}
+
+func (c mcpClient) callToolRaw(ctx context.Context, name string, args map[string]any) (*CallToolResult, error) {
+	raw, err := c.callToolWire(ctx, name, args)
+	if err != nil {
+		return nil, err
+	}
+	var w struct {
+		Content           []json.RawMessage `json:"content"`
+		IsError           bool              `json:"isError"`
+		StructuredContent json.RawMessage   `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(raw, &w); err != nil {
+		return nil, fmt.Errorf("decode tools/call result: %w", err)
+	}
+	res := &CallToolResult{IsError: w.IsError, StructuredContent: w.StructuredContent, Raw: raw}
+	for _, b := range w.Content {
+		var cb ContentBlock
+		// A block that is not an object stays raw with an empty Type.
+		_ = json.Unmarshal(b, &cb)
+		cb.Raw = b
+		res.Content = append(res.Content, cb)
+	}
+	return res, nil
 }
 
 // Resource is one entry of resources/list.

@@ -108,6 +108,11 @@ type MCPTool struct {
 	Description string                 `json:"description"`
 	InputSchema map[string]interface{} `json:"inputSchema"`
 	ServerID    string                 `json:"server_id"`
+	// OutputSchema and Annotations are tools/list's outputSchema and
+	// annotations exactly as the server sent them (nil when absent). Not
+	// normalized: a host decides what readOnlyHint or an output shape means.
+	OutputSchema json.RawMessage `json:"outputSchema,omitempty"`
+	Annotations  json.RawMessage `json:"annotations,omitempty"`
 }
 
 // MCPServer wraps a connected MCP client.
@@ -212,7 +217,10 @@ func (n Notification) Text() string {
 
 // SetNotificationHandler registers the sink for server→client notifications.
 // Call before StartServer: handlers are attached at spawn, so a server
-// already running keeps whatever sink it was spawned with.
+// already running keeps whatever sink it was spawned with. Every method
+// arrives here, stdio and HTTP alike, including
+// "notifications/tools/list_changed" (Notification.ServerID is MCPConfig.ID).
+// The manager does not re-list tools itself.
 func (m *Manager) SetNotificationHandler(fn func(Notification)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -509,6 +517,9 @@ func (m *Manager) spawn(ctx context.Context, cfg MCPConfig) (*MCPServer, error) 
 				Description: t.Description,
 				InputSchema: normalizeSchema(t.InputSchema),
 				ServerID:    cfg.ID,
+
+				OutputSchema: t.OutputSchema,
+				Annotations:  t.Annotations,
 			})
 		}
 
@@ -686,6 +697,22 @@ func (m *Manager) CallTool(ctx context.Context, serverID string, toolName string
 	}
 
 	return renderResult(result), nil
+}
+
+// CallToolRaw is CallTool without the rendering: the result as the server sent
+// it. isError is data (CallToolResult.IsError), not a Go error; the error is
+// for transport or protocol failure only. Same routing, scoping and
+// cancellation as CallTool.
+func (m *Manager) CallToolRaw(ctx context.Context, serverID string, toolName string, args map[string]interface{}) (*CallToolResult, error) {
+	srv, err := m.server(serverID)
+	if err != nil {
+		return nil, err
+	}
+	res, err := srv.client.callToolRaw(ctx, toolName, args)
+	if err != nil {
+		return nil, fmt.Errorf("mcp call %s: %w", toolName, err)
+	}
+	return res, nil
 }
 
 // server finds a connected server by id: a project-scoped id (one of

@@ -122,6 +122,11 @@ plan/     living plan. plan.md = current state + active work + decisions;
   everything else through untouched. Decoding it into a struct — what mcp-go
   did — silently deleted `$defs`, `$schema`, `title`, `additionalProperties`
   before any caller saw them. `TestToolSchemaKeepsFullFidelity` guards this.
+- **Raw tool surface.** `MCPTool.OutputSchema`/`Annotations` are tools/list's JSON
+  verbatim (nil when absent). `Manager.CallToolRaw` returns `CallToolResult`
+  (blocks with `Raw`, `StructuredContent`, `IsError` as data) over the same
+  `callToolWire` as `CallTool`. `tools/list_changed` already reaches
+  `SetNotificationHandler` (stdio + HTTP); no separate hook.
 - **`mcpmgr` tests need no external binary.** `fakeserver_test.go` re-execs the
   TEST BINARY as an MCP server (`MCPMGR_FAKE_SERVER=<scenario>`), so the
   protocol layer has real coverage without a cross-repo build. Scenarios:

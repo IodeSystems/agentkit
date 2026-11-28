@@ -186,6 +186,9 @@ func fakeServerMain(scenario string) {
 			if msg.Method == "notifications/roots/list_changed" {
 				conn.notify("test/got", map[string]any{"method": msg.Method})
 			}
+			if msg.Method == "notifications/initialized" && scenario == "list-changed" {
+				conn.notify("notifications/tools/list_changed", map[string]any{})
+			}
 			if msg.Method == "notifications/initialized" && scenario == "notify" {
 				conn.notify("notifications/message", map[string]any{
 					"level": "info",
@@ -255,8 +258,10 @@ func fakeServerMain(scenario string) {
 func fakeTools() []map[string]any {
 	return []map[string]any{
 		{
-			"name":        "echo",
-			"description": "echo the input back",
+			"name":         "echo",
+			"description":  "echo the input back",
+			"outputSchema": map[string]any{"type": "object", "properties": map[string]any{"n": map[string]any{"type": "integer"}}, "x-extra": []any{1, "two"}},
+			"annotations":  map[string]any{"readOnlyHint": true, "title": "Echo", "vendor/hint": map[string]any{"a": 1}},
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -339,6 +344,20 @@ func fakeCallResult(name string, args map[string]any) map[string]any {
 				map[string]any{"type": "text", "text": strings.Repeat("x", 4<<20)},
 			},
 		}
+	case "allblocks":
+		return map[string]any{
+			"structuredContent": map[string]any{"n": 3},
+			"content": []any{
+				map[string]any{"type": "text", "text": "hi"},
+				map[string]any{"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
+				map[string]any{"type": "audio", "data": "c291bmQ=", "mimeType": "audio/wav"},
+				map[string]any{"type": "resource", "resource": map[string]any{"uri": "file:///a", "mimeType": "text/plain", "text": "body"}},
+				map[string]any{"type": "resource", "resource": map[string]any{"uri": "file:///b", "mimeType": "application/octet-stream", "blob": "AAE="}},
+				map[string]any{"type": "resource_link", "uri": "file:///c", "name": "c", "mimeType": "text/x", "title": "C", "description": "d"},
+			},
+		}
+	case "unknown-block":
+		return map[string]any{"content": []any{map[string]any{"type": "hologram", "payload": map[string]any{"k": []any{1, 2}}}}}
 	case "multi":
 		return map[string]any{
 			"content": []any{
