@@ -16,6 +16,12 @@ Packages: `llm`, `mcpmgr` (stdlib only, standalone), `agent` (imports `llm` + st
 
 ## Active work
 
+### ⏸ Unreleased on main: mcpx surface (2026-11-27)
+`e5ece35`: `MCPTool.OutputSchema`/`Annotations` raw, `Manager.CallToolRaw` → `*CallToolResult`, list_changed via existing `SetNotificationHandler`. Carl held the tag: batch one release when dun's mcpx + lean look solid (Carl via dun-2a: "get this solid first and then release").
+- **next:** fix agentkit findings dun-2a sends from its tests; then one release.
+- **risks:** list_changed over http and thread scoping/secrets on the raw path untested.
+- **blocking decisions:** the release (Carl).
+
 ### ◐ Capability record: open gaps (2026-11-07)
 Shipped (slices 1–5, passthrough, corrallm publishing, LoadDeclared reader): `done.md` "Per-(endpoint, model) capability record". Design: `plan/capabilities-design.md`.
 - **next:** check `LoadDeclared` against a live corrallm `/v1/models` body with `capabilities` (fixture-tested only, c8ccbbf). Waits on corrallm's first learned record (2026-11-09: 5,995 aw4 requests taught nothing, as designed; Fireworks/GLM traffic from dun is the likely first source). corrallm-2c sends the body.
