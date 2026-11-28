@@ -20,6 +20,7 @@ type fakeHTTPServer struct {
 	mu      sync.Mutex
 	headers []http.Header
 	deleted bool
+	v2      bool   // tools/list answers a second tool
 	token   string // the bearer token accepted; "" means "tok"
 }
 
@@ -31,6 +32,7 @@ func (f *fakeHTTPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.headers = append(f.headers, r.Header.Clone())
 	want := f.token
+	v2 := f.v2
 	f.mu.Unlock()
 	if want == "" {
 		want = "tok"
@@ -70,7 +72,7 @@ func (f *fakeHTTPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "tools/list":
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\",\"data\":\"hello\"}}\n\n")
-		fmt.Fprintf(w, "id: 1\ndata: %s\n\n", reply(map[string]any{"tools": []map[string]any{{"name": "search", "description": "find"}}}))
+		fmt.Fprintf(w, "id: 1\ndata: %s\n\n", reply(map[string]any{"tools": httpTools(v2)}))
 	case "tools/call":
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, reply(map[string]any{"content": []map[string]any{{"type": "text", "text": "found " + fmt.Sprint(msg.Params["arguments"])}}}))

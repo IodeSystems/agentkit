@@ -130,6 +130,7 @@ func fakeServerMain(scenario string) {
 		signal.Notify(make(chan os.Signal, 1), syscall.SIGTERM)
 	}
 
+	refreshCalls := 0
 	in := bufio.NewReader(os.Stdin)
 	conn := &fakeConn{out: bufio.NewWriter(os.Stdout)}
 
@@ -232,7 +233,11 @@ func fakeServerMain(scenario string) {
 			if scenario == "delay-tools" {
 				time.Sleep(400 * time.Millisecond)
 			}
-			conn.result(id, map[string]any{"tools": fakeTools()})
+			tools := fakeTools()
+			if scenario == "refresh" && refreshCalls > 0 {
+				tools = append(tools[:1:1], map[string]any{"name": "added", "description": "appears after the first call", "inputSchema": map[string]any{"type": "object"}})
+			}
+			conn.result(id, map[string]any{"tools": tools})
 
 		case "tools/call":
 			var p struct {
@@ -242,6 +247,13 @@ func fakeServerMain(scenario string) {
 			json.Unmarshal(msg.Params, &p)
 			if scenario == "cancel-out" && p.Name == "hold" {
 				continue // never answers: the client has to give up
+			}
+			if scenario == "refresh" && p.Name == "ping" {
+				// Process-lifetime state: a restart would reset it.
+				refreshCalls++
+				conn.result(id, map[string]any{"content": []any{map[string]any{"type": "text", "text": "calls=" + strconv.Itoa(refreshCalls)}}})
+				conn.notify("notifications/tools/list_changed", map[string]any{})
+				continue
 			}
 			conn.result(id, fakeCallResult(p.Name, p.Arguments))
 

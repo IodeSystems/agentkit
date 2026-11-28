@@ -511,23 +511,72 @@ func (m *Manager) spawn(ctx context.Context, cfg MCPConfig) (*MCPServer, error) 
 			return
 		}
 
-		for _, t := range tools {
-			srv.Tools = append(srv.Tools, MCPTool{
-				Name:        t.Name,
-				Description: t.Description,
-				InputSchema: normalizeSchema(t.InputSchema),
-				ServerID:    cfg.ID,
-
-				OutputSchema: t.OutputSchema,
-				Annotations:  t.Annotations,
-			})
-		}
+		srv.Tools = toMCPTools(cfg.ID, tools)
 
 		srv.readyErr = nil
 		close(srv.ready)
 	}()
 
 	return srv, nil
+}
+
+// toMCPTools converts tools/list descriptors to MCPTools: inputSchema
+// normalized, outputSchema/annotations verbatim. Shared by discovery and
+// RefreshTools so a refreshed list is shaped exactly like the first.
+func toMCPTools(serverID string, descs []toolDesc) []MCPTool {
+	var out []MCPTool
+	for _, t := range descs {
+		out = append(out, MCPTool{
+			Name:         t.Name,
+			Description:  t.Description,
+			InputSchema:  normalizeSchema(t.InputSchema),
+			ServerID:     serverID,
+			OutputSchema: t.OutputSchema,
+			Annotations:  t.Annotations,
+		})
+	}
+	return out
+}
+
+// RefreshTools re-runs tools/list on the LIVE connection of serverID and
+// replaces the manager's cached tools for it; the new list is returned. The
+// process (or HTTP session) is not restarted, so server state survives.
+//
+// The manager never refreshes on its own: a server that sends
+// notifications/tools/list_changed only tells the host (see
+// SetNotificationHandler), and the host decides whether and when to refresh.
+// A host that wants it calls RefreshTools from that notification, off the
+// handler's goroutine: the handler runs on the connection's read loop, and a
+// blocking call there would deadlock the reply it waits for.
+//
+// serverID is resolved like CallTool's: a project-scoped id or a
+// thread-scoped ThreadServerID. Holding the id is the access, as it is for
+// CallTool; nothing is reached by name or by guess. Errors: unknown server,
+// discovery not finished or failed, or the list call failing (the cached
+// tools are then left as they were). Safe against concurrent CallTool and
+// GetTools: the cache is replaced as a whole slice under the write lock.
+func (m *Manager) RefreshTools(ctx context.Context, serverID string) ([]MCPTool, error) {
+	srv, err := m.server(serverID)
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case <-srv.ready:
+		if srv.readyErr != nil {
+			return nil, fmt.Errorf("mcp server %s: %w", serverID, srv.readyErr)
+		}
+	default:
+		return nil, fmt.Errorf("mcp server %s: tool discovery not finished", serverID)
+	}
+	descs, err := srv.client.listTools(ctx, srv.Config.Name)
+	if err != nil {
+		return nil, fmt.Errorf("mcp refresh tools %s: %w", serverID, err)
+	}
+	tools := toMCPTools(srv.Config.ID, descs)
+	m.mu.Lock()
+	srv.Tools = tools
+	m.mu.Unlock()
+	return append([]MCPTool(nil), tools...), nil
 }
 
 // materializeSecret resolves cfg.SecretRef, renders the KV map to
