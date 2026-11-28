@@ -17,7 +17,7 @@ Packages: `llm`, `mcpmgr` (stdlib only, standalone), `agent` (imports `llm` + st
 ## Active work
 
 ### ⏸ Unreleased on main: mcpx surface (2026-11-27)
-`e5ece35`: `MCPTool.OutputSchema`/`Annotations` raw, `Manager.CallToolRaw` → `*CallToolResult`, list_changed via existing `SetNotificationHandler`. Carl held the tag: batch one release when dun's mcpx + lean look solid (Carl via dun-2a: "get this solid first and then release").
+`e5ece35`: `MCPTool.OutputSchema`/`Annotations` raw, `Manager.CallToolRaw` → `*CallToolResult`, list_changed via existing `SetNotificationHandler`; `ab5754e` openai dialect sends `reasoning_budget_tokens` (refusal learned); `0e21cfe` `Manager.RefreshTools` (live re-list, no restart). Carl held the tag: batch one release when dun's mcpx + lean look solid (Carl via dun-2a: "get this solid first and then release").
 - **next:** fix agentkit findings dun-2a sends from its tests; then one release.
 - **risks:** list_changed over http and thread scoping/secrets on the raw path untested.
 - **blocking decisions:** the release (Carl).
