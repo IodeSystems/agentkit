@@ -501,6 +501,14 @@ type Usage struct {
 	// Empty when the response carried none. Stamped by the client, never read
 	// from the provider's usage object.
 	FinishReason string `json:"finish_reason,omitempty"`
+	// MaxTokens is the output cap that went on the wire for this request, after
+	// every rewrite: the caller's ChatOpts.MaxTokens, the learned output-limit
+	// clamp, and on the Messages API the shim's default when none was set
+	// (64000 streamed, 16000 not). 0 = none was sent, so the server's own limit
+	// applied. Not a provider field: the client stamps it. It is what tells a
+	// length cut by the output cap (CompletionTokens >= MaxTokens) from one by
+	// the context window (MaxTokens 0, or CompletionTokens well below it).
+	MaxTokens int `json:"max_tokens,omitempty"`
 	// NativeFinishReason is OpenRouter's native_finish_reason, verbatim: the
 	// upstream provider's own word before OpenRouter normalizes it into
 	// FinishReason (e.g. "MALFORMED_FUNCTION_CALL"). Empty elsewhere.
@@ -1857,6 +1865,31 @@ func (c *Client) applySampling(body map[string]any, opts *ChatOpts) {
 	c.applySamplingWith(body, opts, c.Capabilities())
 }
 
+// wireMaxTokens is the output cap a chat body asks for, as the endpoint will
+// read it: max_completion_tokens over max_tokens (the shim's own precedence),
+// and on the Messages API, with neither set, the default the shim fills in
+// (defaultStreamMaxTokens 64000 streamed, defaultMaxTokens 16000 not; shim.go
+// request translation). The Client passes shim.Options{} so Options.MaxTokens
+// never applies. Those two numbers are the shim's unexported constants, copied
+// here because the shim is not ours to change in this pass; the test
+// TestUsageMaxTokensMessagesAPIDefault fails if they drift. Read off the body
+// map after the capability clamp, not re-derived from ChatOpts.
+func (c *Client) wireMaxTokens(body map[string]any) int {
+	if n := bodyInt(body["max_completion_tokens"]); n > 0 {
+		return n
+	}
+	if n := bodyInt(body["max_tokens"]); n > 0 {
+		return n
+	}
+	if c.usesMessagesAPI() {
+		if s, _ := body["stream"].(bool); s {
+			return 64000
+		}
+		return 16000
+	}
+	return 0
+}
+
 // applySamplingWith is applySampling with the record the level is resolved by.
 func (c *Client) applySamplingWith(body map[string]any, opts *ChatOpts, caps Capabilities) {
 	// OpenRouter caches Claude when asked, with one top-level field that it
@@ -2158,6 +2191,7 @@ func (c *Client) sendChat(ctx context.Context, messages []Message, tools []ToolD
 			// observeStream): the route that served it is in the body.
 			sent := sentFrom(body)
 			sent.raw = raw
+			sent.maxTokens = c.wireMaxTokens(body)
 			return resp, sent, callStart, nil
 		}
 		if raw {
@@ -2362,6 +2396,7 @@ func (c *Client) ChatWithOpts(ctx context.Context, messages []Message, tools []T
 				u.FinishReason = result.Choices[0].FinishReason
 				u.NativeFinishReason = result.Choices[0].NativeFinishReason
 			}
+			u.MaxTokens = sent.maxTokens
 			c.OnUsage(u)
 		}
 	}
@@ -2450,6 +2485,7 @@ func (c *Client) streamAttempt(ctx context.Context, body io.ReadCloser, rawCh ch
 			// caller in a chunk.
 			u := *lastUsage
 			u.FinishReason, u.NativeFinishReason = lastFinish, lastNative
+			u.MaxTokens = sent.maxTokens
 			c.OnUsage(u)
 		} else if meta.reported() {
 			u := Usage{LatencyMS: time.Since(callStart).Milliseconds()}
@@ -2457,6 +2493,7 @@ func (c *Client) streamAttempt(ctx context.Context, body io.ReadCloser, rawCh ch
 			u.Model = lastModel
 			u.ResponseID = streamID
 			u.FinishReason, u.NativeFinishReason = lastFinish, lastNative
+			u.MaxTokens = sent.maxTokens
 			c.OnUsage(u)
 		}
 	}()
@@ -2479,6 +2516,7 @@ func (c *Client) streamAttempt(ctx context.Context, body io.ReadCloser, rawCh ch
 		u.Model = lastModel
 		u.ResponseID = streamID
 		u.FinishReason, u.NativeFinishReason = lastFinish, lastNative
+		u.MaxTokens = sent.maxTokens
 		lastUsage = u
 		obs.usage = true
 	}

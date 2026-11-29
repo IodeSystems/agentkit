@@ -38,6 +38,26 @@ type Overflow struct {
 	PromptTokens int
 	Generated    int
 
+	// FinishReason and NativeFinishReason are the provider's words for the
+	// stop, verbatim ("length"; OpenRouter's native reason when it sends one).
+	// From llm.Usage when one arrived, else from the Done chunk.
+	FinishReason       string
+	NativeFinishReason string
+
+	// MaxTokens is the output cap that was ON THE WIRE for the cut round
+	// (llm.Usage.MaxTokens): the caller's cap after the capability clamp, or the
+	// Messages API default when none was set. 0 = none was sent, or no Usage
+	// arrived to say. It is what tells the two ceilings apart:
+	//
+	//   - MaxTokens > 0 and Generated >= MaxTokens: the OUTPUT CAP cut the
+	//     reply. The window had room; raise the cap or ask for less.
+	//   - MaxTokens == 0, or Generated well below it: the CONTEXT WINDOW
+	//     (PromptTokens + Generated) is the likelier ceiling. Shed context.
+	//
+	// A hint from numbers the provider reported, not proof: a server may count
+	// tokens differently from its own limit.
+	MaxTokens int
+
 	// TruncatedToolCalls names the calls whose arguments the cut left
 	// unparseable. Empty means the cut landed in prose — see Retry, which is
 	// only consulted in that case.
@@ -58,8 +78,16 @@ func (o Overflow) String() string {
 	if o.InToolCall() {
 		where = fmt.Sprintf("mid tool call (%v)", o.TruncatedToolCalls)
 	}
-	return fmt.Sprintf("generation cut off %s after %d tokens, on a %d-token prompt (attempt %d)",
-		where, o.Generated, o.PromptTokens, o.Attempt)
+	limit := "no output cap sent"
+	if o.MaxTokens > 0 {
+		limit = fmt.Sprintf("output cap %d", o.MaxTokens)
+	}
+	finish := o.FinishReason
+	if o.NativeFinishReason != "" {
+		finish += "/" + o.NativeFinishReason
+	}
+	return fmt.Sprintf("generation cut off %s after %d tokens, on a %d-token prompt (finish %q, %s, attempt %d)",
+		where, o.Generated, o.PromptTokens, finish, limit, o.Attempt)
 }
 
 // OverflowDecision is what the host wants done about a cut.

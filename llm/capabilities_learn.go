@@ -338,6 +338,7 @@ type sentRequest struct {
 	provider    string // providerOf the response, set once it is read; the record facts go to
 	forced      string // tool_choice when it forces a call: "required" or "function:<name>"
 	raw         bool   // a probe request: observe nothing (see withRawProbe)
+	maxTokens   int    // the output cap on the wire (Usage.MaxTokens); 0 = none sent
 }
 
 // rawProbeKey marks a request made by ProbeCapabilities. A probe must see the

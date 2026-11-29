@@ -1332,8 +1332,18 @@ func (s *Session) streamChat(ctx context.Context, messages []llm.Message) (out, 
 			break
 		}
 	}
-	if cut != nil && usage != nil {
-		cut.PromptTokens, cut.Generated = usage.PromptTokens, usage.CompletionTokens
+	if cut != nil {
+		// The finish words and the cap come from the Usage when one arrived (the
+		// client stamps both there), else the finish words from the Done chunk.
+		// No Usage means the cap is unknown: 0, the same as "none sent".
+		cut.FinishReason, cut.NativeFinishReason = s.roundFinish, s.roundNative
+		if usage != nil {
+			cut.PromptTokens, cut.Generated = usage.PromptTokens, usage.CompletionTokens
+			cut.MaxTokens = usage.MaxTokens
+			if usage.FinishReason != "" {
+				cut.FinishReason, cut.NativeFinishReason = usage.FinishReason, usage.NativeFinishReason
+			}
+		}
 	}
 	if rep != nil {
 		// The stream was cut mid-generation, so anything still open is

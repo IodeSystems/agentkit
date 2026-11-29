@@ -155,3 +155,45 @@ func TestOverflowWithoutAPolicyIsInert(t *testing.T) {
 		}
 	}
 }
+
+// The host cannot tell the output cap from the context window without the
+// finish words and the cap that was sent; before these fields it had to guess.
+func TestOverflowReportNamesFinishReasonAndOutputCap(t *testing.T) {
+	store := &memStore{}
+	runner := &scriptRunner{turns: [][]llm.StreamChunk{
+		{
+			{Content: "partial"},
+			{Done: true, StopReason: llm.StopReasonLength, FinishReason: "length", NativeFinishReason: "MAX_TOKENS",
+				Usage: &llm.Usage{PromptTokens: 1000, CompletionTokens: 4096, MaxTokens: 4096, FinishReason: "length", NativeFinishReason: "MAX_TOKENS"}},
+		},
+	}}
+	var saw Overflow
+	s := &Session{SessionID: "s", Store: store, Runner: runner, MaxTurns: 5,
+		OnOverflow: func(_ context.Context, o Overflow) OverflowDecision { saw = o; return OverflowDecision{} }}
+	if _, err := s.Turn(context.Background()); err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	if saw.FinishReason != "length" || saw.NativeFinishReason != "MAX_TOKENS" || saw.MaxTokens != 4096 {
+		t.Errorf("Overflow = %+v; want finish length/MAX_TOKENS, cap 4096", saw)
+	}
+	if str := saw.String(); !strings.Contains(str, `"length/MAX_TOKENS"`) || !strings.Contains(str, "output cap 4096") {
+		t.Errorf("String() = %q; must name the finish and the cap", str)
+	}
+}
+
+// With no Usage the finish words still reach the host, from the Done chunk; the
+// cap is unknown and reads as 0.
+func TestOverflowReportFallsBackToTheDoneChunkWithoutUsage(t *testing.T) {
+	runner := &scriptRunner{turns: [][]llm.StreamChunk{
+		{{Content: "partial"}, {Done: true, StopReason: llm.StopReasonLength, FinishReason: "length"}},
+	}}
+	var saw Overflow
+	s := &Session{SessionID: "s", Store: &memStore{}, Runner: runner, MaxTurns: 5,
+		OnOverflow: func(_ context.Context, o Overflow) OverflowDecision { saw = o; return OverflowDecision{} }}
+	if _, err := s.Turn(context.Background()); err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	if saw.FinishReason != "length" || saw.MaxTokens != 0 {
+		t.Errorf("Overflow = %+v; want finish length from the chunk, cap 0", saw)
+	}
+}
