@@ -1871,8 +1871,8 @@ func (c *Client) applySampling(body map[string]any, opts *ChatOpts) {
 // (defaultStreamMaxTokens 64000 streamed, defaultMaxTokens 16000 not; shim.go
 // request translation). The Client passes shim.Options{} so Options.MaxTokens
 // never applies. Those two numbers are the shim's unexported constants, copied
-// here because the shim is not ours to change in this pass; the test
-// TestUsageMaxTokensMessagesAPIDefault fails if they drift. Read off the body
+// here (exporting them is a shim release); the test
+// TestUsageMaxTokensMessagesAPIDefaultMatchesWhatTheShimSent fails if they drift. Read off the body
 // map after the capability clamp, not re-derived from ChatOpts.
 func (c *Client) wireMaxTokens(body map[string]any) int {
 	if n := bodyInt(body["max_completion_tokens"]); n > 0 {
