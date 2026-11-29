@@ -18,6 +18,12 @@ Packages: `llm`, `mcpmgr` (stdlib only, standalone), `agent` (imports `llm` + st
 
 ### ✅ mcpx surface + openai budget → released v0.45.0 (2026-11-28)
 
+### ⏸ Unreleased on main (2026-11-28)
+`bf357b5`: `Overflow.FinishReason`/`NativeFinishReason`/`MaxTokens`, from new `llm.Usage.MaxTokens` (cap on the wire after the clamp; Messages API with none set = shim default 64000 streamed / 16000 not, copied constants). dun-2a asked; Carl approved.
+- **next:** batch with further dun findings; one release with Carl's OK.
+- **risks:** non-streamed Messages API default (16000) untested; the copied shim constants drift silently only if the stream test is skipped.
+- **blocking decisions:** the release (Carl).
+
 ### ◐ Capability record: open gaps (2026-11-07)
 Shipped (slices 1–5, passthrough, corrallm publishing, LoadDeclared reader): `done.md` "Per-(endpoint, model) capability record". Design: `plan/capabilities-design.md`.
 - **next:** check `LoadDeclared` against a live corrallm `/v1/models` body with `capabilities` (fixture-tested only, c8ccbbf). Waits on corrallm's first learned record (2026-11-09: 5,995 aw4 requests taught nothing, as designed; Fireworks/GLM traffic from dun is the likely first source). corrallm-2c sends the body.
