@@ -103,11 +103,20 @@ func TestRepetitionIgnoresOrdinaryRepetition(t *testing.T) {
 			return b.String()
 		}(),
 	}
+	// A 4 KB window of nothing but one rule line, or nothing but tabs, says
+	// nothing: the compressibility rule cuts it by design
+	// (TestCompressRuleCutsAPureShortCycle). The period rule must still let
+	// every case through.
+	pureCycle := map[string]bool{"markdown table rule": true, "indentation": true}
 	for name, text := range cases {
 		t.Run(name, func(t *testing.T) {
-			w := newRepWatcher(RepetitionGuard{}, "content")
+			period := newRepWatcher(RepetitionGuard{CompressRatio: -1}, "content")
+			def := newRepWatcher(RepetitionGuard{}, "content")
 			for i := 0; i+64 <= len(text); i += 64 {
-				if info := w.feed(text[i : i+64]); info != nil {
+				if info := period.feed(text[i : i+64]); info != nil {
+					t.Fatalf("period rule: false positive on %s: %s", name, info)
+				}
+				if info := def.feed(text[i : i+64]); info != nil && !pureCycle[name] {
 					t.Fatalf("false positive on %s: %s", name, info)
 				}
 			}
@@ -115,14 +124,15 @@ func TestRepetitionIgnoresOrdinaryRepetition(t *testing.T) {
 	}
 }
 
-// Blank lines and single characters ARE repetition, but a guard that fires on
-// them fires on everything. Only MinPeriod separates the two, so pin it.
+// Blank lines and single characters ARE repetition, but a period rule that
+// fires on them fires on everything. Only MinPeriod separates the two, so pin
+// it. (8 KB of "ab" is the compressibility rule's, which is off here.)
 func TestRepetitionRespectsMinPeriod(t *testing.T) {
 	short := strings.Repeat("ab", 4000)
-	if info := newRepWatcher(RepetitionGuard{}, "content").feed(short); info != nil {
-		t.Fatalf("a 2-char cycle tripped the default guard: %s", info)
+	if info := newRepWatcher(RepetitionGuard{CompressRatio: -1}, "content").feed(short); info != nil {
+		t.Fatalf("a 2-char cycle tripped the period rule: %s", info)
 	}
-	loose := RepetitionGuard{MinPeriod: 2, MinSpan: 64}
+	loose := RepetitionGuard{MinPeriod: 2, MinSpan: 64, CompressRatio: -1}
 	if info := newRepWatcher(loose, "content").feed(short); info == nil {
 		t.Fatal("a 2-char cycle was not detected even with MinPeriod=2")
 	}

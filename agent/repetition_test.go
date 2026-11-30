@@ -200,3 +200,50 @@ func TestOnToolCallsIsNotRunForARoundTheRepetitionGuardCut(t *testing.T) {
 		t.Fatalf("OnToolCalls ran %d times, want 1 (clean rounds only: the cut round is discarded; the idle round still calls it once)", hooked)
 	}
 }
+
+// A compressibility cut has no period, so Trailing is the degenerate region
+// less its start. The persisted reply must keep the answer before the loop and
+// that start, and none of the rest: re-prompted from the copies, the model
+// continues them.
+func TestCompressCutKeepsTheAnswerAndTheLoopsStart(t *testing.T) {
+	const answer = "The parcel covers lots 7 to 10 of the survey, as recorded in book 12, page 40. "
+	reply := answer + strings.Repeat("the quick fox ", 1500)
+	w := llm.NewStreamWatcher(llm.RepetitionGuard{})
+	var info *llm.RepetitionInfo
+	sent := ""
+	for i := 0; i < len(reply) && info == nil; i += 4 {
+		d := reply[i:min(i+4, len(reply))]
+		sent += d
+		info = w.Watch(llm.ChannelContent, d)
+	}
+	if info == nil || info.Rule != llm.RuleCompress {
+		t.Fatalf("guard finding %+v, want a compress cut", info)
+	}
+	store := &memStore{}
+	runner := &scriptRunner{turns: [][]llm.StreamChunk{
+		{{Content: sent}, {Done: true, StopReason: llm.StopReasonRepetition, Repetition: info}},
+		{{Content: "Lots 7 to 10."}},
+	}}
+	s := &Session{SessionID: "s", Store: store, Runner: runner, MaxTurns: 5}
+	if _, err := s.Turn(context.Background()); err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	var persisted, notice string
+	for _, e := range store.entries {
+		switch {
+		case e.Kind == KindAssistant && persisted == "":
+			persisted = e.Content
+		case e.Kind == KindNotification && e.Tag == "repetition":
+			notice = e.Content
+		}
+	}
+	if !strings.HasPrefix(persisted, answer) {
+		t.Fatalf("persisted %q: the answer before the loop was trimmed", persisted)
+	}
+	if loop := len(persisted) - len(answer); loop < 100 || loop > 400 {
+		t.Errorf("persisted %d bytes of the loop, want its start (~200)", loop)
+	}
+	if !strings.Contains(notice, "compresses") {
+		t.Errorf("notice does not say what was cut: %q", notice)
+	}
+}
