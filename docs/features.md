@@ -214,10 +214,18 @@ client.Repetition = llm.RepetitionGuard{MinSpan: 2048} // or just loosen it
 session.MaxRepetitionRetries = -1                    // never give up (MaxTurns still bounds)
 ```
 
-Thresholds are set so that ordinary repetition — blank lines, markdown table
-rules, indentation, recurring boilerplate — never trips it. A cycle shorter than
-`MinPeriod` (24 bytes) is deliberately *not* reported at all; `ChatOpts.MaxTokens`
-is the backstop for those.
+It has two rules. The **period** rule finds one block of at least `MinPeriod` (24
+bytes) back to back; its thresholds are set so that ordinary repetition — blank
+lines, markdown table rules, indentation, recurring boilerplate — never trips it.
+That leaves short cycles and output with no period ("." for 20 KB, "." with
+newlines at irregular gaps, "the quick fox " ×1500), which the **compressibility**
+rule catches: every 1 KB, the last `CompressWindow` (4096) bytes are deflated and a
+ratio of `CompressRatio` (20) or more is a cut. Measured: legit output (Go, JSON,
+tables, CSV, base64, deep indentation, near-identical log rows) tops out at 11.5×,
+the degenerate cases start at 34×. A 4 KB run of one table rule, of tabs, or a table
+of zeros (105×) is cut too. The finding has `Rule` "compress", `Ratio`, no `Period`,
+and a `Trailing` that drops the degenerate region but its first 200 bytes.
+`CompressRatio: -1` turns that rule off.
 
 **A reasoning-only round.** A reply with reasoning and no text and no tool call
 (a thinking budget ate the room, or the model stopped after a failed call) used
@@ -313,7 +321,10 @@ loops, kind := s.Loops()
 d.Counters() // totals, for metrics
 ```
 
-It finds four kinds: `exact` (the guard), `cycle` (the same sentences recurring),
+It finds six kinds: `exact` and `compress` (the guard's two rules), `letterless`
+(opt-in, `Letterless: N`: N assistant replies in a row with no letter or digit, such
+as "....", counted over the whole history; a reply built now is cut once it has 32
+non-space bytes and still none), `cycle` (the same sentences recurring),
 `phrase` (the same, a little reworded, matched by BM25) and `tool` (the same call
 with the same result; no tool is exempt, so polling for an unchanged result counts,
 and a host should wait on an event instead). A window of recent sentences has to be mostly repeats, so a

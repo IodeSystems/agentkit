@@ -276,12 +276,21 @@ plan/     living plan. plan.md = current state + active work + decisions;
   loop was inside `arguments`) for a periodic suffix and CLOSES THE BODY; the
   disconnect is what makes the server abandon the generation. `MinPeriod` is
   tested against the block's MINIMAL period — skip that reduction and it is
-  decorative, since every multiple of a period is also a period. `agent` treats
+  decorative, since every multiple of a period is also a period. Short cycles
+  and period-free junk ("." x20000, "the quick fox " x1500) are the second
+  rule's (repetition_compress.go): the last `CompressWindow` (4096) bytes,
+  every 1 KB, deflated at BestSpeed (pooled writer, ~39 us/check); ratio >=
+  `CompressRatio` (20) cuts. Legit measured <= 11.5x, junk >= 34x; a table of
+  zeros (105x) is cut by design. `Rule` "compress", `Ratio`, Period 0; Trailing
+  = the region (`degenerateStart`: 128-byte steps that deflate to < step/ratio)
+  less its first 200 bytes. `agent` treats
   a cut as recoverable: trim the redundant copies BEFORE persisting (or the
   retry is primed to continue the loop), notify, re-prompt, bounded by
   `MaxRepetitionRetries`. Separately `MaxRepeatedExchanges` catches the
   turn-level loop; its signature includes the RESULTS so legitimate polling
-  never trips it.
+  never trips it. `loopdetector` gets the compress rule through its exact
+  watcher (kind `compress`) and an opt-in `Letterless: N` (N replies in a row
+  with no letter/digit, whole history, not the turn).
 - **429 retry honors `retry_after` from header OR body, bounded by a budget.**
   corrallm's fair-share proxy returns the hint in a JSON backpressure body
   (`{"error":{"reason":"queue-timeout","retry_after":10}}`), not the
