@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/iodesystems/agentkit/llm"
 )
@@ -21,9 +22,22 @@ type Session struct {
 	loops   int
 	kind    string
 	found   *llm.RepetitionInfo
-	seen    [4]bool
+	seen    [len(kinds)]bool
 	stopped bool
+
+	// The letterless rule: the history's run of such replies, and the reply
+	// being built so far (non-space bytes, and whether a letter or digit came).
+	letterless, replyBytes int
+	replyWord              bool
+	lastLetterless         string
 }
+
+// letterlessCutBytes is how much of a reply with no letter or digit in it must
+// arrive before it counts as continuing a letterless run. A reply that opens
+// with "- " or "```" or "**" is ordinary, and 16 was too few in a test: a run of
+// bold, code and rule markup, 19 non-space bytes, tripped it. 32 such
+// bytes with nothing else are not ordinary.
+const letterlessCutBytes = 32
 
 // mark is what one sentence or tool call left in a window.
 type mark struct {
@@ -66,6 +80,7 @@ func (d *LoopDetector) Begin(history []llm.Message) *Session {
 	if d.cfg.Off {
 		return s
 	}
+	s.countLetterless(history)
 	// The turn starts at the last message from a person. A person who asks again
 	// gets the same answer again, and that is not a loop. The cost is a loop that
 	// goes on only across their messages, which this does not see.
@@ -87,6 +102,61 @@ func (d *LoopDetector) Begin(history []llm.Message) *Session {
 		}
 	}
 	return s
+}
+
+// countLetterless counts the history's newest assistant replies with no letter
+// or digit and no tool call, and notes the run when it is a loop.
+func (s *Session) countLetterless(history []llm.Message) {
+	if s.d.cfg.Letterless <= 0 {
+		return
+	}
+	for i := len(history) - 1; i >= 0; i-- {
+		m := history[i]
+		if m.Role != "assistant" {
+			continue
+		}
+		if len(m.ToolCalls) > 0 || hasWord(m.Content) {
+			break
+		}
+		if s.letterless == 0 {
+			s.lastLetterless = m.Content
+		}
+		s.letterless++
+	}
+	if s.letterless >= s.d.cfg.Letterless {
+		s.note(s.letterlessInfo(s.letterless, s.lastLetterless))
+	}
+}
+
+func (s *Session) letterlessInfo(reps int, last string) *llm.RepetitionInfo {
+	sample := s.capSample(last)
+	return &llm.RepetitionInfo{
+		Where: llm.ChannelContent, Kind: KindLetterless, Reps: reps,
+		Sample: sample, First: sample, Last: sample,
+	}
+}
+
+// watchLetterless follows the content of the reply being built, and reports
+// once it continues a letterless run to Config.Letterless.
+func (s *Session) watchLetterless(delta string) *llm.RepetitionInfo {
+	n := s.d.cfg.Letterless
+	if n <= 0 || s.replyWord {
+		return nil
+	}
+	if hasWord(delta) {
+		s.replyWord = true
+		return nil
+	}
+	s.replyBytes += len(strings.Join(strings.Fields(delta), ""))
+	if s.replyBytes < letterlessCutBytes || s.letterless+1 < n {
+		return nil
+	}
+	return s.report(s.letterlessInfo(s.letterless+1, delta))
+}
+
+// hasWord reports whether text holds a letter or a digit.
+func hasWord(text string) bool {
+	return strings.IndexFunc(text, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) >= 0
 }
 
 func lastPerson(history []llm.Message) int {
@@ -133,7 +203,21 @@ func (s *Session) Watch(channel, delta string) *llm.RepetitionInfo {
 	s.d.bytes.Add(int64(len(delta)))
 	t := s.track(channel)
 	t.bytes += len(delta)
-	if info := s.exact.Watch(channel, delta); info != nil {
+	if channel == llm.ChannelContent {
+		if out := s.watchLetterless(delta); out != nil {
+			return out
+		}
+	}
+	if info := s.exact.Watch(channel, delta); info != nil && info.Rule == llm.RuleCompress {
+		// No period to count copies of: Reps is the ratio, and Trailing (the
+		// region to drop) stays as the guard measured it.
+		info.Kind = KindCompress
+		info.Sample = s.capSample(info.Sample)
+		info.First, info.Last = info.Sample, info.Sample
+		if out := s.report(info); out != nil {
+			return out
+		}
+	} else if info != nil {
 		if info.Period == t.period {
 			t.exactLoops += (t.bytes - t.exactAt) / t.period
 		}

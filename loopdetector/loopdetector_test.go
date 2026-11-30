@@ -380,11 +380,15 @@ func TestOrdinaryRepetitionIsNotALoop(t *testing.T) {
 			"together with the appurtenances thereto, situate in the County of Record.\n", 200),
 		"go code": rows("if err := step%d(ctx); err != nil {\n\treturn fmt.Errorf(\"step %d: %%w\", err)\n}\n", 200),
 	}
+	// 4 KB of one rule line or of tabs says nothing: the compress detector
+	// counts it by design (llm's TestCompressRuleCutsAPureShortCycle). No other
+	// detector may.
+	pureCycle := map[string]bool{"table rule": true, "indentation": true}
 	for name, text := range cases {
 		t.Run(name, func(t *testing.T) {
 			s := New(Config{Tolerance: -1}).Begin(nil)
 			feedAll(s, llm.ChannelContent, text)
-			if loops, kind := s.Loops(); loops != 0 {
+			if loops, kind := s.Loops(); loops != 0 && !(pureCycle[name] && kind == KindCompress) {
 				t.Errorf("counted %d %s loops", loops, kind)
 			}
 		})

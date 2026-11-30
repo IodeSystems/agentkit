@@ -23,9 +23,11 @@
 // loops is counted, but a reply is cut only once it continues the loop: a model
 // told to stop must be given the reply in which to stop.
 //
-// Four detectors feed the count:
+// Six detectors feed the count:
 //
-//	exact   the same block back to back: llm.RepetitionGuard.
+//	exact   the same block back to back: llm.RepetitionGuard's period rule.
+//	compress  output that says almost nothing: llm.RepetitionGuard's
+//	        compressibility rule (a run of ".", one short word over and over).
 //	cycle   the same sentences recurring, in any order, around other output.
 //	phrase  the same, reworded a little. Words are stemmed and sentences matched
 //	        by BM25: word order and word forms do not matter, synonyms do. BM25
@@ -34,6 +36,8 @@
 //	        differ in a few, and it is those few that decide the score.
 //	tool    the same call returning the same result. A result that changed
 //	        is progress, so the count for that call starts again.
+//	letterless  replies with no letter or digit in them ("...."), several in a
+//	        row. Opt-in: Config.Letterless.
 package loopdetector
 
 import (
@@ -48,6 +52,9 @@ const (
 	KindCycle  = "cycle"
 	KindPhrase = "phrase"
 	KindTool   = llm.KindTool
+
+	KindCompress   = "compress"
+	KindLetterless = "letterless"
 )
 
 // Config is the detector's settings. The zero value is usable.
@@ -94,6 +101,20 @@ type Config struct {
 	// SampleBytes caps the First, Last and Sample of a finding (default 200).
 	SampleBytes int
 
+	// Letterless is how many assistant replies in a row with no letter or digit
+	// in them (unicode.IsLetter, unicode.IsDigit) count as a loop; 0, the
+	// default, turns the rule off. It is also the rule's Tolerance. Measured in
+	// dun: a model answering "...." to every prompt, each reply too short for
+	// any other detector to see.
+	//
+	// The run is counted over the WHOLE history, not the turn the others read:
+	// a person who asks again and gets "...." again has not been answered, so
+	// their message does not restart the count. A reply with a tool call ends
+	// the run (it did something). The reply being built continues the run once
+	// it holds letterlessCutBytes of non-space bytes and still no letter or
+	// digit; a shorter reply ends unseen and is counted by the next Begin.
+	Letterless int
+
 	// ToolWindow is how many recent tool calls the tool detector looks at
 	// (default 12). MinShare applies to them too. No tool is exempt: polling for
 	// a result that has not changed is the waste this finds. A host waits on an
@@ -136,6 +157,9 @@ func (d *LoopDetector) toleranceFor(kind string) int {
 	if kind == KindTool && d.cfg.ToolTolerance != 0 {
 		return d.cfg.ToolTolerance
 	}
+	if kind == KindLetterless {
+		return d.cfg.Letterless
+	}
 	return d.cfg.Tolerance
 }
 
@@ -145,7 +169,7 @@ type LoopDetector struct {
 	cfg Config
 
 	sessions, bytes, sentences, repeats atomic.Int64
-	detected, interrupted               [4]atomic.Int64 // by kind, see kindIndex
+	detected, interrupted               [len(kinds)]atomic.Int64 // by kind, see kindIndex
 }
 
 // New returns a detector with cfg's settings.
@@ -168,7 +192,7 @@ type Counters struct {
 	Detected, Interrupted map[string]int64
 }
 
-var kinds = [...]string{KindExact, KindCycle, KindPhrase, KindTool}
+var kinds = [...]string{KindExact, KindCycle, KindPhrase, KindTool, KindCompress, KindLetterless}
 
 func kindIndex(kind string) int {
 	for i, k := range kinds {
