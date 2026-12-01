@@ -26,8 +26,10 @@
 // Six detectors feed the count:
 //
 //	exact   the same block back to back: llm.RepetitionGuard's period rule.
-//	compress  output that says almost nothing: llm.RepetitionGuard's
-//	        compressibility rule (a run of ".", one short word over and over).
+//	compress  output that says almost nothing: a recent window that deflates
+//	        past Config.CompressRatio (a run of ".", one short word over and
+//	        over). A heuristic with known false positives, so it is here and not
+//	        in the guard. Content and reasoning only, never tool arguments.
 //	cycle   the same sentences recurring, in any order, around other output.
 //	phrase  the same, reworded a little. Words are stemmed and sentences matched
 //	        by BM25: word order and word forms do not matter, synonyms do. BM25
@@ -53,7 +55,7 @@ const (
 	KindPhrase = "phrase"
 	KindTool   = llm.KindTool
 
-	KindCompress   = "compress"
+	KindCompress   = llm.KindCompress
 	KindLetterless = "letterless"
 )
 
@@ -101,6 +103,14 @@ type Config struct {
 	// SampleBytes caps the First, Last and Sample of a finding (default 200).
 	SampleBytes int
 
+	// CompressWindow is how many recent bytes of a content or reasoning channel
+	// the compress kind deflates (default 4096), CompressRatio the ratio at
+	// which that counts as a loop, with the ratio as its count (default 20).
+	// Checked every CompressWindow/4 new bytes once the window is full. Negative
+	// in either turns the kind off. Measured ratios: compress.go.
+	CompressWindow int
+	CompressRatio  float64
+
 	// Letterless is how many assistant replies in a row with no letter or digit
 	// in them (unicode.IsLetter, unicode.IsDigit) count as a loop; 0, the
 	// default, turns the rule off. It is also the rule's Tolerance. Measured in
@@ -146,6 +156,12 @@ func (c Config) resolve() Config {
 	}
 	if c.SampleBytes <= 0 {
 		c.SampleBytes = 200
+	}
+	if c.CompressWindow == 0 {
+		c.CompressWindow = 4096
+	}
+	if c.CompressRatio == 0 {
+		c.CompressRatio = 20
 	}
 	if c.ToolWindow <= 0 {
 		c.ToolWindow = 12

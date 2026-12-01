@@ -1,17 +1,16 @@
-package llm
+package loopdetector
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"math/rand"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/iodesystems/agentkit/llm"
 )
 
 // The degenerate streams dun measured, each of which ran ~12 minutes to
@@ -40,7 +39,7 @@ func legitCases(t *testing.T) map[string]string {
 	t.Helper()
 	cases := map[string]string{}
 	for _, f := range []string{"client.go", "repetition.go", "capabilities.go", "stall.go"} {
-		b, err := os.ReadFile(f)
+		b, err := os.ReadFile(filepath.Join("..", "llm", f))
 		if err != nil {
 			t.Fatalf("fixture %s: %v", f, err)
 		}
@@ -123,29 +122,20 @@ func legitCases(t *testing.T) map[string]string {
 	return cases
 }
 
-// bestWindow is the highest ratio of any window the guard would check, at the
-// default size and cadence.
+// bestWindow is the highest ratio of any window the detector would check, at
+// the default size and cadence.
 func bestWindow(s string) float64 {
-	g := RepetitionGuard{}.resolve()
+	c := Config{}.resolve()
 	best := 0.0
-	for end := g.CompressWindow; end <= len(s); end += g.CompressWindow / 4 {
-		best = max(best, compressRatio([]byte(s[end-g.CompressWindow:end])))
+	for end := c.CompressWindow; end <= len(s); end += c.CompressWindow / 4 {
+		best = max(best, compressRatio([]byte(s[end-c.CompressWindow:end])))
 	}
 	return best
 }
 
-func feedChunks(w StreamWatcher, channel, s string, n int) *RepetitionInfo {
-	for i := 0; i < len(s); i += n {
-		if info := w.Watch(channel, s[i:min(i+n, len(s))]); info != nil {
-			return info
-		}
-	}
-	return nil
-}
-
 // The ratios behind the defaults, logged so a change of fixture or level shows
-// in -v output. The doc comment in repetition_compress.go records them.
-func TestCompressRuleRatios(t *testing.T) {
+// in -v output. The doc comment in compress.go records them.
+func TestCompressRatios(t *testing.T) {
 	for name, s := range legitCases(t) {
 		t.Logf("legit      %6.1fx  %s (%d B)", bestWindow(s), name, len(s))
 	}
@@ -156,65 +146,90 @@ func TestCompressRuleRatios(t *testing.T) {
 	}
 }
 
-// What a model streams legitimately must not be cut, in content or in a tool
-// call's arguments (a file being written arrives there).
-func TestCompressRuleDoesNotCutLegitOutput(t *testing.T) {
+// What a model streams legitimately must not be counted as a compress loop,
+// in content or in reasoning.
+func TestCompressDoesNotCutLegitOutput(t *testing.T) {
 	for name, s := range legitCases(t) {
-		for _, ch := range []string{ChannelContent, ToolChannel(0)} {
-			if info := feedChunks(NewStreamWatcher(RepetitionGuard{}), ch, s, 4); info != nil {
+		for _, ch := range []string{llm.ChannelContent, llm.ChannelReasoning} {
+			sess := New(Config{}).Begin(nil)
+			if info := watch4(sess, ch, s); info != nil {
 				t.Errorf("%s on %s: false positive: %s", name, ch, info)
+			}
+			if n, kind := sess.Loops(); kind == KindCompress {
+				t.Errorf("%s on %s: counted a %d compress loop", name, ch, n)
 			}
 		}
 	}
 }
 
-// The measured misses, fed 4 bytes at a time as a local model streams them,
-// must be cut by the default guard in content, and in a tool call's arguments
-// once the host opts in with CompressArgs.
-func TestCompressRuleCutsTheMeasuredMisses(t *testing.T) {
+// dun's measured misses, fed 4 bytes at a time as a local model streams them,
+// must be cut in content and in reasoning, and say what they are.
+func TestCompressCutsTheMeasuredMissesInContentAndReasoning(t *testing.T) {
 	for name, s := range degenerateCases() {
-		for _, ch := range []string{ChannelContent, ToolChannel(0)} {
-			info := feedChunks(NewStreamWatcher(RepetitionGuard{CompressArgs: true}), ch, s, 4)
+		for _, ch := range []string{llm.ChannelContent, llm.ChannelReasoning} {
+			info := watch4(New(Config{}).Begin(nil), ch, s)
 			if info == nil {
 				t.Errorf("%s on %s: not cut", name, ch)
 				continue
 			}
-			if info.Rule == "" {
-				t.Errorf("%s on %s: finding names no rule: %+v", name, ch, info)
+			if info.Kind != KindCompress && info.Kind != KindExact {
+				t.Errorf("%s on %s: kind %q", name, ch, info.Kind)
+			}
+			if info.Kind == KindCompress && info.Where != ch {
+				t.Errorf("%s on %s: Where %q", name, ch, info.Where)
 			}
 		}
 	}
 }
 
-// The three shapes MinPeriod lets through by design are the compress rule's.
-func TestCompressRuleCutsAPureShortCycle(t *testing.T) {
+// A file write arrives in a tool call's arguments, and a legitimate file can
+// compress past any ratio (a table of zeros is ~105x). The kind never reads
+// that channel, whatever the config.
+func TestCompressNeverCutsAToolChannel(t *testing.T) {
+	for name, s := range map[string]string{
+		"table of zeros": strings.Repeat("| 0 | 0 | 0 | 0 |\n", 600),
+		"zeros":          strings.Repeat("0", 20000),
+		"dots":           strings.Repeat(".", 20000),
+		"spaces":         strings.Repeat(" ", 20000),
+	} {
+		d := New(Config{Tolerance: -1, CompressRatio: 2})
+		sess := d.Begin(nil)
+		if info := watch4(sess, llm.ToolChannel(0), s); info != nil {
+			t.Errorf("%s: cut a tool channel: %s", name, info)
+		}
+		if c := d.Counters(); c.Detected[KindCompress] != 0 {
+			t.Errorf("%s: counted a compress loop in tool arguments", name)
+		}
+	}
+}
+
+// The shapes MinPeriod lets through by design are this kind's.
+func TestCompressCountsAPureShortCycle(t *testing.T) {
 	for name, s := range map[string]string{
 		"dots":       strings.Repeat(".", 20000),
 		"tabs":       strings.Repeat("\t", 8000),
 		"table rule": strings.Repeat("| --- | --- |\n", 600),
 		"ab":         strings.Repeat("ab", 4000),
 	} {
-		info := feedChunks(NewStreamWatcher(RepetitionGuard{}), ChannelContent, s, 4)
-		if info == nil || info.Rule != RuleCompress || info.Period != 0 || info.Ratio < 20 || info.Reps != int(info.Ratio) {
+		info := watch4(New(Config{}).Begin(nil), llm.ChannelContent, s)
+		if info == nil || info.Kind != KindCompress || info.Period != 0 || info.Reps < 20 {
 			t.Errorf("%s: want a compress finding, got %+v", name, info)
 		}
 	}
 }
 
-// The cut must not be found too late: a stream is cut within a window and a
-// check of the loop starting.
-func TestCompressRuleCutsWithinAWindowOfTheLoop(t *testing.T) {
+// The cut must not be found too late: within a window and a check of the loop
+// starting.
+func TestCompressCutsWithinAWindowOfTheLoop(t *testing.T) {
 	prose := legitCases(t)["go source client.go"][:6000]
-	w := NewStreamWatcher(RepetitionGuard{})
-	sent := len(prose)
-	if info := feedChunks(w, ChannelContent, prose, 4); info != nil {
+	s := New(Config{}).Begin(nil)
+	if info := watch4(s, llm.ChannelContent, prose); info != nil {
 		t.Fatalf("cut the prose: %s", info)
 	}
 	dots := strings.Repeat(".", 50000)
 	for i := 0; i < len(dots); i += 4 {
-		sent += 4
-		if w.Watch(ChannelContent, dots[i:i+4]) != nil {
-			if n := sent - len(prose); n > 4096+1024 {
+		if s.Watch(llm.ChannelContent, dots[i:i+4]) != nil {
+			if n := i + 4; n > 4096+1024 {
 				t.Errorf("cut after %d bytes of dots, want within a window and a check", n)
 			}
 			return
@@ -227,21 +242,23 @@ func TestCompressRuleCutsWithinAWindowOfTheLoop(t *testing.T) {
 // the real text before the loop, and the start of the loop (so the model is
 // shown what it did), and drop the rest: persisted, the copies prime the next
 // round to continue them.
-func TestCompressRuleTrailingKeepsTheTextAndTheLoopsStart(t *testing.T) {
+func TestCompressTrailingKeepsTheTextAndTheLoopsStart(t *testing.T) {
 	prose := legitCases(t)["go source client.go"][:3000]
 	for name, loop := range degenerateCases() {
-		w := NewStreamWatcher(RepetitionGuard{CompressRatio: 20, MinPeriod: 1 << 20})
-		reply := prose
-		if info := feedChunks(w, ChannelContent, prose, 4); info != nil {
+		// The period rule and the sentence detectors (a window that never fills)
+		// are out of the way so that the finding is this kind's.
+		s := New(Config{Window: 1 << 20, Exact: llm.RepetitionGuard{MinPeriod: 1 << 20}}).Begin(nil)
+		if info := watch4(s, llm.ChannelContent, prose); info != nil {
 			t.Fatalf("cut the prose: %s", info)
 		}
-		var info *RepetitionInfo
+		reply := prose
+		var info *llm.RepetitionInfo
 		for i := 0; i < len(loop) && info == nil; i += 4 {
 			d := loop[i:min(i+4, len(loop))]
 			reply += d
-			info = w.Watch(ChannelContent, d)
+			info = s.Watch(llm.ChannelContent, d)
 		}
-		if info == nil || info.Rule != RuleCompress {
+		if info == nil || info.Kind != KindCompress {
 			t.Errorf("%s: want a compress cut, got %+v", name, info)
 			continue
 		}
@@ -251,7 +268,7 @@ func TestCompressRuleTrailingKeepsTheTextAndTheLoopsStart(t *testing.T) {
 				name, len(kept), len(prose))
 			continue
 		}
-		if got := len(kept) - len(prose); got < 100 || got > 200+compressStep {
+		if got := len(kept) - len(prose); got < 100 || got > compressKeepBytes+compressStep {
 			t.Errorf("%s: kept %d bytes of the loop, want its start (~200)", name, got)
 		}
 		if !strings.HasSuffix(kept, info.Sample) {
@@ -262,40 +279,42 @@ func TestCompressRuleTrailingKeepsTheTextAndTheLoopsStart(t *testing.T) {
 
 // A loop entered long before the window: Trailing must reach back past it,
 // or most of the loop is persisted and re-prompted from.
-func TestCompressRuleTrailingReachesBeforeTheWindow(t *testing.T) {
-	g := RepetitionGuard{CompressRatio: 1e9} // never cuts on its own
-	w := newRepWatcher(g, "content")
+func TestCompressTrailingReachesBeforeTheWindow(t *testing.T) {
+	cfg := Config{}.resolve()
 	prose := legitCases(t)["go source client.go"][:3000]
 	loop := strings.Repeat("the quick fox ", 900) // 12.6 KB, three windows
-	w.feed(prose)
-	w.feed(loop)
-	w.cfg.CompressRatio = 20
-	info := w.compressFinding(compressRatio(w.tail[len(w.tail)-w.cfg.CompressWindow:]))
-	kept := len(w.tail) - info.Trailing
-	start := len(w.tail) - len(loop)
-	if kept < start || kept > start+200+compressStep {
+	tail := []byte(prose + loop)
+	ratio := compressRatio(tail[len(tail)-cfg.CompressWindow:])
+	info := compressFinding(tail, llm.ChannelContent, ratio, cfg)
+	kept := len(tail) - info.Trailing
+	start := len(tail) - len(loop)
+	if kept < start || kept > start+compressKeepBytes+compressStep {
 		t.Errorf("kept up to %d, loop starts at %d: Trailing %d does not reach the loop's start",
 			kept, start, info.Trailing)
 	}
 }
 
-// Negative in either field turns the rule off; the period rule stays.
-func TestCompressRuleOff(t *testing.T) {
+// Negative in either field turns the kind off.
+func TestCompressOff(t *testing.T) {
 	s := strings.Repeat(".", 20000)
-	for _, g := range []RepetitionGuard{{CompressWindow: -1}, {CompressRatio: -1}} {
-		if info := feedChunks(NewStreamWatcher(g), ChannelContent, s, 4); info != nil {
-			t.Errorf("%+v: cut with the rule off: %s", g, info)
+	for _, c := range []Config{{CompressWindow: -1}, {CompressRatio: -1}} {
+		d := New(c)
+		if info := watch4(d.Begin(nil), llm.ChannelContent, s); info != nil {
+			t.Errorf("%+v: cut with the kind off: %s", c, info)
+		}
+		if n := d.Counters().Detected[KindCompress]; n != 0 {
+			t.Errorf("%+v: counted %d compress loops with the kind off", c, n)
 		}
 	}
 }
 
-// The finding must survive the proxy's JSON (the `loop` object) with its rule.
+// The finding must survive the proxy's JSON (the `loop` object) with its kind.
 func TestCompressFindingRoundTripsAsJSON(t *testing.T) {
-	info := feedChunks(NewStreamWatcher(RepetitionGuard{}), ChannelContent, strings.Repeat(".", 20000), 4)
+	info := watch4(New(Config{}).Begin(nil), llm.ChannelContent, strings.Repeat(".", 20000))
 	b, _ := json.Marshal(info)
-	var back RepetitionInfo
-	if err := json.Unmarshal(b, &back); err != nil || back.Rule != RuleCompress || back.Ratio != info.Ratio {
-		t.Fatalf("round trip: %s → %+v (%v)", b, back, err)
+	var back llm.RepetitionInfo
+	if err := json.Unmarshal(b, &back); err != nil || back.Kind != KindCompress || back.Reps != info.Reps {
+		t.Fatalf("round trip: %s -> %+v (%v)", b, back, err)
 	}
 	if !strings.Contains(info.String(), "compresses") {
 		t.Errorf("String() does not say what was found: %s", info)
@@ -305,72 +324,11 @@ func TestCompressFindingRoundTripsAsJSON(t *testing.T) {
 // BenchmarkCompressCheck is the cost of one check: one default window deflated
 // at BestSpeed, run every 1 KB of a stream once 4 KB has arrived.
 func BenchmarkCompressCheck(b *testing.B) {
-	src, _ := os.ReadFile(filepath.Join(".", "client.go"))
+	src, _ := os.ReadFile(filepath.Join("..", "llm", "client.go"))
 	win := src[:4096]
 	b.SetBytes(int64(len(win)))
 	b.ReportAllocs()
 	for b.Loop() {
 		compressRatio(win)
-	}
-}
-
-// A file write is not cut by compressibility by default: a table of zeros in a
-// tool call's arguments compresses ~105x and is a legitimate file.
-func TestCompressRuleLeavesToolArgumentsAloneByDefault(t *testing.T) {
-	zeros := strings.Repeat("| 0 | 0 | 0 | 0 |\n", 600)
-	if info := feedChunks(NewStreamWatcher(RepetitionGuard{}), ToolChannel(0), zeros, 4); info != nil && info.Rule == RuleCompress {
-		t.Fatalf("default guard cut a file write by compressibility: %s", info)
-	}
-	if info := feedChunks(NewStreamWatcher(RepetitionGuard{}), ChannelContent, zeros, 4); info == nil || info.Rule != RuleCompress {
-		t.Fatalf("content not cut by compressibility: %+v", info)
-	}
-}
-
-// Through the real stream reader: dots in a tool call's arguments, 4 bytes a
-// delta, are cut once the Client opts in with CompressArgs, and the call is
-// not delivered.
-func TestChatStreamCutsDotsInToolArguments(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		fl := w.(http.Flusher)
-		head, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{
-			"tool_calls": []any{map[string]any{"index": 0, "id": "c1", "type": "function",
-				"function": map[string]any{"name": "write", "arguments": `{"text":"`}}},
-		}}}})
-		fmt.Fprintf(w, "data: %s\n\n", head)
-		for range 50000 / 4 {
-			frag, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{
-				"tool_calls": []any{map[string]any{"index": 0, "function": map[string]any{"arguments": "...."}}},
-			}}}})
-			if _, err := fmt.Fprintf(w, "data: %s\n\n", frag); err != nil {
-				return
-			}
-			fl.Flush()
-		}
-		fmt.Fprint(w, "data: [DONE]\n\n")
-	}))
-	defer srv.Close()
-
-	c := NewClient(srv.URL, "k", "m")
-	c.Repetition.CompressArgs = true
-	ch, err := c.ChatStream(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, nil)
-	if err != nil {
-		t.Fatalf("ChatStream: %v", err)
-	}
-	var rep *RepetitionInfo
-	calls := 0
-	for chunk := range ch {
-		if chunk.ToolCall != nil {
-			calls++
-		}
-		if chunk.StopReason == StopReasonRepetition {
-			rep = chunk.Repetition
-		}
-	}
-	if rep == nil || rep.Rule != RuleCompress || !strings.Contains(rep.Where, "write") {
-		t.Fatalf("Repetition = %+v, want a compress cut in write's arguments", rep)
-	}
-	if calls != 0 {
-		t.Errorf("delivered %d calls built from the loop", calls)
 	}
 }

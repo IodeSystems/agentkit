@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/iodesystems/agentkit/llm"
+	"github.com/iodesystems/agentkit/loopdetector"
 )
 
 const repBlock = "EXCLUSIVE OF THE EASTERLY 100 FEET OF SAID LOTS 7 TO 10, "
@@ -201,14 +202,14 @@ func TestOnToolCallsIsNotRunForARoundTheRepetitionGuardCut(t *testing.T) {
 	}
 }
 
-// A compressibility cut has no period, so Trailing is the degenerate region
+// A compress cut (loopdetector, opt-in) has no period, so Trailing is the degenerate region
 // less its start. The persisted reply must keep the answer before the loop and
 // that start, and none of the rest: re-prompted from the copies, the model
 // continues them.
 func TestCompressCutKeepsTheAnswerAndTheLoopsStart(t *testing.T) {
 	const answer = "The parcel covers lots 7 to 10 of the survey, as recorded in book 12, page 40. "
 	reply := answer + strings.Repeat("the quick fox ", 1500)
-	w := llm.NewStreamWatcher(llm.RepetitionGuard{})
+	w := loopdetector.New(loopdetector.Config{}).Begin(nil)
 	var info *llm.RepetitionInfo
 	sent := ""
 	for i := 0; i < len(reply) && info == nil; i += 4 {
@@ -216,8 +217,8 @@ func TestCompressCutKeepsTheAnswerAndTheLoopsStart(t *testing.T) {
 		sent += d
 		info = w.Watch(llm.ChannelContent, d)
 	}
-	if info == nil || info.Rule != llm.RuleCompress {
-		t.Fatalf("guard finding %+v, want a compress cut", info)
+	if info == nil || info.Kind != llm.KindCompress {
+		t.Fatalf("loopdetector finding %+v, want a compress cut", info)
 	}
 	store := &memStore{}
 	runner := &scriptRunner{turns: [][]llm.StreamChunk{

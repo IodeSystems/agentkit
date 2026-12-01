@@ -19,6 +19,7 @@ Packages: `llm`, `mcpmgr` (stdlib only, standalone), `agent` (imports `llm` + st
 ### ✅ mcpx surface + openai budget → released v0.45.0 (2026-11-28)
 
 ### ✅ Overflow cap + compress loop cut → released v0.46.0 (2026-11-30)
+On main after it: the compress rule moved from the guard to `loopdetector` (opt-in, content/reasoning only, no tool-argument option; `done.md`). Held for the next batch.
 
 ### ◐ Capability record: open gaps (2026-11-07)
 Shipped (slices 1–5, passthrough, corrallm publishing, LoadDeclared reader): `done.md` "Per-(endpoint, model) capability record". Design: `plan/capabilities-design.md`.

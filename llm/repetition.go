@@ -65,21 +65,13 @@ type RepetitionInfo struct {
 	// Kind names the detector when it was not RepetitionGuard, which leaves it
 	// empty. See package loopdetector.
 	Kind string `json:"kind,omitempty"`
-	// Rule names which of RepetitionGuard's rules fired: RulePeriod or
-	// RuleCompress. Empty from other detectors.
-	Rule string `json:"rule,omitempty"`
-	// Ratio is how far the window compressed, for RuleCompress (Period is 0
-	// then, and Reps is Ratio rounded down: the window holds about that many
-	// copies of what it says).
-	Ratio float64 `json:"ratio,omitempty"`
 	// Period is the length in bytes of the repeating block, 0 when the loop has
 	// no one block (Kind is set); Reps is how many copies of it were seen.
 	Period int `json:"period,omitempty"`
 	Reps   int `json:"loops"`
 	// Trailing is the byte count of redundant copies — (Reps-1)*Period — i.e.
 	// how much can be trimmed from the end of the accumulated text while leaving
-	// one intact copy of the block. For RuleCompress it is the degenerate
-	// region less its first 200 bytes (Sample).
+	// one intact copy of the block.
 	Trailing int `json:"trailing,omitempty"`
 	// Sample is one copy of the repeating block, capped for logging.
 	Sample string `json:"sample,omitempty"`
@@ -95,12 +87,18 @@ type RepetitionInfo struct {
 // result, where nothing in the text repeated and there is nothing to reword.
 const KindTool = "tool"
 
+// KindCompress is RepetitionInfo.Kind for output that says almost nothing: a
+// window that deflates past a ratio. Package loopdetector finds it (opt-in);
+// Reps is the ratio rounded down, Period 0, and Trailing the degenerate region
+// less its first 200 bytes (Sample), so a trim keeps the loop's start.
+const KindCompress = "compress"
+
 // String renders the finding for a log line or a message to the model.
 func (r *RepetitionInfo) String() string {
 	if r == nil {
 		return ""
 	}
-	if r.Rule == RuleCompress {
+	if r.Kind == KindCompress {
 		return "collapsed into output that compresses " + strconv.Itoa(r.Reps) + "x in " +
 			r.Where + ", starting: " + strconv.Quote(r.Sample)
 	}
@@ -142,22 +140,6 @@ type RepetitionGuard struct {
 	// The scan is not run per delta: a delta is a token, and scanning per token
 	// would multiply the cost by ~4 for no earlier detection than this.
 	CheckEvery int
-
-	// CompressWindow is how many recent bytes of a channel the compressibility
-	// rule deflates (default 4096), CompressRatio the ratio at which it cuts
-	// (default 20). It runs every CompressWindow/4 new bytes once the window
-	// is full, and catches what MinPeriod lets through: short cycles, and
-	// degenerate output with no period at all. Negative in either turns the
-	// rule off. See repetition_compress.go for the measured ratios.
-	CompressWindow int
-	CompressRatio  float64
-	// CompressArgs runs the compressibility rule on tool-call arguments too.
-	// Off by default (Carl, 2026-11-30): arguments carry file writes, and a
-	// legitimate file can compress past any useful ratio (a markdown table of
-	// zeros measured 105x), so a cut there fails a real write. Content and
-	// reasoning are always checked while the rule is on. The period rule
-	// watches arguments either way.
-	CompressArgs bool
 }
 
 func (g RepetitionGuard) resolve() RepetitionGuard {
@@ -176,26 +158,7 @@ func (g RepetitionGuard) resolve() RepetitionGuard {
 	if g.CheckEvery <= 0 {
 		g.CheckEvery = 256
 	}
-	if g.CompressWindow == 0 {
-		g.CompressWindow = 4096
-	}
-	if g.CompressRatio == 0 {
-		g.CompressRatio = 20
-	}
 	return g
-}
-
-func (g RepetitionGuard) compressOn() bool { return g.CompressWindow > 0 && g.CompressRatio > 0 }
-
-// keep is how much of a channel a watcher holds: the period scan's window, and
-// for the compressibility rule four windows, so that degenerateStart can find
-// a region that began before the window did.
-func (g RepetitionGuard) keep() int {
-	n := g.window()
-	if g.compressOn() {
-		n = max(n, 4*g.CompressWindow)
-	}
-	return n
 }
 
 // window is how much history the scan needs: enough for MinReps copies of the
@@ -246,14 +209,11 @@ type guardWatcher struct {
 func (g *guardWatcher) Watch(channel, delta string) *RepetitionInfo {
 	w := g.channels[channel]
 	if w == nil {
-		where, cfg := channel, g.cfg
+		where := channel
 		if channel != ChannelContent && channel != ChannelReasoning {
 			where = "tool arguments"
-			if !cfg.CompressArgs {
-				cfg.CompressWindow = -1
-			}
 		}
-		w = newRepWatcher(cfg, where)
+		w = newRepWatcher(g.cfg, where)
 		g.channels[channel] = w
 	}
 	return w.feed(delta)
@@ -266,8 +226,6 @@ type repWatcher struct {
 	where string
 	tail  []byte
 	since int
-	// csince is the new bytes since the last compressibility check.
-	csince int
 }
 
 func newRepWatcher(cfg RepetitionGuard, where string) *repWatcher {
@@ -281,46 +239,26 @@ func (w *repWatcher) feed(s string) *RepetitionInfo {
 		return nil
 	}
 	w.tail = append(w.tail, s...)
-	if keep := w.cfg.keep(); len(w.tail) > 2*keep {
-		// Keep the most recent bytes. Copy down rather than reslice so the
-		// backing array does not grow without bound over a long generation;
-		// at twice the size, so that the copy is not paid per token.
-		w.tail = w.tail[:copy(w.tail, w.tail[len(w.tail)-keep:])]
+	if max := w.cfg.window(); len(w.tail) > max {
+		// Keep the most recent window. Copy down rather than reslice so the
+		// backing array does not grow without bound over a long generation.
+		w.tail = w.tail[:copy(w.tail, w.tail[len(w.tail)-max:])]
 	}
 	w.since += len(s)
-	w.csince += len(s)
-	if w.since >= w.cfg.CheckEvery {
-		w.since = 0
-		if info := w.periodFinding(); info != nil {
-			return info
-		}
+	if w.since < w.cfg.CheckEvery {
+		return nil
 	}
-	if win := w.cfg.CompressWindow; w.cfg.compressOn() && len(w.tail) >= win && w.csince >= win/4 {
-		w.csince = 0
-		if r := compressRatio(w.tail[len(w.tail)-win:]); r >= w.cfg.CompressRatio {
-			return w.compressFinding(r)
-		}
-	}
-	return nil
-}
-
-// periodFinding runs the period scan over the last window() bytes.
-func (w *repWatcher) periodFinding() *RepetitionInfo {
-	tail := w.tail
-	if n := w.cfg.window(); len(tail) > n {
-		tail = tail[len(tail)-n:]
-	}
-	period, reps, ok := periodicSuffix(tail, w.cfg)
+	w.since = 0
+	period, reps, ok := periodicSuffix(w.tail, w.cfg)
 	if !ok {
 		return nil
 	}
-	sample := tail[len(tail)-period:]
+	sample := w.tail[len(w.tail)-period:]
 	if len(sample) > 200 {
 		sample = sample[:200]
 	}
 	return &RepetitionInfo{
 		Where:    w.where,
-		Rule:     RulePeriod,
 		Period:   period,
 		Reps:     reps,
 		Trailing: (reps - 1) * period,
@@ -344,10 +282,11 @@ func (w *repWatcher) periodFinding() *RepetitionInfo {
 // blank lines and on indentation.
 //
 // The consequence is deliberate: a cycle SHORTER than MinPeriod (a flood of
-// newlines, one repeated word) is not reported as a loop here, at any length.
-// That is the price of never firing on ordinary formatting. Such output is the
-// compressibility rule's (CompressWindow, repetition_compress.go), which looks
-// at how little a window says rather than at its period.
+// newlines, one repeated word) is not reported as a loop at all, at any length.
+// That is the price of never firing on ordinary formatting. Such output is
+// loopdetector's compress kind when the host installs it (opt-in: a ratio rule
+// has false positives, so it is not a default cut); otherwise
+// ChatOpts.MaxTokens bounds it.
 func periodicSuffix(tail []byte, cfg RepetitionGuard) (period, reps int, ok bool) {
 	n := len(tail)
 	for p := cfg.MinPeriod; p <= cfg.MaxPeriod && p*cfg.MinReps <= n; p++ {

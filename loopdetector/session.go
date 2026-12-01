@@ -14,16 +14,17 @@ import (
 // Session watches one reply against the conversation it continues. It belongs
 // to one stream and is not safe for concurrent use.
 type Session struct {
-	d       *LoopDetector
-	exact   llm.StreamWatcher
-	tracks  map[string]*track
-	calls   map[uint64]*callState
-	recent  []mark // tool calls
-	loops   int
-	kind    string
-	found   *llm.RepetitionInfo
-	seen    [len(kinds)]bool
-	stopped bool
+	d        *LoopDetector
+	exact    llm.StreamWatcher
+	tracks   map[string]*track
+	compress map[string]*compressBuf
+	calls    map[uint64]*callState
+	recent   []mark // tool calls
+	loops    int
+	kind     string
+	found    *llm.RepetitionInfo
+	seen     [len(kinds)]bool
+	stopped  bool
 
 	// The letterless rule: the history's run of such replies, and the reply
 	// being built so far (non-space bytes, and whether a letter or digit came).
@@ -71,10 +72,11 @@ type callState struct {
 // Begin starts watching a reply to history.
 func (d *LoopDetector) Begin(history []llm.Message) *Session {
 	s := &Session{
-		d:      d,
-		exact:  llm.NewStreamWatcher(d.cfg.Exact),
-		tracks: map[string]*track{},
-		calls:  map[uint64]*callState{},
+		d:        d,
+		exact:    llm.NewStreamWatcher(d.cfg.Exact),
+		tracks:   map[string]*track{},
+		compress: map[string]*compressBuf{},
+		calls:    map[uint64]*callState{},
 	}
 	d.sessions.Add(1)
 	if d.cfg.Off {
@@ -208,16 +210,7 @@ func (s *Session) Watch(channel, delta string) *llm.RepetitionInfo {
 			return out
 		}
 	}
-	if info := s.exact.Watch(channel, delta); info != nil && info.Rule == llm.RuleCompress {
-		// No period to count copies of: Reps is the ratio, and Trailing (the
-		// region to drop) stays as the guard measured it.
-		info.Kind = KindCompress
-		info.Sample = s.capSample(info.Sample)
-		info.First, info.Last = info.Sample, info.Sample
-		if out := s.report(info); out != nil {
-			return out
-		}
-	} else if info != nil {
+	if info := s.exact.Watch(channel, delta); info != nil {
 		if info.Period == t.period {
 			t.exactLoops += (t.bytes - t.exactAt) / t.period
 		}
@@ -226,6 +219,13 @@ func (s *Session) Watch(channel, delta string) *llm.RepetitionInfo {
 		info.Kind, info.Reps = KindExact, t.exactLoops
 		info.Sample = s.capSample(info.Sample)
 		info.First, info.Last = info.Sample, info.Sample
+		if out := s.report(info); out != nil {
+			return out
+		}
+	}
+	// No period to count copies of: Reps is the ratio. Content and reasoning
+	// only (see compress.go).
+	if info := s.watchCompress(channel, delta); info != nil {
 		if out := s.report(info); out != nil {
 			return out
 		}

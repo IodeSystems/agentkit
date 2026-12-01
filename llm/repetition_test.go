@@ -103,20 +103,11 @@ func TestRepetitionIgnoresOrdinaryRepetition(t *testing.T) {
 			return b.String()
 		}(),
 	}
-	// A 4 KB window of nothing but one rule line, or nothing but tabs, says
-	// nothing: the compressibility rule cuts it by design
-	// (TestCompressRuleCutsAPureShortCycle). The period rule must still let
-	// every case through.
-	pureCycle := map[string]bool{"markdown table rule": true, "indentation": true}
 	for name, text := range cases {
 		t.Run(name, func(t *testing.T) {
-			period := newRepWatcher(RepetitionGuard{CompressRatio: -1}, "content")
-			def := newRepWatcher(RepetitionGuard{}, "content")
+			w := newRepWatcher(RepetitionGuard{}, "content")
 			for i := 0; i+64 <= len(text); i += 64 {
-				if info := period.feed(text[i : i+64]); info != nil {
-					t.Fatalf("period rule: false positive on %s: %s", name, info)
-				}
-				if info := def.feed(text[i : i+64]); info != nil && !pureCycle[name] {
+				if info := w.feed(text[i : i+64]); info != nil {
 					t.Fatalf("false positive on %s: %s", name, info)
 				}
 			}
@@ -124,15 +115,14 @@ func TestRepetitionIgnoresOrdinaryRepetition(t *testing.T) {
 	}
 }
 
-// Blank lines and single characters ARE repetition, but a period rule that
-// fires on them fires on everything. Only MinPeriod separates the two, so pin
-// it. (8 KB of "ab" is the compressibility rule's, which is off here.)
+// Blank lines and single characters ARE repetition, but a guard that fires on
+// them fires on everything. Only MinPeriod separates the two, so pin it.
 func TestRepetitionRespectsMinPeriod(t *testing.T) {
 	short := strings.Repeat("ab", 4000)
-	if info := newRepWatcher(RepetitionGuard{CompressRatio: -1}, "content").feed(short); info != nil {
-		t.Fatalf("a 2-char cycle tripped the period rule: %s", info)
+	if info := newRepWatcher(RepetitionGuard{}, "content").feed(short); info != nil {
+		t.Fatalf("a 2-char cycle tripped the default guard: %s", info)
 	}
-	loose := RepetitionGuard{MinPeriod: 2, MinSpan: 64, CompressRatio: -1}
+	loose := RepetitionGuard{MinPeriod: 2, MinSpan: 64}
 	if info := newRepWatcher(loose, "content").feed(short); info == nil {
 		t.Fatal("a 2-char cycle was not detected even with MinPeriod=2")
 	}
@@ -378,5 +368,25 @@ data: [DONE]
 	}
 	if last.Repetition == nil || last.Repetition.Reps != 2 {
 		t.Errorf("Repetition = %+v", last.Repetition)
+	}
+}
+
+// The guard does NOT cut by compressibility (Carl, 2026-11-30): that rule is a
+// heuristic with false positives and lives in loopdetector, opt-in. These are
+// dun's measured misses; with the default guard they run on to MaxTokens, and
+// a regression that moves the rule back here makes this fail.
+func TestDefaultGuardDoesNotCutOutputThatOnlyCompresses(t *testing.T) {
+	for name, text := range map[string]string{
+		"dots x20000":          strings.Repeat(".", 20000),
+		"14-byte phrase x1500": strings.Repeat("the quick fox ", 1500),
+	} {
+		for _, ch := range []string{ChannelContent, ChannelReasoning, ToolChannel(0)} {
+			w := NewStreamWatcher(RepetitionGuard{})
+			for i := 0; i < len(text); i += 4 {
+				if info := w.Watch(ch, text[i:min(i+4, len(text))]); info != nil {
+					t.Fatalf("%s on %s: the default guard cut it: %s", name, ch, info)
+				}
+			}
+		}
 	}
 }

@@ -214,19 +214,17 @@ client.Repetition = llm.RepetitionGuard{MinSpan: 2048} // or just loosen it
 session.MaxRepetitionRetries = -1                    // never give up (MaxTurns still bounds)
 ```
 
-It has two rules. The **period** rule finds one block of at least `MinPeriod` (24
-bytes) back to back; its thresholds are set so that ordinary repetition — blank
+It has one rule, the **period** rule: one block of at least `MinPeriod` (24
+bytes) back to back. Its thresholds are set so that ordinary repetition — blank
 lines, markdown table rules, indentation, recurring boilerplate — never trips it.
 That leaves short cycles and output with no period ("." for 20 KB, "." with
-newlines at irregular gaps, "the quick fox " ×1500), which the **compressibility**
-rule catches: every 1 KB, the last `CompressWindow` (4096) bytes are deflated and a
-ratio of `CompressRatio` (20) or more is a cut. Measured: legit output (Go, JSON,
-tables, CSV, base64, deep indentation, near-identical log rows) tops out at 11.5×,
-the degenerate cases start at 34×. A 4 KB run of one table rule, of tabs, or a table
-of zeros (105×) is cut too, so the rule watches content and reasoning only; a
-file written through a tool call's arguments is checked only with `CompressArgs: true`. The finding has `Rule` "compress", `Ratio`, no `Period`,
-and a `Trailing` that drops the degenerate region but its first 200 bytes.
-`CompressRatio: -1` turns that rule off.
+newlines at irregular gaps, "the quick fox " ×1500), which run to `MaxTokens`
+unless the host installs `loopdetector` (below) and keeps its opt-in **compress**
+kind: it deflates the last `CompressWindow` (4096) bytes of content and
+reasoning, never tool-call arguments, and counts a ratio of `CompressRatio` (20)
+or more. It is not in the guard because it is a heuristic with false positives:
+legit output measured 11.5× at most, degenerate output 34× and up, but a table of
+zeros (105×) is a real file.
 
 **A reasoning-only round.** A reply with reasoning and no text and no tool call
 (a thinking budget ate the room, or the model stopped after a failed call) used
@@ -322,7 +320,7 @@ loops, kind := s.Loops()
 d.Counters() // totals, for metrics
 ```
 
-It finds six kinds: `exact` and `compress` (the guard's two rules), `letterless`
+It finds six kinds: `exact` (the guard's period rule), `compress` (`CompressWindow`/`CompressRatio`; content and reasoning only; negative turns it off), `letterless`
 (opt-in, `Letterless: N`: N assistant replies in a row with no letter or digit, such
 as "....", counted over the whole history; a reply built now is cut once it has 32
 non-space bytes and still none), `cycle` (the same sentences recurring),

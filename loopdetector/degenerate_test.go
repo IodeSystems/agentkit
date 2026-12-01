@@ -17,40 +17,6 @@ func watch4(s *Session, channel, text string) *llm.RepetitionInfo {
 	return nil
 }
 
-func irregularDots() string {
-	var b strings.Builder
-	x := 7
-	for b.Len() < 20000 {
-		x = (x*1103515245 + 12345) & 0x7fffffff
-		b.WriteString(strings.Repeat(".", 60+x%80) + "\n")
-	}
-	return b.String()
-}
-
-// dun's measured misses: each ran a local model ~12 minutes to MaxTokens.
-// The cut mode must stop every one in content, and in a tool's arguments once
-// the host opts in with Exact.CompressArgs (off by default: file writes).
-func TestCutModeStopsDegenerateOutputWithNoLongPeriod(t *testing.T) {
-	cases := map[string]string{
-		"dots x20000":                    strings.Repeat(".", 20000),
-		"dots, irregular newline gaps":   irregularDots(),
-		"14-byte phrase x1500":           strings.Repeat("the quick fox ", 1500),
-		"dots, newline every 96 (exact)": strings.Repeat(strings.Repeat(".", 95)+"\n", 210),
-	}
-	for name, text := range cases {
-		for _, ch := range []string{llm.ChannelContent, llm.ToolChannel(0)} {
-			info := watch4(New(Config{Exact: llm.RepetitionGuard{CompressArgs: true}}).Begin(nil), ch, text)
-			if info == nil {
-				t.Errorf("%s on %s: not cut", name, ch)
-				continue
-			}
-			if info.Kind != KindCompress && info.Kind != KindExact {
-				t.Errorf("%s on %s: kind %q", name, ch, info.Kind)
-			}
-		}
-	}
-}
-
 // A compress finding has no period; the exact detector's copy count divides by
 // one. Mixing the two on one channel must not panic or lose the cut.
 func TestCompressFindingAfterAnExactOneDoesNotDivideByZero(t *testing.T) {
