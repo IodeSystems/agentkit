@@ -223,7 +223,8 @@ rule catches: every 1 KB, the last `CompressWindow` (4096) bytes are deflated an
 ratio of `CompressRatio` (20) or more is a cut. Measured: legit output (Go, JSON,
 tables, CSV, base64, deep indentation, near-identical log rows) tops out at 11.5×,
 the degenerate cases start at 34×. A 4 KB run of one table rule, of tabs, or a table
-of zeros (105×) is cut too. The finding has `Rule` "compress", `Ratio`, no `Period`,
+of zeros (105×) is cut too, so the rule watches content and reasoning only; a
+file written through a tool call's arguments is checked only with `CompressArgs: true`. The finding has `Rule` "compress", `Ratio`, no `Period`,
 and a `Trailing` that drops the degenerate region but its first 200 bytes.
 `CompressRatio: -1` turns that rule off.
 

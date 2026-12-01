@@ -28,7 +28,8 @@ func irregularDots() string {
 }
 
 // dun's measured misses: each ran a local model ~12 minutes to MaxTokens.
-// The cut mode must stop every one, in content and in a tool's arguments.
+// The cut mode must stop every one in content, and in a tool's arguments once
+// the host opts in with Exact.CompressArgs (off by default: file writes).
 func TestCutModeStopsDegenerateOutputWithNoLongPeriod(t *testing.T) {
 	cases := map[string]string{
 		"dots x20000":                    strings.Repeat(".", 20000),
@@ -38,7 +39,7 @@ func TestCutModeStopsDegenerateOutputWithNoLongPeriod(t *testing.T) {
 	}
 	for name, text := range cases {
 		for _, ch := range []string{llm.ChannelContent, llm.ToolChannel(0)} {
-			info := watch4(New(Config{}).Begin(nil), ch, text)
+			info := watch4(New(Config{Exact: llm.RepetitionGuard{CompressArgs: true}}).Begin(nil), ch, text)
 			if info == nil {
 				t.Errorf("%s on %s: not cut", name, ch)
 				continue

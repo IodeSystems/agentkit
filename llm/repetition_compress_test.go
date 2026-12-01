@@ -169,12 +169,12 @@ func TestCompressRuleDoesNotCutLegitOutput(t *testing.T) {
 }
 
 // The measured misses, fed 4 bytes at a time as a local model streams them,
-// must be cut by the default guard on both channels the guard watches for
-// output.
+// must be cut by the default guard in content, and in a tool call's arguments
+// once the host opts in with CompressArgs.
 func TestCompressRuleCutsTheMeasuredMisses(t *testing.T) {
 	for name, s := range degenerateCases() {
 		for _, ch := range []string{ChannelContent, ToolChannel(0)} {
-			info := feedChunks(NewStreamWatcher(RepetitionGuard{}), ch, s, 4)
+			info := feedChunks(NewStreamWatcher(RepetitionGuard{CompressArgs: true}), ch, s, 4)
 			if info == nil {
 				t.Errorf("%s on %s: not cut", name, ch)
 				continue
@@ -314,8 +314,21 @@ func BenchmarkCompressCheck(b *testing.B) {
 	}
 }
 
+// A file write is not cut by compressibility by default: a table of zeros in a
+// tool call's arguments compresses ~105x and is a legitimate file.
+func TestCompressRuleLeavesToolArgumentsAloneByDefault(t *testing.T) {
+	zeros := strings.Repeat("| 0 | 0 | 0 | 0 |\n", 600)
+	if info := feedChunks(NewStreamWatcher(RepetitionGuard{}), ToolChannel(0), zeros, 4); info != nil && info.Rule == RuleCompress {
+		t.Fatalf("default guard cut a file write by compressibility: %s", info)
+	}
+	if info := feedChunks(NewStreamWatcher(RepetitionGuard{}), ChannelContent, zeros, 4); info == nil || info.Rule != RuleCompress {
+		t.Fatalf("content not cut by compressibility: %+v", info)
+	}
+}
+
 // Through the real stream reader: dots in a tool call's arguments, 4 bytes a
-// delta, are cut by the default Client and the call is not delivered.
+// delta, are cut once the Client opts in with CompressArgs, and the call is
+// not delivered.
 func TestChatStreamCutsDotsInToolArguments(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -338,7 +351,9 @@ func TestChatStreamCutsDotsInToolArguments(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	ch, err := NewClient(srv.URL, "k", "m").ChatStream(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, nil)
+	c := NewClient(srv.URL, "k", "m")
+	c.Repetition.CompressArgs = true
+	ch, err := c.ChatStream(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, nil)
 	if err != nil {
 		t.Fatalf("ChatStream: %v", err)
 	}

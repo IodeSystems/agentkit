@@ -280,8 +280,9 @@ plan/     living plan. plan.md = current state + active work + decisions;
   and period-free junk ("." x20000, "the quick fox " x1500) are the second
   rule's (repetition_compress.go): the last `CompressWindow` (4096) bytes,
   every 1 KB, deflated at BestSpeed (pooled writer, ~39 us/check); ratio >=
-  `CompressRatio` (20) cuts. Legit measured <= 11.5x, junk >= 34x; a table of
-  zeros (105x) is cut by design. `Rule` "compress", `Ratio`, Period 0; Trailing
+  `CompressRatio` (20) cuts, in content and reasoning; tool-call arguments
+  only with `CompressArgs` (off: a file of zeros is 105x, a real write). Legit
+  measured <= 11.5x, junk >= 34x. `Rule` "compress", `Ratio`, Period 0; Trailing
   = the region (`degenerateStart`: 128-byte steps that deflate to < step/ratio)
   less its first 200 bytes. `agent` treats
   a cut as recoverable: trim the redundant copies BEFORE persisting (or the

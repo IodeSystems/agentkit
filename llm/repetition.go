@@ -151,6 +151,13 @@ type RepetitionGuard struct {
 	// rule off. See repetition_compress.go for the measured ratios.
 	CompressWindow int
 	CompressRatio  float64
+	// CompressArgs runs the compressibility rule on tool-call arguments too.
+	// Off by default (Carl, 2026-11-30): arguments carry file writes, and a
+	// legitimate file can compress past any useful ratio (a markdown table of
+	// zeros measured 105x), so a cut there fails a real write. Content and
+	// reasoning are always checked while the rule is on. The period rule
+	// watches arguments either way.
+	CompressArgs bool
 }
 
 func (g RepetitionGuard) resolve() RepetitionGuard {
@@ -239,11 +246,14 @@ type guardWatcher struct {
 func (g *guardWatcher) Watch(channel, delta string) *RepetitionInfo {
 	w := g.channels[channel]
 	if w == nil {
-		where := channel
+		where, cfg := channel, g.cfg
 		if channel != ChannelContent && channel != ChannelReasoning {
 			where = "tool arguments"
+			if !cfg.CompressArgs {
+				cfg.CompressWindow = -1
+			}
 		}
-		w = newRepWatcher(g.cfg, where)
+		w = newRepWatcher(cfg, where)
 		g.channels[channel] = w
 	}
 	return w.feed(delta)
