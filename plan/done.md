@@ -1121,6 +1121,7 @@ corrallm committed the bump as `a18fe07` (go.mod/go.sum only, no code changes), 
 - **optional extensions:** `count_tokens` in corrallm (see icebox: shim `EstimateTokens` counts base64).
 
 ### Releases
+- 2026-11-30: agentkit v0.46.0: overflow finish reason + output cap (bf357b5), compress loop cut (159550d, args opt-in), loopdetector compress + letterless (84887f2). dun-2a asked for the dun release; Carl approved here.
 - 2026-11-28: agentkit v0.45.0: mcpmgr CallToolRaw/OutputSchema/Annotations (e5ece35), openai-dialect reasoning budget (ab5754e), Manager.RefreshTools (0e21cfe). dun-2a asked for dun lean release; Carl approved here.
 - 2026-11-27: agentkit v0.44.3: llama.cpp template effort refusal + listed-level learning (90a41ce). dun-2a asked (L2 eval on local Qwen blocked); Carl approved here.
 - 2026-11-27: agentkit v0.44.2: taskgraph Report/Result (c826b4b). dun-2a asked; Carl confirmed here.
