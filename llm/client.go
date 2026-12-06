@@ -3063,6 +3063,8 @@ var (
 	rePromptTokens = regexp.MustCompile(`resulted in (\d+) tokens|\((\d+) in the messages`)
 	// Anthropic: "prompt is too long: 208310 tokens > 200000 maximum"
 	reAnthropicOverflow = regexp.MustCompile(`(\d+) tokens > (\d+) maximum`)
+	// basalt: "prompt (98347 tokens) + max tokens (32768) exceeds the context (131072)"
+	reBasaltOverflow = regexp.MustCompile(`prompt \((\d+) tokens\) \+ max tokens \(\d+\) exceeds the context \((\d+)\)`)
 )
 
 // overflowCounts extracts (prompt, context) token counts from an overflow body.
@@ -3082,6 +3084,9 @@ func overflowCounts(body string) (prompt, window int) {
 		return atoi(m[1]), atoi(m[2])
 	}
 	if m := reAnthropicOverflow.FindStringSubmatch(body); m != nil {
+		return atoi(m[1]), atoi(m[2])
+	}
+	if m := reBasaltOverflow.FindStringSubmatch(body); m != nil {
 		return atoi(m[1]), atoi(m[2])
 	}
 	if m := reMaxContext.FindStringSubmatch(body); m != nil {
@@ -3112,6 +3117,10 @@ func bodyIsInputTooLarge(body string) bool {
 	return strings.Contains(b, "too large to process") ||
 		strings.Contains(b, "physical batch size") ||
 		strings.Contains(b, "exceeds the available context") ||
+		// basalt: "request exceeds the context window: prompt (N tokens) + max
+		// tokens (M) exceeds the context (W)" (2026-12-06, dun on TB2: the
+		// turn failed instead of the caller shrinking the request).
+		strings.Contains(b, "exceeds the context window") ||
 		strings.Contains(b, "context_length_exceeded") ||
 		strings.Contains(b, "maximum context length") ||
 		strings.Contains(b, "prompt is too long") ||

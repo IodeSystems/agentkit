@@ -22,6 +22,7 @@ func TestContextOverflow400IsTypedWithCounts(t *testing.T) {
 		"openai":                 {400, `{"error":{"message":"This model's maximum context length is 128000 tokens. However, your messages resulted in 130512 tokens. Please reduce the length of the messages.","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}`, 130512, 128000},
 		"vllm":                   {400, `{"object":"error","message":"This model's maximum context length is 4096 tokens. However, you requested 5000 tokens (4000 in the messages, 1000 in the completion).","type":"BadRequestError","code":400}`, 4000, 4096},
 		"anthropic":              {400, `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 208310 tokens > 200000 maximum"}}`, 208310, 200000},
+		"basalt":                 {400, `{"error": {"type": "invalid_request_error", "message": "request exceeds the context window: prompt (98347 tokens) + max tokens (32768) exceeds the context (131072); requests are never truncated. Send a smaller max_tokens (at most 32717 here)"}}`, 98347, 131072},
 		"413 no counts":          {413, `{"error":{"code":"context_length_exceeded","message":"too big"}}`, 0, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
