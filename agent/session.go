@@ -193,6 +193,20 @@ type Session struct {
 	// (chars/4). Set to the same estimator the Shaper uses for consistency.
 	Estimate TokenEstimator
 
+	// OutputBudget, when set, bounds each round's output max_tokens per endpoint
+	// (outputbudget.go): window minus the round's estimated prompt minus that
+	// endpoint's output reserve. The Session consults it every round in
+	// streamChat, keyed by model; a nil budget, or an endpoint the table does not
+	// declare, adds no max_tokens and the request is unchanged.
+	OutputBudget *OutputBudget
+	// ModelKey names the endpoint the current round is about to be served by, so
+	// the OutputBudget table is keyed by the model that serves it rather than one
+	// shared constant. It is called once per round in streamChat. Nil → the empty
+	// key, so a single-endpoint Session that declares its window under "" is
+	// bounded without a resolver; set it when a Session routes several models so
+	// each round resolves its own endpoint's window.
+	ModelKey func() string
+
 	// shapeHint is what refused prompts have taught this Session about the
 	// endpoint's window and the estimator's undercount. It persists across
 	// Turns, so the next build already fits; see Turn's refusal handling.
@@ -1279,6 +1293,17 @@ func (s *Session) estimateTokens(msgs []llm.Message) int {
 	return t
 }
 
+// outputBudgetKey is the key this round's OutputBudget table is read with:
+// the host's ModelKey when it set one (a Session that routes several models),
+// or the empty key otherwise (a single-endpoint Session that declares its
+// window under "").
+func (s *Session) outputBudgetKey() string {
+	if s.ModelKey != nil {
+		return s.ModelKey()
+	}
+	return ""
+}
+
 // streamChat consumes the streaming response, accumulates content, collects
 // tool calls, captures token usage (when reported), and emits per-token
 // notifications.
@@ -1317,6 +1342,14 @@ func (s *Session) streamChat(ctx context.Context, messages []llm.Message) (out, 
 		opts = *reasoningOff(&opts)
 	}
 	opts.TraceID = s.ThreadID
+	// Output budget: bound this round's max_tokens per endpoint, from the window
+	// this round's model serves minus the round's estimated prompt minus that
+	// model's output reserve. A nil budget, or an endpoint the table does not
+	// declare, leaves opts.MaxTokens exactly as the host set it (or unset), so a
+	// caller that declared none sends the same request it would have before.
+	if s.OutputBudget != nil {
+		s.OutputBudget.Apply(s.outputBudgetKey(), s.estimateTokens(messages), &opts)
+	}
 	// Conversation identity for prefix-cache affinity. A host-set key wins.
 	// Derived here, after the round's build (the caller), so a fold that
 	// happened inside build is already in the store. The Shaper's summarizer
