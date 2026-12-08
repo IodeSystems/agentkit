@@ -111,9 +111,21 @@ func (e *RescueExhaustedError) Unwrap() error { return e.Last }
 // the endpoint's refusal, so a later reader does not mistake it for a chosen
 // compaction.
 func (s *Session) rescueFold(ctx context.Context) (bool, error) {
+	return s.foldOlderHalf(ctx, "rescue", rescueMarkerText)
+}
+
+// foldOlderHalf folds the older half of the session's entries into a
+// compaction marker and reports what went through the same compaction sink the
+// Shaper's folds use. label names the caller in errors ("rescue", "overflow
+// policy"); markerText builds the marker's content from the entries actually
+// dropped, and must say what forced the fold so a later reader does not
+// mistake it for a chosen compaction. Returns false when there is nothing to
+// fold (one entry, or the older half is all markers) — the caller decides what
+// a fold it could not make means.
+func (s *Session) foldOlderHalf(ctx context.Context, label string, markerText func([]Entry) string) (bool, error) {
 	entries, err := s.Store.Context(ctx, s.SessionID)
 	if err != nil {
-		return false, fmt.Errorf("agent: rescue: load context: %w", err)
+		return false, fmt.Errorf("agent: %s: load context: %w", label, err)
 	}
 	sortEntries(entries)
 	olderEnd := len(entries) / 2
@@ -141,10 +153,10 @@ func (s *Session) rescueFold(ctx context.Context) (bool, error) {
 		ID:        NewID(),
 		Kind:      KindCompaction,
 		CreatedAt: newest,
-		Content:   rescueMarkerText(fresh),
+		Content:   markerText(fresh),
 	}
 	if err := s.Store.Compact(ctx, s.SessionID, Compaction{Marker: marker, Subsumes: folded}); err != nil {
-		return false, fmt.Errorf("agent: rescue: compact: %w", err)
+		return false, fmt.Errorf("agent: %s: compact: %w", label, err)
 	}
 	after := s.rescueCount(ctx)
 	// Surface the forced fold through the same compaction sink the Shaper's
