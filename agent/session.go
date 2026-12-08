@@ -163,6 +163,17 @@ type Session struct {
 	// for.
 	OnOverflow func(context.Context, Overflow) OverflowDecision
 
+	// OverflowPolicy, when set (at least one branch declared), is a DECLARED
+	// policy for length-cut rounds and takes the place of OnOverflow: Fold
+	// compacts the older half of the session and re-runs the round; RetryBrief
+	// appends a brief-answer nudge and re-runs exactly once per episode of
+	// consecutive cuts. A cut round the policy cannot recover ends the Turn on
+	// the overflow state — the cut text is not delivered as the reply and does
+	// not fall through to the idle path. Nil (the default) is today's behaviour
+	// exactly: OnOverflow decides per round, and with neither set the Turn ends
+	// on the cut text as it always has. See overflowpolicy.go.
+	OverflowPolicy *OverflowPolicy
+
 	// OnPromptTooLarge, if set, installs the prompt-too-large rescue: when the
 	// endpoint refuses the request as too large, the loop asks here instead of
 	// only rebuilding under narrowed limits, and a Fold answer drops the older
@@ -909,13 +920,34 @@ func (s *Session) Turn(ctx context.Context) (result TurnResult, err error) {
 		}
 
 		if cut != nil {
-			// The provider ended this round for room. Ask the host what to do,
-			// append whatever it wants the model to read, and only then decide
-			// whether the round is worth re-running. See overflow.go.
+			// The provider ended this round for room. A declared policy decides
+			// first; otherwise ask the host what to do. Append whatever the
+			// decision says the model should read, and only then decide whether
+			// the round is worth re-running. See overflow.go, overflowpolicy.go.
 			overTrips++
 			cut.Attempt = overTrips
 			var dec OverflowDecision
-			if s.OnOverflow != nil {
+			spent := false
+			switch {
+			case s.OverflowPolicy.enabled():
+				var e error
+				dec, spent, e = s.decideOverflowPolicy(ctx, *cut)
+				if e != nil {
+					return result, e
+				}
+				if spent && !cut.InToolCall() {
+					// The policy has nothing left to give. The cut text is not
+					// the answer and the round must not fall through to the
+					// idle path: end the Turn on the overflow state. A cut
+					// TOOL CALL keeps its own recovery (the placeholder and
+					// error result below), so spent is ignored there.
+					result.Reply = ""
+					endReason = TurnOverflow
+					return result, fmt.Errorf(
+						"agent: the overflow policy is spent after %d consecutive length-cut rounds (last: %s)",
+						overTrips, cut)
+				}
+			case s.OnOverflow != nil:
 				dec = s.OnOverflow(ctx, *cut)
 			}
 			if dec.Note != "" {
