@@ -588,17 +588,17 @@ func (sh *Shaper) compactOldest(ctx context.Context, sessionID string, tokensBef
 	var subsumed []Entry
 	var foldable []Entry // what the summarizer reads: the older entries but the pinned one
 	var fresh []Entry    // the subsumed entries that are not markers
-	// replayAt: the session's reasoning-replay boundary, as an index into
-	// foldable (see summarizeFrom).
-	rf := replayFrom(entries, sh.Policy.ReplayReasoning)
-	replayAt := -1
+	// The prefix request renders the session's entries as its rounds do, the
+	// pinned ones included in their place; view.at maps foldable back to them.
+	view := foldView{
+		session:  entries[:olderEnd],
+		replayAt: replayFrom(entries, sh.Policy.ReplayReasoning),
+	}
 	for i := 0; i < olderEnd; i++ {
 		if pinned.has(i) {
 			continue // the subject and the latest ask stay verbatim
 		}
-		if i >= rf && replayAt < 0 {
-			replayAt = len(foldable)
-		}
+		view.at = append(view.at, i)
 		foldable = append(foldable, entries[i])
 		subsumed = append(subsumed, entries[i])
 		if entries[i].Kind != KindCompaction {
@@ -649,10 +649,7 @@ func (sh *Shaper) compactOldest(ctx context.Context, sessionID string, tokensBef
 			break
 		}
 	}
-	if replayAt < 0 {
-		replayAt = len(foldable)
-	}
-	summary, err := sh.summarizeFrom(ctx, foldable, replayAt, task, budget, window, promptCacheKey(sessionID, newest))
+	summary, err := sh.summarizeFrom(ctx, foldable, view, task, budget, window, promptCacheKey(sessionID, newest))
 	if err != nil {
 		return CompactionInfo{}, false, fmt.Errorf("agent/shaper: summarize: %w", err)
 	}
@@ -1382,14 +1379,36 @@ func DefaultSummaryPrompt(task string, budget int) string {
 // sends it: a staged request is not the session's prefix, and naming the
 // session's slot for it would route it there for nothing.
 func (sh *Shaper) summarize(ctx context.Context, entries []Entry, task string, budget, window int, cacheKey string) (string, error) {
-	return sh.summarizeFrom(ctx, entries, replayFrom(entries, sh.Policy.ReplayReasoning), task, budget, window, cacheKey)
+	at := make([]int, len(entries))
+	for i := range at {
+		at[i] = i
+	}
+	return sh.summarizeFrom(ctx, entries, foldView{session: entries, at: at,
+		replayAt: replayFrom(entries, sh.Policy.ReplayReasoning)}, task, budget, window, cacheKey)
 }
 
-// summarizeFrom is summarize with the reasoning-replay boundary given as an
-// index into entries, taken from the whole context: the prefix request must
-// render the history as the session's rounds do, and the boundary of a turn is
-// the newest user entry of the session, not of the folded part.
-func (sh *Shaper) summarizeFrom(ctx context.Context, entries []Entry, replayAt int, task string, budget, window int, cacheKey string) (string, error) {
+// foldView is the session's own view of the history a fold reads, for the
+// prefix request. The summarizer reads the foldable entries; the session's
+// rounds render more: the pinned entries, verbatim and in their place among
+// them. A prefix request that left them out differed from the session's
+// bytes right after the system prompt and read nothing from the cache.
+type foldView struct {
+	// session is the session's entries up to the end of the folded part, in
+	// session order, pinned entries included.
+	session []Entry
+	// at[i] is the index in session of the i-th foldable entry; increasing.
+	at []int
+	// replayAt is the reasoning-replay boundary as an index into session,
+	// taken from the WHOLE context: the boundary of a turn is the newest user
+	// entry of the session, not of the folded part.
+	replayAt int
+}
+
+// summarizeFrom is summarize with the session's view given: the prefix
+// request renders view.session as the session's rounds do; the staged loop
+// reads entries only. Pinned entries are shown to the prefix request's
+// summarizer, never subsumed.
+func (sh *Shaper) summarizeFrom(ctx context.Context, entries []Entry, view foldView, task string, budget, window int, cacheKey string) (string, error) {
 	prompt, system := sh.SummaryPrompt, sh.SummarySystem
 	if prompt == nil {
 		prompt = DefaultSummaryPrompt
@@ -1422,9 +1441,14 @@ func (sh *Shaper) summarizeFrom(ctx context.Context, entries []Entry, replayAt i
 	}
 
 	// Prefix path: the first request carries the session's own prefix (its
-	// system, its tools, the history as messages, tool_choice "none") and the
-	// session's cache key, so the provider reads that part from its cache and
-	// the uncached input is the summary instruction. When the whole fold fits,
+	// system, its tools, the history as messages, pinned entries in their
+	// place, and no tool_choice of its own) and the session's cache key, so
+	// the provider reads that part from its cache and the uncached input is
+	// the summary instruction. tool_choice "none" broke the match: llama.cpp's
+	// template drops the tools block under it, and Anthropic invalidates the
+	// message cache when tool_choice changes. The instruction asks for plain
+	// text instead; a reply that calls a tool anyway, or says nothing, is
+	// refolded by the staged loop from the start. When the whole fold fits,
 	// that one request is the fold. When it does not, it covers the longest
 	// head of the history that fits, and the staged worker-prompt loop folds
 	// the rest on top of its summary. Only the first request can match the
@@ -1434,23 +1458,36 @@ func (sh *Shaper) summarizeFrom(ctx context.Context, entries []Entry, replayAt i
 	var summary string
 	start := 0
 	if sh.SessionPrefix.System != "" {
-		if cut := sh.prefixCut(entries, lines, header, budget, window); cut > 0 {
-			msgs := groupMessagesFrom(sh.SessionPrefix.System, entries[:cut],
+		sessionLines := make([]string, len(view.session))
+		for i, e := range view.session {
+			sessionLines[i] = fmt.Sprintf("%d. [%s] %s\n", i+1, e.Kind, e.Content)
+		}
+		cut := sh.prefixCut(view.session, sessionLines, header, budget, window)
+		// covered: how many foldable entries the session's head [:cut] holds.
+		covered := 0
+		for covered < len(view.at) && view.at[covered] < cut {
+			covered++
+		}
+		if covered > 0 {
+			msgs := groupMessagesFrom(sh.SessionPrefix.System, view.session[:cut],
 				func(_ int, e Entry) string { return e.Content },
-				sh.Policy.renderOptions(), replayAt)
-			msgs = append(msgs, llm.Message{Role: "user", Content: header})
+				sh.Policy.renderOptions(), view.replayAt)
+			msgs = append(msgs, llm.Message{Role: "user", Content: header + prefixReplyRule})
 			out, err := sh.summaryCallWithPrefix(ctx, msgs, budget, cacheKey)
 			var tooLarge *llm.InputTooLargeError
 			switch {
-			case err == nil && cut == len(entries):
+			case err == nil && covered == len(entries):
 				return out, nil
 			case err == nil:
-				summary, start = out, cut
-			case !errors.As(err, &tooLarge):
+				summary, start = out, covered
+			case errors.As(err, &tooLarge):
+				// Refused as too large: the estimate was wrong. The staged loop
+				// starts from the first event and shrinks its stages itself.
+			case errors.Is(err, errFoldToolCall), errors.Is(err, errEmptySummary):
+				// No summary to build on: the staged loop folds it all.
+			default:
 				return "", summarizeErr(ctx, err)
 			}
-			// Refused as too large: the estimate was wrong. The staged loop
-			// starts from the first event and shrinks its stages itself.
 		}
 	}
 
@@ -1501,10 +1538,22 @@ func (sh *Shaper) summarizeFrom(ctx context.Context, entries []Entry, replayAt i
 		next = end
 	}
 	if summary == "" {
-		return "", fmt.Errorf("agent/shaper: model returned empty summary")
+		return "", errEmptySummary
 	}
 	return summary, nil
 }
+
+// prefixReplyRule closes the prefix request's instruction. The request sends
+// the session's tools with no tool_choice, so that it matches the session's
+// cached prefix; this is what keeps the model from acting on them.
+const prefixReplyRule = "Reply with the summary as plain text. Do not call any tool: the tools are listed only because this request repeats the session's own.\n"
+
+var (
+	// errEmptySummary is a fold request answered with no text.
+	errEmptySummary = errors.New("agent/shaper: model returned empty summary")
+	// errFoldToolCall is a prefix fold request answered with a tool call.
+	errFoldToolCall = errors.New("agent/shaper: fold request answered with a tool call")
+)
 
 // prefixCut is how many leading entries the prefix request can carry: the
 // longest head whose events fit the window beside the SESSION's fixed part
@@ -1596,19 +1645,20 @@ func (sh *Shaper) summaryCall(ctx context.Context, system, user string, budget i
 // summaryCallWithPrefix sends a fold request that carries the session's
 // prefix: the messages are the session's system + rendered history + the
 // summary instruction, and the request goes out with the session's tools and
-// tool_choice "none" so the model cannot act on the task it is summarizing.
-// The provider caches that prefix, so the round's uncached input is the
-// summary instruction only. cacheKey is the session's prompt-cache key: on an
+// no tool_choice, exactly as the session's rounds send them (the instruction
+// asks for plain text; see prefixReplyRule). The provider caches that prefix,
+// so the round's uncached input is the summary instruction only. cacheKey is the session's prompt-cache key: on an
 // OpenAI-shaped endpoint (and corrallm) the key routes the request, so without
 // it the matching prefix can sit on a slot the fold is never sent to.
 func (sh *Shaper) summaryCallWithPrefix(ctx context.Context, msgs []llm.Message, budget int, cacheKey string) (string, error) {
 	return sh.summaryCallWithTools(ctx, msgs, sh.SessionPrefix.Tools, budget, cacheKey)
 }
 
-// summaryCallWithTools is the one wire call both fold paths share. tools nil
-// sends no tools and no tool_choice; a non-empty tools list sets
-// tool_choice "none" so the model cannot act on what it is summarizing.
-// cacheKey fills PromptCacheKey when SummaryOpts does not set one; a host key
+// summaryCallWithTools is the one wire call both fold paths share. It never
+// sets tool_choice: a tool_choice the session does not send changes the
+// rendered prompt (llama.cpp drops the tools block under "none") and so the
+// cache match. A reply that calls a tool is errFoldToolCall; one with no text
+// is errEmptySummary. cacheKey fills PromptCacheKey when SummaryOpts does not set one; a host key
 // in SummaryOpts wins, as a host key in Session.ChatOpts does.
 func (sh *Shaper) summaryCallWithTools(ctx context.Context, msgs []llm.Message, tools []llm.ToolDef, budget int, cacheKey string) (string, error) {
 	var opts llm.ChatOpts
@@ -1616,9 +1666,6 @@ func (sh *Shaper) summaryCallWithTools(ctx context.Context, msgs []llm.Message, 
 		opts = *sh.SummaryOpts
 	}
 	opts.MaxTokens = SummaryCap(budget)
-	if len(tools) > 0 {
-		opts.ToolChoice = "none"
-	}
 	if opts.PromptCacheKey == "" {
 		opts.PromptCacheKey = cacheKey
 	}
@@ -1628,11 +1675,15 @@ func (sh *Shaper) summaryCallWithTools(ctx context.Context, msgs []llm.Message, 
 	}
 	var summary strings.Builder
 	var usage *llm.Usage
+	calledTool := false
 	for chunk := range ch {
 		if chunk.Error != "" {
 			return "", chunk.Err()
 		}
 		summary.WriteString(chunk.Content)
+		if chunk.ToolCall != nil {
+			calledTool = true
+		}
 		if chunk.Usage != nil {
 			usage = chunk.Usage
 		}
@@ -1647,9 +1698,12 @@ func (sh *Shaper) summaryCallWithTools(ctx context.Context, msgs []llm.Message, 
 			break
 		}
 	}
+	if calledTool {
+		return "", errFoldToolCall
+	}
 	out := strings.TrimSpace(summary.String())
 	if out == "" {
-		return "", fmt.Errorf("agent/shaper: model returned empty summary")
+		return "", errEmptySummary
 	}
 	return out, nil
 }

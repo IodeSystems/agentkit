@@ -186,7 +186,9 @@ plan/     living plan. plan.md = current state + active work + decisions;
 - **A prefix fold must look like a session round to the cache.**
   `Shaper.SessionPrefix` sends the session's system + tools byte-identically AND
   the session's current `PromptCacheKey` (`promptCacheKey(sessionID, newest
-  marker)`, the same derivation as `streamChat`). Drop the key and the fold
+  marker)`, the same derivation as `streamChat`), the history in session order
+  with pinned entries in place (`foldView`), and NO `tool_choice` (llama.cpp
+  drops the tools block under "none"; a tool-call or empty reply refolds staged). Drop the key and the fold
   can be routed off the slot that holds the prefix. A fold too big for one
   request sends its FIRST request this way (`prefixCut`: the head that fits
   beside the session's system AND tools, never ending on a tool call); later

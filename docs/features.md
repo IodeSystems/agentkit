@@ -594,8 +594,9 @@ that name is read as `./media:…`.
 **A fold can reuse the session's cache (`Shaper.SessionPrefix`, opt-in).** Set
 `SessionPrefix{System, Tools}` to the session's EFFECTIVE system prompt and the
 exact tool defs it sends. The fold's FIRST request is then sent as the session's
-own prefix: that system, the history as messages, the session's tools with
-`tool_choice: "none"`, the summary instruction last, and the session's current
+own prefix: that system, the history as messages (pinned entries included, in
+their place, as the session renders them), the session's tools with no
+`tool_choice` of its own, the summary instruction last, and the session's current
 `PromptCacheKey` (session id + newest marker before the fold; a key in
 `SummaryOpts` wins), because that key routes the request to the slot holding the
 prefix. When the whole fold fits, that request is the fold. When it does not
@@ -604,8 +605,12 @@ head of the history that fits beside the session's system and tools, never
 splitting a tool call from its result; the staged worker-prompt loop folds the
 rest on top of its summary, with no session tools and no key. A prefix request
 refused with `InputTooLargeError` falls back to the staged loop from the start.
-Limit: pinned entries (`PinFirstUser`, `PinLatestUser`) are not in the fold
-request, so the cached prefix matches only up to the first pinned entry.
+`tool_choice: "none"` is not sent because it breaks the match: llama.cpp's
+template drops the tools block under it, and Anthropic invalidates the message
+cache when `tool_choice` changes. The instruction asks for a plain-text reply
+instead; a reply that calls a tool, or has no text, also falls back to the
+staged loop from the start. Pinned entries are shown to the summarizer but
+never subsumed: they stay verbatim beside the new marker.
 
 **Telling a fold from a round: `agent.IsFold(ctx)`.** Every model request the
 Shaper sends to fold carries a ctx mark. A host that wraps the `LLMRunner` (to

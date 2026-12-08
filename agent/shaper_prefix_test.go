@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -18,7 +19,7 @@ import (
 // SessionPrefix set, a fold that fits in one request instead sends the
 // session's own system prompt and tool definitions, the session history
 // rendered as messages, and the summary instruction as the final user
-// message, with tool_choice none — so the provider cache prefix stays warm
+// message, with no tool_choice of its own — so the provider cache prefix stays warm
 // and the round's uncached input is the summary instruction only. A staged
 // fold (history larger than the window) keeps the worker's own prompt.
 
@@ -143,7 +144,9 @@ func TestFoldToolDefinitionsByteIdentical(t *testing.T) {
 }
 
 // Scenario: the fold request's messages are the session history with the
-// summary instruction as the final user message, sent with tool_choice none.
+// summary instruction as the final user message, sent with no tool_choice
+// (the session sends none; "none" changes the rendered prompt) and a plain-text
+// reply rule in the instruction instead.
 func TestFoldRequestShape(t *testing.T) {
 	const sessionSystem = "session system"
 	st := smallHistory()
@@ -188,18 +191,17 @@ func TestFoldRequestShape(t *testing.T) {
 	if !strings.Contains(last.Content, "Summarize the following events") {
 		t.Errorf("final message is not the summary instruction: %q", last.Content[:min(len(last.Content), 80)])
 	}
-	// tool_choice none.
-	if r.opts[0] == nil || r.opts[0].ToolChoice != "none" {
-		tc := ""
-		if r.opts[0] != nil {
-			tc = r.opts[0].ToolChoice
-		}
-		t.Errorf("tool_choice = %q, want \"none\"", tc)
+	if !strings.Contains(last.Content, prefixReplyRule) {
+		t.Errorf("final message lacks the plain-text reply rule")
+	}
+	// No tool_choice: the session's rounds send none.
+	if r.opts[0] == nil || r.opts[0].ToolChoice != "" {
+		t.Errorf("tool_choice = %+v, want unset", r.opts[0])
 	}
 }
 
 // Scenario: a fold too large for one request sends its FIRST request as the
-// session's prefix (system, tools, key, tool_choice none), covering the head
+// session's prefix (system, tools, key, no tool_choice), covering the head
 // of the history that fits; every later stage uses the worker prompt with no
 // tools and no key, carrying the running summary. A fold is triggered near the
 // budget, so this split is the common case: in v0.33.1 the split fold sent no
@@ -230,7 +232,7 @@ func TestSplitFoldFirstRequestCarriesPrefixRestStage(t *testing.T) {
 	}
 	first := r.msgs[0]
 	if first[0].Content != "session system" || !toolsByteEqual(r.tools[0], prefixTools()) ||
-		r.opts[0].ToolChoice != "none" || r.opts[0].PromptCacheKey != "k" {
+		r.opts[0].ToolChoice != "" || r.opts[0].PromptCacheKey != "k" {
 		t.Fatalf("first request is not the session prefix: system=%q tools=%d opts=%+v",
 			first[0].Content, len(r.tools[0]), r.opts[0])
 	}
@@ -309,7 +311,7 @@ func TestFoldRoundUsageSurfacesIntoSessionLedger(t *testing.T) {
 	if res.Usage.Generated < 800 {
 		t.Errorf("ledger generated = %d, want >= 800 (the fold's summary)", res.Usage.Generated)
 	}
-	// The fold request was the warm one: prefix system, tools, choice none.
+	// The fold request was the warm one: prefix system and tools.
 	fold := r.seen[0]
 	if fold[0].Content != "session system" {
 		t.Errorf("fold request system = %q, want the session's", fold[0].Content)
@@ -491,4 +493,185 @@ func TestPrefixFoldKeepsHostSummaryKey(t *testing.T) {
 	if got := r.opts[0].PromptCacheKey; got != "host-key" {
 		t.Fatalf("fold key = %q, want the host's", got)
 	}
+}
+
+// Scenario: the prefix request is the session's own request up to the end of
+// the folded history, byte for byte: the same messages Build sends for the
+// same entries (pinned entries in their place, reasoning replayed from the
+// session's boundary) and the same tools. dun on llama.cpp, 2026-12-08: every
+// prefix fold read 0% from the cache, because the pinned first user entry was
+// left out (messages[1] differed) and tool_choice "none" made the template
+// drop the tools block.
+func TestPrefixFoldMatchesSessionRequest(t *testing.T) {
+	const sys = "session system"
+	tools := prefixTools()
+	st := &memStore{}
+	add := func(e Entry) {
+		e.ID = fmt.Sprintf("e%d", len(st.entries))
+		e.CreatedAt = int64(len(st.entries) + 1)
+		st.entries = append(st.entries, e)
+	}
+	add(Entry{Kind: KindUser, Content: "first ask: fix the parser"}) // PinFirstUser
+	add(Entry{Kind: KindAssistant, Content: "looking"})
+	add(Entry{Kind: KindToolCall, ToolCallID: "c1", ToolName: "read_file", Content: `{"path":"a.go"}`})
+	add(Entry{Kind: KindToolResult, ToolCallID: "c1", Content: "package a"})
+	add(Entry{Kind: KindAssistant, Content: "read it", Reasoning: "old reasoning"})
+	add(Entry{Kind: KindUser, Content: "also the lexer"})
+	add(Entry{Kind: KindToolCall, ToolCallID: "c2", ToolName: "run_tests", Content: `{"filter":"Lex"}`})
+	add(Entry{Kind: KindToolResult, ToolCallID: "c2", Content: "FAIL TestLex"})
+	add(Entry{Kind: KindUser, Content: "latest ask: commit when green"}) // PinLatestUser
+	add(Entry{Kind: KindAssistant, Content: "fixing", Reasoning: "this turn's reasoning"})
+	add(Entry{Kind: KindToolCall, ToolCallID: "c3", ToolName: "run_tests", Content: `{}`})
+	add(Entry{Kind: KindToolResult, ToolCallID: "c3", Content: "ok"})
+	add(Entry{Kind: KindAssistant, Content: "last"}) // pristine tail
+
+	policy := ShaperPolicy{BudgetTokens: 1_000_000, PreserveLastMessages: 1,
+		PinFirstUser: true, PinLatestUser: true, ReplayReasoning: ReplayTurn}
+	r := &recordingMultiRunner{turns: [][]llm.StreamChunk{{{Content: "SUMMARY"}}}}
+	sh := &Shaper{Store: st, Runner: r, Policy: policy,
+		SessionPrefix: SessionPrefix{System: sys, Tools: tools}}
+
+	// The session's own request for these entries (under target: no fold).
+	session, err := sh.Build(context.Background(), "s", sys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.msgs) != 0 {
+		t.Fatalf("Build under target sent %d fold request(s)", len(r.msgs))
+	}
+	if _, did, err := sh.Compact(context.Background(), "s"); err != nil || !did {
+		t.Fatalf("fold: did=%v err=%v", did, err)
+	}
+	if len(r.msgs) != 1 {
+		t.Fatalf("want one prefix request, got %d", len(r.msgs))
+	}
+	fold := r.msgs[0]
+	history := fold[:len(fold)-1]
+	// Everything but the pristine "last" assistant message.
+	if len(history) != len(session)-1 {
+		t.Fatalf("fold history = %d messages, session = %d; want all but the pristine tail", len(history), len(session))
+	}
+	for i := range history {
+		hj, _ := json.Marshal(history[i])
+		sj, _ := json.Marshal(session[i])
+		if !bytes.Equal(hj, sj) || !reflect.DeepEqual(history[i], session[i]) {
+			t.Fatalf("message %d differs:\n fold    %s (reasoning %q)\n session %s (reasoning %q)",
+				i, hj, history[i].Reasoning, sj, session[i].Reasoning)
+		}
+	}
+	if history[1].Content != "first ask: fix the parser" {
+		t.Errorf("messages[1] = %q, want the pinned first user entry", history[1].Content)
+	}
+	tj, _ := json.Marshal(r.tools[0])
+	wj, _ := json.Marshal(tools)
+	if !bytes.Equal(tj, wj) {
+		t.Errorf("fold tools differ:\n fold    %s\n session %s", tj, wj)
+	}
+	if r.opts[0].ToolChoice != "" {
+		t.Errorf("tool_choice = %q, want unset", r.opts[0].ToolChoice)
+	}
+	last := fold[len(fold)-1]
+	if last.Role != "user" || !strings.Contains(last.Content, prefixReplyRule) {
+		t.Errorf("final message = (%s, %q), want the instruction with the reply rule", last.Role, last.Content)
+	}
+	// The pins are shown, not subsumed: they stay verbatim beside the marker.
+	after, _ := st.Context(context.Background(), "s")
+	kept := map[string]bool{}
+	for _, e := range after {
+		kept[e.Content] = true
+	}
+	for _, c := range []string{"first ask: fix the parser", "latest ask: commit when green"} {
+		if !kept[c] {
+			t.Errorf("pinned entry %q was subsumed", c)
+		}
+	}
+}
+
+// Scenario: a split fold's prefix request counts the pinned entries it now
+// carries, maps its cut back to the foldable entries, and the staged loop
+// picks up at the first foldable entry the prefix did not cover.
+func TestSplitPrefixFoldWithPinsContinuesAtCut(t *testing.T) {
+	st := smallHistory() // e0..e9 users of ~750 tokens each, then the tail
+	r := &recordingMultiRunner{turns: [][]llm.StreamChunk{
+		{{Content: "S0"}}, {{Content: "S1"}}, {{Content: "S2"}}, {{Content: "S3"}},
+		{{Content: "S4"}}, {{Content: "S5"}}, {{Content: "S6"}}, {{Content: "S7"}},
+		{{Content: "S8"}}, {{Content: "S9"}}, {{Content: "S10"}},
+	}}
+	sh := &Shaper{
+		Store: st, Runner: r,
+		Policy: ShaperPolicy{BudgetTokens: 5000, PreserveLastMessages: 1,
+			PinFirstUser: true, PinLatestUser: true},
+		SessionPrefix: SessionPrefix{System: "session system", Tools: prefixTools()},
+		Estimate:      Default(),
+	}
+	if _, did, err := sh.Compact(context.Background(), "s"); err != nil || !did {
+		t.Fatalf("fold: did=%v err=%v", did, err)
+	}
+	if len(r.msgs) < 2 {
+		t.Fatalf("want a split fold, got %d request(s)", len(r.msgs))
+	}
+	first := r.msgs[0]
+	if !strings.HasPrefix(first[1].Content, "event 0 ") {
+		t.Fatalf("prefix request messages[1] = %.20q, want the pinned first user entry", first[1].Content)
+	}
+	// The prefix covered e0 (pinned) .. e<n>; the first staged request starts
+	// at the next event, numbered as a foldable entry.
+	covered := len(first) - 2 // minus system and instruction
+	stage := r.msgs[1][1].Content
+	if !strings.Contains(stage, fmt.Sprintf("event %d ", covered)) {
+		t.Errorf("stage 1 does not start at event %d", covered)
+	}
+	if strings.Contains(stage, fmt.Sprintf("event %d ", covered-1)) {
+		t.Errorf("stage 1 repeats event %d, which the prefix request covered", covered-1)
+	}
+}
+
+// Scenario: with no tool_choice, the model can still answer the prefix
+// request with a tool call. That is no summary: the fold does not fail, it
+// refolds from the start with the staged worker prompt. An empty reply is the
+// same.
+func TestPrefixFoldToolCallFallsBackToStaged(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply []llm.StreamChunk
+	}{
+		{"tool call", []llm.StreamChunk{{Content: "let me check", ToolCall: foldToolCall()}}},
+		{"empty", []llm.StreamChunk{{Content: "  "}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := smallHistory()
+			r := &recordingMultiRunner{turns: [][]llm.StreamChunk{tc.reply, {{Content: "STAGED"}}}}
+			sh := &Shaper{
+				Store: st, Runner: r,
+				Policy:        ShaperPolicy{BudgetTokens: 1_000_000, PreserveLastMessages: 1},
+				SessionPrefix: SessionPrefix{System: "session system", Tools: prefixTools()},
+			}
+			info, did, err := sh.Compact(context.Background(), "s")
+			if err != nil || !did {
+				t.Fatalf("fold: did=%v err=%v", did, err)
+			}
+			if len(r.msgs) != 2 {
+				t.Fatalf("want the prefix request + one staged request, got %d", len(r.msgs))
+			}
+			if len(r.tools[0]) == 0 {
+				t.Fatal("first request is not the prefix request")
+			}
+			staged := r.msgs[1]
+			if staged[0].Content != DefaultSummarySystem || len(r.tools[1]) != 0 {
+				t.Errorf("fallback is not the staged worker prompt: system=%q tools=%d", staged[0].Content, len(r.tools[1]))
+			}
+			if !strings.Contains(staged[1].Content, "event 0 ") || strings.Contains(staged[1].Content, "[summary of the earlier events]") {
+				t.Errorf("fallback must refold from the first event with no carried summary")
+			}
+			if info.Summary != "STAGED" {
+				t.Errorf("summary = %q, want the staged one", info.Summary)
+			}
+		})
+	}
+}
+
+func foldToolCall() *llm.ToolCall {
+	c := &llm.ToolCall{ID: "x", Type: "function"}
+	c.Function.Name, c.Function.Arguments = "read_file", `{"path":"a"}`
+	return c
 }
