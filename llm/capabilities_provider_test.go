@@ -175,6 +175,55 @@ func TestMergeNarrowestRules(t *testing.T) {
 	}
 }
 
+// A stored refusal outranks a newer weaker fact on reasoning.replay: the merge
+// is where a template-derived "wanted" meets a route's stored refusal, and the
+// refusal must survive it whatever its At says.
+func TestMergePrefersRefusedOverNewerWanted(t *testing.T) {
+	old, now := time.Unix(1, 0), time.Unix(2, 0)
+	refused := map[string]Fact{
+		CapReasoningReplay: {Value: "refused", Source: SourceRefused, Evidence: "400 named the reasoning field", At: old},
+	}
+	template := func(s Source, at time.Time) Fact {
+		return Fact{Value: "wanted", Source: s, Evidence: "chat template reads the reasoning field", At: at}
+	}
+
+	// The refusal is older, the template fact newer: the merged value is the
+	// refusal, and the deciding fact keeps its provenance.
+	m := mergeNarrowest([]map[string]Fact{refused, {CapReasoningReplay: template(SourceObserved, now)}})
+	if f := m[CapReasoningReplay]; f.Value != "refused" || f.Source != SourceRefused {
+		t.Errorf("merged reasoning.replay = %+v, want the stored refusal", f)
+	}
+
+	// A refusal is never replaced by a weaker source, from either side: no
+	// source and no record order changes the outcome.
+	for _, s := range []Source{SourceObserved, SourceProbed, SourceDeclared} {
+		for _, recs := range [][]map[string]Fact{
+			{refused, {CapReasoningReplay: template(s, now)}},
+			{{CapReasoningReplay: template(s, now)}, refused},
+		} {
+			if got := mergeNarrowest(recs)[CapReasoningReplay].Value; got != "refused" {
+				t.Errorf("newer wanted (%s) overwrote the refusal: merged = %q", s, got)
+			}
+		}
+	}
+
+	// Absence: with no stored refusal the merge takes the incoming value, so
+	// an endpoint that never refused still learns wanted.
+	m = mergeNarrowest([]map[string]Fact{{}, {CapReasoningReplay: template(SourceObserved, now)}})
+	if got := m[CapReasoningReplay].Value; got != "wanted" {
+		t.Errorf("merged with no stored fact = %q, want wanted", got)
+	}
+
+	// End to end through the Client: two routes, one stored refusal, one
+	// newer template fact; the record a request uses says refused.
+	c := capClient()
+	c.SetCapabilities(Capabilities{Provider: "route-a", Facts: refused})
+	c.SetCapabilities(Capabilities{Provider: "route-b", Facts: map[string]Fact{CapReasoningReplay: template(SourceObserved, now)}})
+	if v, ok := c.Capabilities().fact(CapReasoningReplay); !ok || v != "refused" {
+		t.Errorf("client's merged reasoning.replay = %q (known %v), want refused", v, ok)
+	}
+}
+
 func TestSetCapabilitiesReplacesOnlyItsProvidersRecord(t *testing.T) {
 	c := openrouterClient("http://x/v1")
 	c.SetCapabilities(Capabilities{Provider: "A", Facts: map[string]Fact{CapLimitsOutput: fact("1", SourceHost)}})

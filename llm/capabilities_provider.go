@@ -167,6 +167,9 @@ func lateServed(line string) (string, bool) {
 //     union, minus anything refused.
 //   - limits.*: the smallest. reasoning.budget_min: the largest (a floor).
 //   - sampling.<field>: "refused" if any route refused it.
+//   - reasoning.replay: "refused" if any route refused it, whatever is newer
+//     — a template-derived "wanted" must not resend a field the endpoint
+//     400'd on.
 //   - reasoning.thinking_only: true if any. tools.arg_fidelity: lossy if any.
 //   - any other boolean (decode.*, tools.*, stream.usage, modality.*,
 //     reasoning.supported): false if any, since it says what a route can do.
@@ -277,6 +280,13 @@ func mergeKey(key string, fs []Fact) Fact {
 	case key == CapReasoningBudgetMin:
 		return pickInt(fs, false)
 	case strings.HasPrefix(key, CapSamplingPrefix):
+		return pick(fs, func(v string) bool { return v == "refused" })
+
+	case key == CapReasoningReplay:
+		// A refusal outranks any other value whatever its At: a newer
+		// template-derived "wanted" must not make llm resend a reasoning
+		// field the endpoint already 400'd on. The value carries the kind
+		// ("refused" vs "wanted"), so no Fact field changes.
 		return pick(fs, func(v string) bool { return v == "refused" })
 	case key == CapReasoningThinkingOnly:
 		return pick(fs, func(v string) bool { b, err := strconv.ParseBool(v); return err == nil && b })
