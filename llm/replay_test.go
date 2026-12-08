@@ -340,6 +340,61 @@ func TestMissingReasoningContent400LearnedAsWanted(t *testing.T) {
 	})
 }
 
+// The typed read: a host that needs to know whether reasoning is replayed
+// for the endpoint+model in use reads the accessor, never the 400 body or a
+// chat template. The positive cases drive the fact through the wire (a
+// missing-reasoning 400 teaches wanted, a field-naming 400 teaches refused);
+// the declared case folds a seeded record through the same accessor; the
+// absence case is a client that learned nothing.
+func TestReasoningReplayAccessorTyped(t *testing.T) {
+	t.Run("learned wanted reads turn", func(t *testing.T) {
+		const missing = `{"error":{"message":"Missing ` + "`reasoning_content`" + ` field in the assistant message at message index 2","type":"invalid_request_error"}}`
+		srv, _ := newBodyServer(t, reply{400, missing})
+		c := NewClient(srv.URL, "k", "deepseek-reasoner")
+		replayRound(t, c, replayHistory) // the round 400s; the fact it taught is the point
+		if got := c.Capabilities().ReasoningReplay(); got != ReplayModeTurn {
+			t.Errorf("ReasoningReplay() = %q, want turn after a wanted 400", got)
+		}
+	})
+
+	t.Run("learned refusal reads none", func(t *testing.T) {
+		const refusal = `{"error":{"message":"Please remove the reasoning_content from your message","type":"invalid_request_error"}}`
+		srv, _ := newBodyServer(t, reply{400, refusal}, reply{200, okStream})
+		c := NewClient(srv.URL, "k", "deepseek-reasoner")
+		replayDrain(t, c, replayHistory) // 400s, resends without the field, succeeds
+		if got := c.Capabilities().ReasoningReplay(); got != ReplayModeNone {
+			t.Errorf("ReasoningReplay() = %q, want none after a refusal 400", got)
+		}
+	})
+
+	t.Run("declared wanted reads turn", func(t *testing.T) {
+		c := capClient()
+		c.SetCapabilities(Capabilities{Provider: "", Facts: map[string]Fact{
+			CapReasoningReplay: {Value: "wanted", Source: SourceDeclared},
+		}})
+		if got := c.Capabilities().ReasoningReplay(); got != ReplayModeTurn {
+			t.Errorf("ReasoningReplay() = %q, want turn for a declared wanted", got)
+		}
+	})
+
+	t.Run("unspellable value reads unknown", func(t *testing.T) {
+		c := capClient()
+		c.SetCapabilities(Capabilities{Provider: "", Facts: map[string]Fact{
+			CapReasoningReplay: {Value: "yes", Source: SourceDeclared},
+		}})
+		if got := c.Capabilities().ReasoningReplay(); got != ReplayModeUnknown {
+			t.Errorf("ReasoningReplay() = %q, want unknown for a value that is not wanted or refused", got)
+		}
+	})
+
+	t.Run("no fact reads unknown", func(t *testing.T) {
+		c := NewClient("https://api.example.com/v1", "k", "deepseek-reasoner")
+		if got := c.Capabilities().ReasoningReplay(); got != ReplayModeUnknown {
+			t.Errorf("ReasoningReplay() = %q, want unknown with no fact stored", got)
+		}
+	})
+}
+
 // The effort control is not the field: a server asking for a missing
 // reasoning_effort says nothing about replay, so no wanted fact may land.
 func TestReplayWantedExcludesTheEffortControl(t *testing.T) {

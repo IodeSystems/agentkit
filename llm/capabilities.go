@@ -388,6 +388,44 @@ func (c Capabilities) StreamUsage() (bool, bool) { return c.boolFact(CapStreamUs
 // ReasoningField names the delta field that carries reasoning text.
 func (c Capabilities) ReasoningField() (string, bool) { return c.fact(CapStreamReasoningField) }
 
+// ReplayMode is what ReasoningReplay says about an endpoint+model: whether
+// an assistant message's reasoning should be sent back on the wire. These
+// are llm's own vocabulary; a host maps them onto its replay policy (agent's
+// ShaperPolicy.ReplayReasoning is one such policy) — llm never imports a host.
+type ReplayMode string
+
+const (
+	// ReplayModeTurn: the endpoint wants the reasoning field sent (the
+	// learned "wanted" fact: a 400 named a MISSING reasoning field, or a
+	// template that reads it).
+	ReplayModeTurn ReplayMode = "turn"
+	// ReplayModeNone: the endpoint refuses the reasoning field (the learned
+	// "refused" fact: a 400 named the field that was SENT). Do not replay.
+	ReplayModeNone ReplayMode = "none"
+	// ReplayModeUnknown: the record holds no readable reasoning.replay fact.
+	ReplayModeUnknown ReplayMode = "unknown"
+)
+
+// ReasoningReplay names whether reasoning is replayed for this endpoint+model
+// from the reasoning.replay fact, folding the learned wanted/refused values
+// (replay.go) and any declared or pinned value, so a caller never parses a 400
+// body or a chat template by hand. A value the record does not spell "wanted"
+// or "refused" is unknown, as is no fact at all: absence must not read as a
+// refusal.
+func (c Capabilities) ReasoningReplay() ReplayMode {
+	v, ok := c.fact(CapReasoningReplay)
+	if !ok {
+		return ReplayModeUnknown
+	}
+	switch v {
+	case "wanted":
+		return ReplayModeTurn
+	case "refused":
+		return ReplayModeNone
+	}
+	return ReplayModeUnknown
+}
+
 // Keys returns the fact keys in sorted order, for stable display.
 func (c Capabilities) Keys() []string {
 	ks := make([]string, 0, len(c.Facts))
