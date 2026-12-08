@@ -163,6 +163,19 @@ type Session struct {
 	// for.
 	OnOverflow func(context.Context, Overflow) OverflowDecision
 
+	// OnPromptTooLarge, if set, installs the prompt-too-large rescue: when the
+	// endpoint refuses the request as too large, the loop asks here instead of
+	// only rebuilding under narrowed limits, and a Fold answer drops the older
+	// half of the context behind a compaction marker and resends — bounded at
+	// MaxRescueRetries per Turn. On exhaustion the Turn ends in a recorded,
+	// distinguishable overflow state: TurnEndReason TurnOverflow, an error
+	// wrapping *RescueExhaustedError, and a notification tagged RescueTag.
+	//
+	// Nil is today's behaviour exactly: the shape-hint rebuild-and-resend once,
+	// then a second refusal ends the Turn as overflow with the refusal's error.
+	// See rescue.go.
+	OnPromptTooLarge func(ctx context.Context, r PromptTooLarge) RescueDecision
+
 	// OnIdle, if set, is asked when the model ends a round with no tool calls
 	// and nothing is pending: the point where the Turn would end. A non-empty
 	// note is appended as a notification and the Turn runs another round, so
@@ -481,6 +494,10 @@ func (s *Session) Turn(ctx context.Context) (result TurnResult, err error) {
 	var refused *llm.InputTooLargeError
 	var refusedAt int
 	retriedRefusal := false
+	// rescues counts fold-and-resend attempts against prompt-too-large
+	// refusals in this Turn (see rescue.go). Zero when no rescue hook is
+	// installed; the shape-hint path above never touches it.
+	var rescues int
 
 	var sawForcedToolCall bool
 	// repTrips counts CONSECUTIVE rounds cut for degenerate repetition;
@@ -531,6 +548,59 @@ func (s *Session) Turn(ctx context.Context) (result TurnResult, err error) {
 		if e != nil {
 			var tooLarge *llm.InputTooLargeError
 			if errors.As(e, &tooLarge) {
+				if s.OnPromptTooLarge != nil {
+					// The opt-in rescue (rescue.go) owns the refusal: ask the
+					// caller, and on Fold drop the older half of the context
+					// and resend, bounded at MaxRescueRetries resends against
+					// this refusal. The first refusal (rescues 0) folds and
+					// resends — that resend is retry 1 — and a refusal of it
+					// is retry 2, which ends the rescue: the third send is
+					// not made. The shape-hint rebuild path below is the
+					// absent-hook behaviour and is untouched.
+					if rescues >= rescueResendLimit {
+						// The refusal was already reported to the caller once
+						// (the hook ran at the previous refusal); asking again
+						// to be refused the same way would spend nothing. End
+						// the rescue recorded, at the bound — "retries at most
+						// 2" counts refusals answered, and this is the last
+						// one. No third send.
+						endReason = TurnOverflow
+						exhausted := &RescueExhaustedError{Last: tooLarge, Retries: MaxRescueRetries}
+						s.recordRescueExhausted(ctx, exhausted)
+						return result, fmt.Errorf("agent: chat: %w", exhausted)
+					}
+					dec := s.OnPromptTooLarge(ctx, PromptTooLarge{
+						Err:        tooLarge,
+						Attempt:    rescues,
+						SentTokens: result.Usage.Active,
+					})
+					if !dec.Fold {
+						// The caller refused the rescue: surface the refusal
+						// unhandled, spending no retry.
+						endReason = TurnOverflow
+						return result, fmt.Errorf("agent: chat: %w", e)
+					}
+					folded, err := s.rescueFold(ctx)
+					if err != nil {
+						endReason = TurnOverflow
+						return result, fmt.Errorf("agent: chat: rescue: %w", err)
+					}
+					if !folded {
+						// Nothing older left to drop: resending would send the
+						// same bytes, so stop at the recorded state.
+						endReason = TurnOverflow
+						exhausted := &RescueExhaustedError{Last: tooLarge, Retries: rescues}
+						s.recordRescueExhausted(ctx, exhausted)
+						return result, fmt.Errorf("agent: chat: %w", exhausted)
+					}
+					// The fold changed the context, so the next build is
+					// smaller by construction; re-run the loop without spending
+					// a round on the refused send, and count the resend it is
+					// about to make as a retry against this refusal.
+					rescues++
+					i--
+					continue
+				}
 				if !retriedRefusal {
 					// The Shaper's estimate said this fit and the endpoint says
 					// it does not. Learn by how much, rebuild under the
