@@ -134,7 +134,8 @@ func defs(note string) []llm.ToolDef {
 	return []llm.ToolDef{
 		mkdef(ToolAdd, "Add a node to the plan: a graph of tasks the user can read. Make nodes for work with "+
 			"several steps; a one-step task needs none. Each node has a title, details, done_when (what has to be true for "+
-			"it to be done) and needs (ids it waits on; a node is ready when everything it needs is done). Work the ready "+
+			"it to be done) and needs (ids, or exact titles, of the nodes it waits on; a node is ready when everything it "+
+			"needs is done). Work the ready "+
 			"nodes: plan_update status doing when you begin one, then plan_close done with an account of how done_when was met. "+
 			"A dropped node keeps its dependents waiting: plan_add a node with replaces, then plan_update the dependents' needs. "+
 			"block (plan_close) means you are stuck, with a reason; waiting on other nodes is not blocked, it shows by itself. "+
@@ -143,7 +144,7 @@ func defs(note string) []llm.ToolDef {
 				"title":     prop("string", "a short name"),
 				"details":   prop("string", "what the node is for and anything the next reader needs; shown only by plan_show with an id"),
 				"done_when": prop("string", "what has to be true for it to be done"),
-				"needs":     strs("ids this node waits on"),
+				"needs":     strs("ids this node waits on; an exact title works too"),
 				"replaces":  prop("string", "the id of a dropped node this one stands in for"),
 				"effort":    effortProp,
 				"report":    reportProp,
@@ -246,6 +247,48 @@ func need(name, what, field, meaning string) string {
 	return fmt.Sprintf("ERROR: plan: nothing was %s: %s is required (%s). Call %s again with %s.", what, field, meaning, name, field)
 }
 
+// resolveNeeds turns each entry of a needs list into a node id. An entry
+// that names an existing id is that node and is never looked up as a title;
+// any other entry is matched against node titles exactly, so a model that
+// knows a title but not the id adds in one round instead of spending one on
+// plan_show first. An entry that matches several titles is refused naming
+// them and their ids; one that matches no node says it names none.
+func resolveNeeds(g *Graph, needs *[]string) ([]string, error) {
+	if needs == nil {
+		return nil, nil
+	}
+	out := make([]string, 0, len(*needs))
+	for _, e := range *needs {
+		e = strings.TrimSpace(e)
+		if e == "" {
+			continue
+		}
+		if g.Get(e) != nil {
+			out = append(out, e)
+			continue
+		}
+		var hit []*Node
+		for _, n := range g.Nodes {
+			if n.Title == e {
+				hit = append(hit, n)
+			}
+		}
+		switch len(hit) {
+		case 0:
+			return nil, fmt.Errorf("needs: %q names no node: it is no node's id and no node carries that title. %s", e, g.NoNode(e))
+		case 1:
+			out = append(out, hit[0].ID)
+		default:
+			c := make([]string, len(hit))
+			for i, n := range hit {
+				c[i] = fmt.Sprintf("%s %q", n.ID, n.Title)
+			}
+			return nil, fmt.Errorf("needs: %q is ambiguous: %s all carry that title. Name one by its id.", e, strings.Join(c, ", "))
+		}
+	}
+	return out, nil
+}
+
 // Dispatch runs one call by its tool name with JSON arguments as the actor and
 // returns what the model reads. A result that starts with "ERROR: plan: " is a
 // refusal, and a successful result never starts with "ERROR". An error is a
@@ -337,10 +380,13 @@ func (t *Tools) Dispatch(ctx context.Context, name, raw string) string {
 		}
 		switch name {
 		case ToolAdd:
-			nn := Node{Title: str(a.Title), Details: str(a.Details), DoneWhen: str(a.DoneWhen), Replaces: a.Replaces, Owner: actor, Effort: str(a.Effort), Report: str(a.Report)}
-			if a.Needs != nil {
-				nn.Needs = *a.Needs
+			// Needs are resolved to ids here, before the ownership check and
+			// the add below see them: a title in needs is the node it names.
+			needs, rerr := resolveNeeds(g, a.Needs)
+			if rerr != nil {
+				return rerr
 			}
+			nn := Node{Title: str(a.Title), Details: str(a.Details), DoneWhen: str(a.DoneWhen), Replaces: a.Replaces, Owner: actor, Effort: str(a.Effort), Report: str(a.Report), Needs: needs}
 			// An actor adds under its own part only: what it needs must be its to change.
 			for _, d := range nn.Needs {
 				if g.Get(d) != nil && !may(g, d) {

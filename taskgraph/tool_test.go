@@ -501,3 +501,92 @@ func viewGet(t *testing.T, st Store, id string) *Node {
 	g := view(t, st)
 	return g.Get(id)
 }
+
+// A needs entry that is not an id is resolved by exact title: the model that
+// knows the title but not the id adds in one round, and the new node's need
+// is the node the title names.
+func TestToolAddNeedsByExactTitle(t *testing.T) {
+	st := newMemStore(Graph{}, nil)
+	call(st, "", ToolAdd, map[string]any{"title": "parse", "done_when": "tests pass"})
+	call(st, "", ToolAdd, map[string]any{"title": "emit", "done_when": "x"})
+	out := call(st, "", ToolAdd, map[string]any{"title": "ship", "done_when": "y", "needs": []string{"emit"}})
+	if strings.HasPrefix(out, "ERROR") {
+		t.Fatalf("add by title: %s", out)
+	}
+	if !strings.Contains(out, "3 [todo] ship") {
+		t.Errorf("add: %s", out)
+	}
+	n := viewGet(t, st, "3")
+	if n == nil {
+		t.Fatal("ship was not added")
+	}
+	if len(n.Needs) != 1 || n.Needs[0] != "2" {
+		t.Errorf("needs %v, want [2]: the edge is not the node titled emit", n.Needs)
+	}
+	// The edge really points at emit: ship is not ready while emit is open.
+	g := view(t, st)
+	ready := g.ReadyLine("", 20)
+	if !strings.Contains(ready, "parse") || strings.Contains(ready, "ship") {
+		t.Errorf("ready line %q does not wait on emit", ready)
+	}
+}
+
+// An entry that names an existing id is that node and is never re-resolved
+// as a title, even when another node carries that text as its title.
+func TestToolAddNeedsIdIsNeverResolvedAsTitle(t *testing.T) {
+	st := newMemStore(Graph{}, nil)
+	call(st, "", ToolAdd, map[string]any{"title": "alpha", "done_when": "x"}) // id 1
+	call(st, "", ToolAdd, map[string]any{"title": "1", "done_when": "x"})     // id 2, titled like node 1's id
+	out := call(st, "", ToolAdd, map[string]any{"title": "beta", "done_when": "y", "needs": []string{"1"}})
+	if strings.HasPrefix(out, "ERROR") {
+		t.Fatalf("add: %s", out)
+	}
+	n := viewGet(t, st, "3")
+	if n == nil {
+		t.Fatal("beta was not added")
+	}
+	if len(n.Needs) != 1 || n.Needs[0] != "1" {
+		t.Errorf("needs %v, want [1]: the id was re-resolved as a title", n.Needs)
+	}
+	if got := viewGet(t, st, "1"); got == nil || got.Title != "alpha" {
+		t.Errorf("node 1 is %+v", got)
+	}
+}
+
+// A title carried by several nodes is refused: the call names the matching
+// titles and their ids, and writes nothing.
+func TestToolAddNeedsAmbiguousTitleIsRefusedNamingTitlesAndIds(t *testing.T) {
+	st := newMemStore(Graph{}, nil)
+	call(st, "", ToolAdd, map[string]any{"title": "dup", "done_when": "x"})   // id 1
+	call(st, "", ToolAdd, map[string]any{"title": "other", "done_when": "x"}) // id 2
+	call(st, "", ToolAdd, map[string]any{"title": "dup", "done_when": "x"})   // id 3
+	out := call(st, "", ToolAdd, map[string]any{"title": "z", "done_when": "y", "needs": []string{"dup"}})
+	if !strings.HasPrefix(out, "ERROR: plan: ") {
+		t.Fatalf("ambiguous title accepted: %s", out)
+	}
+	for _, want := range []string{`1 "dup"`, `3 "dup"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("refusal does not name %s: %s", want, out)
+		}
+	}
+	if g := view(t, st); len(g.Nodes) != 3 {
+		t.Errorf("a refused add wrote %d nodes", len(g.Nodes))
+	}
+}
+
+// A needs entry that is no node's id and matches no title is refused saying
+// it names no node, and writes nothing.
+func TestToolAddNeedsUnknownTitleIsRefusedAndWritesNothing(t *testing.T) {
+	st := newMemStore(Graph{}, nil)
+	call(st, "", ToolAdd, map[string]any{"title": "a", "done_when": "x"})
+	out := call(st, "", ToolAdd, map[string]any{"title": "b", "done_when": "y", "needs": []string{"nope"}})
+	if !strings.HasPrefix(out, "ERROR: plan: ") {
+		t.Fatalf("unknown title accepted: %s", out)
+	}
+	if !strings.Contains(out, `"nope" names no node`) {
+		t.Errorf("refusal does not say the entry names no node: %s", out)
+	}
+	if g := view(t, st); len(g.Nodes) != 1 {
+		t.Errorf("a refused add wrote %d nodes", len(g.Nodes))
+	}
+}
