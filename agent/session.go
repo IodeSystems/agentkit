@@ -292,6 +292,27 @@ type Session struct {
 	// the escape hatch exists. 0 = no truncation (default; no behavior change).
 	MaxToolResultChars int
 
+	// RenderCapChars, if > 0, caps what the MODEL sees of assistant text and
+	// tool-call arguments OUTSIDE the newest round (everything before the last
+	// user message): a longer text is cut to the ends RenderCapKeep names, with
+	// a marker — or RenderCapStub's text — in place of the cut. The newest round
+	// renders whole. Storage keeps every entry COMPLETE; the cap is view-only,
+	// so a fold's input and a later round's read of the session are unchanged.
+	// 0 = no cap (default; no behavior change).
+	//
+	// This is the Session-side mirror of ShaperPolicy.RenderCapChars for hosts
+	// whose Build is not a Shaper's; with a Shaper Build, set it on the policy
+	// instead and leave these alone.
+	RenderCapChars int
+	// RenderCapKeep says which ends of a capped text to keep: LODHead, LODTail
+	// or LODEnds. Unset = both ends, the shape arguments and prose want.
+	RenderCapKeep LODKeep
+	// RenderCapStub, if set, replaces the text of a capped message; it sees the
+	// message as it was before the cap, so it can name where the full text is
+	// kept. Return "" to fall back to the "[capped …]" marker. Tool-call
+	// arguments are always capped with the marker. nil = the marker.
+	RenderCapStub func(m llm.Message) string
+
 	// EncodeToolResult, if set, re-encodes a raw tool-result string BEFORE it is
 	// stored + rendered into the model's context — e.g. JSON → YAML/TOON/CSV for a
 	// terser, more token-efficient representation. nil = passthrough (the raw
@@ -546,6 +567,11 @@ func (s *Session) Turn(ctx context.Context) (result TurnResult, err error) {
 		// complete bytes; {OUTPUT}/{name} still surface them to the user).
 		if s.MaxToolResultChars > 0 {
 			truncateToolMessages(messages, s.MaxToolResultChars)
+		}
+		// Cap the model's view of oversized assistant text and tool-call
+		// arguments outside the newest round (storage keeps them whole).
+		if s.RenderCapChars > 0 {
+			capRoundMessages(messages, s.RenderCapChars, s.RenderCapKeep, s.RenderCapStub)
 		}
 		// Active window = the tokens actually sent this round (post compaction +
 		// LOD + tool-result truncation). The last build of the Turn wins.

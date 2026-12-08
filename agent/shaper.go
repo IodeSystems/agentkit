@@ -98,6 +98,21 @@ type ShaperPolicy struct {
 	// the tail is long. This is the floor under that: the freshest result may be
 	// large, but not unbounded. 0 → no limit.
 	MaxToolResultChars int
+	// RenderCapChars is a render-time cap on EVERY entry outside the newest
+	// (pristine) round: tool-call arguments and assistant text as well as tool
+	// results. A fold keeps the newest entries whole, so one oversized entry in
+	// the kept tail rides along verbatim through every fold — the context never
+	// shrinks enough and the fold runs again next round. This bounds that: an
+	// entry older than the pristine tail renders at most this many characters,
+	// cut to the ends RenderCapKeep names, with the caller's stub text (or a
+	// default marker naming the entry) in place of the cut. The STORED session
+	// stays whole — the cap is render-time and stateless, like LOD. 0 → no cap
+	// (default; pre-F44 behaviour exactly).
+	RenderCapChars int
+	// RenderCapKeep says which part of a capped entry's content to keep:
+	// LODHead, LODTail or LODEnds (head AND tail, the default shape for
+	// tool-call arguments and prose, whose ends carry the meaning).
+	RenderCapKeep LODKeep
 	// LODHeadroomTokens is the runway kept below BudgetTokens. The Shaper
 	// restructures (LOD, then compaction) once the estimated context would
 	// exceed BudgetTokens-LODHeadroomTokens — NOT at the hard budget. Keeping
@@ -297,6 +312,16 @@ type Shaper struct {
 	// it cannot ride on `llm.ToolDef`, which is the wire shape sent to the
 	// provider.
 	ToolLOD map[string]LODKeep
+
+	// RenderCapStub supplies the text that REPLACES an entry the policy's
+	// RenderCapChars capped at render time. It sees the entry as stored — whole
+	// — so it can name where the full text is kept (a file, a ref) or re-render
+	// it any way the caller likes. Return "" to fall back to the Shaper's own
+	// marker (a "[capped …]" header plus the kept ends). nil = the marker.
+	//
+	// This is the seam a host uses to retire its own pre-fold entry rewriting:
+	// the stored session stays whole and the cap happens on the way out.
+	RenderCapStub func(e Entry) string
 
 	// Pause, if set, is called before the compaction LLM call and returns the
 	// resume func. A host uses it to STOP the turn's budget clock for the
@@ -992,6 +1017,12 @@ func (sh *Shaper) render(entries []Entry, pristineCount int, system string, lod 
 		}
 	}
 	entries = sh.stubMedia(entries, olderEnd, pinned)
+	if n := sh.Policy.RenderCapChars; n > 0 {
+		// Tool-call arguments are the one content the message renderer reads
+		// straight from the entry (toToolCall), so the cap must also land on
+		// the entries handed to the renderer, not only on contentOf's result.
+		entries = sh.capToolCallArgs(entries, olderEnd, pinned, n)
+	}
 	return groupMessages(system, entries, func(i int, e Entry) string {
 		content := e.Content
 		if pinned.has(i) {
@@ -1008,6 +1039,12 @@ func (sh *Shaper) render(entries []Entry, pristineCount int, system string, lod 
 			// Not aged out and not under LOD — the preserved tail. Bounded
 			// anyway, because "recent" is not a reason to be unbounded.
 			content = sh.stub(e, n, askedBy[e.ToolCallID])
+		}
+		if n := sh.Policy.RenderCapChars; n > 0 && i < olderEnd && len(content) > n {
+			// The render-time cap: EVERY entry outside the newest round,
+			// tool-call arguments and assistant text included. Render-time and
+			// stateless — the stored entry stays whole.
+			content = sh.capEntry(e, content)
 		}
 		return content
 	}, sh.Policy.renderOptions())
@@ -1095,6 +1132,135 @@ func lodStub(e Entry, maxChars int, keep LODKeep, tool, asked string) string {
 		head += " " + oneLine(asked, 200)
 	}
 	return head + "]\n" + excerpt
+}
+
+// capToolCallArgs caps the arguments of tool-call entries outside the newest
+// round in the entries handed to the renderer. Tool-call arguments reach the
+// wire through toToolCall, which reads the entry itself, so a cap applied
+// only inside contentOf would not reach them. Nothing is written back: the
+// slice is copied and strings are immutable, so the stored session stays whole.
+// Pinned entries and entries inside the pristine tail are left alone.
+func (sh *Shaper) capToolCallArgs(entries []Entry, olderEnd int, pinned pinSet, n int) []Entry {
+	out := entries
+	copied := false
+	for i, e := range entries {
+		if e.Kind != KindToolCall || i >= olderEnd || pinned.has(i) || len(e.Content) <= n {
+			continue
+		}
+		if !copied {
+			out = make([]Entry, len(entries))
+			copy(out, entries)
+			copied = true
+		}
+		out[i].Content = sh.capEntry(e, e.Content)
+	}
+	return out
+}
+
+// capEntry caps one entry's rendered content at Policy.RenderCapChars: the
+// caller's stub text when it supplied one (RenderCapStub, falling back to the
+// marker when it returns ""), otherwise a "[capped …]" marker in the lodStub
+// style with the ends Policy.RenderCapKeep names. The stored entry is never
+// touched — this runs on the way out, so a fold's input stays whole and the
+// session a later round reads is unchanged.
+//
+// A cap under 64 characters cannot carry a marker plus kept ends; the marker
+// alone wins there.
+func (sh *Shaper) capEntry(e Entry, content string) string {
+	if sh.RenderCapStub != nil {
+		if s := sh.RenderCapStub(e); s != "" {
+			return s
+		}
+	}
+	n := sh.Policy.RenderCapChars
+	head := fmt.Sprintf("[capped event_id=%s len=%d", e.ID, len(content))
+	if e.ToolName != "" {
+		head += " · " + e.ToolName
+	}
+	if n < 64 {
+		return head + "]"
+	}
+	head += "]\n"
+	// -1: capExcerpt may land one byte over its budget after the elision
+	// re-size; the rendered entry must fit the cap.
+	return head + capExcerpt(content, n-len(head)-1, sh.Policy.RenderCapKeep)
+}
+
+// capExcerpt cuts content to budget characters, keeping the end the policy
+// names. Unset or LODEnds keeps BOTH ends with a counted elision between them
+// — the shape tool-call arguments and prose want, whose meaning is at both
+// ends. The result is at most budget characters.
+func capExcerpt(content string, budget int, keep LODKeep) string {
+	if budget < 24 {
+		budget = 24
+	}
+	switch keep {
+	case LODHead:
+		return cutRunes(content[:budget-2], false) + "\n…"
+	case LODTail:
+		return "…\n" + cutRunes(content[len(content)-(budget-2):], true)
+	default:
+		// Ends. The elision's own width depends on the counts, so size h
+		// against a worst-case elision and re-size once against the real one.
+		h := (budget - 40) / 2
+		if h < 1 {
+			h = 1
+		}
+		elide := fmt.Sprintf("\n… %d characters …\n", len(content)-2*h)
+		if h2 := (budget - len(elide)) / 2; h2 >= 1 {
+			h = h2
+			elide = fmt.Sprintf("\n… %d characters …\n", len(content)-2*h)
+		}
+		return cutRunes(content[:h], false) + elide + cutRunes(content[len(content)-h:], true)
+	}
+}
+
+// capRoundMessages is the Session-side render cap: assistant text and
+// tool-call arguments outside the newest round (everything before the last
+// user message) are cut to chars, keeping the ends keep names. The newest
+// round — what the model is about to answer — renders whole, and tool results
+// are left to MaxToolResultChars / truncateToolMessages. Storage is untouched:
+// this runs on the built messages, after the fact.
+func capRoundMessages(messages []llm.Message, chars int, keep LODKeep, stub func(m llm.Message) string) {
+	lastUser := -1
+	for i, m := range messages {
+		if m.Role == "user" {
+			lastUser = i
+		}
+	}
+	if lastUser < 0 {
+		// No user message at all: nothing is older than the newest round.
+		return
+	}
+	capText := func(s string) string {
+		if chars < 64 {
+			// Too tight for a marker plus kept ends; the marker alone wins.
+			return fmt.Sprintf("[capped len=%d]", len(s))
+		}
+		head := fmt.Sprintf("[capped len=%d]\n", len(s))
+		return head + capExcerpt(s, chars-len(head)-1, keep)
+	}
+	for i := 0; i < lastUser; i++ {
+		m := &messages[i]
+		if m.Role != "assistant" {
+			continue
+		}
+		if len(m.Content) > chars {
+			orig := *m
+			m.Content = capText(m.Content)
+			if stub != nil {
+				if s := stub(orig); s != "" {
+					m.Content = s
+				}
+			}
+		}
+		for j := range m.ToolCalls {
+			tc := &m.ToolCalls[j]
+			if len(tc.Function.Arguments) > chars {
+				tc.Function.Arguments = capText(tc.Function.Arguments)
+			}
+		}
+	}
 }
 
 // cutRunes trims a byte slice back to a rune boundary — from the front when the
