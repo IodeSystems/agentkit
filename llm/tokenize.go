@@ -232,50 +232,16 @@ func (c *Client) countAt(ctx context.Context, r *tokenizeRoute, text string) (in
 //
 // Preferred over DiscoverContext wherever it answers: the probe costs O(log N)
 // round trips and returns a lower bound, while this is one request for the
-// number itself. llama.cpp reports it at /props as
-// default_generation_settings.n_ctx.
+// number itself. It is one field of the shared /props read (props.go): a
+// caller that also reads the chat template or chat_template_caps pays no
+// second fetch, and the absence is remembered, so a caller that polls this
+// every turn does not re-probe the endpoint every turn.
 func (c *Client) ContextWindow(ctx context.Context) (int, bool) {
-	root := strings.TrimSuffix(c.baseURL, "/v1")
-	for _, u := range []string{root + "/props", root + "/upstream/" + c.model + "/props"} {
-		n, err := c.propsContext(ctx, u)
-		if err == nil && n > 0 {
-			return n, true
-		}
+	p, ok := c.EndpointProps(ctx)
+	if !ok || p.ContextWindow <= 0 {
+		return 0, false
 	}
-	return 0, false
-}
-
-func (c *Client) propsContext(ctx context.Context, url string) (int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return 0, err
-	}
-	c.setProbeHeaders(req)
-	resp, err := c.do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return 0, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("llm: props %s: status %d", url, resp.StatusCode)
-	}
-	var out struct {
-		NCtx     int `json:"n_ctx"`
-		Defaults struct {
-			NCtx int `json:"n_ctx"`
-		} `json:"default_generation_settings"`
-	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return 0, fmt.Errorf("llm: props %s: not a props response", url)
-	}
-	if out.Defaults.NCtx > 0 {
-		return out.Defaults.NCtx, nil
-	}
-	return out.NCtx, nil
+	return p.ContextWindow, true
 }
 
 // CountPrompt returns the exact token count of a system prompt plus a set of

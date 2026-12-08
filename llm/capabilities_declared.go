@@ -124,6 +124,17 @@ func (c *Client) LoadDeclared(ctx context.Context) error {
 	if err := json.Unmarshal(body, &list); err != nil {
 		return nil
 	}
+	// Record the endpoint's model set — the fingerprint the /props cache
+	// invalidates on (props.go). A set change under the same endpoint URL
+	// means what /props?model=<id> answers changed too, so the cached read is
+	// stale and refetched on the next caller.
+	ids := make([]string, 0, len(list.Data))
+	for _, d := range list.Data {
+		if d.ID != "" {
+			ids = append(ids, d.ID)
+		}
+	}
+	noteModelSet(c.baseURL, ids)
 	for i := range list.Data {
 		if list.Data[i].ID == c.model {
 			c.learnDeclared(&list.Data[i])

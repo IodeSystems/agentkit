@@ -165,8 +165,6 @@ var (
 	reReplayWantedField = regexp.MustCompile(`(?i)reasoning_(?:content|details)|messages?\W{1,4}\d+\W{1,4}reasoning\b`)
 )
 
-
-
 // replayRefusal is what a 400/422 teaches about the reasoning field the
 // request carried on its assistant messages, nil when it says nothing about it.
 //
