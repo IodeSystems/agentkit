@@ -318,10 +318,18 @@ type factUpdate struct {
 	List     bool
 	Opposite string
 	Evidence string
+	// Source overrides the source the caller applies the update under, for
+	// the one signal that is not a refusal: a body asking for reasoning
+	// content the request did not carry teaches wanted, not refused
+	// (replay.go). "" uses the caller's source.
+	Source Source
 }
 
 // apply writes u into provider's record (providerOf the response that taught it).
 func (c *Client) apply(provider string, u factUpdate, src Source) bool {
+	if u.Source != "" {
+		src = u.Source
+	}
 	if !u.List {
 		return c.update(provider, u.Key, src, u.Evidence, func(string) (string, bool) { return u.Value, true })
 	}

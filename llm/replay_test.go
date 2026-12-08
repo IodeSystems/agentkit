@@ -78,6 +78,18 @@ func replayDrain(t *testing.T, c *Client, msgs []Message) []StreamChunk {
 	return out
 }
 
+// replayRound is one round whose error llm does not resend: the 400 surfaces
+// to the caller, and what it taught on the way is what a test asserts.
+func replayRound(t *testing.T, c *Client, msgs []Message) {
+	t.Helper()
+	ch, err := c.ChatStream(context.Background(), msgs, nil, nil)
+	if err == nil {
+		for range ch {
+		}
+		t.Fatalf("round succeeded, want the 400 to surface")
+	}
+}
+
 var replayHistory = []Message{
 	{Role: "user", Content: "go"},
 	{Role: "assistant", Content: "calling", Reasoning: "plan: call f",
@@ -268,9 +280,73 @@ func TestReplayRefusalIsLearnedResentAndSkippedAfter(t *testing.T) {
 func TestReplayMissingReasoningIsNotARefusalOfTheField(t *testing.T) {
 	body := `{"error":{"message":"Missing ` + "`reasoning_content`" + ` field in the assistant message at message index 1","type":"invalid_request_error"}}`
 	sent := map[string]any{"messages": []Message{{Role: "assistant", replay: &replayWire{ReasoningContent: "x"}}}}
-	for _, u := range refusalFacts(400, body, sent) {
+	us := refusalFacts(400, body, sent)
+	if len(us) != 1 || us[0].Key != CapReasoningReplay || us[0].Value != "wanted" {
+		t.Fatalf("facts = %+v, want exactly one wanted", us)
+	}
+	if us[0].Source != SourceObserved {
+		t.Errorf("source = %q, want observed: a wanted fact is not a refusal", us[0].Source)
+	}
+}
+
+// The learned signal, end to end: an endpoint whose provider 400s naming a
+// missing reasoning_content field wants the field resent, and llm records
+// reasoning.replay=wanted for that endpoint+model — distinguishable from the
+// refusal of the field in value, source, and the OnLearn event.
+func TestMissingReasoningContent400LearnedAsWanted(t *testing.T) {
+	const missing = `{"error":{"message":"Missing ` + "`reasoning_content`" + ` field in the assistant message at message index 2","type":"invalid_request_error"}}`
+	const other = `{"error":{"message":"temperature is not supported with this model","type":"invalid_request_error"}}`
+
+	t.Run("learned as wanted", func(t *testing.T) {
+		srv, _ := newBodyServer(t, reply{400, missing})
+		c := NewClient(srv.URL, "k", "deepseek-reasoner")
+		var learned []Learned
+		c.OnLearn = func(l Learned) { learned = append(learned, l) }
+		replayRound(t, c, replayHistory) // the round 400s; the fact it taught is the point
+		f, ok := c.Capabilities().Facts[CapReasoningReplay]
+		if !ok || f.Value != "wanted" {
+			t.Fatalf("reasoning.replay = %+v (present=%v), want wanted", f, ok)
+		}
+		if f.Source != SourceObserved {
+			t.Errorf("source = %q, want observed: a wanted fact is not a refusal", f.Source)
+		}
+		var sawWanted, sawRefused bool
+		for _, l := range learned {
+			if l.Key != CapReasoningReplay {
+				continue
+			}
+			sawWanted = sawWanted || l.Fact.Value == "wanted"
+			sawRefused = sawRefused || l.Fact.Value == "refused"
+		}
+		if !sawWanted || sawRefused {
+			t.Errorf("OnLearn saw wanted=%v refused=%v (%+v)", sawWanted, sawRefused, learned)
+		}
+	})
+
+	t.Run("no reasoning named, no replay fact", func(t *testing.T) {
+		srv, _ := newBodyServer(t, reply{400, other})
+		c := NewClient(srv.URL, "k", "deepseek-reasoner")
+		var learned []Learned
+		c.OnLearn = func(l Learned) { learned = append(learned, l) }
+		replayRound(t, c, replayHistory)
+		for _, l := range learned {
+			if l.Key == CapReasoningReplay {
+				t.Errorf("a 400 that names no reasoning field recorded %+v", l.Fact)
+			}
+		}
+		if f, ok := c.Capabilities().Facts[CapReasoningReplay]; ok {
+			t.Errorf("a 400 that names no reasoning field recorded %+v", f)
+		}
+	})
+}
+
+// The effort control is not the field: a server asking for a missing
+// reasoning_effort says nothing about replay, so no wanted fact may land.
+func TestReplayWantedExcludesTheEffortControl(t *testing.T) {
+	body := `{"error":{"message":"Field required: 'reasoning_effort' must be passed","type":"invalid_request_error"}}`
+	for _, u := range refusalFacts(400, body, map[string]any{"messages": []Message{{Role: "user"}}}) {
 		if u.Key == CapReasoningReplay {
-			t.Errorf("a body that asks for reasoning taught %+v", u)
+			t.Errorf("an effort-control body taught %+v", u)
 		}
 	}
 }

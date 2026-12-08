@@ -152,24 +152,50 @@ var (
 	// Anthropic, on a thinking block whose signature it does not accept:
 	// "messages.1.content.0: Invalid `signature` in `thinking` block".
 	reBadSignature = regexp.MustCompile(`(?i)signature`)
-	// A body that asks for MORE reasoning is not a refusal of the field.
-	// DeepSeek with thinking and tools: "Missing `reasoning_content` field in
-	// the assistant message at message index 2".
+	// A body that asks for MORE reasoning: DeepSeek with thinking and tools:
+	// "Missing `reasoning_content` field in the assistant message at message
+	// index 2". Not a refusal of the field — the inverse signal, taught below.
 	reReplayWanted = regexp.MustCompile(`(?i)(missing|required|must (include|contain|be passed))\W[^.]{0,60}reasoning|reasoning\w*\W[^.]{0,40}(is required|is missing|must be passed)`)
+	// The wanted signal must name the reasoning FIELD, never reasoning itself
+	// in the abstract: a server saying "reasoning is required" (a thinking-only
+	// model, or asking for a missing reasoning_effort) says nothing about
+	// replaying an earlier turn. RE2 has no lookahead, so "reasoning" is
+	// anchored to a word boundary — the underscore in "reasoning_effort" is a
+	// word character, so reasoning\b does not match inside it.
+	reReplayWantedField = regexp.MustCompile(`(?i)reasoning_(?:content|details)|messages?\W{1,4}\d+\W{1,4}reasoning\b`)
 )
 
-// replayRefusal is the fact a 400/422 teaches about the reasoning field the
+
+
+// replayRefusal is what a 400/422 teaches about the reasoning field the
 // request carried on its assistant messages, nil when it says nothing about it.
 //
-// Matched wordings, none captured from a live endpoint: DeepSeek's older
+// Two opposite signals off the same wire. A body that asks for MORE reasoning
+// is the endpoint WANTING the field: DeepSeek with thinking and tools 400s
+// "Missing `reasoning_content` field in the assistant message at message
+// index 2", and llm learns reasoning.replay=wanted for the route — observed
+// traffic, not a refusal, so the two are distinguishable in value and source.
+// The merge ladder holds a stored refusal against a newer wanted, so a
+// misread corrects itself on the next real refusal, never the other way round.
+//
+// Refusal wordings, none captured from a live endpoint: DeepSeek's older
 // thinking models ("Please remove the reasoning_content from your message"), a
 // strict OpenAI-schema server ("Unrecognized request argument supplied:
 // reasoning_content", "Additional properties are not allowed
 // ('reasoning_content' was unexpected)"), pydantic extra_forbidden on
 // messages.N.reasoning_content, and Anthropic's invalid signature.
 func replayRefusal(r refusalCtx) []factUpdate {
+	if reReplayWanted.MatchString(r.text) {
+		// Not gated on what was sent: a body naming a missing reasoning field
+		// is the endpoint asking for it either way.
+		if reReplayWantedField.MatchString(r.text) {
+			return []factUpdate{{Key: CapReasoningReplay, Value: "wanted", Source: SourceObserved,
+				Evidence: r.evidence("messages[].assistant reasoning", firstLineOfBody(r.text))}}
+		}
+		return nil
+	}
 	field := sentReplayField(r.sent)
-	if field == "" || reReplayWanted.MatchString(r.text) {
+	if field == "" {
 		return nil
 	}
 	var match string
