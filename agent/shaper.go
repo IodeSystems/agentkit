@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -423,14 +424,23 @@ type Shaper struct {
 }
 
 // lastRender is how Build rendered the request it last returned for a
-// session: the entries (by ID, in order), the pristine count and LOD flag
+// session: the entries as it read them, the pristine count and LOD flag
 // render was called with, and the policy it read. A prefix fold renders its
 // history from it, so the fold's bytes are the bytes the session sent, under
 // whatever LOD, media stubs and caps the host had on: those depend on the
 // whole context (the newest round, the latest pin, the stepped boundaries),
 // not on the fold's cut.
+//
+// The entries are kept whole, not only their IDs: a host may rewrite an
+// entry in place between the build that was sent and the fold, keeping its
+// ID. dun's Rehead clips oversized entries in the store just before a fold
+// (Phase 1b), so the session had sent "[truncated event_id=… len=11826 …]"
+// (LOD over the original text) and a fold that re-read the store sent the
+// clipped text instead, which is under the LOD threshold and renders whole:
+// the bytes diverged at that entry and the cache missed (dun, 2026-12-08,
+// 4 of 6 folds). The fold reads what was sent, not what the store holds now.
 type lastRender struct {
-	ids      []string
+	entries  []Entry
 	pristine int
 	lod      bool
 	policy   ShaperPolicy
@@ -456,29 +466,26 @@ func (sh *Shaper) sentLog() *sentLog {
 
 // remember records the render Build is about to return for sessionID.
 func (sh *Shaper) remember(sessionID string, entries []Entry, pristine int, lod bool) {
-	ids := make([]string, len(entries))
-	for i, e := range entries {
-		ids[i] = e.ID
-	}
 	l := sh.sentLog()
 	l.mu.Lock()
-	l.m[sessionID] = lastRender{ids: ids, pristine: pristine, lod: lod, policy: sh.Policy}
+	l.m[sessionID] = lastRender{entries: slices.Clone(entries), pristine: pristine, lod: lod, policy: sh.Policy}
 	l.mu.Unlock()
 }
 
 // lastSent is the session's lastRender when its entries are still the head of
 // entries (same IDs, same order); false otherwise (no build yet, a fold or a
-// reorder since).
+// reorder since). Contents are not compared: an entry rewritten in place since
+// renders from the record, as it was sent.
 func (sh *Shaper) lastSent(sessionID string, entries []Entry) (lastRender, bool) {
 	l := sh.sentLog()
 	l.mu.Lock()
 	r, ok := l.m[sessionID]
 	l.mu.Unlock()
-	if !ok || len(r.ids) == 0 || len(r.ids) > len(entries) {
+	if !ok || len(r.entries) == 0 || len(r.entries) > len(entries) {
 		return lastRender{}, false
 	}
-	for i, id := range r.ids {
-		if id == "" || entries[i].ID != id {
+	for i, e := range r.entries {
+		if e.ID == "" || entries[i].ID != e.ID {
 			return lastRender{}, false
 		}
 	}
@@ -1475,7 +1482,8 @@ func (sh *Shaper) summarize(ctx context.Context, entries []Entry, task string, b
 // sessionView is the session's own render of entries[:olderEnd], for the
 // prefix request: the render Build last returned (lastSent), with the
 // pristine count, LOD flag and policy it used, decided over the list it
-// rendered, not over the fold's cut. Entries newer than that render, and
+// rendered, not over the fold's cut, and with the contents it rendered, not
+// the store's now (see lastRender). Entries newer than that render, and
 // every entry when there is none to match (a public Compact, a fold since),
 // render as a build under target would render the context now.
 func (sh *Shaper) sessionView(sessionID string, entries []Entry, olderEnd int) foldView {
@@ -1485,10 +1493,10 @@ func (sh *Shaper) sessionView(sessionID string, entries []Entry, olderEnd int) f
 	replayAt := replayFrom(entries, sh.Policy.ReplayReasoning)
 	ro := sh.Policy.renderOptions()
 	if last, ok := sh.lastSent(sessionID, entries); ok {
-		n := len(last.ids)
+		n := len(last.entries)
 		rs := *sh
 		rs.Policy = last.policy
-		head, headContent := rs.renderPrep(entries[:n], last.pristine, last.lod)
+		head, headContent := rs.renderPrep(last.entries, last.pristine, last.lod)
 		prepared = append(append(make([]Entry, 0, len(entries)), head...), prepared[n:]...)
 		nowContent := contentOf
 		contentOf = func(i int, e Entry) string {
@@ -1497,7 +1505,7 @@ func (sh *Shaper) sessionView(sessionID string, entries []Entry, olderEnd int) f
 			}
 			return nowContent(i, e)
 		}
-		replayAt = replayFrom(entries[:n], last.policy.ReplayReasoning)
+		replayAt = replayFrom(last.entries, last.policy.ReplayReasoning)
 		ro = last.policy.renderOptions()
 	}
 	return foldView{session: prepared[:olderEnd], contentOf: contentOf, replayAt: replayAt, ro: &ro}

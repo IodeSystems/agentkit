@@ -764,3 +764,80 @@ func TestPrefixFoldMatchesShapedSessionRequest(t *testing.T) {
 		}
 	}
 }
+
+// Scenario: the host rewrites an older entry in the store, keeping its ID,
+// between the build the session sent and the fold. dun's Rehead does this
+// just before every fold: an oversized result is clipped to its head and tail
+// with a note. The round had sent that result LOD-stubbed from its original
+// text; the clipped text is under the LOD threshold and renders whole. A fold
+// that re-read the store sent the clipped text where the session had sent
+// the stub, and the cache missed from that message on (dun, 2026-12-08: 4 of
+// 6 folds). The fold's history is the bytes the round sent.
+func TestPrefixFoldIgnoresInPlaceRewriteSinceSentBuild(t *testing.T) {
+	const sys = "session system"
+	st := &memStore{}
+	add := func(e Entry) {
+		e.ID = fmt.Sprintf("e%d", len(st.entries))
+		e.CreatedAt = int64(len(st.entries) + 1)
+		st.entries = append(st.entries, e)
+	}
+	add(Entry{Kind: KindUser, Content: "read the files"})
+	for k := 1; k <= 6; k++ {
+		id := fmt.Sprintf("c%d", k)
+		add(Entry{Kind: KindToolCall, ToolCallID: id, ToolName: "read", Content: fmt.Sprintf(`{"path":"f%d.go"}`, k)})
+		add(Entry{Kind: KindToolResult, ToolCallID: id, ToolName: "read",
+			Content: fmt.Sprintf("f%d.go: 300 lines\n%s", k, strings.Repeat("x", 3000))})
+		add(Entry{Kind: KindAssistant, Content: fmt.Sprintf("read %d", k)})
+	}
+	r := &recordingMultiRunner{turns: [][]llm.StreamChunk{{{Content: "SUMMARY"}}}}
+	sh := &Shaper{Store: st, Runner: r, Estimate: Default(),
+		Policy: ShaperPolicy{PreserveLastMessages: 1, PreserveLastToolCalls: 1,
+			LODTruncateAboveChars: 800, LODStep: 1, LODHeadroomTokens: -1},
+		SessionPrefix: SessionPrefix{System: sys, Tools: prefixTools()},
+		SummaryTokens: func(int, int, int) int { return 100 },
+	}
+	// The round: one token over target verbatim, so Build sends LOD stubs.
+	entries, _ := st.Context(context.Background(), "s")
+	pc := classifyPristineCount(entries, 1, 1)
+	sh.Policy.BudgetTokens = sh.tokens(sh.render(entries, pc, sys, false)) - 1
+	session, err := sh.Build(context.Background(), "s", sys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubbed := -1
+	for i, m := range session {
+		if m.Role == "tool" && strings.HasPrefix(m.Content, "[truncated event_id=e2 ") {
+			stubbed = i
+		}
+	}
+	if stubbed < 0 {
+		t.Fatal("the round did not LOD-stub e2: the scenario does not shape what it means to")
+	}
+
+	// The host clips e2 in place before the fold: same ID, shorter content,
+	// under the LOD threshold.
+	st.mu.Lock()
+	st.entries[2].Content = "f1.go: 300 lines\n…[host: 2900 characters were cut]…\nxxxx"
+	st.mu.Unlock()
+	sh.Policy.BudgetTokens = 1_000_000
+	if _, did, err := sh.Compact(context.Background(), "s"); err != nil || !did {
+		t.Fatalf("fold: did=%v err=%v", did, err)
+	}
+	if len(r.msgs) != 1 {
+		t.Fatalf("want one prefix request, got %d", len(r.msgs))
+	}
+	history := r.msgs[0][:len(r.msgs[0])-1]
+	if len(history) <= stubbed {
+		t.Fatalf("fold history = %d messages; it must reach the stubbed one (%d)", len(history), stubbed)
+	}
+	// The fold's history ends at its cut, which may split the session's last
+	// message there (an assistant text and the call it grouped with); every
+	// message before it is the session's.
+	for i := range min(len(history)-1, len(session)) {
+		hj, _ := json.Marshal(history[i])
+		sj, _ := json.Marshal(session[i])
+		if !bytes.Equal(hj, sj) {
+			t.Fatalf("message %d differs:\n fold    %.200s\n session %.200s", i, hj, sj)
+		}
+	}
+}

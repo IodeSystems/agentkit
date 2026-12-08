@@ -187,7 +187,9 @@ plan/     living plan. plan.md = current state + active work + decisions;
   `Shaper.SessionPrefix` sends the session's system + tools byte-identically AND
   the session's current `PromptCacheKey` (`promptCacheKey(sessionID, newest
   marker)`, the same derivation as `streamChat`), the history as the session's LAST BUILD rendered it
-  (`sessionView`: Build records ids/pristine/lod/policy per session in `sent`;
+  (`sessionView`: Build records the entries it read (whole, not only IDs: a
+  host rewrites entries in place before a fold, dun's clip) and
+  pristine/lod/policy per session in `sent`;
   pins in place, LOD/media stubs/caps over that build's whole list, not the
   cut; `renderPrep` is render less grouping), and NO `tool_choice` (llama.cpp
   drops the tools block under "none"; a tool-call or empty reply refolds staged). Drop the key and the fold
