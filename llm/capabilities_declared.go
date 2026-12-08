@@ -126,8 +126,11 @@ func (c *Client) LoadDeclared(ctx context.Context) error {
 	}
 	// Record the endpoint's model set — the fingerprint the /props cache
 	// invalidates on (props.go). A set change under the same endpoint URL
-	// means what /props?model=<id> answers changed too, so the cached read is
-	// stale and refetched on the next caller.
+	// means what /props?model=<id> answers changed too, so the cached read
+	// is stale and refetched on the next caller. LoadDeclared is the only
+	// place the model list is fetched, so it is the only place the
+	// fingerprint is recorded; before the first /models read there is no
+	// fingerprint on either side and the cached read is read as unchanged.
 	ids := make([]string, 0, len(list.Data))
 	for _, d := range list.Data {
 		if d.ID != "" {
