@@ -43,7 +43,7 @@ const (
 // transitions is every status change that is allowed, from → to. The one place
 // that says so; callers ask SetStatus.
 var transitions = map[Status][]Status{
-	Todo:    {Doing, Blocked, Dropped},
+	Todo:    {Doing, Done, Blocked, Dropped},
 	Doing:   {Done, Todo, Blocked, Dropped},
 	Blocked: {Todo, Dropped},
 	Done:    {Todo}, // reopened

@@ -95,7 +95,7 @@ func TestCycleRefused(t *testing.T) {
 func TestTransitions(t *testing.T) {
 	all := []Status{Todo, Doing, Done, Blocked, Dropped}
 	allowed := map[Status]string{
-		Todo: "doing blocked dropped", Doing: "done todo blocked dropped",
+		Todo: "doing done blocked dropped", Doing: "done todo blocked dropped",
 		Blocked: "todo dropped", Done: "todo", Dropped: "todo",
 	}
 	for _, from := range all {

@@ -142,6 +142,62 @@ func TestToolCloseDoneWithoutAccountIsRefusedAndTheNodeStaysOpen(t *testing.T) {
 	}
 }
 
+// A todo node closes with done when the close carries an account: the same
+// discipline doing → done requires, and the same ClosedAt stamp.
+func TestToolCloseTodoDoneWithAccountClosesAndStamps(t *testing.T) {
+	at := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+	fixedClock(t, at)
+	st := newMemStore(Graph{}, nil)
+	call(st, "", ToolAdd, map[string]any{"title": "a", "done_when": "x"})
+	out := call(st, "", ToolClose, map[string]any{"id": "1", "outcome": "done", "account": "it is done"})
+	if strings.HasPrefix(out, "ERROR") {
+		t.Fatal(out)
+	}
+	n := viewGet(t, st, "1")
+	if n.Status != Done {
+		t.Errorf("status %s", n.Status)
+	}
+	if n.Account != "it is done" {
+		t.Errorf("account %q", n.Account)
+	}
+	if !n.ClosedAt.Equal(at) {
+		t.Errorf("closed at %v, want %v", n.ClosedAt, at)
+	}
+}
+
+// Closing a todo node with no account is refused, says what the account must
+// carry, and the node stays todo.
+func TestToolCloseTodoDoneWithoutAccountIsRefusedAndStaysTodo(t *testing.T) {
+	st := newMemStore(Graph{}, nil)
+	call(st, "", ToolAdd, map[string]any{"title": "a", "done_when": "tests pass"})
+	out := call(st, "", ToolClose, map[string]any{"id": "1", "outcome": "done"})
+	if !strings.HasPrefix(out, "ERROR: plan: ") || !strings.Contains(out, "account is required") || !strings.Contains(out, "how done_when was met") {
+		t.Errorf("%s", out)
+	}
+	n := viewGet(t, st, "1")
+	if n.Status != Todo {
+		t.Errorf("status %s", n.Status)
+	}
+	if !n.ClosedAt.IsZero() {
+		t.Errorf("a refused close stamped %v", n.ClosedAt)
+	}
+}
+
+// A waiting need still blocks a close from todo: the account cannot substitute
+// for the prerequisite being done.
+func TestToolCloseTodoDoneWhileWaitingIsRefused(t *testing.T) {
+	st := newMemStore(Graph{}, nil)
+	call(st, "", ToolAdd, map[string]any{"title": "a", "done_when": "x"})
+	call(st, "", ToolAdd, map[string]any{"title": "b", "done_when": "y", "needs": []string{"1"}})
+	out := call(st, "", ToolClose, map[string]any{"id": "2", "outcome": "done", "account": "it is done"})
+	if !strings.HasPrefix(out, "ERROR: plan: ") || !strings.Contains(out, "needs 1 (todo)") {
+		t.Errorf("%s", out)
+	}
+	if n := viewGet(t, st, "2"); n.Status != Todo || n.Account != "" {
+		t.Errorf("status %s account %q", n.Status, n.Account)
+	}
+}
+
 // Only a refusal starts with ERROR: a host or a model may treat that prefix as failure.
 func TestToolSuccessNeverStartsWithError(t *testing.T) {
 	st := newMemStore(Graph{}, nil)
@@ -246,7 +302,7 @@ func TestToolTellsOnlyKeptChanges(t *testing.T) {
 		t.Errorf("save failure: %s", out)
 	}
 	fail = false
-	run(ToolClose, map[string]any{"id": "1", "outcome": "done", "account": "x"}) // refused: 1 is todo, not doing
+	run(ToolClose, map[string]any{"id": "1", "outcome": "done"}) // refused: done needs an account
 	run(ToolShow, map[string]any{})
 	if len(told) != 1 {
 		t.Errorf("told of a write that was not kept, or of a read: %d", len(told))
