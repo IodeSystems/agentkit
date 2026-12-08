@@ -220,3 +220,71 @@ func TestCapabilityGettersParseGoodValues(t *testing.T) {
 		t.Error("ReasoningField")
 	}
 }
+
+// A stored reasoning.replay refusal survives an evidence write of any other
+// value in BOTH writers: learn (the endpoint record) and update (any record,
+// the read-modify-write path). The value carries the kind, so on this key
+// alone it outranks the Source ladder, and no OnLearn fires for the rejected
+// overwrite. Cross-record merging is TestMergePrefersRefusedOverNewerWanted.
+func TestRefusedReplaySurvivesLearnAndUpdate(t *testing.T) {
+	c := capClient()
+	var fired []Learned
+	c.OnLearn = func(l Learned) { fired = append(fired, l) }
+
+	c.learn(CapReasoningReplay, Fact{Value: "refused", Source: SourceRefused, Evidence: "400 named the reasoning field", At: time.Unix(1, 0)})
+	if got := c.Capabilities().Facts[CapReasoningReplay]; got.Value != "refused" {
+		t.Fatalf("seed: stored %q, want refused", got.Value)
+	}
+	fired = nil // the refusal itself was reported; from here nothing may be.
+
+	// learn: a newer evidence fact of another value is rejected on the record.
+	c.learn(CapReasoningReplay, Fact{Value: "wanted", Source: SourceObserved, Evidence: "chat template reads the reasoning field", At: time.Unix(2, 0)})
+	if got := c.Capabilities().Facts[CapReasoningReplay]; got.Value != "refused" || got.Source != SourceRefused {
+		t.Errorf("learn: stored %+v, want the refusal kept", got)
+	}
+
+	// update: the same rejection through the read-modify-write path, and the
+	// call reports no change.
+	if c.update("", CapReasoningReplay, SourceProbed, "probe says wanted", func(old string) (string, bool) { return "wanted", true }) {
+		t.Error("update: reported a change for a rejected overwrite")
+	}
+	if got := c.Capabilities().Facts[CapReasoningReplay]; got.Value != "refused" {
+		t.Errorf("update: stored %q, want refused", got.Value)
+	}
+
+	if len(fired) != 0 {
+		t.Errorf("OnLearn fired %d times for rejected overwrites: %+v", len(fired), fired)
+	}
+
+	// The rung holds the refusal, not the key: a write OF the refusal from
+	// another source still lands, and is reported (the source changed).
+	c.update("", CapReasoningReplay, SourceObserved, "re-probed: still refused", func(old string) (string, bool) { return "refused", true })
+	if got := c.Capabilities().Facts[CapReasoningReplay]; got.Value != "refused" || got.Source != SourceObserved {
+		t.Errorf("refusal re-learn: stored %+v, want the refusal kept with the new source", got)
+	}
+	if len(fired) != 1 || fired[0].Fact.Value != "refused" || fired[0].Fact.Source != SourceObserved {
+		t.Errorf("OnLearn: want one report of the refusal re-learn, got %+v", fired)
+	}
+
+	// Absence: with no stored fact the same writes land, so the rung never
+	// fires on a key that holds no refusal.
+	c2 := capClient()
+	var fired2 []Learned
+	c2.OnLearn = func(l Learned) { fired2 = append(fired2, l) }
+	c2.learn(CapReasoningReplay, fact("wanted", SourceObserved))
+	if got := c2.Capabilities().Facts[CapReasoningReplay]; got.Value != "wanted" {
+		t.Errorf("absence: stored %q, want the incoming wanted", got.Value)
+	}
+	if len(fired2) != 1 {
+		t.Errorf("absence: OnLearn fired %d times, want 1", len(fired2))
+	}
+
+	// Every other key still ranks by Source alone: newer evidence replaces
+	// whatever value the older fact held.
+	c3 := capClient()
+	c3.learn(CapLimitsContext, fact("8000", SourceObserved))
+	c3.learn(CapLimitsContext, fact("16000", SourceRefused))
+	if got := c3.Capabilities().Facts[CapLimitsContext]; got.Value != "16000" {
+		t.Errorf("other key: stored %q, want 16000 (Source ladder untouched)", got.Value)
+	}
+}

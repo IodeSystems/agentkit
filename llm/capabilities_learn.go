@@ -230,9 +230,11 @@ func (c *Client) reportTranslations(trs []Translation) {
 // --- record updates ----------------------------------------------------------
 
 // update applies next to the current value of key under the record's lock and
-// the same precedence rule as learn (replaces), and reports the change through
-// OnLearn after the lock is released. next returns ok=false for "nothing to
-// do". Returns whether the value or source changed.
+// the same precedence rule as learn (replaces, plus the reasoning.replay
+// refusal rung: a stored refusal survives a write of any other value and the
+// call reports no change), and reports the change through OnLearn after the
+// lock is released. next returns ok=false for "nothing to do". Returns whether
+// the value or source changed.
 //
 // Not learn itself because a comma list is a read-modify-write: two requests
 // finishing together would each read the old list and the second write would
@@ -247,6 +249,10 @@ func (c *Client) update(provider, key string, src Source, evidence string, next 
 	}
 	val, ok := next(old.Value)
 	if !ok {
+		c.caps.mu.Unlock()
+		return false
+	}
+	if had && replayRefusalHolds(key, old, Fact{Value: val, Source: src}) {
 		c.caps.mu.Unlock()
 		return false
 	}

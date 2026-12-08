@@ -286,8 +286,10 @@ func mergeKey(key string, fs []Fact) Fact {
 		// A refusal outranks any other value whatever its At: a newer
 		// template-derived "wanted" must not make llm resend a reasoning
 		// field the endpoint already 400'd on. The value carries the kind
-		// ("refused" vs "wanted"), so no Fact field changes.
-		return pick(fs, func(v string) bool { return v == "refused" })
+		// ("refused" vs "wanted"), so no Fact field changes. The same
+		// predicate holds a stored refusal against a same-record write in
+		// learn/update (replayRefusalHolds).
+		return pick(fs, isReplayRefusal)
 	case key == CapReasoningThinkingOnly:
 		return pick(fs, func(v string) bool { b, err := strconv.ParseBool(v); return err == nil && b })
 	case key == CapToolsArgFidelity:

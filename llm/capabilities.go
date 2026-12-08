@@ -222,6 +222,11 @@ func (c *Client) capsFor(pin []string) Capabilities {
 // snapshot carries the latest At without the host hearing about every request.
 // A fact with source host is not learned: only SetCapabilities pins.
 //
+// On one key the value outranks the Source ladder: a stored reasoning.replay
+// refusal survives an evidence write of any other value (replayRefusalHolds),
+// and no OnLearn fires for the rejected overwrite. Every other key ranks by
+// Source alone.
+//
 // learn writes the endpoint-wide ("") record: probes and /models describe the
 // endpoint, not a route. Traffic learns per route through apply.
 func (c *Client) learn(key string, f Fact) {
@@ -235,6 +240,10 @@ func (c *Client) learn(key string, f Fact) {
 	facts := c.caps.factsOf("")
 	old, had := facts[key]
 	if had && !replaces(f.Source, old.Source) {
+		c.caps.mu.Unlock()
+		return
+	}
+	if had && replayRefusalHolds(key, old, f) {
 		c.caps.mu.Unlock()
 		return
 	}
@@ -265,6 +274,34 @@ func replaces(src, old Source) bool {
 		return old == SourceDeclared
 	}
 	return false
+}
+
+// isReplayRefusal reports whether a reasoning.replay value is the refusal
+// kind. replay.go writes exactly "refused"; the spelling is pinned by
+// TestMergePrefersRefusedOverNewerWanted.
+func isReplayRefusal(v string) bool {
+	return strings.TrimSpace(v) == "refused"
+}
+
+// replayRefusalHolds reports whether an incoming write to key must be refused
+// because a stored fact on the same key already holds the refusal kind.
+// reasoning.replay's value carries its kind ("refused" vs "wanted"), and a
+// stored refusal outranks any other value whatever the incoming fact's Source
+// ranks or how new it is — a template-derived "wanted" must not make llm
+// resend a reasoning field the endpoint already 400'd on. replaces() ranks
+// every other key by Source alone; this rung only ever holds a refusal, never
+// a non-refusal, and a host pin outranks even a refusal (but never reaches
+// these paths: learn drops host writes and replaces() protects a stored host
+// fact). Shared with mergeKey's CapReasoningReplay case, which decides the
+// same ranking across records.
+func replayRefusalHolds(key string, old Fact, in Fact) bool {
+	if key != CapReasoningReplay {
+		return false
+	}
+	if in.Source == SourceHost {
+		return false
+	}
+	return isReplayRefusal(old.Value) && !isReplayRefusal(in.Value)
 }
 
 // --- typed getters ---------------------------------------------------------
