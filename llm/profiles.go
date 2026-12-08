@@ -23,10 +23,11 @@
 // file is skipped and reported, never fatal, and the remaining profiles still
 // load.
 //
-// This file owns the format and the load. Evaluating a profile against a
-// client (Attach), the profile rung of the capability precedence ladder, the
-// error-phrase wiring and the media-limit accessors are separate concerns and
-// live elsewhere; Profile carries the parsed data for them.
+// This file owns the format, the load and the media-limit accessor
+// (ProfileSet.MediaLimits). Evaluating a profile against a client (Attach),
+// the profile rung of the capability precedence ladder and the error-phrase
+// wiring are separate concerns and live elsewhere; Profile carries the parsed
+// data for them.
 //
 // llm never imports the host's file layout: media limits leave llm as the plain
 // ProfileMedia struct below, which the host maps onto its own media policy.
@@ -172,6 +173,45 @@ func (s *ProfileSet) Skipped() []SkippedProfile {
 	}
 	out := make([]SkippedProfile, len(s.skipped))
 	copy(out, s.skipped)
+	return out
+}
+
+// MediaLimits returns the media limits the profiles matching endpoint, model
+// and provider pin, merged field by field. Profiles are consulted in load
+// order (nearer-scoped directories first, as the caller listed them): the
+// first profile that pins a field wins it, and a profile that pins nothing
+// for a field never overrides what a nearer one pinned. Every field no
+// matching profile pins — and every field when nothing matches or no loaded
+// profile carries a media block — is the zero value: "not pinned", which
+// tells the host its own default applies. llm never substitutes a
+// hard-coded default of its own. The host maps these onto its media policy
+// (files.MediaPolicy for a files-based host); llm does not import it.
+func (s *ProfileSet) MediaLimits(endpoint, model, provider string) ProfileMedia {
+	var out ProfileMedia
+	if s == nil {
+		return out
+	}
+	for i := range s.profiles {
+		p := &s.profiles[i]
+		if !p.Match.Matches(endpoint, model, provider) {
+			continue
+		}
+		if out.ImageLongEdge == 0 && p.Media.ImageLongEdge > 0 {
+			out.ImageLongEdge = p.Media.ImageLongEdge
+		}
+		if out.ImageMaxBytes == 0 && p.Media.ImageMaxBytes > 0 {
+			out.ImageMaxBytes = p.Media.ImageMaxBytes
+		}
+		if out.AudioMaxBytes == 0 && p.Media.AudioMaxBytes > 0 {
+			out.AudioMaxBytes = p.Media.AudioMaxBytes
+		}
+		if out.VideoMaxBytes == 0 && p.Media.VideoMaxBytes > 0 {
+			out.VideoMaxBytes = p.Media.VideoMaxBytes
+		}
+		if out.PDFMaxBytes == 0 && p.Media.PDFMaxBytes > 0 {
+			out.PDFMaxBytes = p.Media.PDFMaxBytes
+		}
+	}
 	return out
 }
 

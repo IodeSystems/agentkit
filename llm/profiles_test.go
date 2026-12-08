@@ -323,3 +323,63 @@ func TestProfileGlobMatch(t *testing.T) {
 		t.Error("empty ProfileMatch should match anything")
 	}
 }
+
+// TestProfileMediaLimitsFromProfile is the proof for F42's media promise: a
+// profile pinning media limits (image long edge, byte caps) exposes exactly
+// those pins through MediaLimits, and with no profile, no matching profile or
+// no media block every limit is the zero value — the host's own default then
+// applies. llm never substitutes a hard-coded default of its own.
+func TestProfileMediaLimitsFromProfile(t *testing.T) {
+	// Positive: a profile pinning image_long_edge and byte caps returns
+	// exactly those; fields it does not pin stay zero.
+	dir := t.TempDir()
+	writeProfile(t, filepath.Join(dir, "basalt.json"), `{
+	  "match": {"endpoint": "https://basalt.example/v1*", "model": "qwen*"},
+	  "media": {"image_long_edge": 1024, "image_max_bytes": 5242880, "audio_max_bytes": 1048576}
+	}`)
+	set := LoadProfiles(dir)
+
+	got := set.MediaLimits("https://basalt.example/v1/chat", "qwen3-235b", "up/x")
+	want := ProfileMedia{ImageLongEdge: 1024, ImageMaxBytes: 5242880, AudioMaxBytes: 1048576}
+	if got != want {
+		t.Errorf("MediaLimits = %+v, want %+v", got, want)
+	}
+
+	// No matching endpoint or model: nothing is pinned, so every limit is
+	// zero and the host's default applies.
+	if got := set.MediaLimits("https://other.example/v1", "qwen3", "up"); got != (ProfileMedia{}) {
+		t.Errorf("MediaLimits on a non-matching endpoint = %+v, want zero values", got)
+	}
+	if got := set.MediaLimits("https://basalt.example/v1/chat", "llama3", "up"); got != (ProfileMedia{}) {
+		t.Errorf("MediaLimits on a non-matching model = %+v, want zero values", got)
+	}
+
+	// Absence: no profiles at all, and a profile with no media block — both
+	// answer zero values, never a hard-coded default.
+	if got := LoadProfiles(t.TempDir()).MediaLimits("https://basalt.example/v1", "qwen3", "up"); got != (ProfileMedia{}) {
+		t.Errorf("MediaLimits with no profiles = %+v, want zero values", got)
+	}
+	nomed := t.TempDir()
+	writeProfile(t, filepath.Join(nomed, "facts.json"), `{"match": {"model": "*"}, "facts": {"limits.context": 32000}}`)
+	if got := LoadProfiles(nomed).MediaLimits("https://x/v1", "qwen3", "up"); got != (ProfileMedia{}) {
+		t.Errorf("MediaLimits with no media block = %+v, want zero values", got)
+	}
+
+	// Nearer scope wins per field: the first-listed directory's pin for a
+	// field beats the farther one's, and the farther one fills what the
+	// nearer does not pin. Swapping the listing swaps the winner.
+	near := t.TempDir()
+	far := t.TempDir()
+	writeProfile(t, filepath.Join(near, "n.json"), `{"media": {"image_long_edge": 1024}}`)
+	writeProfile(t, filepath.Join(far, "f.json"), `{"media": {"image_long_edge": 2048, "image_max_bytes": 1000000, "pdf_max_bytes": 2000000}}`)
+	got = LoadProfiles(near, far).MediaLimits("https://x/v1", "m", "p")
+	want = ProfileMedia{ImageLongEdge: 1024, ImageMaxBytes: 1000000, PDFMaxBytes: 2000000}
+	if got != want {
+		t.Errorf("merged MediaLimits = %+v, want %+v (nearer scope wins per field)", got, want)
+	}
+	got = LoadProfiles(far, near).MediaLimits("https://x/v1", "m", "p")
+	want = ProfileMedia{ImageLongEdge: 2048, ImageMaxBytes: 1000000, PDFMaxBytes: 2000000}
+	if got != want {
+		t.Errorf("merged MediaLimits (far listed first) = %+v, want %+v", got, want)
+	}
+}
