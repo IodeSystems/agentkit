@@ -594,8 +594,11 @@ that name is read as `./media:…`.
 **A fold can reuse the session's cache (`Shaper.SessionPrefix`, opt-in).** Set
 `SessionPrefix{System, Tools}` to the session's EFFECTIVE system prompt and the
 exact tool defs it sends. The fold's FIRST request is then sent as the session's
-own prefix: that system, the history as messages (pinned entries included, in
-their place, as the session renders them), the session's tools with no
+own prefix: that system, the history as messages exactly as the session's last
+build rendered them (pinned entries in their place, and the same LOD stubs,
+media stubs and render-time caps, decided over the whole context that build
+rendered and with the policy it read; the Shaper records each session's last
+render), the session's tools with no
 `tool_choice` of its own, the summary instruction last, and the session's current
 `PromptCacheKey` (session id + newest marker before the fold; a key in
 `SummaryOpts` wins), because that key routes the request to the slot holding the

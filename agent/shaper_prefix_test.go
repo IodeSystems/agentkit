@@ -675,3 +675,92 @@ func foldToolCall() *llm.ToolCall {
 	c.Function.Name, c.Function.Arguments = "read_file", `{"path":"a"}`
 	return c
 }
+
+// Scenario: the host shapes the session's rounds with LOD, media stubs and
+// the render-time cap (dun sets LODTruncateAboveChars on every build). The
+// prefix fold's history is then the request the session's last build sent,
+// byte for byte: rendered with that build's pristine edge, LOD boundary,
+// latest pin and policy, decided over the whole context it rendered, not
+// over the fold's cut, and not with a policy the host changed after it.
+func TestPrefixFoldMatchesShapedSessionRequest(t *testing.T) {
+	const sys = "session system"
+	st := &memStore{}
+	add := func(e Entry) {
+		e.ID = fmt.Sprintf("e%d", len(st.entries))
+		e.CreatedAt = int64(len(st.entries) + 1)
+		st.entries = append(st.entries, e)
+	}
+	img := llm.ImageData("image/png", []byte("png-bytes"))
+	add(Entry{Kind: KindUser, Content: "first ask: fix the parser"}) // PinFirstUser
+	add(Entry{Kind: KindAssistant, Content: "looking"})
+	add(Entry{Kind: KindToolCall, ToolCallID: "c0", ToolName: "file_read", Content: `{"path":"shot.png"}`})
+	add(Entry{Kind: KindToolResult, ToolCallID: "c0", ToolName: "file_read",
+		Content: "shot.png: image/png, 9 bytes", Parts: []llm.ContentPart{img}})
+	for k := 1; k <= 6; k++ {
+		id := fmt.Sprintf("c%d", k)
+		add(Entry{Kind: KindToolCall, ToolCallID: id, ToolName: "run_tests",
+			Content: fmt.Sprintf(`{"filter":"%s"}`, strings.Repeat("q", 3000))}) // capped
+		add(Entry{Kind: KindToolResult, ToolCallID: id, ToolName: "run_tests",
+			Content: fmt.Sprintf("run %d\n%s", k, strings.Repeat("z", 4000))}) // LOD-stubbed
+		add(Entry{Kind: KindAssistant, Content: fmt.Sprintf("round %d", k), Reasoning: fmt.Sprintf("r%d", k)})
+	}
+	add(Entry{Kind: KindUser, Content: "latest ask: commit when green"}) // PinLatestUser at round N
+	add(Entry{Kind: KindAssistant, Content: "fixing", Reasoning: "this turn's reasoning"})
+	add(Entry{Kind: KindToolCall, ToolCallID: "c9", ToolName: "run_tests", Content: `{}`})
+	add(Entry{Kind: KindToolResult, ToolCallID: "c9", ToolName: "run_tests", Content: "ok"})
+
+	r := &recordingMultiRunner{turns: [][]llm.StreamChunk{{{Content: "SUMMARY"}}}}
+	sh := &Shaper{Store: st, Runner: r, Estimate: Default(),
+		Policy: ShaperPolicy{PreserveLastMessages: 1, PreserveLastToolCalls: 2,
+			PinFirstUser: true, PinLatestUser: true, ReplayReasoning: ReplayTurn,
+			LODTruncateAboveChars: 800, LODStep: 4, LODHeadroomTokens: -1,
+			StubMediaOlderThan: 3, MediaReadTool: "file_read",
+			RenderCapChars: 1500},
+		SessionPrefix: SessionPrefix{System: sys, Tools: prefixTools()},
+		SummaryTokens: func(int, int, int) int { return 100 },
+	}
+	// Round N: one token over target verbatim, so Build sends phase 1's LOD.
+	entries, _ := st.Context(context.Background(), "s")
+	pc := classifyPristineCount(entries, 1, 2)
+	sh.Policy.BudgetTokens = sh.tokens(sh.render(entries, pc, sys, false)) - 1
+	session, err := sh.Build(context.Background(), "s", sys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.msgs) != 0 {
+		t.Fatalf("round N folded (%d requests); it must fit by LOD", len(r.msgs))
+	}
+	all, _ := json.Marshal(session)
+	for _, want := range []string{"[truncated", "[capped", "media:"} {
+		if !bytes.Contains(all, []byte(want)) {
+			t.Fatalf("round N's request has no %q: the scenario does not shape what it means to", want)
+		}
+	}
+
+	// Round N's reply and a new ask arrive; the host changes LOD for the next
+	// build; then the fold runs (room for the whole fold in one request).
+	add(Entry{Kind: KindAssistant, Content: "green"})
+	add(Entry{Kind: KindUser, Content: "one more thing"})
+	add(Entry{Kind: KindAssistant, Content: "tail"})
+	sh.Policy.LODTruncateAboveChars = 0
+	sh.Policy.BudgetTokens = 1_000_000
+	if _, did, err := sh.Compact(context.Background(), "s"); err != nil || !did {
+		t.Fatalf("fold: did=%v err=%v", did, err)
+	}
+	if len(r.msgs) != 1 {
+		t.Fatalf("want one prefix request, got %d", len(r.msgs))
+	}
+	fold := r.msgs[0]
+	history := fold[:len(fold)-1]
+	if len(history) < len(session) {
+		t.Fatalf("fold history = %d messages, round N sent %d", len(history), len(session))
+	}
+	for i := range session {
+		hj, _ := json.Marshal(history[i])
+		sj, _ := json.Marshal(session[i])
+		if !bytes.Equal(hj, sj) || !reflect.DeepEqual(history[i], session[i]) {
+			t.Fatalf("message %d differs:\n fold    %.300s (reasoning %q)\n session %.300s (reasoning %q)",
+				i, hj, history[i].Reasoning, sj, session[i].Reasoning)
+		}
+	}
+}

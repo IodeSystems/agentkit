@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -416,6 +417,72 @@ type Shaper struct {
 	// a host reporting cost from the ledger undercounts every compaction.
 	// Session.AddFoldUsage is the sink to install.
 	OnFoldUsage func(u *llm.Usage)
+
+	// sent is what Build last returned per session; see lastRender.
+	sent *sentLog
+}
+
+// lastRender is how Build rendered the request it last returned for a
+// session: the entries (by ID, in order), the pristine count and LOD flag
+// render was called with, and the policy it read. A prefix fold renders its
+// history from it, so the fold's bytes are the bytes the session sent, under
+// whatever LOD, media stubs and caps the host had on: those depend on the
+// whole context (the newest round, the latest pin, the stepped boundaries),
+// not on the fold's cut.
+type lastRender struct {
+	ids      []string
+	pristine int
+	lod      bool
+	policy   ShaperPolicy
+}
+
+// sentLog holds one lastRender per session. A pointer on Shaper, so a
+// shallow copy of a Shaper shares it and copies no lock.
+type sentLog struct {
+	mu sync.Mutex
+	m  map[string]lastRender
+}
+
+var sentLogInit sync.Mutex
+
+func (sh *Shaper) sentLog() *sentLog {
+	sentLogInit.Lock()
+	defer sentLogInit.Unlock()
+	if sh.sent == nil {
+		sh.sent = &sentLog{m: map[string]lastRender{}}
+	}
+	return sh.sent
+}
+
+// remember records the render Build is about to return for sessionID.
+func (sh *Shaper) remember(sessionID string, entries []Entry, pristine int, lod bool) {
+	ids := make([]string, len(entries))
+	for i, e := range entries {
+		ids[i] = e.ID
+	}
+	l := sh.sentLog()
+	l.mu.Lock()
+	l.m[sessionID] = lastRender{ids: ids, pristine: pristine, lod: lod, policy: sh.Policy}
+	l.mu.Unlock()
+}
+
+// lastSent is the session's lastRender when its entries are still the head of
+// entries (same IDs, same order); false otherwise (no build yet, a fold or a
+// reorder since).
+func (sh *Shaper) lastSent(sessionID string, entries []Entry) (lastRender, bool) {
+	l := sh.sentLog()
+	l.mu.Lock()
+	r, ok := l.m[sessionID]
+	l.mu.Unlock()
+	if !ok || len(r.ids) == 0 || len(r.ids) > len(entries) {
+		return lastRender{}, false
+	}
+	for i, id := range r.ids {
+		if id == "" || entries[i].ID != id {
+			return lastRender{}, false
+		}
+	}
+	return r, true
 }
 
 // SessionPrefix is the session's prefix: its system prompt and tool
@@ -462,6 +529,7 @@ func (sh *Shaper) Build(ctx context.Context, sessionID, system string) (msgs []l
 		}
 		sortEntries(entries)
 		pristineCount := classifyPristineCount(entries, sh.Policy.PreserveLastMessages, sh.Policy.PreserveLastToolCalls)
+		sh.remember(sessionID, entries, pristineCount, sh.Policy.AlwaysLOD)
 		return sh.render(entries, pristineCount, system, sh.Policy.AlwaysLOD), nil
 	}
 
@@ -480,9 +548,11 @@ func (sh *Shaper) Build(ctx context.Context, sessionID, system string) (msgs []l
 		// prefix intact. AlwaysLOD forces LOD truncation from this phase on, so
 		// oversized older entries are truncated every turn even under budget;
 		// FoldMidLOD does the same at a stepped boundary once a fold happened.
-		messages := sh.underTarget(entries, pristineCount, system)
+		sentPC, sentLOD := sh.underTargetArgs(entries, pristineCount)
+		messages := sh.render(entries, sentPC, system, sentLOD)
 		before := sh.tokens(messages)
 		if before <= target {
+			sh.remember(sessionID, entries, sentPC, sentLOD)
 			return messages, nil
 		}
 		// Phase 1: LOD. Truncate older oversized entries. If that fits the
@@ -500,7 +570,9 @@ func (sh *Shaper) Build(ctx context.Context, sessionID, system string) (msgs []l
 				continue // nothing stubbed: the render measured above
 			}
 			messages = sh.render(entries, len(entries)-b, system, true)
+			sentPC, sentLOD = len(entries)-b, true
 			if sh.tokens(messages) <= target {
+				sh.remember(sessionID, entries, sentPC, sentLOD)
 				return messages, nil
 			}
 			if b == olderEnd {
@@ -533,6 +605,7 @@ func (sh *Shaper) Build(ctx context.Context, sessionID, system string) (msgs []l
 			return nil, err
 		}
 		if !didCompact {
+			sh.remember(sessionID, entries, sentPC, sentLOD)
 			return messages, nil
 		}
 		// Surface the compaction (summary + meta) to whoever installed a sink —
@@ -590,10 +663,7 @@ func (sh *Shaper) compactOldest(ctx context.Context, sessionID string, tokensBef
 	var fresh []Entry    // the subsumed entries that are not markers
 	// The prefix request renders the session's entries as its rounds do, the
 	// pinned ones included in their place; view.at maps foldable back to them.
-	view := foldView{
-		session:  entries[:olderEnd],
-		replayAt: replayFrom(entries, sh.Policy.ReplayReasoning),
-	}
+	view := sh.sessionView(sessionID, entries, olderEnd)
 	for i := 0; i < olderEnd; i++ {
 		if pinned.has(i) {
 			continue // the subject and the latest ask stay verbatim
@@ -995,6 +1065,16 @@ func keepCallsWithResults(entries []Entry, count int) int {
 // render builds the llm.Message list. When lod is true, entries outside the
 // pristine tail get LOD-truncated content.
 func (sh *Shaper) render(entries []Entry, pristineCount int, system string, lod bool) []llm.Message {
+	prepared, contentOf := sh.renderPrep(entries, pristineCount, lod)
+	return groupMessages(system, prepared, contentOf, sh.Policy.renderOptions())
+}
+
+// renderPrep is render less the grouping: the entries as the renderer reads
+// them (media stubbed, call arguments capped) and the content of each. Every
+// whole-context rule is decided here, from all of entries; grouping a head of
+// prepared with contentOf is the head of render's messages (the order is a
+// pure function of the entries), which the prefix fold relies on.
+func (sh *Shaper) renderPrep(entries []Entry, pristineCount int, lod bool) ([]Entry, func(i int, e Entry) string) {
 	olderEnd := len(entries) - pristineCount
 	pinned := sh.pins(entries)
 	// What each result was ASKED. The arguments live on the call and the
@@ -1020,7 +1100,7 @@ func (sh *Shaper) render(entries []Entry, pristineCount int, system string, lod 
 		// the entries handed to the renderer, not only on contentOf's result.
 		entries = sh.capToolCallArgs(entries, olderEnd, pinned, n)
 	}
-	return groupMessages(system, entries, func(i int, e Entry) string {
+	return entries, func(i int, e Entry) string {
 		content := e.Content
 		if pinned.has(i) {
 			return content
@@ -1044,7 +1124,7 @@ func (sh *Shaper) render(entries []Entry, pristineCount int, system string, lod 
 			content = sh.capEntry(e, content)
 		}
 		return content
-	}, sh.Policy.renderOptions())
+	}
 }
 
 // lodBoundary is the stepped LOD boundary for olderEnd entries older than the
@@ -1061,11 +1141,16 @@ func (p ShaperPolicy) lodBoundary(olderEnd int) int {
 // first step does. A fold measures TokensAfter with this, so the number is
 // what the next build sends.
 func (sh *Shaper) underTarget(entries []Entry, pristineCount int, system string) []llm.Message {
+	pc, lod := sh.underTargetArgs(entries, pristineCount)
+	return sh.render(entries, pc, system, lod)
+}
+
+// underTargetArgs is the pristine count and LOD flag underTarget renders with.
+func (sh *Shaper) underTargetArgs(entries []Entry, pristineCount int) (int, bool) {
 	if sh.Policy.AlwaysLOD || !sh.Policy.FoldMidLOD || !hasMarker(entries) {
-		return sh.render(entries, pristineCount, system, sh.Policy.AlwaysLOD)
+		return pristineCount, sh.Policy.AlwaysLOD
 	}
-	b := sh.Policy.lodBoundary(len(entries) - pristineCount)
-	return sh.render(entries, len(entries)-b, system, true)
+	return len(entries) - sh.Policy.lodBoundary(len(entries)-pristineCount), true
 }
 
 func hasMarker(entries []Entry) bool {
@@ -1387,6 +1472,37 @@ func (sh *Shaper) summarize(ctx context.Context, entries []Entry, task string, b
 		replayAt: replayFrom(entries, sh.Policy.ReplayReasoning)}, task, budget, window, cacheKey)
 }
 
+// sessionView is the session's own render of entries[:olderEnd], for the
+// prefix request: the render Build last returned (lastSent), with the
+// pristine count, LOD flag and policy it used, decided over the list it
+// rendered, not over the fold's cut. Entries newer than that render, and
+// every entry when there is none to match (a public Compact, a fold since),
+// render as a build under target would render the context now.
+func (sh *Shaper) sessionView(sessionID string, entries []Entry, olderEnd int) foldView {
+	pc, lod := sh.underTargetArgs(entries, classifyPristineCount(entries,
+		sh.Policy.PreserveLastMessages, sh.Policy.PreserveLastToolCalls))
+	prepared, contentOf := sh.renderPrep(entries, pc, lod)
+	replayAt := replayFrom(entries, sh.Policy.ReplayReasoning)
+	ro := sh.Policy.renderOptions()
+	if last, ok := sh.lastSent(sessionID, entries); ok {
+		n := len(last.ids)
+		rs := *sh
+		rs.Policy = last.policy
+		head, headContent := rs.renderPrep(entries[:n], last.pristine, last.lod)
+		prepared = append(append(make([]Entry, 0, len(entries)), head...), prepared[n:]...)
+		nowContent := contentOf
+		contentOf = func(i int, e Entry) string {
+			if i < n {
+				return headContent(i, e)
+			}
+			return nowContent(i, e)
+		}
+		replayAt = replayFrom(entries[:n], last.policy.ReplayReasoning)
+		ro = last.policy.renderOptions()
+	}
+	return foldView{session: prepared[:olderEnd], contentOf: contentOf, replayAt: replayAt, ro: &ro}
+}
+
 // foldView is the session's own view of the history a fold reads, for the
 // prefix request. The summarizer reads the foldable entries; the session's
 // rounds render more: the pinned entries, verbatim and in their place among
@@ -1394,8 +1510,13 @@ func (sh *Shaper) summarize(ctx context.Context, entries []Entry, task string, b
 // bytes right after the system prompt and read nothing from the cache.
 type foldView struct {
 	// session is the session's entries up to the end of the folded part, in
-	// session order, pinned entries included.
+	// session order, pinned entries included, as the renderer reads them.
 	session []Entry
+	// contentOf is each session entry's rendered content (LOD, caps), indexed
+	// as session; nil renders the stored content.
+	contentOf func(i int, e Entry) string
+	// ro is the session's render options; nil is the Shaper's policy's.
+	ro *RenderOptions
 	// at[i] is the index in session of the i-th foldable entry; increasing.
 	at []int
 	// replayAt is the reasoning-replay boundary as an index into session,
@@ -1458,9 +1579,13 @@ func (sh *Shaper) summarizeFrom(ctx context.Context, entries []Entry, view foldV
 	var summary string
 	start := 0
 	if sh.SessionPrefix.System != "" {
+		contentOf := view.contentOf
+		if contentOf == nil {
+			contentOf = func(_ int, e Entry) string { return e.Content }
+		}
 		sessionLines := make([]string, len(view.session))
 		for i, e := range view.session {
-			sessionLines[i] = fmt.Sprintf("%d. [%s] %s\n", i+1, e.Kind, e.Content)
+			sessionLines[i] = fmt.Sprintf("%d. [%s] %s\n", i+1, e.Kind, contentOf(i, e))
 		}
 		cut := sh.prefixCut(view.session, sessionLines, header, budget, window)
 		// covered: how many foldable entries the session's head [:cut] holds.
@@ -1469,9 +1594,12 @@ func (sh *Shaper) summarizeFrom(ctx context.Context, entries []Entry, view foldV
 			covered++
 		}
 		if covered > 0 {
+			ro := sh.Policy.renderOptions()
+			if view.ro != nil {
+				ro = *view.ro
+			}
 			msgs := groupMessagesFrom(sh.SessionPrefix.System, view.session[:cut],
-				func(_ int, e Entry) string { return e.Content },
-				sh.Policy.renderOptions(), view.replayAt)
+				contentOf, ro, view.replayAt)
 			msgs = append(msgs, llm.Message{Role: "user", Content: header + prefixReplyRule})
 			out, err := sh.summaryCallWithPrefix(ctx, msgs, budget, cacheKey)
 			var tooLarge *llm.InputTooLargeError
