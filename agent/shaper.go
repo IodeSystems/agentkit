@@ -109,7 +109,10 @@ type ShaperPolicy struct {
 	// cut to the ends RenderCapKeep names, with the caller's stub text (or a
 	// default marker naming the entry) in place of the cut. The STORED session
 	// stays whole — the cap is render-time and stateless, like LOD. 0 → no cap
-	// (default; pre-F44 behaviour exactly).
+	// (default; pre-F44 behaviour exactly). With LODHysteresisPct on, a
+	// budgeted build caps before the larger of the held LOD boundary and the
+	// tail edge rounded down to LODStep, so the cap moves in steps, not with
+	// the tail every round.
 	RenderCapChars int
 	// RenderCapKeep says which part of a capped entry's content to keep:
 	// LODHead, LODTail or LODEnds (head AND tail, the default shape for
@@ -134,7 +137,54 @@ type ShaperPolicy struct {
 	// policy preserves; if that does not fit the budget the boundary steps
 	// further (never back), up to the exact tail edge. 0 → defaultLODStep;
 	// 1 → the exact edge every turn (the old behavior).
+	//
+	// With LODHysteresisPct on (the default) the over-target LOD boundary is
+	// sticky and LODStep no longer decides it; LODStep still steps FoldMidLOD's
+	// boundary, the media boundary and the render cap's.
 	LODStep int
+	// LODHysteresisPct makes the LOD boundary sticky per session, with a
+	// band of this percent of the shape target below it. 0 →
+	// defaultLODHysteresisPct (50); negative → off, the stateless stepped
+	// boundary above (LODStep) exactly as before.
+	//
+	// WHY: stubbing the least that fits puts the prompt just under target, so
+	// the next round's result pushes it over and one more already-sent result
+	// turns into a stub: a prompt cache keyed on the prefix is invalid from that
+	// entry on, every round (dun on basalt, 2026-12-08: main rounds reused 9k or
+	// only the 2k root of 14-20k; a stateless step does not help once the
+	// step's verbatim entries do not fit, which is every round at pressure).
+	//
+	// With this on, Build remembers the boundary it sent per session (the same
+	// record the prefix fold replays) and holds it: entries before it are
+	// stubbed, every entry after it is sent verbatim, even when it is no longer
+	// in the newest round, so consecutive builds extend each other byte for
+	// byte. Only when the held render is over target does the boundary move,
+	// and then as far as it takes to bring the prompt to the low-water mark,
+	// target less this percent, so the next move is that many tokens of new
+	// history away. When LOD alone cannot reach the mark, Rehead runs at the
+	// same build (its rewrite shares the move's cache break), then a fold if
+	// the prompt is still over target. A fold or a reordered history resets
+	// the boundary; a new process starts without one (one cache miss).
+	//
+	// Why 50: a move re-reads everything after the old boundary uncached (on a
+	// server that checkpoints only the root and the latest turn ends, all of
+	// it), and the band is the history that can arrive before the next move,
+	// so the band sets how often that is paid: at 50 a 150k-token target
+	// moves once per ~75k tokens of new history, tens of rounds. What a wide
+	// band costs is stubs sooner than the budget needs them, and the stateless
+	// boundary already stubbed everything but the newest LODStep entries at
+	// pressure, so half the target verbatim is still more than it sent. A
+	// quarter moved half again as often in a 40-round simulation
+	// (shaper_sticky_test.go), and did no better than the stateless step on
+	// roomier budgets. The band never costs the budget: a build is sent only
+	// at or under target, and a move that cannot reach the mark goes on to
+	// Rehead and, over target, to a fold, as before. Capped at 90.
+	LODHysteresisPct int
+	// NoFold: Build never folds. A build still over target after LOD and
+	// Rehead is returned as it is, over target and possibly over budget; the
+	// host checks its size. For a host that has decided a fold now would free
+	// too little (dun's fold backoff). Off by default.
+	NoFold bool
 	// PinFirstUser keeps the session's first user entry verbatim for the life
 	// of the session. A host that states the session's subject in that message
 	// (rather than in the system message, to keep the system message identical
@@ -218,6 +268,21 @@ const defaultLODHeadroom = 10_000
 // turns of (assistant, call, result), so a stub rewrite costs a cache miss once
 // per eight turns instead of every turn.
 const defaultLODStep = 24
+
+// defaultLODHysteresisPct is LODHysteresisPct when unset; see there for why.
+const defaultLODHysteresisPct = 50
+
+// lodHysteresis is the band below target, in percent, that a sticky LOD
+// boundary move aims under; 0 → the boundary is not sticky.
+func (p ShaperPolicy) lodHysteresis() int {
+	switch {
+	case p.LODHysteresisPct == 0:
+		return defaultLODHysteresisPct
+	case p.LODHysteresisPct < 0:
+		return 0
+	}
+	return min(p.LODHysteresisPct, 90)
+}
 
 func (p ShaperPolicy) lodStep() int {
 	switch {
@@ -375,7 +440,10 @@ type Shaper struct {
 
 	// Rehead, if set, is the host's own way to shrink the context, tried once
 	// per Build just before a compaction fold — after the window has been
-	// found over target even with LOD.
+	// found over target even with LOD. With the sticky boundary
+	// (LODHysteresisPct) it runs at a boundary move that LOD alone cannot
+	// take to the low-water mark, which may be under target: the move breaks
+	// the cache there anyway.
 	//
 	// It exists because a fold is the one moment the prompt prefix is
 	// rewritten anyway: any other rewrite of earlier context breaks the
@@ -439,11 +507,13 @@ type Shaper struct {
 // clipped text instead, which is under the LOD threshold and renders whole:
 // the bytes diverged at that entry and the cache missed (dun, 2026-12-08,
 // 4 of 6 folds). The fold reads what was sent, not what the store holds now.
+//
+// cut.lodEnd is also the session's held LOD boundary (LODHysteresisPct): the
+// next build stubs at least what this one stubbed, while the record matches.
 type lastRender struct {
-	entries  []Entry
-	pristine int
-	lod      bool
-	policy   ShaperPolicy
+	entries []Entry
+	cut     renderCut
+	policy  ShaperPolicy
 }
 
 // sentLog holds one lastRender per session. A pointer on Shaper, so a
@@ -466,10 +536,24 @@ func (sh *Shaper) sentLog() *sentLog {
 
 // remember records the render Build is about to return for sessionID.
 func (sh *Shaper) remember(sessionID string, entries []Entry, pristine int, lod bool) {
+	sh.rememberCut(sessionID, entries, cutOf(len(entries), pristine, lod))
+}
+
+func (sh *Shaper) rememberCut(sessionID string, entries []Entry, cut renderCut) {
 	l := sh.sentLog()
 	l.mu.Lock()
-	l.m[sessionID] = lastRender{entries: slices.Clone(entries), pristine: pristine, lod: lod, policy: sh.Policy}
+	l.m[sessionID] = lastRender{entries: slices.Clone(entries), cut: cut, policy: sh.Policy}
 	l.mu.Unlock()
+}
+
+// heldBoundary is the LOD boundary the session's last build sent, when that
+// build's entries are still the head of entries; 0 otherwise (no build yet, a
+// fold or a reorder since, a new process).
+func (sh *Shaper) heldBoundary(sessionID string, entries []Entry) int {
+	if r, ok := sh.lastSent(sessionID, entries); ok {
+		return r.cut.lodEnd
+	}
+	return 0
 }
 
 // lastSent is the session's lastRender when its entries are still the head of
@@ -540,6 +624,9 @@ func (sh *Shaper) Build(ctx context.Context, sessionID, system string) (msgs []l
 		return sh.render(entries, pristineCount, system, sh.Policy.AlwaysLOD), nil
 	}
 
+	if sh.Policy.lodHysteresis() > 0 && !sh.Policy.AlwaysLOD {
+		return sh.buildSticky(ctx, sessionID, system, budget, target)
+	}
 	reheaded := false
 	for attempt := 0; attempt < 4; attempt++ {
 		entries, err := sh.Store.Context(ctx, sessionID)
@@ -607,6 +694,10 @@ func (sh *Shaper) Build(ctx context.Context, sessionID, system string) (msgs []l
 		if system != "" {
 			sysTokens = messageTokens(sh.Estimate, messages[0])
 		}
+		if sh.Policy.NoFold {
+			sh.remember(sessionID, entries, sentPC, sentLOD)
+			return messages, nil
+		}
 		info, didCompact, err := sh.compactOldest(ctx, sessionID, before, sysTokens, target, budget, sh.taskOr(system))
 		if err != nil {
 			return nil, err
@@ -623,6 +714,129 @@ func (sh *Shaper) Build(ctx context.Context, sessionID, system string) (msgs []l
 		// we re-check budget.
 	}
 	return nil, fmt.Errorf("agent/shaper: compaction did not converge in 4 attempts")
+}
+
+// buildSticky is Build's budgeted ladder with a sticky LOD boundary
+// (ShaperPolicy.LODHysteresisPct): hold the boundary the session last sent;
+// over target, move it far enough to reach the low-water mark; then Rehead,
+// then a fold, as Build's phases 1b and 2.
+//
+// Every rule that renders differently by position holds still between moves:
+// LOD stops at the held boundary, the render cap at the larger of it and the
+// stepped tail edge (lodBoundary), media at its own stepped boundary
+// (mediaBoundary). So between moves a build's messages are the previous
+// build's plus what was appended. The exceptions are a host's own: a pin that
+// moves to a newer user entry, reasoning dropped at a new user turn
+// (ReplayTurn), an entry the host rewrote in the store.
+func (sh *Shaper) buildSticky(ctx context.Context, sessionID, system string, budget, target int) ([]llm.Message, error) {
+	low := target - target*sh.Policy.lodHysteresis()/100
+	reheaded := false
+	// moving: this build found the held render over target. A Rehead re-reads
+	// the context; the build then aims at the low-water mark, not the target,
+	// so the move is not cut short by what the Rehead freed.
+	moving := false
+	for attempt := 0; attempt < 4; attempt++ {
+		entries, err := sh.Store.Context(ctx, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		sortEntries(entries)
+		pristineCount := classifyPristineCount(entries, sh.Policy.PreserveLastMessages, sh.Policy.PreserveLastToolCalls)
+		olderEnd := len(entries) - pristineCount
+
+		// The under-target render (FoldMidLOD's stepped stubs once folded),
+		// with the held boundary on top: never fewer stubs than last build.
+		pc, lod := sh.underTargetArgs(entries, pristineCount)
+		cut := cutOf(len(entries), pc, lod)
+		cut.capEnd = sh.Policy.lodBoundary(cut.capEnd)
+		if held := min(sh.heldBoundary(sessionID, entries), olderEnd); held > cut.lodEnd {
+			cut.lodEnd = held
+		}
+		cut.capEnd = max(cut.capEnd, cut.lodEnd)
+		messages := sh.renderAt(entries, cut, system)
+		limit := target
+		if moving {
+			limit = low
+		}
+		if sh.tokens(messages) <= limit {
+			sh.rememberCut(sessionID, entries, cut)
+			return messages, nil
+		}
+		moving = true
+
+		// Move: the nearest boundary at which the prompt is at the low-water
+		// mark, else every entry older than the pristine tail.
+		cut, messages = sh.lodMove(entries, cut, olderEnd, system, low)
+		n := sh.tokens(messages)
+		if n <= low {
+			sh.rememberCut(sessionID, entries, cut)
+			return messages, nil
+		}
+		// LOD cannot make the room: the host's re-heading, once, at the same
+		// build as the move, so both rewrites cost one cache break.
+		if sh.Rehead != nil && !reheaded {
+			reheaded = true
+			if sh.Rehead(ctx, sessionID) {
+				attempt--
+				continue
+			}
+		}
+		if n <= target || sh.Policy.NoFold {
+			sh.rememberCut(sessionID, entries, cut)
+			return messages, nil
+		}
+
+		// Fold. TokensBefore is the under-target render's, as Build's.
+		before := sh.tokens(sh.render(entries, pc, system, lod))
+		sysTokens := 0
+		if system != "" {
+			sysTokens = messageTokens(sh.Estimate, messages[0])
+		}
+		info, didCompact, err := sh.compactOldest(ctx, sessionID, before, sysTokens, target, budget, sh.taskOr(system))
+		if err != nil {
+			return nil, err
+		}
+		if !didCompact {
+			sh.rememberCut(sessionID, entries, cut)
+			return messages, nil
+		}
+		reportCompaction(ctx, info)
+		// The fold rewrote the head: the record no longer matches, the
+		// boundary starts over, and the folded render is judged by the target.
+		moving = false
+	}
+	return nil, fmt.Errorf("agent/shaper: compaction did not converge in 4 attempts")
+}
+
+// lodMove moves cut's LOD boundary forward (never back) to the smallest one in
+// (cut.lodEnd, olderEnd] whose render is at most low tokens, or to olderEnd
+// when none is. The render cap follows it. Returns the cut and its render.
+func (sh *Shaper) lodMove(entries []Entry, cut renderCut, olderEnd int, system string, low int) (renderCut, []llm.Message) {
+	at := func(b int) (renderCut, []llm.Message) {
+		c := cut
+		c.lodEnd, c.capEnd = b, max(cut.capEnd, b)
+		return c, sh.renderAt(entries, c, system)
+	}
+	lo, hi := cut.lodEnd+1, olderEnd
+	if lo > hi {
+		return at(cut.lodEnd)
+	}
+	bestCut, best := at(hi)
+	if sh.tokens(best) > low {
+		return bestCut, best
+	}
+	// Stubbing more never adds tokens, so the fitting boundaries are a suffix
+	// of the range: binary search, a render per probe, only at a move.
+	for lo < hi {
+		mid := (lo + hi) / 2
+		c, m := at(mid)
+		if sh.tokens(m) <= low {
+			hi, bestCut, best = mid, c, m
+		} else {
+			lo = mid + 1
+		}
+	}
+	return bestCut, best
 }
 
 // compactOldest folds the oldest contiguous prefix of non-pristine entries into
@@ -1072,8 +1286,35 @@ func keepCallsWithResults(entries []Entry, count int) int {
 // render builds the llm.Message list. When lod is true, entries outside the
 // pristine tail get LOD-truncated content.
 func (sh *Shaper) render(entries []Entry, pristineCount int, system string, lod bool) []llm.Message {
-	prepared, contentOf := sh.renderPrep(entries, pristineCount, lod)
+	return sh.renderAt(entries, cutOf(len(entries), pristineCount, lod), system)
+}
+
+// renderAt is render at an explicit cut.
+func (sh *Shaper) renderAt(entries []Entry, cut renderCut, system string) []llm.Message {
+	prepared, contentOf := sh.renderPrepCut(entries, cut)
 	return groupMessages(system, prepared, contentOf, sh.Policy.renderOptions())
+}
+
+// renderCut says where each of render's whole-context rules stops. render's
+// (pristineCount, lod) is the cut whose three ends are all the pristine tail
+// edge (lodEnd 0 without lod); a sticky build (LODHysteresisPct) holds lodEnd
+// and capEnd short of it, so they do not move with the tail every round.
+type renderCut struct {
+	// pristine is the newest entries the media boundary stops at.
+	pristine int
+	// lodEnd: entries before it over LODTruncateAboveChars are LOD-stubbed.
+	lodEnd int
+	// capEnd: entries before it are capped at RenderCapChars.
+	capEnd int
+}
+
+// cutOf is render's cut for (pristine, lod) over n entries.
+func cutOf(n, pristine int, lod bool) renderCut {
+	c := renderCut{pristine: pristine, capEnd: n - pristine}
+	if lod {
+		c.lodEnd = n - pristine
+	}
+	return c
 }
 
 // renderPrep is render less the grouping: the entries as the renderer reads
@@ -1082,7 +1323,12 @@ func (sh *Shaper) render(entries []Entry, pristineCount int, system string, lod 
 // prepared with contentOf is the head of render's messages (the order is a
 // pure function of the entries), which the prefix fold relies on.
 func (sh *Shaper) renderPrep(entries []Entry, pristineCount int, lod bool) ([]Entry, func(i int, e Entry) string) {
-	olderEnd := len(entries) - pristineCount
+	return sh.renderPrepCut(entries, cutOf(len(entries), pristineCount, lod))
+}
+
+// renderPrepCut is renderPrep at an explicit cut.
+func (sh *Shaper) renderPrepCut(entries []Entry, cut renderCut) ([]Entry, func(i int, e Entry) string) {
+	olderEnd := len(entries) - cut.pristine
 	pinned := sh.pins(entries)
 	// What each result was ASKED. The arguments live on the call and the
 	// truncation happens on the result, so a stub cannot see them without this.
@@ -1105,7 +1351,7 @@ func (sh *Shaper) renderPrep(entries []Entry, pristineCount int, lod bool) ([]En
 		// Tool-call arguments are the one content the message renderer reads
 		// straight from the entry (toToolCall), so the cap must also land on
 		// the entries handed to the renderer, not only on contentOf's result.
-		entries = sh.capToolCallArgs(entries, olderEnd, pinned, n)
+		entries = sh.capToolCallArgs(entries, cut.capEnd, pinned, n)
 	}
 	return entries, func(i int, e Entry) string {
 		content := e.Content
@@ -1117,14 +1363,14 @@ func (sh *Shaper) renderPrep(entries []Entry, pristineCount int, lod bool) ([]En
 			// that for good, and SummaryMaxTokens already bounds it.
 			return content
 		}
-		if lod && i < olderEnd && len(content) > sh.Policy.LODTruncateAboveChars && sh.Policy.LODTruncateAboveChars > 0 {
+		if i < cut.lodEnd && len(content) > sh.Policy.LODTruncateAboveChars && sh.Policy.LODTruncateAboveChars > 0 {
 			content = sh.stub(e, sh.Policy.LODTruncateAboveChars, askedBy[e.ToolCallID])
 		} else if n := sh.Policy.MaxToolResultChars; n > 0 && e.Kind == KindToolResult && len(content) > n {
 			// Not aged out and not under LOD — the preserved tail. Bounded
 			// anyway, because "recent" is not a reason to be unbounded.
 			content = sh.stub(e, n, askedBy[e.ToolCallID])
 		}
-		if n := sh.Policy.RenderCapChars; n > 0 && i < olderEnd && len(content) > n {
+		if n := sh.Policy.RenderCapChars; n > 0 && i < cut.capEnd && len(content) > n {
 			// The render-time cap: EVERY entry outside the newest round,
 			// tool-call arguments and assistant text included. Render-time and
 			// stateless — the stored entry stays whole.
@@ -1496,7 +1742,7 @@ func (sh *Shaper) sessionView(sessionID string, entries []Entry, olderEnd int) f
 		n := len(last.entries)
 		rs := *sh
 		rs.Policy = last.policy
-		head, headContent := rs.renderPrep(last.entries, last.pristine, last.lod)
+		head, headContent := rs.renderPrepCut(last.entries, last.cut)
 		prepared = append(append(make([]Entry, 0, len(entries)), head...), prepared[n:]...)
 		nowContent := contentOf
 		contentOf = func(i int, e Entry) string {

@@ -504,6 +504,28 @@ tokens, and the same turn continues to the reply. Every Turn also reports
 shows a compaction folding `1150→28` tokens, the summary emitted as a hidden
 field, and the `total`/`active` tally.
 
+**The LOD boundary is sticky (`ShaperPolicy.LODHysteresisPct`, default 50).**
+Stubbing the least that fits leaves the prompt just under target, so the next
+round's result pushes it over and one more already-sent result becomes a stub:
+the request no longer extends the previous one, and a prompt cache keyed on
+the prefix misses from that entry on, every round. Instead `Build` holds the
+boundary it last sent per session (in the record the prefix fold replays):
+entries before it are stubbed, every entry after it is sent verbatim, even
+when it has left the newest round, so consecutive requests extend each other
+byte for byte. Only when that render is over target does the boundary move,
+and then to where the prompt is at the low-water mark, target less
+`LODHysteresisPct` percent, so the next move is that much new history away. If
+LOD cannot reach the mark, `Rehead` runs at the same build (its rewrite shares
+the move's cache break), then a fold if still over target. The render cap
+(`RenderCapChars`) stops at the larger of the held boundary and the
+`LODStep`-stepped tail edge, so it moves in steps too; media stubs keep their
+own stepped boundary. A fold resets the boundary; a new process starts with
+none, which costs one cache miss. Negative turns it off (the stateless
+`LODStep` boundary), and `AlwaysLOD` ignores it: its contract is every entry
+older than the pristine tail stubbed on every build. Why 50 is in the field's
+comment. `NoFold` makes a build return its render rather than fold (a host's
+fold backoff).
+
 **Reasoning replay (`ShaperPolicy.ReplayReasoning`, opt-in).** A round's reasoning
 is stored on the entry that carries its usage (the reply, or the first call of a
 round with no prose): `Entry.Reasoning` and `Entry.ReasoningOpaque`, the latter

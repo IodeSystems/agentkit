@@ -637,12 +637,13 @@ verbatim result into a stub every turn, each invalidating the model's prompt
 cache from that entry on (i_1m52s5e2ndw0ttvtc43v4p). With a step, the boundary
 moves once per LODStep entries: of 40 turns, only the few at a step rewrite
 history. LODStep 1 is the old per-turn behavior, and rewrites on nearly every
-turn once over budget.
+turn once over budget. This is the stateless boundary (LODHysteresisPct off);
+the sticky one holds still at LODStep 1 too.
 */
 func TestLODBoundaryMovesInStepsNotPerTurn(t *testing.T) {
 	pol := ShaperPolicy{
 		BudgetTokens: 16_000, LODHeadroomTokens: -1, PreserveLastToolCalls: 2,
-		LODTruncateAboveChars: 200, LODStep: 20,
+		LODTruncateAboveChars: 200, LODStep: 20, LODHysteresisPct: -1,
 	}
 	stepped := rewrites(growingTurns(t, pol, 40))
 	if stepped > 5 {
@@ -653,6 +654,11 @@ func TestLODBoundaryMovesInStepsNotPerTurn(t *testing.T) {
 	perTurn := rewrites(growingTurns(t, pol, 40))
 	if perTurn < 15 {
 		t.Fatalf("LODStep 1: only %d rewrites in 40 turns: the test does not reach the over-budget regime", perTurn)
+	}
+
+	pol.LODHysteresisPct = 0 // sticky, the default
+	if sticky := rewrites(growingTurns(t, pol, 40)); sticky > 5 {
+		t.Errorf("sticky boundary, LODStep 1: %d of 40 turns rewrote an already-sent message, want at most 5", sticky)
 	}
 }
 

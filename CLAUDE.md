@@ -220,6 +220,18 @@ plan/     living plan. plan.md = current state + active work + decisions;
   verbatim; call/result pairs stay intact. With stubs the band's size drops at
   each step (not monotone in k), so `foldKeep` searches the last step whose
   first k fits, then within it. AlwaysLOD wins over it.
+- **The over-target LOD boundary is sticky (`ShaperPolicy.LODHysteresisPct`,
+  default 50; negative = the stateless `LODStep` boundary; AlwaysLOD bypasses
+  it).** `buildSticky`: hold `lastRender.cut.lodEnd` while the record matches
+  (`heldBoundary`), so builds extend each other; over target, `lodMove` binary
+  searches the nearest boundary at target less the band (stubbing more never
+  adds tokens), else the tail edge; short of the mark Rehead runs AT the move
+  (attempts after it aim at the mark, not the target), then the fold. The
+  render cap stops at max(held, lodBoundary(tail edge)), media at its own
+  stepped boundary: nothing moves per round. `renderCut` separates the three
+  ends (pristine for media, lodEnd, capEnd); `render(pc, lod)` is `cutOf`. A
+  fold resets it (record mismatch); a restart costs one move. `NoFold`: the
+  build returns its render instead of folding (dun's fold backoff).
 - **Old media is stubbed, and recoverable by ref (`ShaperPolicy.StubMediaOlderThan`,
   0 = old render).** LOD keys on TEXT length, so a short-text read with a big
   image rode every request. `render` passes a COPY of the entries through
