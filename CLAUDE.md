@@ -311,7 +311,11 @@ plan/     living plan. plan.md = current state + active work + decisions;
   `MaxRepetitionRetries`. Separately `MaxRepeatedExchanges` catches the
   turn-level loop; its signature includes the RESULTS so legitimate polling
   never trips it. `loopdetector` also has an opt-in `Letterless: N` (N replies
-  in a row with no letter/digit, whole history, not the turn).
+  in a row with no letter/digit, whole history, not the turn), and the `short`
+  kind (short.go, on by default): whitespace dropped, a period of 1..48 bytes
+  covering `ShortMinBytes` (2048), per-byte run counters per period; exempt
+  blocks with `|` or a digit, or letters with < 2 distinct or no space in the
+  run (tables of zeros, hex, base64). Reps = copies; Trailing as compress.
 - **429 retry honors `retry_after` from header OR body, bounded by a budget.**
   corrallm's fair-share proxy returns the hint in a JSON backpressure body
   (`{"error":{"reason":"queue-timeout","retry_after":10}}`), not the

@@ -167,7 +167,7 @@ func TestCompressDoesNotCutLegitOutput(t *testing.T) {
 func TestCompressCutsTheMeasuredMissesInContentAndReasoning(t *testing.T) {
 	for name, s := range degenerateCases() {
 		for _, ch := range []string{llm.ChannelContent, llm.ChannelReasoning} {
-			info := watch4(New(Config{}).Begin(nil), ch, s)
+			info := watch4(New(Config{ShortMinBytes: -1}).Begin(nil), ch, s)
 			if info == nil {
 				t.Errorf("%s on %s: not cut", name, ch)
 				continue
@@ -211,7 +211,7 @@ func TestCompressCountsAPureShortCycle(t *testing.T) {
 		"table rule": strings.Repeat("| --- | --- |\n", 600),
 		"ab":         strings.Repeat("ab", 4000),
 	} {
-		info := watch4(New(Config{}).Begin(nil), llm.ChannelContent, s)
+		info := watch4(New(Config{ShortMinBytes: -1}).Begin(nil), llm.ChannelContent, s)
 		if info == nil || info.Kind != KindCompress || info.Period != 0 || info.Reps < 20 {
 			t.Errorf("%s: want a compress finding, got %+v", name, info)
 		}
@@ -222,7 +222,7 @@ func TestCompressCountsAPureShortCycle(t *testing.T) {
 // starting.
 func TestCompressCutsWithinAWindowOfTheLoop(t *testing.T) {
 	prose := legitCases(t)["go source client.go"][:6000]
-	s := New(Config{}).Begin(nil)
+	s := New(Config{ShortMinBytes: -1}).Begin(nil)
 	if info := watch4(s, llm.ChannelContent, prose); info != nil {
 		t.Fatalf("cut the prose: %s", info)
 	}
@@ -247,7 +247,7 @@ func TestCompressTrailingKeepsTheTextAndTheLoopsStart(t *testing.T) {
 	for name, loop := range degenerateCases() {
 		// The period rule and the sentence detectors (a window that never fills)
 		// are out of the way so that the finding is this kind's.
-		s := New(Config{Window: 1 << 20, Exact: llm.RepetitionGuard{MinPeriod: 1 << 20}}).Begin(nil)
+		s := New(Config{Window: 1 << 20, Exact: llm.RepetitionGuard{MinPeriod: 1 << 20}, ShortMinBytes: -1}).Begin(nil)
 		if info := watch4(s, llm.ChannelContent, prose); info != nil {
 			t.Fatalf("cut the prose: %s", info)
 		}
@@ -297,7 +297,7 @@ func TestCompressTrailingReachesBeforeTheWindow(t *testing.T) {
 // Negative in either field turns the kind off.
 func TestCompressOff(t *testing.T) {
 	s := strings.Repeat(".", 20000)
-	for _, c := range []Config{{CompressWindow: -1}, {CompressRatio: -1}} {
+	for _, c := range []Config{{CompressWindow: -1, ShortMinBytes: -1}, {CompressRatio: -1, ShortMinBytes: -1}} {
 		d := New(c)
 		if info := watch4(d.Begin(nil), llm.ChannelContent, s); info != nil {
 			t.Errorf("%+v: cut with the kind off: %s", c, info)
@@ -310,7 +310,7 @@ func TestCompressOff(t *testing.T) {
 
 // The finding must survive the proxy's JSON (the `loop` object) with its kind.
 func TestCompressFindingRoundTripsAsJSON(t *testing.T) {
-	info := watch4(New(Config{}).Begin(nil), llm.ChannelContent, strings.Repeat(".", 20000))
+	info := watch4(New(Config{ShortMinBytes: -1}).Begin(nil), llm.ChannelContent, strings.Repeat(".", 20000))
 	b, _ := json.Marshal(info)
 	var back llm.RepetitionInfo
 	if err := json.Unmarshal(b, &back); err != nil || back.Kind != KindCompress || back.Reps != info.Reps {

@@ -18,6 +18,7 @@ type Session struct {
 	exact    llm.StreamWatcher
 	tracks   map[string]*track
 	compress map[string]*compressBuf
+	short    map[string]*shortBuf
 	calls    map[uint64]*callState
 	recent   []mark // tool calls
 	loops    int
@@ -76,6 +77,7 @@ func (d *LoopDetector) Begin(history []llm.Message) *Session {
 		exact:    llm.NewStreamWatcher(d.cfg.Exact),
 		tracks:   map[string]*track{},
 		compress: map[string]*compressBuf{},
+		short:    map[string]*shortBuf{},
 		calls:    map[uint64]*callState{},
 	}
 	d.sessions.Add(1)
@@ -226,6 +228,13 @@ func (s *Session) Watch(channel, delta string) *llm.RepetitionInfo {
 	// No period to count copies of: Reps is the ratio. Content and reasoning
 	// only (see compress.go).
 	if info := s.watchCompress(channel, delta); info != nil {
+		if out := s.report(info); out != nil {
+			return out
+		}
+	}
+	// A short block repeated with whitespace anywhere (short.go). Content and
+	// reasoning only.
+	if info := s.watchShort(channel, delta); info != nil {
 		if out := s.report(info); out != nil {
 			return out
 		}

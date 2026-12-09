@@ -23,7 +23,7 @@
 // loops is counted, but a reply is cut only once it continues the loop: a model
 // told to stop must be given the reply in which to stop.
 //
-// Six detectors feed the count:
+// Seven detectors feed the count:
 //
 //	exact   the same block back to back: llm.RepetitionGuard's period rule.
 //	compress  output that says almost nothing: a recent window that deflates
@@ -40,6 +40,9 @@
 //	        is progress, so the count for that call starts again.
 //	letterless  replies with no letter or digit in them ("...."), several in a
 //	        row. Opt-in: Config.Letterless.
+//	short   a block under 48 bytes repeated over 2 KB, whitespace ignored, so
+//	        a run of "." broken by newlines anywhere, or a short phrase said
+//	        1500 times. Not table markup, numbers or base64/hex (short.go).
 package loopdetector
 
 import (
@@ -57,6 +60,7 @@ const (
 
 	KindCompress   = llm.KindCompress
 	KindLetterless = "letterless"
+	KindShort      = "short"
 )
 
 // Config is the detector's settings. The zero value is usable.
@@ -111,6 +115,13 @@ type Config struct {
 	CompressWindow int
 	CompressRatio  float64
 
+	// ShortMinBytes is how many non-whitespace bytes a short block must repeat
+	// over before the short kind counts it (default 2048); negative turns the
+	// kind off. A block is under 48 bytes with whitespace removed, and must not
+	// be table markup ('|'), hold a digit, or be letters with no space in the
+	// run. See short.go.
+	ShortMinBytes int
+
 	// Letterless is how many assistant replies in a row with no letter or digit
 	// in them (unicode.IsLetter, unicode.IsDigit) count as a loop; 0, the
 	// default, turns the rule off. It is also the rule's Tolerance. Measured in
@@ -163,6 +174,9 @@ func (c Config) resolve() Config {
 	if c.CompressRatio == 0 {
 		c.CompressRatio = 20
 	}
+	if c.ShortMinBytes == 0 {
+		c.ShortMinBytes = 2048
+	}
 	if c.ToolWindow <= 0 {
 		c.ToolWindow = 12
 	}
@@ -208,7 +222,7 @@ type Counters struct {
 	Detected, Interrupted map[string]int64
 }
 
-var kinds = [...]string{KindExact, KindCycle, KindPhrase, KindTool, KindCompress, KindLetterless}
+var kinds = [...]string{KindExact, KindCycle, KindPhrase, KindTool, KindCompress, KindLetterless, KindShort}
 
 func kindIndex(kind string) int {
 	for i, k := range kinds {

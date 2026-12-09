@@ -202,49 +202,74 @@ func TestOnToolCallsIsNotRunForARoundTheRepetitionGuardCut(t *testing.T) {
 	}
 }
 
-// A compress cut (loopdetector, opt-in) has no period, so Trailing is the degenerate region
-// less its start. The persisted reply must keep the answer before the loop and
-// that start, and none of the rest: re-prompted from the copies, the model
-// continues them.
+// A compress cut (loopdetector, opt-in) has no period, so Trailing is the
+// degenerate region less its start; the short kind's is the same with
+// whitespace anywhere in the run. The persisted reply must keep the answer
+// before the loop and that start, and none of the rest: re-prompted from the
+// copies, the model continues them.
 func TestCompressCutKeepsTheAnswerAndTheLoopsStart(t *testing.T) {
-	const answer = "The parcel covers lots 7 to 10 of the survey, as recorded in book 12, page 40. "
-	reply := answer + strings.Repeat("the quick fox ", 1500)
-	w := loopdetector.New(loopdetector.Config{}).Begin(nil)
-	var info *llm.RepetitionInfo
-	sent := ""
-	for i := 0; i < len(reply) && info == nil; i += 4 {
-		d := reply[i:min(i+4, len(reply))]
-		sent += d
-		info = w.Watch(llm.ChannelContent, d)
-	}
-	if info == nil || info.Kind != llm.KindCompress {
-		t.Fatalf("loopdetector finding %+v, want a compress cut", info)
-	}
-	store := &memStore{}
-	runner := &scriptRunner{turns: [][]llm.StreamChunk{
-		{{Content: sent}, {Done: true, StopReason: llm.StopReasonRepetition, Repetition: info}},
-		{{Content: "Lots 7 to 10."}},
-	}}
-	s := &Session{SessionID: "s", Store: store, Runner: runner, MaxTurns: 5}
-	if _, err := s.Turn(context.Background()); err != nil {
-		t.Fatalf("Turn: %v", err)
-	}
-	var persisted, notice string
-	for _, e := range store.entries {
-		switch {
-		case e.Kind == KindAssistant && persisted == "":
-			persisted = e.Content
-		case e.Kind == KindNotification && e.Tag == "repetition":
-			notice = e.Content
+	irregularDots := func(n int) string {
+		var b strings.Builder
+		x := 7
+		for b.Len() < n {
+			x = (x*1103515245 + 12345) & 0x7fffffff
+			b.WriteString(strings.Repeat(".", 60+x%80) + "\n")
 		}
+		return b.String()
 	}
-	if !strings.HasPrefix(persisted, answer) {
-		t.Fatalf("persisted %q: the answer before the loop was trimmed", persisted)
+	const answer = "The parcel covers lots 7 to 10 of the survey, as recorded in book 12, page 40. "
+	cases := []struct {
+		name   string
+		cfg    loopdetector.Config
+		loop   string
+		kind   string
+		notice string
+	}{
+		{"compress", loopdetector.Config{ShortMinBytes: -1}, strings.Repeat("the quick fox ", 1500), llm.KindCompress, "compresses"},
+		{"short", loopdetector.Config{CompressRatio: -1}, strings.Repeat("the quick fox ", 1500), loopdetector.KindShort, "11-character block"},
+		{"short, irregular newlines", loopdetector.Config{CompressRatio: -1}, irregularDots(8000), loopdetector.KindShort, "1-character block"},
 	}
-	if loop := len(persisted) - len(answer); loop < 100 || loop > 400 {
-		t.Errorf("persisted %d bytes of the loop, want its start (~200)", loop)
-	}
-	if !strings.Contains(notice, "compresses") {
-		t.Errorf("notice does not say what was cut: %q", notice)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := answer + tc.loop
+			w := loopdetector.New(tc.cfg).Begin(nil)
+			var info *llm.RepetitionInfo
+			sent := ""
+			for i := 0; i < len(reply) && info == nil; i += 4 {
+				d := reply[i:min(i+4, len(reply))]
+				sent += d
+				info = w.Watch(llm.ChannelContent, d)
+			}
+			if info == nil || info.Kind != tc.kind {
+				t.Fatalf("loopdetector finding %+v, want a %s cut", info, tc.kind)
+			}
+			store := &memStore{}
+			runner := &scriptRunner{turns: [][]llm.StreamChunk{
+				{{Content: sent}, {Done: true, StopReason: llm.StopReasonRepetition, Repetition: info}},
+				{{Content: "Lots 7 to 10."}},
+			}}
+			s := &Session{SessionID: "s", Store: store, Runner: runner, MaxTurns: 5}
+			if _, err := s.Turn(context.Background()); err != nil {
+				t.Fatalf("Turn: %v", err)
+			}
+			var persisted, notice string
+			for _, e := range store.entries {
+				switch {
+				case e.Kind == KindAssistant && persisted == "":
+					persisted = e.Content
+				case e.Kind == KindNotification && e.Tag == "repetition":
+					notice = e.Content
+				}
+			}
+			if !strings.HasPrefix(persisted, answer) {
+				t.Fatalf("persisted %q: the answer before the loop was trimmed", persisted)
+			}
+			if loop := len(persisted) - len(answer); loop < 100 || loop > 400 {
+				t.Errorf("persisted %d bytes of the loop, want its start (~200)", loop)
+			}
+			if !strings.Contains(notice, tc.notice) {
+				t.Errorf("notice does not say what was cut: %q", notice)
+			}
+		})
 	}
 }

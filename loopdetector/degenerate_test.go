@@ -30,7 +30,7 @@ func TestCompressFindingAfterAnExactOneDoesNotDivideByZero(t *testing.T) {
 
 // Counted, not cut, at a negative Tolerance, and the counters say which kind.
 func TestCompressIsCountedWithoutCutting(t *testing.T) {
-	d := New(Config{Tolerance: -1})
+	d := New(Config{Tolerance: -1, ShortMinBytes: -1})
 	s := d.Begin(nil)
 	if info := watch4(s, llm.ChannelContent, strings.Repeat(".", 20000)); info != nil {
 		t.Fatalf("cut at Tolerance -1: %s", info)

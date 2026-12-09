@@ -226,7 +226,11 @@ kind: it deflates the last `CompressWindow` (4096) bytes of content and
 reasoning, never tool-call arguments, and counts a ratio of `CompressRatio` (20)
 or more. It is not in the guard because it is a heuristic with false positives:
 legit output measured 11.5× at most, degenerate output 34× and up, but a table of
-zeros (105×) is a real file.
+zeros (105×) is a real file. A host that keeps compress off still has the **short** kind:
+a block of at most 48 bytes, whitespace removed, repeated over `ShortMinBytes`
+(2048) non-whitespace bytes, unless the block holds `|` (table markup) or a digit,
+or is letters with fewer than two distinct ones or no space in the run (base64,
+hex).
 
 **A reasoning-only round.** A reply with reasoning and no text and no tool call
 (a thinking budget ate the room, or the model stopped after a failed call) used
@@ -322,7 +326,7 @@ loops, kind := s.Loops()
 d.Counters() // totals, for metrics
 ```
 
-It finds six kinds: `exact` (the guard's period rule), `compress` (`CompressWindow`/`CompressRatio`; content and reasoning only; negative turns it off), `letterless`
+It finds seven kinds: `exact` (the guard's period rule), `compress` (`CompressWindow`/`CompressRatio`; content and reasoning only; negative turns it off), `short` (a block under 48 bytes repeated over `ShortMinBytes`, 2048, non-whitespace bytes with whitespace ignored, so irregular newlines do not hide it; not table markup, digits, or base64/hex; `Period` is the block's length without whitespace, `Reps` its copies; content and reasoning only; negative turns it off), `letterless`
 (opt-in, `Letterless: N`: N assistant replies in a row with no letter or digit, such
 as "....", counted over the whole history; a reply built now is cut once it has 32
 non-space bytes and still none), `cycle` (the same sentences recurring),
