@@ -35,6 +35,10 @@ var contextOverflowHints = []string{
 	// this probe measures — so it belongs here, and matching bodyIsInputTooLarge
 	// keeps the two classifiers from disagreeing about the same response.
 	"too large to process", "physical batch size",
+	// llama.cpp's "input (N tokens) is larger than the max context size (M
+	// tokens)"; vLLM's "... is longer than the maximum model length of M" is
+	// already caught by "longer than". Kept in step with bodyIsInputTooLarge.
+	"max context size",
 }
 
 // contextProbeCeiling bounds the probe: past this the requests get large and

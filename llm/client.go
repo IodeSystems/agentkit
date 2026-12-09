@@ -3065,6 +3065,17 @@ var (
 	reAnthropicOverflow = regexp.MustCompile(`(\d+) tokens > (\d+) maximum`)
 	// basalt: "prompt (98347 tokens) + max tokens (32768) exceeds the context (131072)"
 	reBasaltOverflow = regexp.MustCompile(`prompt \((\d+) tokens\) \+ max tokens \(\d+\) exceeds the context \((\d+)\)`)
+	// basalt, a prompt that fills the window alone (serve/prompt.py room_error):
+	// "prompt (131000 tokens) leaves no room to answer in the context (131072)"
+	reBasaltNoRoom = regexp.MustCompile(`prompt \((\d+) tokens\) leaves no room to answer in the context \((\d+)\)`)
+	// llama.cpp server-context.cpp: "input (90000 tokens) is larger than the max
+	// context size (86016 tokens). skipping"
+	reLlamaLarger = regexp.MustCompile(`input \((\d+) tokens\) is larger than the max context size \((\d+) tokens\)`)
+	// vLLM v1 input_processor.py _validate_prompt_len: "The decoder prompt
+	// (length 5000) is longer than the maximum model length of 4096." (also the
+	// "... plus the number of requested output tokens (at least 1) is longer
+	// than ..." form, for a prompt exactly the window's length)
+	reVLLMModelLen = regexp.MustCompile(`prompt \(length (\d+)\)[^.]*? is longer than the maximum model length of (\d+)`)
 )
 
 // overflowCounts extracts (prompt, context) token counts from an overflow body.
@@ -3086,8 +3097,10 @@ func overflowCounts(body string) (prompt, window int) {
 	if m := reAnthropicOverflow.FindStringSubmatch(body); m != nil {
 		return atoi(m[1]), atoi(m[2])
 	}
-	if m := reBasaltOverflow.FindStringSubmatch(body); m != nil {
-		return atoi(m[1]), atoi(m[2])
+	for _, re := range []*regexp.Regexp{reBasaltOverflow, reBasaltNoRoom, reLlamaLarger, reVLLMModelLen} {
+		if m := re.FindStringSubmatch(body); m != nil {
+			return atoi(m[1]), atoi(m[2])
+		}
 	}
 	if m := reMaxContext.FindStringSubmatch(body); m != nil {
 		window = atoi(m[1])
@@ -3124,7 +3137,22 @@ func bodyIsInputTooLarge(body string) bool {
 		strings.Contains(b, "context_length_exceeded") ||
 		strings.Contains(b, "maximum context length") ||
 		strings.Contains(b, "prompt is too long") ||
-		strings.Contains(b, "exceed_context_size")
+		strings.Contains(b, "exceed_context_size") ||
+		// llama.cpp server-context.cpp, the message of an
+		// exceed_context_size_error that can arrive without its type (an
+		// in-stream error carries the message): "input (N tokens) is larger
+		// than the max context size (M tokens)".
+		strings.Contains(b, "larger than the max context size") ||
+		// vLLM v1 (input_processor.py _validate_prompt_len), a 400: "The
+		// decoder prompt (length N) is longer than the maximum model length of
+		// M." Its other overflow ("This model's maximum context length is")
+		// is matched above.
+		strings.Contains(b, "longer than the maximum model length") ||
+		// SGLang (older tokenizer_manager; litellm's context-window list
+		// carries it): "The input (N tokens) is longer than the model's
+		// context length (M tokens)." Current SGLang says "Requested token
+		// count exceeds the model's maximum context length", matched above.
+		strings.Contains(b, "longer than the model's context length")
 }
 
 // firstLineOfBody trims a provider error body to something loggable.
