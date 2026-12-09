@@ -166,11 +166,16 @@ func scalarText(raw json.RawMessage) string {
 	return ""
 }
 
-// Err is the chunk's failure as an error: the typed *StreamError when the
-// provider reported one, else a plain error carrying Error. Nil when the chunk
+// Err is the chunk's failure as an error: the typed *InputTooLargeError when
+// the provider's error event was a context refusal (it unwraps to the
+// *StreamError), the typed *StreamError when the provider reported any other
+// error, else a plain error carrying Error. Nil when the chunk
 // carries no error. Consumers that return the failure should use this, so
 // errors.As(err, &*StreamError) works for the caller of a Turn.
 func (c StreamChunk) Err() error {
+	if c.InputTooLarge != nil {
+		return c.InputTooLarge
+	}
 	if c.StreamErr != nil {
 		return c.StreamErr
 	}

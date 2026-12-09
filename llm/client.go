@@ -383,6 +383,13 @@ type StreamChunk struct {
 	// the provider's message, so a consumer that reads only the string is
 	// unchanged.
 	StreamErr *StreamError
+	// InputTooLarge is set beside StreamErr when that error event is a context
+	// refusal (the endpoint says the prompt does not fit): the same
+	// *InputTooLargeError, with counts, that a refusal before the stream gets.
+	// Err() returns it, and it unwraps to StreamErr. Any content and tool
+	// calls already sent in this stream stay sent; the refusal is the last
+	// chunk, and the client does not resend.
+	InputTooLarge *InputTooLargeError
 	// Stall is the typed form of Error when the response went silent AFTER
 	// output reached the caller (see StallError). Not retried: a resend would
 	// regenerate the reply. Nil otherwise.
@@ -2700,16 +2707,23 @@ func (c *Client) streamAttempt(ctx context.Context, body io.ReadCloser, rawCh ch
 			if obs.provider == "" {
 				obs.provider = metadataProvider(se.Metadata)
 			}
+			// A context refusal inside the stream (basalt after a model swap,
+			// llama.cpp's slot check) is the same condition as the HTTP 400 and
+			// gets the same type, so a caller's shrink-and-resend runs. Checked
+			// before the gate: resending the same bytes fails the same way,
+			// whatever code the event carries (llama.cpp's batch overflow says
+			// 500, which the gate would otherwise retry).
+			tooLarge := streamInputTooLarge(se, data)
 			// Nothing sent yet and the gate agrees it is transient: let the
 			// caller resend. See pumpStream.
-			if gate != nil && !forwarded && gate(se) {
+			if tooLarge == nil && gate != nil && !forwarded && gate(se) {
 				return se
 			}
 			// Hand back whatever arguments had accumulated. The buffer holds the
 			// partial write at exactly this moment; returning without it drops
 			// work the caller could otherwise resume from.
 			obs.failed = true
-			send(StreamChunk{Error: se.Error(), StreamErr: se, PartialToolCalls: partialTools(toolBuf, toolOrder)})
+			send(StreamChunk{Error: se.Error(), StreamErr: se, InputTooLarge: tooLarge, PartialToolCalls: partialTools(toolBuf, toolOrder)})
 			return
 		}
 		if streamID == "" {
@@ -3043,6 +3057,42 @@ type InputTooLargeError struct {
 	// the ratio between the two is how far off that estimate was.
 	PromptTokens  int
 	ContextTokens int
+	// Stream is the provider's error event when the refusal arrived inside a
+	// 200 stream rather than as the response; nil for an HTTP refusal. Body is
+	// that event's data then. Unwrap returns it, so errors.As finds either type.
+	Stream *StreamError
+}
+
+// Unwrap returns the in-stream error event this refusal was read from, or nil.
+func (e *InputTooLargeError) Unwrap() error {
+	if e.Stream == nil {
+		return nil
+	}
+	return e.Stream
+}
+
+// streamInputTooLarge types an error event inside a 200 stream as a context
+// refusal when its payload says so, by the same classifier and count reader as
+// an HTTP body. data is the event's whole payload (`{"error":{...}}`), so
+// llama.cpp's n_prompt_tokens/n_ctx fields are read where they sit. Status is
+// the event's own code or status when it is an HTTP-like number (llama.cpp
+// sends 400), else 200, the status the response actually had. Nil when the
+// event is any other error.
+func streamInputTooLarge(se *StreamError, data string) *InputTooLargeError {
+	if se == nil || !bodyIsInputTooLarge(data) {
+		return nil
+	}
+	status := se.Status
+	var n int
+	if _, err := fmt.Sscanf(se.Code, "%d", &n); err == nil && n >= 400 && n <= 599 {
+		status = n
+	}
+	if status < 400 || status > 599 {
+		status = http.StatusOK
+	}
+	e := newInputTooLarge(status, data)
+	e.Stream = se
+	return e
 }
 
 // newInputTooLarge builds the error and reads the endpoint's token counts out
