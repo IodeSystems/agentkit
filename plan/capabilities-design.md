@@ -75,11 +75,27 @@ Keys. The first slice implements the ones marked ★.
 
 ## Precedence
 
-When a new fact arrives for a key that already has one:
+When a new fact arrives for a key that already has one, the ladder is
+`host` > evidence > `declared` > `profile`. A write replaces the stored fact
+only when it ranks above it, or is on the same rung:
 
-1. `host` is never replaced by learning. It is the host's override (dun's `effort_off`).
-2. Otherwise, a fact backed by evidence (`refused`, `observed`, `probed`) replaces any `declared` fact, and it replaces an older evidence fact of the same key. The latest evidence wins, so a model that is fixed upstream gets learned again.
-3. `declared` replaces only `declared`.
+1. `host` is never replaced by learning; only `SetCapabilities` pins it. It is
+   the host's override (dun's `effort_off`).
+2. Otherwise, a fact backed by evidence (`refused`, `observed`, `probed`)
+   replaces a `declared` fact, a `profile` fact and an older evidence fact of
+   the same key. The latest evidence wins, so a model that is fixed upstream
+   gets learned again.
+3. `declared` replaces `declared` and `profile`.
+4. A `profile` fact (pinned by a loaded endpoint profile, `LoadProfiles` plus
+   `ProfileSet.Attach`) replaces only another `profile` fact, so within the
+   profile set the application order decides: Attach applies nearer-scoped
+   directories last, and they win per key.
+
+Profile facts sit at the bottom of the ladder: a profile never silently
+overrides a host pin, a learned fact or the endpoint's own metadata, and every
+source above it replaces it. `TestProfilePrecedenceMatchesDocumentedLadder`
+asserts this ladder for every adjacent pair, so document and code cannot drift
+apart; `replaces` (llm/capabilities.go) is the implementation.
 
 A seeded record keeps the sources it was stored with, so a stored `refused` still beats a fresh `declared` after restart. That is the rule from the last conversation: the stored record wins only where the endpoint was seen to refuse or accept, and the endpoint's own metadata wins elsewhere.
 

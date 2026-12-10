@@ -237,3 +237,114 @@ func TestProfileFactsNamedInCapabilitiesView(t *testing.T) {
 		t.Errorf("unpinned key stream.usage appeared in the view")
 	}
 }
+
+// TestProfilePrecedenceMatchesDocumentedLadder pins the ladder documented in
+// plan/capabilities-design.md ("Precedence") and in the learn()/replaces()
+// comments: host > evidence > declared > profile. For every adjacent pair
+// (host>evidence, evidence>declared, declared>profile) the weaker source's
+// write does not replace the stronger's fact, in either arrival order. And
+// profile is the only rung every higher source replaces: evidence and
+// declared writes each displace a stored profile fact, and a host pin
+// (SetCapabilities — the only way a host fact lands) displaces it too, while
+// no write from a lower rung ever displaces a fact stored on a higher one.
+func TestProfilePrecedenceMatchesDocumentedLadder(t *testing.T) {
+	const key = CapLimitsContext
+	evidence := []Source{SourceRefused, SourceObserved, SourceProbed}
+
+	// attachUnmatched writes a profile with no match (an omitted field matches
+	// anything) that pins key, and attaches it to c.
+	attachUnmatched := func(c *Client) {
+		dir := t.TempDir()
+		writeProfile(t, dir+"/pin.json", `{"facts": {"limits.context": 128000}}`)
+		captureLog(t, func() { LoadProfiles(dir).Attach(c) })
+	}
+	have := func(t *testing.T, c *Client, wantValue string, wantSource Source) {
+		t.Helper()
+		if f := c.Capabilities().Facts[key]; f.Value != wantValue || f.Source != wantSource {
+			t.Errorf("fact = %+v; want %q from %q", f, wantValue, wantSource)
+		}
+	}
+
+	// Adjacent pair 1: host > evidence.
+	t.Run("host_over_evidence", func(t *testing.T) {
+		// Evidence written over a host pin does not replace it.
+		c := capClient()
+		c.SetCapabilities(Capabilities{Facts: map[string]Fact{key: fact("host", SourceHost)}})
+		for _, ev := range evidence {
+			c.learn(key, fact("evidence", ev))
+			have(t, c, "host", SourceHost)
+		}
+		// The other order: a host pin seeded after evidence wins — learning
+		// cannot pin a host fact, only SetCapabilities can, and it replaces
+		// the record.
+		c2 := capClient()
+		for _, ev := range evidence {
+			c2.learn(key, fact("evidence", ev))
+		}
+		c2.SetCapabilities(Capabilities{Facts: map[string]Fact{key: fact("host", SourceHost)}})
+		have(t, c2, "host", SourceHost)
+	})
+
+	// Adjacent pair 2: evidence > declared.
+	t.Run("evidence_over_declared", func(t *testing.T) {
+		for _, ev := range evidence {
+			// Declared written over evidence does not replace it.
+			c := capClient()
+			c.learn(key, fact("evidence", ev))
+			c.learn(key, fact("declared", SourceDeclared))
+			have(t, c, "evidence", ev)
+			// The other order: evidence (higher) replaces declared.
+			c2 := capClient()
+			c2.learn(key, fact("declared", SourceDeclared))
+			c2.learn(key, fact("evidence", ev))
+			have(t, c2, "evidence", ev)
+		}
+	})
+
+	// Adjacent pair 3: declared > profile.
+	t.Run("declared_over_profile", func(t *testing.T) {
+		// Profile written over a declared fact does not replace it.
+		c := attachClient()
+		c.learn(key, fact("999", SourceDeclared))
+		attachUnmatched(c)
+		have(t, c, "999", SourceDeclared)
+		// The other order: declared (higher) replaces the profile fact.
+		c2 := attachClient()
+		attachUnmatched(c2)
+		c2.learn(key, fact("999", SourceDeclared))
+		have(t, c2, "999", SourceDeclared)
+	})
+
+	// The bottom rung yields to everything above it: profile is replaced by
+	// every evidence source, by declared, and by a host pin.
+	t.Run("profile_replaced_by_every_higher_source", func(t *testing.T) {
+		for _, ev := range evidence {
+			c := attachClient()
+			attachUnmatched(c)
+			have(t, c, "128000", SourceProfile) // the pin landed first
+			c.learn(key, fact("evidence", ev))
+			have(t, c, "evidence", ev)
+		}
+		c := attachClient()
+		attachUnmatched(c)
+		c.learn(key, fact("999", SourceDeclared))
+		have(t, c, "999", SourceDeclared)
+		// Host: SetCapabilities is the only way a host fact lands, and it
+		// pins the record over any profile fact.
+		c2 := attachClient()
+		attachUnmatched(c2)
+		c2.SetCapabilities(Capabilities{Facts: map[string]Fact{key: fact("host", SourceHost)}})
+		have(t, c2, "host", SourceHost)
+	})
+
+	// The uniqueness half: profile is the ONLY rung every higher source
+	// replaces. Evidence is immune to both rungs below it — a declared write
+	// and a profile pin over a stored evidence fact are both refused.
+	t.Run("only_profile_yields_to_every_higher_rung", func(t *testing.T) {
+		c := capClient()
+		c.learn(key, fact("evidence", SourceObserved))
+		c.learn(key, fact("declared", SourceDeclared)) // refused: declared cannot replace evidence
+		attachUnmatched(c)                            // refused: profile cannot replace evidence
+		have(t, c, "evidence", SourceObserved)
+	})
+}

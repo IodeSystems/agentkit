@@ -10,19 +10,24 @@ func capClient() *Client { return NewClient("https://api.example.com/v1/", "k", 
 
 func fact(v string, s Source) Fact { return Fact{Value: v, Source: s, At: time.Unix(1, 0)} }
 
-// Every (new, old) source pair: evidence replaces declared and evidence,
-// declared replaces only declared, nothing replaces host.
+// Every (new, old) source pair on the documented ladder (host > evidence >
+// declared > profile, plan/capabilities-design.md "Precedence"): evidence
+// replaces declared, profile and evidence; declared replaces declared and
+// profile; profile replaces only profile; nothing replaces host. The
+// adjacent-pair proof is TestProfilePrecedenceMatchesDocumentedLadder.
 func TestCapabilityPrecedenceMatrix(t *testing.T) {
-	all := []Source{SourceHost, SourceRefused, SourceObserved, SourceProbed, SourceDeclared}
+	all := []Source{SourceHost, SourceRefused, SourceObserved, SourceProbed, SourceDeclared, SourceProfile}
 	for _, old := range all {
-		for _, nw := range []Source{SourceRefused, SourceObserved, SourceProbed, SourceDeclared} {
+		for _, nw := range []Source{SourceRefused, SourceObserved, SourceProbed, SourceDeclared, SourceProfile} {
 			want := false
 			switch {
 			case old == SourceHost:
 			case nw.isEvidence():
 				want = true
+			case nw == SourceProfile:
+				want = old == SourceProfile
 			case nw == SourceDeclared:
-				want = old == SourceDeclared
+				want = old == SourceDeclared || old == SourceProfile
 			}
 			c := capClient()
 			c.SetCapabilities(Capabilities{Facts: map[string]Fact{CapLimitsContext: fact("100", old)}})
