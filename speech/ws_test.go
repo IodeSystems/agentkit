@@ -89,9 +89,9 @@ func (p *pipeEnd) Close() error {
 	p.out.Close()
 	return nil
 }
-func (p *pipeEnd) LocalAddr() net.Addr          { return net.Addr(nil) }
-func (p *pipeEnd) RemoteAddr() net.Addr         { return net.Addr(nil) }
-func (p *pipeEnd) SetDeadline(time.Time) error  { return nil }
+func (p *pipeEnd) LocalAddr() net.Addr              { return net.Addr(nil) }
+func (p *pipeEnd) RemoteAddr() net.Addr             { return net.Addr(nil) }
+func (p *pipeEnd) SetDeadline(time.Time) error      { return nil }
 func (p *pipeEnd) SetReadDeadline(time.Time) error  { return nil }
 func (p *pipeEnd) SetWriteDeadline(time.Time) error { return nil }
 
@@ -213,9 +213,9 @@ func TestExpectedAcceptMatchesRFC6455Example(t *testing.T) {
 // exchange frames directly.
 type wsTestServer struct {
 	*httptest.Server
-	acceptChan chan net.Conn
-	status     int
-	body       string
+	acceptChan   chan net.Conn
+	status       int
+	body         string
 	authRequired bool
 	expectedAuth string
 }

@@ -22,8 +22,8 @@ import (
 // upgrade, so the test can start the response loop in a goroutine.
 type sttWSServer struct {
 	*httptest.Server
-	acceptChan  chan net.Conn
-	responses   []string // one JSON envelope per audio frame
+	acceptChan   chan net.Conn
+	responses    []string // one JSON envelope per audio frame
 	authRequired bool
 }
 
@@ -773,5 +773,3 @@ func TestSTTEventsChannelClosed(t *testing.T) {
 		t.Fatal("timed out waiting for events channel to close")
 	}
 }
-
-

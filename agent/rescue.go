@@ -193,9 +193,9 @@ func (s *Session) recordRescueExhausted(ctx context.Context, e *RescueExhaustedE
 		return
 	}
 	_ = s.Store.Append(ctx, s.SessionID, Entry{
-		ID:   NewID(),
-		Kind: KindNotification,
-		Tag:  RescueTag,
+		ID:      NewID(),
+		Kind:    KindNotification,
+		Tag:     RescueTag,
 		Content: fmt.Sprintf("prompt-too-large rescue exhausted after %d retries; the endpoint still refused the context: %v", e.Retries, e.Last),
 	})
 }

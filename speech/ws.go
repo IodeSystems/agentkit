@@ -82,9 +82,9 @@ func (e *CloseError) Error() string {
 
 // frame is one decoded WebSocket frame.
 type frame struct {
-	Opcode       byte
-	Final        bool
-	Payload      []byte
+	Opcode  byte
+	Final   bool
+	Payload []byte
 }
 
 // wsConn is the transport-level connection. It is deliberately kept

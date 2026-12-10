@@ -264,8 +264,8 @@ func TestFoldRoundUsageSurfacesIntoSessionLedger(t *testing.T) {
 
 	st := smallHistory() // ~10k estimated tokens, over the budget below
 	shaper := &Shaper{
-		Store: st,
-		Policy: ShaperPolicy{BudgetTokens: 10_000, PreserveLastMessages: 1},
+		Store:         st,
+		Policy:        ShaperPolicy{BudgetTokens: 10_000, PreserveLastMessages: 1},
 		Estimate:      Default(),
 		SessionPrefix: SessionPrefix{System: "session system", Tools: prefixTools()},
 	}
@@ -275,7 +275,7 @@ func TestFoldRoundUsageSurfacesIntoSessionLedger(t *testing.T) {
 		{{Content: "SUMMARY"},
 			{Usage: &llm.Usage{PromptTokens: sessionPrompt + 200,
 				PromptTokensDetails: &llm.PromptTokensDetails{CachedTokens: sessionPrompt},
-				CompletionTokens: 800}}},
+				CompletionTokens:    800}}},
 		{{Content: "STAGE2"}},
 		{{Content: "done"}},
 	}}
