@@ -39,6 +39,12 @@ const (
 	SourceProbed Source = "probed"
 	// SourceDeclared: the endpoint's own /models metadata.
 	SourceDeclared Source = "declared"
+	// SourceProfile: pinned by a loaded endpoint profile (LoadProfiles plus
+	// ProfileSet.Attach). Ranks below host, evidence and declared, and
+	// replaces only another profile fact: within the profile set the
+	// application order decides, and Attach applies nearer-scoped directories
+	// last so they win per key.
+	SourceProfile Source = "profile"
 )
 
 // isEvidence reports whether s is backed by something that was seen on the
@@ -212,10 +218,13 @@ func (c *Client) capsFor(pin []string) Capabilities {
 // learn applies one fact under the precedence rule and reports it.
 //
 //  1. A host fact is never replaced by learning.
-//  2. Evidence (refused, observed, probed) replaces a declared fact and an
-//     older evidence fact of the same key: the latest evidence wins, so a model
-//     fixed upstream is learned again.
-//  3. Declared replaces only declared.
+//  2. Evidence (refused, observed, probed) replaces a declared fact, a
+//     profile fact and an older evidence fact of the same key: the latest
+//     evidence wins, so a model fixed upstream is learned again.
+//  3. Declared replaces declared and profile.
+//  4. A profile fact replaces only another profile fact, so within the profile
+//     set the application order decides: Attach applies nearer-scoped
+//     directories last, and they win per key.
 //
 // OnLearn runs AFTER the lock is released and only when the value or the source
 // changed. Same value and source with newer evidence is stored quietly, so a
@@ -263,7 +272,9 @@ func (c *Client) learn(key string, f Fact) {
 }
 
 // replaces reports whether a new fact from src may replace an existing fact
-// from old.
+// from old. The ladder is host > evidence > declared > profile: a profile
+// fact replaces only another profile fact, and Attach applies the profile set
+// farthest-scoped first so a nearer directory's fact lands last and wins.
 func replaces(src, old Source) bool {
 	switch {
 	case old == SourceHost:
@@ -271,7 +282,9 @@ func replaces(src, old Source) bool {
 	case src.isEvidence():
 		return true
 	case src == SourceDeclared:
-		return old == SourceDeclared
+		return old == SourceDeclared || old == SourceProfile
+	case src == SourceProfile:
+		return old == SourceProfile
 	}
 	return false
 }
