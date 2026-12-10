@@ -3172,7 +3172,24 @@ func (e *InputTooLargeError) Error() string {
 // not fit — a batch or context overflow. Deterministic: the same bytes fail the
 // same way, so retrying is pure delay before an identical failure. The fix is in
 // the caller (send less), which it cannot learn while this looks transient.
+//
+// The built-in phrase list is consulted first; profile phrases (loaded with
+// LoadProfiles, wired by ProfileSet.Attach — profiles_attach.go) are consulted
+// AFTER it, ADDITIVELY: a profile can add phrasings to this list, never
+// replace or remove a built-in. That is what lets an endpoint whose overflow
+// wording agentkit has never seen be handled by dropping a file on the machine
+// that met the endpoint, instead of an agentkit release.
 func bodyIsInputTooLarge(body string) bool {
+	if bodyIsInputTooLargeBuiltIn(body) {
+		return true
+	}
+	return bodyMatchesProfilePhrase(errorClassInputTooLarge, body)
+}
+
+// bodyIsInputTooLargeBuiltIn is the hard-coded phrase list. It only ever grows
+// by release; profile phrasings live beside it in the profile-phrase store,
+// consulted by bodyIsInputTooLarge.
+func bodyIsInputTooLargeBuiltIn(body string) bool {
 	b := strings.ToLower(body)
 	if b == "" {
 		return false
