@@ -24,9 +24,11 @@ package isolation
 //     uppers, workspaces at /tmp/ws, pushed trees): dies with the box
 //     (Release removes it), bounded by ScratchMax while it lives, and a
 //     leaked one (its host died) is reaped by its lock (scratch.go).
-//   - a box's tmpfs ($HOME, /run, the hidden dirs, Spec.Hide; docker's
-//     /run/isolation; a memory scratch, medium.go): RAM, dies with the
-//     box's mount namespace, sized by TmpfsMax (ScratchMax).
+//   - a box's tmpfs ($HOME, /run, the hidden dirs, Spec.Hide, bwrap's
+//     /dev/shm; docker's /run/isolation; a memory scratch, medium.go):
+//     RAM, dies with the box's mount namespace, sized by TmpfsMax
+//     (ScratchMax). bwrap's /dev, which bwrap cannot size, is read-only
+//     in a sized box (bwrapArgv).
 //   - named mounts: persist by design; budgeted by NamedMount.Cache, and
 //     a writable one without a budget is a Health warning.
 //   - StateDir (resource handles, instance locks): small, and never

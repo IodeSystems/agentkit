@@ -54,6 +54,11 @@ type Started struct {
 	// resolver's events (net.dns-deny) to sink from now on; the host sets
 	// one per box, and fills in Access.Box.
 	OnNetEvent func(sink func(Event))
+	// NetFlush, set with OnNetEvent, returns once every event the box's
+	// resolver raised before the call was handed to sink, or after a short
+	// bound (netFlushTimeout) when the resolver does not answer. The host
+	// calls it as an exec's Wait returns and at release.
+	NetFlush func()
 	// Pids, when set, is the box's live processes by host pid: what a
 	// GPU's compute apps are matched against (Usage.GPUs). Nil: not
 	// measured.

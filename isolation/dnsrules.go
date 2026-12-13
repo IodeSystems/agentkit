@@ -402,16 +402,30 @@ func rebindBlocked(a netip.Addr, own []netip.Prefix) bool {
 	return false
 }
 
-// DNSDenial is a name the box's resolver refused (Event "net.dns-deny"):
+// DNSDenial is a refusal by the box's resolver (Event "net.dns-deny"):
 // what a desk shows as "blocked: pypi.org".
+//
+// One event is the FIRST refusal of its key in a 30 s window; the
+// window's later refusals of that key draw no event and are counted in
+// the key's next one. The key is the name when the reason is
+// "not-allowed" or "denied": those refuse the name, every query type of
+// it alike, so a resolver's A and AAAA for one lookup are ONE event, its
+// QType whichever of the two arrived first, and the other is counted,
+// not lost: no address of the name was given out, of either family. The
+// key is the name and the type when the reason is "qtype": that type is
+// the whole refusal (the name's A may well be answered), and another
+// refused type of the name is its own event.
 type DNSDenial struct {
-	Name  string `json:"name"`
+	Name string `json:"name"`
+	// QType is the type of the query that drew the event: for a
+	// name-level reason, an example of what was refused, not a limit.
 	QType string `json:"qtype"`
 	// Reason: "not-allowed" (no allow rule names it, NetNone), "denied" (a
 	// deny rule), "qtype" (ANY, AXFR, IXFR, or TXT no rule allows).
 	Reason string `json:"reason"`
-	// Suppressed is how many denials of this name went unreported since
-	// its last event (one event per name per 30 s).
+	// Suppressed is how many refusals of this key drew no event since
+	// its previous one (the last window's rest, of any type for a
+	// name-level reason); 0 on a key's first event.
 	Suppressed int `json:"suppressed,omitempty"`
 }
 

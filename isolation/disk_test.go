@@ -371,6 +371,125 @@ func TestAKeyedGoModCacheClearsTheOldestInstanceFirst(t *testing.T) {
 	}
 }
 
+// mkPnpmStore is a pnpm store's layout under dir: content-addressed files
+// in v10/files/<2 hex>/ (one old, one new), their index, and the store's
+// own top-level files. No pnpm binary: the trimmer reads only names,
+// sizes and mtimes.
+func mkPnpmStore(t *testing.T, dir string, oldest, newest time.Time) {
+	t.Helper()
+	writeAt(t, filepath.Join(dir, "v10/files/0a/1b2c3d-exec"), 4096, oldest)
+	writeAt(t, filepath.Join(dir, "v10/index/0a/1b2c3d-left-pad@1.3.0.json"), 512, oldest)
+	writeAt(t, filepath.Join(dir, "v10/files/ff/9e8d7c"), 4096, newest)
+	writeAt(t, filepath.Join(dir, "v10/index/ff/9e8d7c-react@19.0.0.json"), 512, newest)
+	writeAt(t, filepath.Join(dir, "v10/projects/abc"), 64, newest)
+	touchTree(t, dir, newest)
+	for _, p := range []string{"v10/files/0a", "v10/index/0a"} {
+		touchTree(t, filepath.Join(dir, p), oldest)
+	}
+}
+
+func pnpmMount(src string, scope MountScope, b CacheBudget) LocalHostConfig {
+	return LocalHostConfig{Policy: HostPolicy{Mounts: map[string]NamedMount{
+		"pnpm": {Src: src, Scope: scope, RW: true, Cache: &b}}}}
+}
+
+// pnpmFiles is which of the store's two content files are left.
+func pnpmFiles(dir string) (old, new bool) {
+	return lexists(filepath.Join(dir, "v10/files/0a/1b2c3d-exec")), lexists(filepath.Join(dir, "v10/files/ff/9e8d7c"))
+}
+
+// A pnpm store is go-mod's rule, not go-build's: never trimmed file by
+// file (a store missing half its content files fails pnpm's integrity
+// check, it is not a smaller store). Under its cap, and under file-system
+// pressure alone, nothing goes; over the cap it is cleared WHOLE, but not
+// while a live box mounts it, and not while it holds an entry younger
+// than MinAge; the clear leaves no trash and keeps the owner's Src.
+func TestAPnpmStoreIsClearedWholeOrNotAtAll(t *testing.T) {
+	if !trimSupported {
+		t.Skip("not trimmed on this platform")
+	}
+	src := t.TempDir()
+	inst := filepath.Join(src, keyOf("me"))
+	mkPnpmStore(t, inst, diskNow.Add(-90*24*time.Hour), diskNow.Add(-2*time.Hour))
+	td := newTestDisk(t, pnpmMount(src, ScopeOwner, CacheBudget{Kind: CachePnpmStore, MaxBytes: 1 << 40, MinAge: time.Hour}))
+	c := td.caches[0]
+	td.measure(c)
+	td.enforce(c)
+	td.trimPressure(lowFS{path: src, dev: c.dev, total: 1 << 40, floor: 1 << 30})
+	if o, n := pnpmFiles(inst); !o || !n {
+		t.Fatalf("under its cap (and under pressure alone) a pnpm store lost content: old kept=%v, new kept=%v", o, n)
+	}
+	c.budget.MaxBytes = 4096 // under the store's total: over budget
+	hold, err := td.hold([]string{inst}, []bool{false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	td.measure(c)
+	td.enforce(c)
+	if o, n := pnpmFiles(inst); !o || !n {
+		t.Fatalf("a pnpm store was cleared (old kept=%v, new kept=%v) while a box mounts it", o, n)
+	}
+	if u := td.cacheUsage(c); !u.OverBudget || u.Reason != "busy: mounted by 1 boxes" {
+		t.Errorf("Health while held: over=%v reason=%q", u.OverBudget, u.Reason)
+	}
+	td.unhold(hold)
+	// Its newest entry younger than MinAge: kept, and said so.
+	c.budget.MinAge = 3 * time.Hour
+	td.enforce(c)
+	if o, n := pnpmFiles(inst); !o || !n {
+		t.Fatalf("a pnpm store with an entry younger than MinAge was cleared: old kept=%v, new kept=%v", o, n)
+	}
+	if ev := td.events("disk.trim"); len(ev) == 0 || ev[len(ev)-1].Disk.KeptYoung != 1 || ev[len(ev)-1].Disk.FreedEntries != 0 {
+		t.Errorf("the young store's disk.trim: %+v", ev)
+	}
+	c.budget.MinAge = time.Hour
+	td.enforce(c)
+	o, n := pnpmFiles(inst)
+	if o != n {
+		t.Fatalf("pnpm store partially deleted: old content kept=%v, new content kept=%v", o, n)
+	}
+	if o || lexists(filepath.Join(inst, "v10")) {
+		t.Fatal("an over-budget pnpm store with no box on it was not cleared")
+	}
+	if !lexists(src) {
+		t.Fatal("the clear removed the owner's Src itself")
+	}
+	ents, _ := os.ReadDir(src)
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), trashPrefix) {
+			t.Errorf("the clear left %s behind", e.Name())
+		}
+	}
+}
+
+// A pnpm store the host owner keeps (DiskPolicy.Stores, not a box's
+// mount) past MaxAge is cleared whole too, its root kept; a store whose
+// newest entry is inside MaxAge is not, however old its other files.
+func TestAPnpmStorePastMaxAgeIsClearedWholeAndAFreshOneIsKept(t *testing.T) {
+	if !trimSupported {
+		t.Skip("not trimmed on this platform")
+	}
+	aged, fresh := t.TempDir(), t.TempDir()
+	mkPnpmStore(t, aged, diskNow.Add(-90*24*time.Hour), diskNow.Add(-40*24*time.Hour))
+	mkPnpmStore(t, fresh, diskNow.Add(-90*24*time.Hour), diskNow.Add(-2*24*time.Hour))
+	b := CacheBudget{Kind: CachePnpmStore, MaxAge: 30 * 24 * time.Hour}
+	td := newTestDisk(t, LocalHostConfig{Disk: DiskPolicy{Stores: map[string]CacheBudget{aged: b, fresh: b}}})
+	for _, c := range td.caches {
+		td.measure(c)
+		td.enforce(c)
+	}
+	if o, n := pnpmFiles(aged); o || n || lexists(filepath.Join(aged, "v10")) || !lexists(aged) {
+		t.Errorf("the aged store: old kept=%v, new kept=%v, root kept=%v", o, n, lexists(aged))
+	}
+	if o, n := pnpmFiles(fresh); !o || !n {
+		t.Errorf("a store with a fresh entry lost content by age: old kept=%v, new kept=%v", o, n)
+	}
+	ents, _ := os.ReadDir(aged)
+	for _, e := range ents {
+		t.Errorf("the clear left %s in the store's root", e.Name())
+	}
+}
+
 func TestAnUnknownCacheKindIsAConfigError(t *testing.T) {
 	src := t.TempDir()
 	_, err := NewLocalHost(LocalHostConfig{Disk: DiskPolicy{Sweep: -1}, Policy: HostPolicy{Mounts: map[string]NamedMount{
@@ -682,6 +801,54 @@ func TestALeakedScratchOfADeadBoxIsReapedAndALiveOnesIsKept(t *testing.T) {
 	}
 }
 
+// ScratchDir is the operator's config: a path through a symlinked parent
+// (macOS's /tmp is /private/tmp, so every t.TempDir there is one) is
+// taken, resolved once, and the host works under the resolved path. A
+// link BELOW it, where a box could plant one, is still never followed:
+// the reaper leaves a box-* link and what it names alone.
+func TestAScratchDirThroughASymlinkedParentIsResolvedAndALinkBelowItIsNot(t *testing.T) {
+	real := t.TempDir()
+	parent := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(real, parent); err != nil {
+		t.Fatal(err)
+	}
+	want, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = filepath.Join(want, "scratch")
+	for name, dir := range map[string]string{"a symlinked parent": filepath.Join(parent, "scratch"), "itself a symlink": ""} {
+		if dir == "" {
+			if err := os.MkdirAll(want, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			dir = filepath.Join(t.TempDir(), "scratch-link")
+			if err := os.Symlink(want, dir); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h, err := NewLocalHost(LocalHostConfig{ScratchDir: dir, Disk: DiskPolicy{Sweep: -1}})
+		if err != nil {
+			t.Fatalf("%s: a ScratchDir the operator gave through a symlink was refused: %v", name, err)
+		}
+		if h.scratchRoot != want {
+			t.Errorf("%s: the host works under %s, want the resolved %s", name, h.scratchRoot, want)
+		}
+		// Below it: a box-* link to a dead-looking scratch elsewhere.
+		victim := filepath.Join(t.TempDir(), "box-victim")
+		writeAt(t, filepath.Join(victim, "tmp/keep"), 10, diskNow)
+		planted := filepath.Join(want, "box-planted-"+strings.ReplaceAll(name, " ", "-"))
+		if err := os.Symlink(victim, planted); err != nil {
+			t.Fatal(err)
+		}
+		h.reapScratchNow()
+		if !lexists(filepath.Join(victim, "tmp/keep")) || !lexists(planted) {
+			t.Errorf("%s: the reaper followed a link below the scratch root", name)
+		}
+		h.Close()
+	}
+}
+
 // A one-shot below the floor is refused as at capacity (errors.Is
 // ErrAtCapacity, never ErrUnavailable or a bootstrap failure), naming the
 // path; a ScratchMax is refused (no host samples it).
@@ -722,6 +889,23 @@ func TestABoxWritingPastItsTmpfsSizeGetsENOSPC(t *testing.T) {
 	home, _ := os.UserHomeDir()
 	if lexists(filepath.Join(home, name)) {
 		t.Fatal("the box's write reached the host's $HOME")
+	}
+}
+
+// bwrap's /dev takes no --size: in a sized box its /dev/shm is a tmpfs of
+// the box's size (a write past it is ENOSPC, not the host's RAM), /dev
+// itself takes no new file, and its nodes and ptys still work.
+func TestABoxsDevIsReadOnlyAndItsDevShmIsSized(t *testing.T) {
+	needBwrap(t, NetNone)
+	if !bwrapHasSize() {
+		t.Skip("this bwrap has no --size")
+	}
+	out, _, code := box(t, Spec{Kind: KindBwrap, Network: NetNone, TmpfsMax: 1 << 20},
+		`dd if=/dev/zero of=/dev/shm/fill bs=64k count=64 2>&1; echo shm=$?; `+
+			`: > /dev/planted 2>&1; echo dev=$?; echo x > /dev/null; echo null=$?; test -c /dev/pts/ptmx; echo pts=$?`)
+	if code != 0 || !strings.Contains(out, "No space left on device") || !strings.Contains(out, "shm=1") ||
+		strings.Contains(out, "dev=0") || !strings.Contains(out, "null=0") || !strings.Contains(out, "pts=0") {
+		t.Fatalf("a 4 MiB /dev/shm write, a new /dev file, /dev/null, /dev/pts in a 1 MiB box: %q (exit %d)", out, code)
 	}
 }
 

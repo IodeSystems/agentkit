@@ -205,6 +205,17 @@ func TestTheGPUPlanBindsOnlyTheRequestedCardsNodes(t *testing.T) {
 	if j, w := strings.Join(full, " "), strings.Join(want[:len(want)-5], " ")+" --size 1048576 "+strings.Join(want[len(want)-5:], " "); !strings.Contains(j, w) {
 		t.Fatalf("the GPU card list's tmpfs is not sized in place:\n%s\nwant within\n%s", j, w)
 	}
+	// /dev goes read-only (it cannot be sized) only AFTER every node is
+	// bound into it: a remount first would leave no mount point to make.
+	lastBind, ro := -1, slices.Index(full, "--remount-ro")
+	for i, s := range full {
+		if s == "--dev-bind" {
+			lastBind = i
+		}
+	}
+	if lastBind < 0 || ro < lastBind || full[ro+1] != "/dev" {
+		t.Fatalf("/dev is remounted read-only before the GPU nodes are bound (bind %d, remount %d): %q", lastBind, ro, full)
+	}
 	p.libs = []gpuNode{{"/usr/lib/libcuda.so.620", dockerGPULib + "/libcuda.so.1"}}
 	d := strings.Join(dockerGPUArgs(p), " ")
 	if !strings.Contains(d, "--device "+filepath.Join(s.dev, "nvidia1")+":/dev/nvidia1:rw") || strings.Contains(d, "nvidia0") ||
@@ -267,12 +278,23 @@ func TestANoGPUBoxArgvIsByteIdentical(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Sized, the argv changes in three ways and no other: --size before
+	// each --tmpfs; /dev/shm a sized tmpfs of its own right after --dev
+	// and --proc (bwrap's /dev takes no --size, and /dev/shm was a plain
+	// directory in it); and /dev remounted read-only after the last bind,
+	// before --clearenv.
 	var wantSized []string
 	for _, s := range wantB {
 		if s == "--tmpfs" {
 			wantSized = append(wantSized, "--size", "1073741824")
 		}
+		if s == "--clearenv" {
+			wantSized = append(wantSized, "--remount-ro", "/dev")
+		}
 		wantSized = append(wantSized, s)
+		if s == "/proc" && wantSized[len(wantSized)-2] == "--proc" {
+			wantSized = append(wantSized, "--size", "1073741824", "--tmpfs", "/dev/shm")
+		}
 	}
 	if !reflect.DeepEqual(sized, wantSized) {
 		t.Fatalf("sized bwrap argv changed:\n%q\nwant\n%q", sized, wantSized)

@@ -135,7 +135,9 @@ type LocalHostConfig struct {
 	// ScratchDir is the root of every bwrap and docker box's on-disk
 	// scratch (its /tmp, overlay uppers; scratch.go). "" = os.UserCacheDir()/
 	// agentkit-isolation. The reaper (leaked scratch of dead boxes, by
-	// their locks) and the disk floor watch it.
+	// their locks) and the disk floor watch it. Its own symlinks (a
+	// parent's: macOS's /tmp) are resolved once, at NewLocalHost; a link
+	// below it is never followed.
 	ScratchDir string
 	// ScratchMax is a box's scratch bound when its Spec sets none
 	// (Spec.ScratchMax): measured on disk (a box over it is released), a
@@ -865,10 +867,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 		mem: mem, diskScratch: diskScratchOf(res.Kind, start)}
 	keptHold = true // the box's release lets it go
 	if st.OnNetEvent != nil {
-		st.OnNetEvent(func(ev Event) {
-			ev.Access = &Access{Box: id}
-			h.event(ev)
-		})
+		st.OnNetEvent(b.netEvent)
 	}
 	// From here the box's release gives the prestart resources back.
 	h.adoptPrestart(b, pre)
@@ -1159,6 +1158,9 @@ func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts 
 	// manifest's verbs; newest first.
 	b.closeResources()
 	resRel, resLeft := h.releaseBoxResources(b, PhaseRuntime)
+	if b.st.NetFlush != nil {
+		b.st.NetFlush() // its resolver's last denials, while it and the agent live
+	}
 	b.stop()
 	// Kill before the link closes: closing it ends the box on its own,
 	// and the check must learn the box's namespaces from its processes
