@@ -35,4 +35,25 @@ type MemberHello struct {
 	// never destroys or recreates the machine: another manager's boxes may
 	// run there.
 	HostAdmin bool `json:"host_admin,omitempty"`
+	// Version, OS and Arch are the member binary's (isolation.AgentVersion,
+	// runtime.GOOS/GOARCH): what a manager's upgrade picks a release by.
+	Version string `json:"version,omitempty"`
+	OS      string `json:"os,omitempty"`
+	Arch    string `json:"arch,omitempty"`
+	// Upgrade is the outcome of an upgrade this manager link asked for,
+	// on the member's first hello after it (fleet's Manager.Upgrade
+	// waits for it); nil on any other hello.
+	Upgrade *MemberUpgrade `json:"upgrade,omitempty"`
+}
+
+// MemberUpgrade is an upgrade's outcome as the member reports it.
+type MemberUpgrade struct {
+	ID      string `json:"id"`
+	From    string `json:"from"`
+	To      string `json:"to"`
+	Mode    string `json:"mode"`
+	Outcome string `json:"outcome"` // "upgraded" | "rolled-back"
+	Reason  string `json:"reason,omitempty"`
+	// Boxes is the boxes the member came back with (keep-boxes).
+	Boxes []string `json:"boxes,omitempty"`
 }

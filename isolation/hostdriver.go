@@ -19,8 +19,10 @@ package isolation
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -182,24 +184,46 @@ func (d hostDriver) Start(ctx context.Context, spec Spec, agentPath string) (*St
 		inW.Close()
 		return nil, err
 	}
-	stderr := &tailBuf{max: 8 << 10}
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, stderr
+	// Its stderr is a pipe this package holds (not exec's copier): a
+	// handover (handover.go) passes it on with the link, or the agent's
+	// next stderr write after an exec would be a SIGPIPE.
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		inR.Close()
+		inW.Close()
+		outR.Close()
+		outW.Close()
+		return nil, err
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, errW
 	if err := cmd.Start(); err != nil {
 		inR.Close()
 		inW.Close()
 		outR.Close()
 		outW.Close()
+		errR.Close()
+		errW.Close()
 		return nil, &BootstrapError{Kind: KindHost, Exit: ExitBootstrap, Reason: err.Error()}
 	}
 	inR.Close()
 	outW.Close()
+	errW.Close()
 	// This package owns the Wait: the leader is marked gone before the
 	// reap (leader.reap), so a late Kill or Release cannot signal its id.
-	lead := ownedLeader(cmd.Process.Pid)
+	pid := cmd.Process.Pid
+	return hostStarted(d, pid, &pipeLink{r: outR, w: inW}, errR, func() error { return cmd.Wait() }), nil
+}
+
+// hostStarted is a host box's Started, for its Start and for a handover's
+// successor (resumeHostBox): the agent's pid, its link, the read end of
+// its stderr, and how to wait for it.
+func hostStarted(d hostDriver, pid int, link *pipeLink, errR *os.File, wait func() error) *Started {
+	stderr := &tailBuf{max: 8 << 10}
+	go func() { _, _ = io.Copy(stderr, errR); _ = errR.Close() }()
+	lead := ownedLeader(pid)
 	waited := make(chan struct{})
 	var werr error
-	go func() { werr = lead.reap(nil, cmd.Wait); close(waited) }()
-	link := &pipeLink{r: outR, w: inW}
+	go func() { werr = lead.reap(nil, wait); close(waited) }()
 	return &Started{
 		Link:     link,
 		Provided: provided(d.Probe()),
@@ -225,5 +249,38 @@ func (d hostDriver) Start(ctx context.Context, spec Spec, agentPath string) (*St
 		},
 		Stderr:    stderr.String,
 		Bootstrap: func() error { return nil },
-	}, nil
+		handover: func() (*driverHandover, error) {
+			// The leader's lock is held from here to the exec (or to a
+			// thaw): its reap waits on it, so the agent's pid stays a
+			// zombie the successor reaps, never an id another process
+			// takes meanwhile.
+			lead.mu.Lock()
+			if lead.gone {
+				lead.mu.Unlock()
+				return nil, errHandoverEnded
+			}
+			rec, _ := json.Marshal(hostBoxRecord{Pid: pid})
+			return &driverHandover{rec: rec, files: []*os.File{errR}, thaw: lead.mu.Unlock}, nil
+		},
+	}
+}
+
+// hostBoxRecord is a host box's driver record in a handover.
+type hostBoxRecord struct {
+	Pid int `json:"pid"`
+}
+
+// resumeHostBox is a host box in a handover's successor: its agent is
+// still this process's child (an exec keeps the pid), so it is waited for
+// by pid.
+func resumeHostBox(rec json.RawMessage, link *pipeLink, files []*os.File) (*Started, error) {
+	var r hostBoxRecord
+	if err := json.Unmarshal(rec, &r); err != nil || r.Pid <= 0 || len(files) != 1 {
+		return nil, fmt.Errorf("isolation: a host box's handover record %s: not a pid and one file", rec)
+	}
+	proc, err := os.FindProcess(r.Pid)
+	if err != nil {
+		return nil, err
+	}
+	return hostStarted(hostDriver{}, r.Pid, link, files[0], func() error { _, err := proc.Wait(); return err }), nil
 }

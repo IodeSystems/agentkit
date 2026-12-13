@@ -98,6 +98,13 @@ type Config struct {
 	HelloTimeout time.Duration
 	// Link is the manager's end of each member link (isolation.LinkOptions).
 	Link isolation.LinkOptions
+	// Cert and CertSig are this Manager's certificate (CertJSON, signed by
+	// a release key; trust.go), presented to every member at
+	// member.welcome. A member in signed mode (UpgradePolicy.ReleaseKeys)
+	// takes an upgrade only from a Manager whose certificate names its
+	// link key and has not expired; without one the link still works and
+	// every upgrade of a signed member is refused.
+	Cert, CertSig []byte
 }
 
 // Store is the host's persistence, in agent.Store's pattern: the library
@@ -291,6 +298,10 @@ type MemberInfo struct {
 	// Unavailable is why the member's live reads failed (it did not answer
 	// within Config.MemberTimeout): Health and Resources are then missing.
 	Unavailable string
+	// Version and OS are the member binary's, from its hello (with Arch:
+	// the hello's when its Capacity names none): what an upgrade
+	// (UpgradeAll's pick) chooses a Release by.
+	Version, OS string
 }
 
 // PoolInfo is one pool's state.
@@ -306,7 +317,7 @@ type PoolInfo struct {
 	CostPerHour float64
 }
 
-// Event is a fleet event: member.enroll, member.refuse, member.replace,
+// Event is a fleet event: member.upgrade, member.upgraded, member.enroll, member.refuse, member.replace,
 // member.detach, member.drain, member.undrain, member.drained,
 // member.drop, member.load, member.taint, member.clear, member.preempt,
 // member.terminate, member.recreate, manager.handover, pool.scale,
@@ -316,4 +327,7 @@ type Event struct {
 	Kind, Pool, Member, Box, Reason string
 	Desired                         int
 	Time                            time.Time
+	// Upgrade is member.upgrade's (asked) and member.upgraded's (its
+	// outcome) record: who, via, from, to, mode, outcome, AllowDowngrade.
+	Upgrade *UpgradeReport
 }

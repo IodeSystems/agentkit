@@ -28,6 +28,13 @@
 //	                        securelink (the manager's key pinned) and serves
 //	                        a LocalHost to it (connect.go, isolation/fleet).
 //	                        SIGTERM or SIGINT releases every box.
+//	                        [--upgrade-binary <path> [--release-key <b64>]...]
+//	                        lets the manager upgrade it (fleet.Manager.Upgrade).
+//	box-agent upgrade-check the binary's version, platform and own hash, as
+//	                        one JSON line (an upgrade's self-test of a
+//	                        staged binary; isolation.MaybeServeBoxAgent).
+//	box-agent upgrade-watch <record>
+//	                        an upgrade's watchdog. Not by hand.
 package main
 
 import (
@@ -58,7 +65,7 @@ func main() {
 	case len(os.Args) >= 2 && os.Args[1] == "connect":
 		err = connect(os.Args[2:])
 	default:
-		fmt.Fprintln(os.Stderr, "usage: box-agent box | serve <socket> | dial <socket> | probe | run | connect --manager host:port --manager-key <b64> --key <path> --pool <name> [--slots N] [--declare file] [--evidence-cmd cmd] [--preempt-cmd cmd]")
+		fmt.Fprintln(os.Stderr, "usage: box-agent box | serve <socket> | dial <socket> | probe | run | connect --manager host:port --manager-key <b64> --key <path> --pool <name> [--slots N] [--declare file] [--evidence-cmd cmd] [--preempt-cmd cmd] [--upgrade-binary path [--release-key b64]...] | upgrade-check")
 		os.Exit(2)
 	}
 	if err != nil {

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -71,6 +72,16 @@ type Peer struct {
 	done   chan struct{}
 	err    error
 	once   sync.Once
+
+	// Handing a link over across an exec (handover.go): serving counts
+	// the far end's calls being served; freezing makes the read loop stop
+	// at its read deadline and keep what it read of the next frame
+	// (carry, then frozen closed); wfrozen refuses every write after.
+	serving  atomic.Int64
+	freezing atomic.Bool
+	wfrozen  atomic.Bool
+	frozen   chan struct{}
+	carry    []byte
 }
 
 // Hello is the handshake each side sends.
@@ -255,6 +266,9 @@ func (p *Peer) write(f *frame) error {
 		return ErrClosed
 	default:
 	}
+	if p.wfrozen.Load() {
+		return ErrClosed // handed over: the successor writes on this link
+	}
 	if _, err := p.rw.Write(b); err != nil {
 		go p.fail(fmt.Errorf("%w: %v", ErrClosed, err))
 		return ErrClosed
@@ -318,6 +332,13 @@ func (p *Peer) readLoop(role string) {
 	helloDone := false
 	for {
 		line, err := p.r.ReadBytes('\n')
+		if err != nil && p.freezing.Load() && errors.Is(err, os.ErrDeadlineExceeded) {
+			// A handover (handover.go): what was read of the next frame
+			// goes to the successor with the link, unparsed.
+			p.carry = line
+			close(p.frozen)
+			return
+		}
 		if len(line) > 0 {
 			var f frame
 			if jerr := json.Unmarshal(line, &f); jerr != nil {
@@ -351,7 +372,9 @@ func (p *Peer) readLoop(role string) {
 				imu.Lock()
 				inflight[id] = cancel
 				imu.Unlock()
+				p.serving.Add(1)
 				go func(f frame) {
+					defer p.serving.Add(-1)
 					defer func() {
 						imu.Lock()
 						delete(inflight, id)
@@ -362,8 +385,12 @@ func (p *Peer) readLoop(role string) {
 						_ = p.reply(f.ID, nil, fmt.Errorf("%w: %s", ErrNotImplemented, f.Method))
 						return
 					}
-					res, herr := p.handler(ctx, p, f.Method, f.Params)
+					var after afterReply
+					res, herr := p.handler(context.WithValue(ctx, afterReplyKey{}, &after), p, f.Method, f.Params)
 					_ = p.reply(f.ID, res, herr)
+					if after.f != nil {
+						after.f(herr == nil)
+					}
 				}(f)
 			case f.Method != "": // a notification
 				switch f.Method {
@@ -879,4 +906,22 @@ func (s *Stream) closeLocal(err error) {
 	}
 	s.cond.Broadcast()
 	s.mu.Unlock()
+}
+
+type afterReplyKey struct{}
+
+type afterReply struct{ f func(ok bool) }
+
+// AfterReply runs f once the reply to the call ctx is serving has been
+// written (ok: the reply was a result, not an error), on the handler's
+// goroutine. It is how a handler acts only after its caller has the
+// answer: an upgrade whose restart would close the link before the
+// reply was on it. False when ctx is not a call's.
+func AfterReply(ctx context.Context, f func(ok bool)) bool {
+	a, _ := ctx.Value(afterReplyKey{}).(*afterReply)
+	if a == nil {
+		return false
+	}
+	a.f = f
+	return true
 }

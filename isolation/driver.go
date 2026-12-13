@@ -67,6 +67,10 @@ type Started struct {
 	// the LocalHost's ScratchMax sample (scratch.go); "" for a kind whose
 	// scratch is not the host's to measure.
 	scratchDir string
+	// handover, when set, gives the box to an exec'd successor
+	// (handover.go): the driver's record and the files beside the link.
+	// nil: a box of this driver cannot be handed over.
+	handover func() (*driverHandover, error)
 }
 
 var (

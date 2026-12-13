@@ -138,6 +138,11 @@ const (
 	// reads that box's taint unredacted, so it never clears blind. The owner is asked about neither: its reads
 	// and clears always pass, and with no grant they stay the owner's only.
 	OpTaintClear = "host.clear-taint"
+	// OpUpgrade: a fleet manager's upgrade of a member's binary (design
+	// §17). Asked of the fleet Manager's Authorizer for a non-owner caller
+	// (Target the member), and of the member's Ceiling (Target the
+	// version; TargetLabels from, to, os, arch, mode, allow_downgrade).
+	OpUpgrade = "host.upgrade"
 )
 
 // Verdict is an Authorizer's answer.

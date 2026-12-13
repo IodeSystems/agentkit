@@ -1884,3 +1884,98 @@ check, docker's disk scratch back to a tmpfs.
 
 Open (not built): a host provider's memory data dir with a budget of its own; a sized memory overlay upper on bwrap;
 summing a box's tmpfs against MemoryMax.
+
+## 17. Manager-driven member upgrade (as built; Carl, v0.50.0)
+
+The Manager supplies a member's new binary and triggers the swap and restart; the MEMBER decides, on its own
+config, whether to take it. Files: fleet/upgrade.go (Manager), fleet/memberupgrade.go (member), fleet/trust.go
+(documents, signatures, semver), isolation/upgrade.go (upgrade-check, the watchdog, file helpers),
+isolation/handover.go (boxes across an exec), small hunks in peer.go, host.go, hostdriver.go, member.go,
+boxagent.go, access.go, cmd/box-agent.
+
+- API. `Manager.Upgrade(ctx, member, Release, UpgradeOptions) (UpgradeReport, error)`;
+  `Manager.UpgradeAll(ctx, pick func(MemberInfo) (Release, bool), o, maxParallel) ([]UpgradeReport, error)`.
+  `Release{Version, OS, Arch, Binary io.ReaderAt, Size, SHA256 [32]byte, Sig, Manifest, ManifestSig}`.
+  `UpgradeOptions{Mode (UpgradeDrain | UpgradeKeepBoxes), Deadline (drain: 0 = 10 min, < 0 = at once), ComeBack
+  (0 = 60 s), AllowDowngrade}`. `MemberInfo` gains Version, OS (Arch existed). `MemberConfig.Upgrade
+  *UpgradePolicy` (nil refuses all), `.Version` ("" = isolation.AgentVersion()), `.Resume *Resume`.
+  `UpgradePolicy{BinaryPath, ReleaseKeys []ed25519.PublicKey (empty = unsigned mode), Restart func(staged string)
+  error, KeepBoxes bool}`. `fleet.Resumed() (*Resume, error)`, `(*Resume).LocalHost(cfg)`. `ErrUpgradeRestart`.
+  `Config.Cert, CertSig`. `isolation.OpUpgrade = "host.upgrade"`, `isolation.BuildVersion` (-ldflags -X),
+  `AgentVersion`, `RunUpgradeCheck`, `UpgradeCheck`, `AfterReply(ctx, f)`, `HandoverHost`, `Handover`,
+  `AdoptLocalHost`.
+- Wire. `member.upgrade` (manager → member): `{id, version, os, arch, size, sha256 (hex), sig, manifest,
+  manifest_sig (base64), mode ("drain"|"keep-boxes"), deadline_ms, come_back_ms, allow_downgrade, who, stream}`, the
+  binary on the named credit stream; reply `{from, downgrade, boxes}` or an error (nothing changed). The member
+  restarts only after the reply is written (`isolation.AfterReply`: the handler goroutine runs it after
+  `p.reply`). `member.welcome` gains `cert`, `cert_sig`. `MemberHello` gains `version, os, arch, upgrade
+  {id, from, to, mode, outcome ("upgraded"|"rolled-back"), reason, boxes}`, sent on the upgrading link's hello.
+  Events: `member.upgrade` (start) and `member.upgraded` (end), both with `Event.Upgrade` = the report (who, via,
+  from, to, mode, outcome, reason, allow_downgrade, downgrade, boxes, started, ended).
+- Signed documents: compact JSON, keys in this order, no spaces, strings limited to characters JSON.stringify
+  and Go encode alike (no escapes): the bytes a browser websign signs. Parsing is strict (unknown or duplicate
+  keys refused) and the parsed value must re-encode to the same bytes. The `kind` separates domains.
+  - release: `{"kind":"agentkit-release/1","version":"v1.2.3","os":"linux","arch":"amd64","sha256":"<64 hex>"}`;
+    `Release.Sig` = ed25519 over it (`ReleaseStatement`).
+  - manifest: `{"kind":"agentkit-release-manifest/1","version":"v1.2.3","binaries":[{"os":..,"arch":..,
+    "sha256":..},...],"key_next":"<b64>"}` (binaries sorted by os, arch; key_next optional, signed but never
+    trusted by itself: a rotation adds the key to ReleaseKeys); `ManifestSig` over it (`ManifestJSON`).
+  - manager cert: `{"kind":"agentkit-manager-cert/1","link_key":"<b64 32 bytes>","name":"prod","not_after":
+    "2027-01-01T00:00:00Z"}` (name optional; RFC 3339 UTC, seconds); `CertSig` over it (`CertJSON`).
+- Member's checks, in order (any no changes nothing): policy set; link is HostAdmin; Ceiling(OpUpgrade, Target
+  = version, TargetLabels from/to/os/arch/mode/allow_downgrade); one upgrade at a time; well-formed; os/arch ==
+  runtime's; keep-boxes prerequisites; signed: the release proven (Sig, or a signed manifest naming this
+  version and this platform's hash) AND the manager's cert by a release key, for this link's pinned key, not
+  expired (absent/expired → refused, the link still works); semver downgrade guard (older refused unless
+  AllowDowngrade; signed mode: non-semver refused; unsigned: either side non-semver = no check); BinaryPath
+  absolute, a regular file, its dir not group/world-writable; size and hash while receiving into a temp file
+  BESIDE it (0755, BinaryPath's owner, fsync); `<staged> upgrade-check` (60 s) must say this version, platform and
+  the staged file's own hash. Then the old binary is kept (hard link `.<name>.old-*`, else a copy), the record
+  `.<name>.upgrade` (0600) written, the watchdog started, the ack.
+- Drain: Acquire refused on every session (`upDrain`), up to Deadline for the boxes to end, the rest released
+  (their normal report: the box end carries it, no taint), up to 10 s for the ends to reach their managers; what
+  is left is handed on in the resume state and sent by the successor.
+- Restart (Run, every session down without member.bye): `BeginHandover` (no Acquire; a drop is a close),
+  `Handover` (keep-boxes; drain: no boxes left), rename the staged file over BinaryPath + fsync the dir, record
+  phase "restarting", then `Handover.Exec`: under ForkLock, each descriptor dup'd without CLOEXEC, the resume
+  state (owners, pending ends, kept ends, watchdog pid, the host handover, the record) written to an UNLINKED
+  temp file whose fd is in `AGENTKIT_FLEET_RESUME`, `syscall.Exec(BinaryPath, os.Args, env)`: same pid.
+  `UpgradePolicy.Restart`: after the swap, called instead of the exec; Run returns ErrUpgradeRestart; the new
+  process finds the record on disk. Never assumed to be box-agent: any embedder that calls
+  `isolation.MaybeServeBoxAgent` first answers upgrade-check and upgrade-watch.
+- Keep-boxes (isolation/handover.go): each box's link quiesced (no pending call, open stream or far call being
+  served; 10 s), FROZEN (read deadline: the read loop stops and keeps the partial frame it read, `carry`; writes
+  refused), numbering recorded (next call id, next stream id, the far end's floor and forgotten streams, hello,
+  window); the driver's part (KindHost: the agent pid and its now-explicit stderr pipe; the leader lock is held
+  from here to the exec, so the reap waits and the pid is not reused). The successor (`AdoptLocalHost`): fds
+  CLOEXEC again, a new Peer on the same fds with the carry first (the byte stream from the box agent is
+  continuous), the reaper on the pid (`os.FindProcess(pid).Wait`, the exec'd process is still its parent), the
+  box's watch from its last event seq, orphan bounds re-armed, disk holds re-taken. Jobs and output rings are the
+  box agent's and never notice; a manager re-reads a job by offset (`Job(id, from, w)`), as after a Reattach.
+  Owners and pending ends carried, so each manager's session comes back as after a Detach (adopted at hello).
+  The box's media (§16: its BoxMemory and disk scratch path) are carried in BoxHandover (`mem`, `disk_scratch`).
+  A box with a DNS resolver (Started.OnNetEvent/NetFlush: its event stream, flush control channel and flush state)
+  is refused for handover (CanHandOver) until a driver's handover carries them; today only bwrap and docker
+  boxes have one, and they are refused as kinds anyway. `box.record` calls are part of the link's quiesce.
+- Coming back: the successor owes the outcome to the upgrading link's next hello (record's link key); once that
+  hello is answered the record and the backup are removed and the Manager's waiter gets the report. No answered
+  hello within ComeBack (the successor's own timer, from the swap): restore the backup (rename), record phase
+  "rolling-back", BeginHandover + Handover + exec the OLD binary in place (with the boxes), which reports
+  `rolled-back` with the reason. A failed exec: restore, Thaw (the boxes back in this process), report
+  `rolled-back` in place. A new binary that hangs or crashes before that: the watchdog (`<old binary>
+  upgrade-watch <record>`, setsid, polls 100 ms) restores the backup at the record's deadline (2 x ComeBack + 10 s
+  from the exec), kills a hung image when the record says the exec was in place, marks `restored`; the
+  supervisor starts the old binary, which reads the record and reports `rolled-back` ("the watchdog restored
+  ..."). The Manager waits Deadline + 3 x ComeBack + 15 s, then reports `lost` (and says what the member does).
+- Readings (safe side): keep-boxes is KindHost boxes only this round; bwrap, docker and lima boxes, workspaces,
+  GPUs, resources and boxes being released refuse it before anything changes (CanHandOver), so a fleet of
+  bwrap boxes upgrades by drain. Every job continues through a keep-boxes upgrade, Reattach or not. A resource
+  instance is not carried (the successor's is new). Restart + keep-boxes is refused. An equal version is
+  allowed. A box agent already inside a box keeps running its old image (a rename keeps the inode).
+- Tests: fleet/upgrade_test.go (in-process refusals send bytes that are not a binary, so a mutated check can at
+  worst reach the self-test, never exec the test; multi-process tests run the test binary as a member process
+  under the test as supervisor, its binaries trailered copies of the test binary naming version and behavior:
+  drain upgrade (signed), keep-boxes with a counter job (one pid, no gap or duplicate, ring replay by offset),
+  rollback when the new binary never says hello (boxes intact), failed exec (boxes intact), hung binary
+  (watchdog + supervisor)); isolation/handover_test.go (thaw keeps the job and its output; a frozen link hands
+  on its partial frame; upgrade-check; the watchdog); cmd/box-agent/upgrade_test.go.
