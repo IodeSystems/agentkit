@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 )
@@ -86,6 +87,13 @@ func TestSyscallDenialReachesOnEventBeforeWaitReturns(t *testing.T) {
 	needSeccomp(t)
 	h, evs := newTestHost(t, LocalHostConfig{})
 	b := acquire(t, h, Spec{Syscalls: &SyscallPolicy{Preset: SysPresetBalanced}})
+	// Hold the watch's hand-on of the denial until Wait's barrier waits:
+	// a Wait without the barrier returns first, and is caught below.
+	gate := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(gate) }) }
+	sysTestHooks.Store(&struct{ watch, waiting func() }{watch: func() { <-gate }, waiting: release})
+	t.Cleanup(func() { release(); sysTestHooks.Store(nil) })
 	var out syncBuf
 	p, err := b.Exec(t.Context(), ExecSpec{Argv: []string{agentInBox, sysCanaryArg, nrHere(t, "io_uring_setup"), "0"}, Stdout: &out})
 	if err != nil {
@@ -102,6 +110,7 @@ func TestSyscallDenialReachesOnEventBeforeWaitReturns(t *testing.T) {
 	if !evs.has("sys.denied", b.ID()) {
 		t.Fatal("Wait returned before its denial reached OnEvent")
 	}
+	release()
 	ev := evs.waitFor(t, "sys.denied", b.ID())
 	if ev.Syscall == nil || ev.Syscall.Syscall != "io_uring_setup" || ev.Syscall.Exec == "" || ev.Syscall.PID <= 0 {
 		t.Fatalf("the event: %+v", ev.Syscall)
@@ -213,5 +222,36 @@ func TestSyscallDockerBoxClaimsOnlyWithItsFilterStackedAndSaysWhoDenied(t *testi
 	st, _ := p.Wait()
 	if strings.TrimSpace(out.String()) != strconv.Itoa(linuxEPERM) || !hasDenial(st.Syscalls, "getppid") {
 		t.Fatalf("getppid denied by an exec layer in a docker box: %q %+v", out.String(), st.Syscalls)
+	}
+}
+
+func TestSyscallClaimNeedsEveryCanaryAndTheFilterShownInstalled(t *testing.T) {
+	p := &SyscallPolicy{Preset: SysPresetSecure}
+	sup := sysSupport{Seccomp: true, Notify: true, Continue: true, Arch: "x86_64"}
+	rep := sysCanaryCheck{Name: "io_uring_setup", Want: linuxENOSYS, Got: linuxENOSYS, Baseline: linuxEFAULT, Reported: true, OK: true}
+	outer := sysCanaryCheck{Name: "io_uring_setup", Want: linuxENOSYS, Got: linuxEPERM, Baseline: linuxEPERM, Outer: true, OK: true}
+	bad := sysCanaryCheck{Name: "unshare", Flag: "CLONE_NEWUSER", Want: linuxEPERM, Got: 0, Baseline: 0, Why: "returned 0"}
+	inst := sysCanaryCheck{Name: "Seccomp_filters", Installed: true, Got: 3, Baseline: 2, OK: true}
+	noInst := sysCanaryCheck{Name: "Seccomp_filters", Installed: true, Got: -1, Baseline: -1, Why: "no count"}
+	for _, c := range []struct {
+		name  string
+		p     *SyscallPolicy
+		chks  []sysCanaryCheck
+		claim bool
+	}{
+		{"reported", p, []sysCanaryCheck{rep, noInst}, true},
+		{"outer and the count", p, []sysCanaryCheck{outer, inst}, true},
+		{"outer only: maybe no filter of ours at all", p, []sysCanaryCheck{outer, noInst}, false},
+		{"one canary failed", p, []sysCanaryCheck{rep, bad, inst}, false},
+		{"no canary", p, nil, false},
+		{"observe", &SyscallPolicy{Preset: SysPresetSecure, Mode: SysObserve}, []sysCanaryCheck{rep, inst}, false},
+	} {
+		basis, why := sysJudge(c.p, boxSyscallsResult{Support: sup, Canaries: c.chks})
+		if (basis != "") != c.claim {
+			t.Errorf("%s: basis %q why %q", c.name, basis, why)
+		}
+		if c.claim && !strings.Contains(basis, c.p.Label()) {
+			t.Errorf("%s: the basis does not name the profile: %s", c.name, basis)
+		}
 	}
 }

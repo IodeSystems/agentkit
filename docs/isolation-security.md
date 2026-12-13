@@ -10,11 +10,23 @@ measured each). The design doc's §19 is the same list.
 
 ## Known gaps / allowances
 
-- **No seccomp.** Every syscall open to an unprivileged user is open in a box.
-  **Kernel local privilege escalation is out of scope**: a kernel bug is a host
-  compromise.
-- **Nested user namespaces are allowed** (bwrap): the code may make its own
-  user, network and mount namespaces: the whole unprivileged kernel surface.
+- **Seccomp narrows, doesn't close, the kernel surface.** It is opt-in
+  (`Spec.Syscalls`, presets open, loose, balanced, secure, paranoid: design
+  §18). With no policy, every syscall open to an unprivileged user is open in a
+  box. With one:
+  - the calls it allows are still the kernel's, bugs included;
+  - it cannot read paths or struct arguments (which is why clone3 is ENOSYS
+    under a clone rule);
+  - without seccomp user-notify, enforce reports no per-call denials;
+  - in docker, docker's own profile answers first where both deny, with its
+    errno (io_uring is EPERM there, not ENOSYS);
+  - if the box agent (the listener) dies, trapped calls fail ENOSYS.
+
+  `proc.syscalls` is claimed only after the box's canary. **Kernel local
+  privilege escalation is out of scope**: a kernel bug is a host compromise.
+- **Nested user namespaces are allowed** (bwrap) unless the policy is secure
+  or paranoid: the code may make its own user, network and mount namespaces,
+  which is the whole unprivileged kernel surface.
 - **/sys and the host cgroup tree are visible read-only** (`--ro-bind / /`).
 - **Unix sockets.**
   - Abstract (`@/tmp/.X11-unix/X0`, D-Bus): per network namespace. NetNone and

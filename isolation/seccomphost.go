@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -183,6 +184,9 @@ func newHostSys(p SyscallPolicy) *hostSys { return &hostSys{policy: p, wake: mak
 // event goes to OnEvent with the box's id, and the barrier moves.
 func (b *localBox) sysWatched(ev Event) {
 	if strings.HasPrefix(ev.Kind, "sys.") {
+		if hk := sysTestHooks.Load(); hk != nil && hk.watch != nil {
+			hk.watch()
+		}
 		if ev.Access == nil {
 			ev.Access = &Access{Box: b.id}
 		}
@@ -213,6 +217,9 @@ func (hs *hostSys) waitSeen(seq int64) {
 		}
 		w := hs.wake
 		hs.mu.Unlock()
+		if hk := sysTestHooks.Load(); hk != nil && hk.waiting != nil {
+			hk.waiting()
+		}
 		select {
 		case <-w:
 		case <-t.C:
@@ -220,6 +227,11 @@ func (hs *hostSys) waitSeen(seq int64) {
 		}
 	}
 }
+
+// sysTestHooks lets a test hold the watch's hand-on of a sys.* event
+// (watch) until the barrier is waiting (waiting), so a Wait that skips the
+// barrier is seen, not raced.
+var sysTestHooks atomic.Pointer[struct{ watch, waiting func() }]
 
 // sysFlushProc is an exec of a filtered box whose Wait returns once its
 // denials (ExitStatus.Syscalls) reached OnEvent.
@@ -276,6 +288,12 @@ func sysMeasure(ctx context.Context, sc *RemoteScope, p *SyscallPolicy) (basis, 
 	if err := sc.Peer().Call(ctx, "box.syscalls", boxSyscallsParams{Policy: p, Canary: true}, &res); err != nil {
 		return "", "", fmt.Errorf("isolation: box.syscalls: %w", err)
 	}
+	basis, why = sysJudge(p, res)
+	return basis, why, nil
+}
+
+// sysJudge is the claim from what the box measured: a basis, or why not.
+func sysJudge(p *SyscallPolicy, res boxSyscallsResult) (basis, why string) {
 	facts := fmt.Sprintf("%s; arch %s; %s", p.Label(), res.Support.Arch, res.Support.detail())
 	if len(res.NotOnArch) > 0 {
 		facts += "; named but not on " + res.Support.Arch + ": " + strings.Join(res.NotOnArch, ", ")
@@ -283,11 +301,11 @@ func sysMeasure(ctx context.Context, sc *RemoteScope, p *SyscallPolicy) (basis, 
 	facts += "; listener: the box agent (its death is the box's; a lost listener fails trapped calls with ENOSYS)"
 	switch {
 	case p.mode() == SysObserve:
-		return "", "observe denies nothing: " + facts, nil
+		return "", "observe denies nothing: " + facts
 	case p.Preset == SysPresetOpen && len(res.Canaries) == 0:
-		return "", "open denies no native call (the arch check only): " + facts, nil
+		return "", "open denies no native call (the arch check only): " + facts
 	case len(res.Canaries) == 0:
-		return "", "no canary: the policy denies none of the calls a canary may make: " + facts, nil
+		return "", "no canary: the policy denies none of the calls a canary may make: " + facts
 	}
 	var seen []string
 	installed := false
@@ -302,7 +320,7 @@ func sysMeasure(ctx context.Context, sc *RemoteScope, p *SyscallPolicy) (basis, 
 			continue
 		}
 		if !c.OK {
-			return "", fmt.Sprintf("the canary %s failed: %s; %s", c.Name, c.Why, facts), nil
+			return "", fmt.Sprintf("the canary %s failed: %s; %s", c.Name, c.Why, facts)
 		}
 		w := c.Name
 		if c.Flag != "" {
@@ -315,13 +333,15 @@ func sysMeasure(ctx context.Context, sc *RemoteScope, p *SyscallPolicy) (basis, 
 		case !c.Reported:
 			how = fmt.Sprintf("unfiltered %s", errnoName(c.Baseline))
 		}
-		installed = installed || c.Reported
+		// Installed: the listener saw it, or (no user notification) it
+		// answered other than the unfiltered call does.
+		installed = installed || c.Reported || (!c.Outer && c.Got != c.Baseline)
 		seen = append(seen, fmt.Sprintf("%s returned %s (%s)", w, errnoName(c.Got), how))
 	}
 	if !installed {
-		return "", "the canary's calls were denied, and nothing showed this policy's filter installed (no call reached the listener, no Seccomp_filters count): " + strings.Join(seen, ", ") + "; " + facts, nil
+		return "", "the canary's calls were denied, and nothing showed this policy's filter installed (no call reached the listener, no Seccomp_filters count): " + strings.Join(seen, ", ") + "; " + facts
 	}
-	return "canary " + strings.Join(seen, ", ") + "; " + facts, "", nil
+	return "canary " + strings.Join(seen, ", ") + "; " + facts, ""
 }
 
 // startSyscalls is Acquire's step, after the box's agent answered and
