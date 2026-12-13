@@ -20,6 +20,10 @@ import (
 
 const prSetDumpable = 4
 
+// fionread is FIONREAD (TIOCINQ on Linux): the bytes a pipe holds unread,
+// for a KeepBackground exec's hand-over (localexec.go, pipeHandover).
+const fionread = 0x541b
+
 // undumpable makes the agent non-dumpable (agent.go explains why).
 func undumpable() error {
 	if _, _, e := syscall.RawSyscall(syscall.SYS_PRCTL, prSetDumpable, 0, 0); e != 0 {

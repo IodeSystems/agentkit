@@ -13,7 +13,9 @@ package isolation
 // drain up to OutputGrace, then Wait returns. A background job skips the
 // group kill at exit until it is destroyed with its box. A KeepBackground
 // exec skips it too: what is left is adopted as stray jobs (stray.go), the
-// copiers go on into their ring, and Wait returns without the drain.
+// pipes' unread bytes are read into the exec's own sink, the copiers go on
+// into the strays' ring (pipehandover.go), and Wait returns without the
+// drain.
 //
 // Secrets (secret.go, mask.go): an exec's Secrets join its env, its
 // SecretFiles are written into the box's SecretDir before it starts and
@@ -485,10 +487,13 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 
 	var parentEnds []*os.File // closed after Start
 	var copiers sync.WaitGroup
-	copyOut := func(r *os.File, stream int) {
+	var pipes []*outPipe // the output pipes (not a pty's master): the hand-over's
+	copyOut := func(r *os.File, stream int) *outPipe {
+		op := newOutPipe(r)
 		copiers.Add(1)
 		go func() {
 			defer copiers.Done()
+			defer close(op.done)
 			defer r.Close()
 			buf := make([]byte, 32<<10)
 			for {
@@ -497,10 +502,15 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 					p.write(stream, buf[:n])
 				}
 				if err != nil {
+					if errors.Is(err, os.ErrDeadlineExceeded) && op.halting() {
+						op.drain(buf, func(b []byte) { p.write(stream, b) })
+						continue
+					}
 					return
 				}
 			}
 		}()
+		return op
 	}
 	fail := func(err error) (Process, error) {
 		for _, f := range parentEnds {
@@ -558,8 +568,7 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 			parentEnds = append(parentEnds, ir)
 			p.stdin = iw
 		}
-		copyOut(or, 1)
-		copyOut(er, 2)
+		pipes = append(pipes, copyOut(or, 1), copyOut(er, 2))
 	}
 	if err := cmd.Start(); err != nil {
 		if p.pty != nil {
@@ -629,7 +638,20 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 		}
 		drained := make(chan struct{})
 		go func() { copiers.Wait(); close(drained) }()
-		if strays := e.adoptStrays(p, left, drained, grace); len(strays) > 0 {
+		// Before the switch to the strays' ring, the hand-over: what the
+		// pipes hold now (everything the exec wrote before its exit among
+		// it) is written to the exec's own Stdout/Stderr, and the copiers
+		// wait; after it, they read on into the ring (pipeHandover).
+		if len(left) > 0 {
+			for _, op := range pipes {
+				op.halt()
+			}
+		}
+		strays := e.adoptStrays(p, left, drained, grace)
+		for _, op := range pipes {
+			op.resume()
+		}
+		if len(strays) > 0 {
 			// The strays hold the pipes: the copiers read on into their
 			// ring, and the exit does not wait on them.
 		} else if grace > 0 {

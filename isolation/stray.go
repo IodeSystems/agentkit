@@ -29,7 +29,10 @@ package isolation
 // exec (the box's ring size, masked as every job's output is, the exec's
 // mask carry-over moved over so no secret is split across the switch) that
 // every stray job of that exec replays: a pipe does not say which process
-// wrote. A server never blocks on a full pipe and never dies of SIGPIPE or
+// wrote. The switch is at the exit, exactly: what the pipes hold once the
+// leader is reaped is read into the exec's own sink first
+// (pipehandover.go), so nothing the exec wrote before it ends up in the
+// ring. A server never blocks on a full pipe and never dies of SIGPIPE or
 // EPIPE because its exec returned.
 //
 // THE KILL RULE (aw4): a stray is signalled ONE PID AT A TIME, never by
@@ -258,7 +261,8 @@ func (e *execEngine) adoptStrays(p *localProc, groups map[int]map[int]uint64, dr
 	}
 	// The switch: from here every byte read off the exec's pipes goes to
 	// the strays' ring, masked by the exec's own maskStreams (their
-	// carry-over with them).
+	// carry-over with them). The copiers are halted here, the pipes'
+	// pre-exit bytes already in the exec's sink (pipehandover.go).
 	p.outMu.Lock()
 	p.sink.mu.Lock()
 	so.sink.masks, p.sink.masks = p.sink.masks, [3]*maskStream{}
