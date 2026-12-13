@@ -1124,7 +1124,11 @@ func instanceDead(id, lock string) (bool, func()) {
 		return true, func() { _ = os.Remove(lock); f.Close() }
 	}
 	// Held. Dead only if the recorded process is not the one alive at its
-	// pid (the lock then is held by an fd that outlived it).
+	// pid. Two holders outlive their instance: an fd its process left to a
+	// child, and a PEER'S REAPER, which holds the lock it won while it
+	// removes the containers (every Driver on a daemon reaps every dead
+	// instance on it, so two hosts starting together race for the same
+	// one). Held is therefore not alive: only the recorded process is.
 	b := make([]byte, 64)
 	n, _ := f.ReadAt(b, 0)
 	f.Close()
@@ -1135,7 +1139,11 @@ func instanceDead(id, lock string) (bool, func()) {
 	}
 	st, ok := readStat(pid)
 	if !ok || (start != 0 && st.start != start) {
-		return true, func() {}
+		// The name goes too: with an outliving fd no one else ever would
+		// (its holder is not a reaper), and every later reaper would judge
+		// the same dead instance again. A peer reaper removes it anyway; a
+		// second remove is a no-op. The holder's fd keeps its inode.
+		return true, func() { _ = os.Remove(lock) }
 	}
 	return false, nil
 }
