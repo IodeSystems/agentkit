@@ -173,7 +173,10 @@ func TestTheClientTalksOnlyToThePinnedTrustKey(t *testing.T) {
 func TestAnUnenrolledKeyIsRefusedAtTheHandshake(t *testing.T) {
 	l := newLinked(t, false)
 	stranger, _ := securelink.GenerateKeypair()
-	if _, err := Dial(t.Context(), "unix://"+l.sock, stranger, l.pin(), DialOptions{Timeout: 5 * time.Second}); err == nil {
+	// The X25519 pin only: with the Ed25519 pin, Dial makes a call, which
+	// is refused per call too, and would hide a handshake that let it in.
+	pin := TrustKeys{X25519: l.pin().X25519}
+	if _, err := Dial(t.Context(), "unix://"+l.sock, stranger, pin, DialOptions{Timeout: 5 * time.Second}); err == nil {
 		t.Fatal("an unenrolled key completed the handshake")
 	}
 }
