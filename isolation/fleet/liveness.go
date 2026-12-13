@@ -179,10 +179,18 @@ func (m *Manager) Handover(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// releaseUnknown releases a box the Manager does not hold at mb (an
-// Acquire whose caller left, a sweep's find), bounded on its own ctx: the
-// caller's is done, or never was.
+// releaseUnknown releases a box the Manager does not hold at mb (a
+// sweep's find) and sends its box.reap.
 func (m *Manager) releaseUnknown(mb *member, inner, why string) {
+	m.event(m.releaseAt(mb, inner, why))
+}
+
+// releaseAt releases a box the Manager does not hold at mb (an Acquire
+// whose caller left, a sweep's find), bounded on its own ctx: the caller's
+// is done, or never was. It returns the box.reap without sending it: a
+// caller that also gives a slot back sends it after, so whoever acts on
+// box.reap finds the slot free.
+func (m *Manager) releaseAt(mb *member, inner, why string) Event {
 	ctx, cancel := context.WithTimeout(context.Background(), releaseBound)
 	defer cancel()
 	_, err := mb.rh.Release(own(ctx), inner, isolation.ReleaseOptions{Discard: true})
@@ -190,7 +198,7 @@ func (m *Manager) releaseUnknown(mb *member, inner, why string) {
 	if err != nil && !errors.Is(err, isolation.ErrNotFound) {
 		reason += ": the release failed: " + err.Error()
 	}
-	m.event(Event{Kind: "box.reap", Pool: mb.pool, Member: mb.id, Box: mb.id + "/" + inner, Reason: reason})
+	return Event{Kind: "box.reap", Pool: mb.pool, Member: mb.id, Box: mb.id + "/" + inner, Reason: reason}
 }
 
 // releaseBound bounds a release the Manager makes on its own.

@@ -261,10 +261,17 @@ func (p *Peer) write(f *frame) error {
 	b = append(b, '\n')
 	p.wmu.Lock()
 	defer p.wmu.Unlock()
-	select {
-	case <-p.done:
+	// p.ctx, not p.done: fail cancels p.ctx FIRST, and that cancel is
+	// what wakes every in-flight handler. Checking p.done alone left a
+	// window (cancel, then rw.Close, then close(done)) in which a handler
+	// that returned on its canceled ctx still got its reply onto the wire:
+	// the far end's pending call then SUCCEEDED, with whatever a canceled
+	// handler returns (often nil), after this end was closed, instead of
+	// failing with ErrClosed (TestClosingTheLinkFailsPendingCalls, about 1
+	// in 75 under -race). A write that took wmu before the cancel is one a
+	// handler finished before Close and is still sent.
+	if p.ctx.Err() != nil {
 		return ErrClosed
-	default:
 	}
 	if p.wfrozen.Load() {
 		return ErrClosed // handed over: the successor writes on this link

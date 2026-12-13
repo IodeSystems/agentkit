@@ -745,16 +745,26 @@ func (m *Manager) acquireAt(ctx, actx context.Context, mb *member, spec isolatio
 		b, res, err := mb.rh.Acquire(bctx, spec)
 		ch <- acquired{b, res, err}
 	}()
+	// done gives the slot back BEFORE it sends box.reap. The other order
+	// told a watcher "the box is gone" while the member still counted it
+	// (inflight and used not yet down): an Acquire made on that event
+	// found the member full (TestACanceledAcquireLeavesNoBoxOnTheMember,
+	// about 3 in 40 under -race). box.reap means the slot is free.
 	done := func(r acquired, why string) {
+		var reap *Event
 		if r.err == nil && why != "" {
 			_ = r.b.Close()
-			m.releaseUnknown(mb, r.b.ID(), why)
+			ev := m.releaseAt(mb, r.b.ID(), why)
+			reap = &ev
 		}
 		m.mu.Lock()
 		mb.inflight--
 		m.mu.Unlock()
 		if r.err != nil || why != "" {
 			m.unuse(mb)
+		}
+		if reap != nil {
+			m.event(*reap)
 		}
 	}
 	select {

@@ -222,6 +222,37 @@ func TestClosingTheLinkFailsPendingCalls(t *testing.T) {
 	}
 }
 
+// The order inside Close that the test above samples: fail cancels the
+// handlers' ctx before it closes the transport, so a handler that returns
+// on its canceled ctx replies inside that window. The reply got onto the
+// wire and the far end's pending call SUCCEEDED, with what a canceled
+// handler returns, after this end was closed (about 1 in 75 under -race).
+// Pinned here without the race: once the cancel has happened, a reply is
+// refused and the far end's call is not answered by it.
+func TestAReplyFromAHandlerCanceledByCloseIsNeverSent(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	replied := make(chan error, 1)
+	c, s := pair(t, func(ctx context.Context, p *Peer, m string, _ json.RawMessage) (any, error) {
+		close(started)
+		<-release
+		replied <- p.reply(new(int64), "answered after the close", nil)
+		return nil, nil
+	})
+	errc := make(chan error, 1)
+	go func() { errc <- c.Call(context.Background(), "slow", nil, nil) }()
+	<-started
+	s.cancel() // fail's first step, held there: the transport is still open
+	close(release)
+	if err := <-replied; !errors.Is(err, ErrClosed) {
+		t.Errorf("a reply after the cancel was written: %v", err)
+	}
+	s.Close()
+	if err := <-errc; !errors.Is(err, ErrClosed) {
+		t.Errorf("the pending call: %v", err)
+	}
+}
+
 // A sender's close can reach the far end before the call that names its
 // stream does: a refused tree (the host's limiter stops it before a frame
 // of the gzip buffer was flushed) is a stream.close and no data, sent
