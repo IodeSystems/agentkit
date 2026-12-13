@@ -93,3 +93,10 @@ Live against api.anthropic.com through dun. Gaps, proposals, next steps and bloc
 
 ## Done pointers
 Everything shipped, slices 1–N and the lifecycle, files, money and OAuth work, the capability record slices, the corrallm v0.24.0 upgrade: `plan/done.md`.
+
+## Dogfooding findings from boxrun (2026-12-13), to fix after the security merges
+1. `Limits` has no CPU cap (cpu.max). CPUWeight is written on the box's own cgroup, which has no siblings, so it has no effect. Add CPUMax, and apply the weight one level up, or document it.
+2. There is no helper to find or make a delegated `CgroupParent`. The tests, docker.go and boxrun each work it out separately.
+3. KindHost refuses Limits and Cgroup. A host-kind run should be able to take a cgroup with limits.
+4. A named mount can't share the user's warm build cache. Shared RW is refused, and an owner-scoped mount starts cold. Allow it opt-in, with cache.no-poison dropped (the claim logic already does that).
+5. There is no admission across processes. A LocalHost belongs to one process. A machine-wide slot budget (boxrun's flock slots) may belong in isolation.
