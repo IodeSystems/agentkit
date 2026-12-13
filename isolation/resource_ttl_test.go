@@ -19,7 +19,7 @@ import (
 func acquireAsync(ctx context.Context, b Box, name string) <-chan error {
 	ch := make(chan error, 1)
 	go func() {
-		_, err := b.AcquireResource(ctx, name, nil)
+		_, err := b.AcquireResource(ctx, name, ResourceAcquireOptions{})
 		ch <- err
 	}()
 	return ch
@@ -50,7 +50,7 @@ func TestAtCapacityQueuesFIFOAndStartsOnRelease(t *testing.T) {
 	p.slots = 1
 	h, d, evs := resHost(t, reg(p), nil)
 	a, b, c := procBox(t, h, d, Spec{}), procBox(t, h, d, Spec{}), procBox(t, h, d, Spec{})
-	if _, err := a.AcquireResource(mine(t), "db", nil); err != nil {
+	if _, err := a.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	bDone := acquireAsync(mine(t), b, "db")
@@ -116,10 +116,10 @@ func TestNoWaitReturnsAtCapacity(t *testing.T) {
 	p.slots, p.retry = 1, 10*time.Second
 	h, d, _ := resHost(t, reg(p), nil)
 	a, b := procBox(t, h, d, Spec{}), procBox(t, h, d, Spec{})
-	if _, err := a.AcquireResource(mine(t), "db", nil); err != nil {
+	if _, err := a.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := b.AcquireResource(WithResourceOptions(mine(t), ResourceOptions{NoWait: true}), "db", nil)
+	_, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{NoWait: true})
 	var ac *AtCapacityError
 	if !errors.Is(err, ErrAtCapacity) || !errors.As(err, &ac) || ac.RetryAfter != 10*time.Second || ac.Name != "db" {
 		t.Fatalf("got %v", err)
@@ -136,7 +136,7 @@ func TestTheQueueGivesUpWithTheCtx(t *testing.T) {
 	p.slots = 1
 	h, d, evs := resHost(t, reg(p), nil)
 	a, b := procBox(t, h, d, Spec{}), procBox(t, h, d, Spec{})
-	if _, err := a.AcquireResource(mine(t), "db", nil); err != nil {
+	if _, err := a.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(mine(t))
@@ -167,7 +167,7 @@ func TestInventoryCountsFreeInUseQueued(t *testing.T) {
 	h.clk = clk
 	a, b, c := procBox(t, h, d, Spec{}), procBox(t, h, d, Spec{}), procBox(t, h, d, Spec{})
 	for _, x := range []Box{a, b} {
-		if _, err := x.AcquireResource(mine(t), "db", nil); err != nil {
+		if _, err := x.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -198,14 +198,14 @@ func TestAPendingAcquireShowsPositionAndEstimatedWait(t *testing.T) {
 	h.clk = clk
 	a, b, c := procBox(t, h, d, Spec{}), procBox(t, h, d, Spec{}), procBox(t, h, d, Spec{})
 	// One hold of 3 minutes, for the estimate.
-	if _, err := a.AcquireResource(mine(t), "db", nil); err != nil {
+	if _, err := a.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	clk.advance(3 * time.Minute)
 	if err := a.ReleaseResource(mine(t), "db", ResourceReleaseOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.AcquireResource(mine(t), "db", nil); err != nil {
+	if _, err := a.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	bDone := acquireAsync(mine(t), b, "db")
@@ -242,7 +242,7 @@ func ttlHost(t *testing.T, r ResourceRegistration) (*LocalHost, procDriver, *hos
 func TestTheTTLIsCappedAtMax(t *testing.T) {
 	h, d, _, _, clk := ttlHost(t, ResourceRegistration{MaxTTL: time.Hour})
 	b := procBox(t, h, d, Spec{})
-	f, err := b.AcquireResource(WithResourceOptions(mine(t), ResourceOptions{TTL: 2 * time.Hour}), "db", nil)
+	f, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{TTL: 2 * time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +294,7 @@ func TestNoDefaultTTLLivesAsLongAsTheBox(t *testing.T) {
 func TestRequireTTLRefusesAnAcquireWithout(t *testing.T) {
 	h, d, _, p, _ := ttlHost(t, ResourceRegistration{RequireTTL: true})
 	b := procBox(t, h, d, Spec{})
-	if _, err := b.AcquireResource(mine(t), "db", nil); !errors.Is(err, ErrDenied) || !strings.Contains(err.Error(), "TTL") {
+	if _, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); !errors.Is(err, ErrDenied) || !strings.Contains(err.Error(), "TTL") {
 		t.Fatalf("runtime: %v", err)
 	}
 	if _, _, err := h.Acquire(mine(t), Spec{Kind: d.kind, Resources: []Resource{{Name: "db"}}}); !errors.Is(err, ErrDenied) {
@@ -303,7 +303,7 @@ func TestRequireTTLRefusesAnAcquireWithout(t *testing.T) {
 	if p.count("acquire") != 0 {
 		t.Fatal("the provider ran")
 	}
-	if _, err := b.AcquireResource(WithResourceOptions(mine(t), ResourceOptions{TTL: time.Hour}), "db", nil); err != nil {
+	if _, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{TTL: time.Hour}); err != nil {
 		t.Fatalf("with a TTL: %v", err)
 	}
 }
@@ -385,6 +385,10 @@ func TestOnExpireKillKillsThenReleases(t *testing.T) {
 func waitReason(t *testing.T, evs *hostEvents, box, reason string) {
 	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
+	// The cond is woken at the deadline too: an event that never comes
+	// fails the test, not hangs it.
+	wake := time.AfterFunc(20*time.Second, func() { evs.mu.Lock(); evs.cond.Broadcast(); evs.mu.Unlock() })
+	defer wake.Stop()
 	for time.Now().Before(deadline) {
 		evs.mu.Lock()
 		for _, e := range evs.evs {
@@ -464,7 +468,7 @@ func TestTheResourceCallsCrossTheWire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := b.AcquireResource(sess, "db", nil)
+	f, err := b.AcquireResource(sess, "db", ResourceAcquireOptions{})
 	if err != nil || f.Env["PGUSER"] != "u" || f.Expires.IsZero() {
 		t.Fatalf("acquire: %+v %v", f, err)
 	}
@@ -490,13 +494,13 @@ func TestTheResourceCallsCrossTheWire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = b2.AcquireResource(WithResourceOptions(WithSession(t.Context(), "s2"), ResourceOptions{NoWait: true}), "db", nil)
+	_, err = b2.AcquireResource(WithSession(t.Context(), "s2"), "db", ResourceAcquireOptions{NoWait: true})
 	var ac *AtCapacityError
 	if !errors.As(err, &ac) || !errors.Is(err, ErrAtCapacity) || ac.RetryAfter != 7*time.Second {
 		t.Fatalf("at capacity over the wire: %v", err)
 	}
 	// s2 on s1's box is Sideways.
-	if _, err := b.AcquireResource(WithSession(t.Context(), "s2"), "db", nil); err != nil {
+	if _, err := b.AcquireResource(WithSession(t.Context(), "s2"), "db", ResourceAcquireOptions{}); err != nil {
 		// b is s1's handle: the call is decided as its opener, s1.
 		t.Fatalf("a handle's call is its opener's: %v", err)
 	}
@@ -557,7 +561,7 @@ func TestTheFactsFileOfAWorkspaceExecCountsAsAUser(t *testing.T) {
 	p := newFakeRes("db")
 	h, d, _ := resHost(t, reg(p), nil)
 	b := procBox(t, h, d, Spec{})
-	if _, err := b.AcquireResource(mine(t), "db", nil); err != nil {
+	if _, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	w, err := b.Workspace(mine(t), WorkspaceSpec{Name: "w1", Owner: me.ID})

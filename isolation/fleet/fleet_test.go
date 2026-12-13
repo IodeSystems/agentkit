@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -846,5 +847,87 @@ func TestAPreemptReachesTheHolderWithItsDeadline(t *testing.T) {
 	ms, _ := f.m.Members(t.Context())
 	if len(ms) != 1 || !ms[0].Preempted.Equal(dl) {
 		t.Errorf("members: %+v", ms)
+	}
+}
+
+// optsBox is a member's box as its host would answer AcquireResource at
+// capacity, from the options that reached it: NoWait is *AtCapacityError
+// at once, anything else waits for a slot that never comes (until ctx);
+// the facts carry the TTL asked. What the fleet forwards is all it sees.
+type optsBox struct {
+	isolation.Box
+	mu   sync.Mutex
+	seen []isolation.ResourceAcquireOptions
+}
+
+func (b *optsBox) AcquireResource(ctx context.Context, name string, opts isolation.ResourceAcquireOptions) (isolation.ResourceFacts, error) {
+	b.mu.Lock()
+	b.seen = append(b.seen, opts)
+	b.mu.Unlock()
+	if opts.NoWait {
+		return isolation.ResourceFacts{}, &isolation.AtCapacityError{Name: name, RetryAfter: 7 * time.Second}
+	}
+	if opts.TTL > 0 {
+		return isolation.ResourceFacts{TTL: opts.TTL, Env: maps.Clone(opts.Params)}, nil
+	}
+	<-ctx.Done()
+	return isolation.ResourceFacts{}, ctx.Err()
+}
+
+// TTL, NoWait and Params reach the member's box through the fleet, from a
+// client in process and from one over a link to the Manager, and come
+// back honored: NoWait is *AtCapacityError at once (not a wait), the TTL
+// is in the facts. They are AcquireResource arguments; as ctx values
+// they were lost at the first hop that built a fresh ctx, with no error.
+// (That the member's LocalHost honors them over a link is
+// TestATTLAskedOverTheLinkIsTheExpiryTheHostRecordsAndKeeps and
+// TestNoWaitAskedOverTheLinkFailsAtOnceInsteadOfQueueing.)
+func TestTTLAndNoWaitReachTheMemberThroughTheFleet(t *testing.T) {
+	att := &keyed{}
+	var mu sync.Mutex
+	var boxes []*optsBox
+	var f *fixture
+	f = newFixture(t, []Pool{{Name: "c", Provider: Static(func(ctx context.Context, m string) error { return f.recreate(ctx, m) }), Attestor: att}}, nil)
+	f.enroll(att, "a", memberOpt{pool: "c", wrap: func(b isolation.Box) isolation.Box {
+		ob := &optsBox{Box: b}
+		mu.Lock()
+		boxes = append(boxes, ob)
+		mu.Unlock()
+		return ob
+	}})
+	spec := hostSpec(nil)
+	spec.Reuse = isolation.ReuseOwner
+	owner := isolation.Identity{ID: "unix:owner", Owner: true}
+	direct, _, err := f.m.Acquire(isolation.WithIdentity(t.Context(), owner), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer direct.Close()
+	rh := serveManager(t, f, owner)
+	linked, _, err := rh.Acquire(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer linked.Close()
+	for _, c := range []struct {
+		name string
+		b    isolation.Box
+	}{{"in process", direct}, {"over a link", linked}} {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		_, err := c.b.AcquireResource(ctx, "db", isolation.ResourceAcquireOptions{NoWait: true})
+		var ac *isolation.AtCapacityError
+		if !errors.As(err, &ac) || ac.RetryAfter != 7*time.Second || ctx.Err() != nil {
+			t.Errorf("%s: NoWait: %v (ctx %v), want *AtCapacityError at once", c.name, err, ctx.Err())
+		}
+		fs, err := c.b.AcquireResource(ctx, "db", isolation.ResourceAcquireOptions{TTL: time.Hour, Params: map[string]string{"template": "t1"}})
+		if err != nil || fs.TTL != time.Hour || fs.Env["template"] != "t1" {
+			t.Errorf("%s: TTL: %+v %v, want the hour and the params at the member", c.name, fs, err)
+		}
+		cancel()
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(boxes) != 2 {
+		t.Fatalf("%d member boxes, want 2", len(boxes))
 	}
 }

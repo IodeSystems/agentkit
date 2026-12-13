@@ -40,6 +40,10 @@ type procDriver struct {
 }
 
 func (d procDriver) Kind() Kind { return d.kind }
+
+// boxFacts: a test-proc box's facts directory is its own, made under the
+// test's parent (testResourcesDirEnv).
+func (d procDriver) boxFacts() bool { return true }
 func (d procDriver) Probe() Probe {
 	return Probe{Kind: d.kind, Implemented: true, Available: true}
 }

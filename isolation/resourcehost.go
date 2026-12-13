@@ -81,6 +81,12 @@ type heldRes struct {
 	maxTTL    time.Duration
 	timers    []func() bool
 	lastUsage ResourceUsage
+	// expiring is set, once and for good, when the expiry at expires
+	// begins (expire): from then an extension is refused (ErrGone), so an
+	// Extend that returned success always means the resource lives to the
+	// expiry it returned, never "torn down anyway" by an expiry already
+	// on its way.
+	expiring bool
 }
 
 // boxResHost is a box's resources at the host.
@@ -813,9 +819,17 @@ func (h *LocalHost) armTimers(b *localBox, hr *heldRes) {
 // release, or taint the box and destroy it after Grace. A prestart
 // resource is mounted: it goes with its box, which is released (kill) or
 // tainted and released after Grace.
+//
+// The check that the expiry is still at and the mark that it has begun
+// are one step under res.mu: an extension either lands first (and this
+// expiry is not current: nothing happens) or finds the mark and is
+// refused. There is no third order.
 func (h *LocalHost) expire(b *localBox, hr *heldRes, at time.Time) {
 	b.res.mu.Lock()
-	current := b.res.held[hr.name] == hr && hr.expires.Equal(at)
+	current := b.res.held[hr.name] == hr && hr.expires.Equal(at) && !hr.expiring
+	if current {
+		hr.expiring = true
+	}
 	b.res.mu.Unlock()
 	if !current {
 		return
@@ -824,11 +838,14 @@ func (h *LocalHost) expire(b *localBox, hr *heldRes, at time.Time) {
 	h.resEvent(t, "resource.expired", ResourceNotice{Name: hr.name, At: at})
 	if hr.phase == PhasePrestart {
 		if hr.onExpire == OnExpireKill {
+			// Said before the release, which ends the box's record.
+			h.resEvent(t, "resource.expired", ResourceNotice{Name: hr.name, At: at, Reason: "killed"})
 			_, _ = h.release(context.Background(), b, ReleaseOptions{Discard: true}, "resource "+hr.name+" expired")
 			return
 		}
 		_ = h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels},
 			[]ResourceRelease{{Name: hr.name, Error: "expired while mounted: the box is released after its grace"}}, nil)
+		defer h.resEvent(t, "resource.expired", ResourceNotice{Name: hr.name, At: at, Reason: "tainted"}) // once Grace is set
 		h.armGrace(b, hr, func() {
 			_, _ = h.release(context.Background(), b, ReleaseOptions{Discard: true}, "resource "+hr.name+" expired")
 		})
@@ -836,7 +853,7 @@ func (h *LocalHost) expire(b *localBox, hr *heldRes, at time.Time) {
 	}
 	unlock := b.res.lock(hr.name)
 	b.res.mu.Lock()
-	current = b.res.held[hr.name] == hr && hr.expires.Equal(at)
+	current = b.res.held[hr.name] == hr // a release may have run meanwhile
 	b.res.mu.Unlock()
 	if !current {
 		unlock()
@@ -914,6 +931,10 @@ func (h *LocalHost) extend(b *localBox, name string, d time.Duration, heartbeat 
 			return time.Time{}, nil
 		}
 		return time.Time{}, fmt.Errorf("isolation: resource %s has no TTL: it lives as long as the box", name)
+	}
+	if hr.expiring {
+		return time.Time{}, fmt.Errorf("isolation: resource %s expired at %s and its expiry has begun: too late to extend: %w",
+			name, hr.expires.Format(time.RFC3339), ErrGone)
 	}
 	now := h.clk.Now()
 	next := hr.expires.Add(d)
@@ -1072,6 +1093,41 @@ func isDevice(p string) bool {
 
 // --- at Acquire -------------------------------------------------------
 
+// boxFacter is a driver whose every box has ResourcesDir on a tmpfs of its
+// own, seen by no other box and gone with it (bwrap's /run, docker's
+// /run/isolation). A kind without one (host, landlock: /run is the
+// host's) takes no resource: its facts directory would be shared by
+// every box on the machine, or not there at all.
+type boxFacter interface{ boxFacts() bool }
+
+func kindTakesResources(k Kind) bool {
+	d, ok := driverOf(k).(boxFacter)
+	return ok && d.boxFacts()
+}
+
+func (bwrapDriver) boxFacts() bool   { return true }
+func (*dockerDriver) boxFacts() bool { return true }
+
+// boxTakesResources says whether a box of spec gets a facts directory and
+// ISOLATION_RESOURCES: only when its kind has one of its own and there is
+// a resource it could take (a registration on this host, or one the Spec
+// names). Any other box's env is exactly what it was before resources
+// existed: a variable naming a directory that is not there, or that no
+// resource will ever fill, is a claim the box cannot keep (docker's
+// env.clean is checked against it).
+func (h *LocalHost) boxTakesResources(spec Spec) bool {
+	return kindTakesResources(spec.Kind) && (len(h.cfg.Policy.Resources) > 0 || len(spec.Resources) > 0)
+}
+
+// checkKindTakesResources refuses a Spec with Resources on a kind that has
+// no facts directory of its own, before anything is acquired.
+func checkKindTakesResources(spec Spec) error {
+	if len(spec.Resources) == 0 || kindTakesResources(spec.Kind) {
+		return nil
+	}
+	return fmt.Errorf("isolation: Spec.Resources on a %s box: it has no facts directory of its own (a tmpfs only it sees), so it takes no resource: %w", spec.Kind, ErrNotImplemented)
+}
+
 // gateSpecResources gates every registration spec names (the caller is the
 // box's holder): before anything is acquired.
 func (h *LocalHost) gateSpecResources(ctx context.Context, t resTarget, spec Spec) error {
@@ -1167,10 +1223,10 @@ func (h *LocalHost) adoptPrestart(b *localBox, hs []*heldRes) {
 
 // --- Box calls --------------------------------------------------------
 
-func (x *boxHandle) AcquireResource(ctx context.Context, name string, params map[string]string) (ResourceFacts, error) {
+func (x *boxHandle) AcquireResource(ctx context.Context, name string, opts ResourceAcquireOptions) (ResourceFacts, error) {
 	b := x.b
-	o := resourceOptionsFrom(ctx)
-	r := Resource{Name: name, Params: params, TTL: o.TTL, NoWait: o.NoWait}
+	params := opts.Params
+	r := Resource{Name: name, Params: params, TTL: opts.TTL, NoWait: opts.NoWait}
 	if err := checkName("resource", name); err != nil {
 		return ResourceFacts{}, err
 	}
@@ -1185,6 +1241,10 @@ func (x *boxHandle) AcquireResource(ctx context.Context, name string, params map
 	}
 	if err := checkResourceParams(r, &reg, nil, b.spec.HostPorts); err != nil {
 		return ResourceFacts{}, err
+	}
+	if !b.takesRes {
+		// Before the provider makes anything the box could never take.
+		return ResourceFacts{}, fmt.Errorf("isolation: resource %s: a %s box has no facts directory of its own (a tmpfs only it sees), so it takes no resource: %w", name, b.spec.Kind, ErrNotImplemented)
 	}
 	return b.h.acquireRuntime(ctx, b, r)
 }
@@ -1231,12 +1291,15 @@ func (x *boxHandle) HeartbeatResources(ctx context.Context) error {
 	}
 	x.b.res.mu.Unlock()
 	sort.Strings(names)
+	// One whose expiry has begun (ErrGone) does not stop the rest being
+	// renewed; the caller still hears of it.
+	var errs []error
 	for _, n := range names {
 		if _, err := x.b.h.extend(x.b, n, 0, true); err != nil && !errors.Is(err, ErrNotFound) {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // The root box is the host itself: no box agent to deliver a resource into
@@ -1249,7 +1312,7 @@ func (r *rootBox) resourceErr(ctx context.Context, op string) error {
 	return fmt.Errorf("isolation: the root box holds no resources (%s): it has no box agent to deliver one into: %w", op, ErrNotImplemented)
 }
 
-func (r *rootBox) AcquireResource(ctx context.Context, name string, params map[string]string) (ResourceFacts, error) {
+func (r *rootBox) AcquireResource(ctx context.Context, name string, opts ResourceAcquireOptions) (ResourceFacts, error) {
 	return ResourceFacts{}, r.resourceErr(ctx, "acquire "+name)
 }
 func (r *rootBox) ReleaseResource(ctx context.Context, name string, opts ResourceReleaseOptions) error {

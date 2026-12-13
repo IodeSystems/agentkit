@@ -361,7 +361,7 @@ func rootProvided() Provided { return Provided{Kind: KindHost, Arch: runtime.GOA
 
 // initBox sends the box agent its config: before the box is handed out, so
 // its first exec already carries Provided.
-func (h *LocalHost) initBox(ctx context.Context, sc *RemoteScope, pv Provided, secrets []string, files map[string]string) error {
+func (h *LocalHost) initBox(ctx context.Context, sc *RemoteScope, pv Provided, secrets []string, files map[string]string, takesRes bool) error {
 	c := h.cfg.Box
 	c.Provided = pv
 	c.Secrets = append(slices.Clone(c.Secrets), secrets...)
@@ -373,7 +373,7 @@ func (h *LocalHost) initBox(ctx context.Context, sc *RemoteScope, pv Provided, s
 		maps.Copy(c.SecretFiles, files)
 	}
 	c.Scratch = boxScratchOf(pv.Kind) // where its workspaces live
-	c.Resources = true                // its facts directory (resourceagent.go)
+	c.Resources = takesRes            // its facts directory (resourceagent.go)
 	return sc.Peer().Call(ctx, "box.init", c, nil)
 }
 
@@ -419,6 +419,9 @@ type localBox struct {
 	wsPending map[string]bool
 	// res is the box's resources (resourcehost.go).
 	res *boxResHost
+	// takesRes: the box has a facts directory (boxTakesResources), so it
+	// can take a resource.
+	takesRes bool
 }
 
 func (h *LocalHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) {
@@ -575,6 +578,9 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	// starts, their mounts the box's binds, picked again so they narrow
 	// what it claims. Every failure from here destroys them, after the box
 	// is gone; once the box holds them, its release does.
+	if err := checkKindTakesResources(spec); err != nil {
+		return nil, Resolution{}, err
+	}
 	rt := resTarget{id: id, owner: who.ID, labels: spec.Labels, hostPorts: spec.HostPorts}
 	if err := h.gateSpecResources(ctx, rt, spec); err != nil {
 		return nil, Resolution{}, err
@@ -597,6 +603,9 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 			return nil, Resolution{}, err
 		}
 		spec.Kind, bound.Kind = res.Kind, res.Kind
+		if err := checkKindTakesResources(spec); err != nil {
+			return nil, Resolution{}, err
+		}
 	}
 
 	// The initial workspace's leases come FIRST, all or none: their
@@ -645,7 +654,8 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	// What THIS box gets (forSpec), not the driver's probe-wide claim.
 	pv := provided(fresh)
 	pv.Image = st.Provided.Image // the digest that ran (docker)
-	if err := h.initBox(ctx, scope, pv, secEnv, secFiles); err != nil {
+	takesRes := h.boxTakesResources(spec)
+	if err := h.initBox(ctx, scope, pv, secEnv, secFiles, takesRes); err != nil {
 		_ = scope.Close()
 		_ = st.Kill()
 		_ = st.Wait()
@@ -654,7 +664,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	}
 	b := &localBox{h: h, id: id, spec: spec, pv: pv, owner: who.ID, created: time.Now(), hostname: st.Hostname,
 		st: st, scope: scope, pushed: map[TreeRef]bool{}, handles: 1,
-		ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}, res: newBoxResHost()}
+		ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}, res: newBoxResHost(), takesRes: takesRes}
 	// From here the box's release gives the prestart resources back.
 	h.adoptPrestart(b, pre)
 	adopted = true

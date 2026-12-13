@@ -251,6 +251,9 @@ type memberOpt struct {
 	dirty   bool
 	preempt func(ctx context.Context) (time.Time, error)
 	onEvent func(isolation.Event)
+	// wrap, when set, is what the member serves in place of each box its
+	// host hands out (a box that records the calls that reach it).
+	wrap func(isolation.Box) isolation.Box
 }
 
 // testMember is one running member.
@@ -322,7 +325,11 @@ func (h testHost) Acquire(ctx context.Context, spec isolation.Spec) (isolation.B
 		spec.Kind, spec.Policy = isolation.KindHost, nil
 		spec.Env = testEnv
 	}
-	return h.LocalHost.Acquire(ctx, spec)
+	b, res, err := h.LocalHost.Acquire(ctx, spec)
+	if err == nil && h.o.wrap != nil {
+		b = h.o.wrap(b)
+	}
+	return b, res, err
 }
 
 func (h testHost) Release(ctx context.Context, id string, opts isolation.ReleaseOptions) (isolation.CleanupReport, error) {
@@ -395,7 +402,7 @@ func (f *fixture) startMember(o memberOpt) *testMember {
 	}
 	tm.host = h
 	var served isolation.Host = h
-	if o.fake != "" || o.dirty {
+	if o.fake != "" || o.dirty || o.wrap != nil {
 		served = testHost{LocalHost: h, o: o}
 	}
 	ctx, cancel := context.WithCancel(context.Background())

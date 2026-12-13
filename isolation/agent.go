@@ -77,7 +77,9 @@ type BoxAgentConfig struct {
 	// Resources: the box takes box resources (design §4b): the agent makes
 	// its facts directory (ResourcesDir, on the box's tmpfs, 0700) and puts
 	// it in every exec's env as ISOLATION_RESOURCES, and serves the host's
-	// res.* calls. Set by a LocalHost for every box.
+	// res.* calls. Set by a LocalHost only for a box that can take one
+	// (boxTakesResources: a kind with a facts directory of its own, and a
+	// registration or a Spec resource); any other box's env is unchanged.
 	Resources bool `json:"resources,omitempty"`
 }
 

@@ -225,13 +225,13 @@ func TestTheRootBoxHoldsNoResourceAndIsTheOwnersToAsk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.AcquireResource(owner, "db", nil); !errors.Is(err, ErrNotImplemented) {
+	if _, err := b.AcquireResource(owner, "db", ResourceAcquireOptions{}); !errors.Is(err, ErrNotImplemented) {
 		t.Errorf("acquire: %v", err)
 	}
 	if err := b.ReleaseResource(owner, "db", ResourceReleaseOptions{Force: true}); !errors.Is(err, ErrNotImplemented) {
 		t.Errorf("release: %v", err)
 	}
-	if _, err := b.AcquireResource(WithIdentity(t.Context(), Identity{ID: "s"}), "db", nil); !errors.Is(err, ErrDenied) {
+	if _, err := b.AcquireResource(WithIdentity(t.Context(), Identity{ID: "s"}), "db", ResourceAcquireOptions{}); !errors.Is(err, ErrDenied) {
 		t.Errorf("a session's acquire on the root box: %v", err)
 	}
 }
