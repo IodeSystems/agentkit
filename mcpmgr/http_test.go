@@ -272,7 +272,7 @@ func TestHTTP_401MidSessionRetriesAStreamingRequest(t *testing.T) {
 	ts := httptest.NewServer(f)
 	defer ts.Close()
 	box := &tokenBox{tok: "tok"}
-	c := newHTTPClient(ts.URL, nil, newAuthHooks(box.authorization, box.refreshTo("tok2")))
+	c := newHTTPClient(ts.URL, nil, newAuthHooks(box.authorization, box.refreshTo("tok2")), 0)
 	defer c.close()
 	ctx := context.Background()
 	if err := c.call(ctx, "initialize", map[string]any{}, nil); err != nil {
@@ -337,7 +337,7 @@ func TestHTTP_Concurrent401sRefreshOnce(t *testing.T) {
 	ts := httptest.NewServer(f)
 	defer ts.Close()
 	box := &tokenBox{tok: "tok"}
-	c := newHTTPClient(ts.URL, nil, newAuthHooks(box.authorization, box.refreshTo("tok2")))
+	c := newHTTPClient(ts.URL, nil, newAuthHooks(box.authorization, box.refreshTo("tok2")), 0)
 	defer c.close()
 	ctx := context.Background()
 	if err := c.call(ctx, "initialize", map[string]any{}, nil); err != nil {

@@ -36,7 +36,6 @@ package mcpmgr
 // is the relay's error; no header value is ever written into it.
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -67,6 +66,12 @@ type HTTPRelayConfig struct {
 	// answered since a request was sent is not answered again. nil: the
 	// relay's own.
 	Gate *ChallengeGate
+	// MaxFrameBytes caps one message either way (framecap.go): a reply
+	// body, an SSE line and an SSE event's data from the server, and a line
+	// the engine writes. 0 = DefaultMaxFrameBytes (256 MiB). Over it, a
+	// request is answered with a JSON-RPC error naming the cap, the GET
+	// stream is reopened, and Write fails.
+	MaxFrameBytes int64
 }
 
 // relayErrorCode is the JSON-RPC code of a request the relay could not
@@ -161,6 +166,12 @@ func (r *httpRelay) Write(b []byte) (int, error) {
 	r.inMu.Lock()
 	defer r.inMu.Unlock()
 	r.inBuf = append(r.inBuf, b...)
+	// Checked once whole lines are split off below, but the bytes are
+	// already held: bound a line with no end before it grows further.
+	if int64(len(r.inBuf)) > frameCap(r.cfg.MaxFrameBytes) && bytes.IndexByte(r.inBuf, '\n') < 0 {
+		r.inBuf = nil
+		return 0, &FrameTooLargeError{Limit: frameCap(r.cfg.MaxFrameBytes), What: "a line the engine wrote", Raise: raiseRelay}
+	}
 	rest := r.inBuf
 	for {
 		i := bytes.IndexByte(rest, '\n')
@@ -281,12 +292,16 @@ func (r *httpRelay) exchange(ctx context.Context, line []byte, key, method strin
 	}
 	ct, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if ct == "text/event-stream" {
-		if r.readEvents(resp.Body, key, method) {
+		got, err := r.readEvents(resp.Body, key, method)
+		if got {
 			return nil
+		}
+		if err != nil {
+			return err
 		}
 		return errors.New("mcp: the stream ended without a response")
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(newCappedReader(resp.Body, r.cfg.MaxFrameBytes, "an HTTP reply body", raiseRelay))
 	if err != nil {
 		return err
 	}
@@ -301,11 +316,11 @@ func (r *httpRelay) exchange(ctx context.Context, line []byte, key, method strin
 
 // readEvents emits each SSE event's message until the response to key
 // (true), or the end of the stream (false). key "" (the GET stream) reads
-// to the end.
-func (r *httpRelay) readEvents(body io.Reader, key, method string) bool {
-	// ReadString, not a Scanner: one event is one message, and a tool
-	// result is routinely megabytes.
-	br := bufio.NewReader(body)
+// to the end. err is a line or event over the frame cap, which ends it.
+func (r *httpRelay) readEvents(body io.Reader, key, method string) (bool, error) {
+	// A line reader, not a Scanner: one event is one message, and a tool
+	// result is routinely megabytes. Bounded by the frame cap.
+	fr := newFrameReader(body, r.cfg.MaxFrameBytes, "an SSE line of an HTTP reply", raiseRelay)
 	var data strings.Builder
 	flush := func() bool {
 		if data.Len() == 0 {
@@ -316,20 +331,23 @@ func (r *httpRelay) readEvents(body io.Reader, key, method string) bool {
 		return got
 	}
 	for {
-		line, err := br.ReadString('\n')
+		line, err := fr.readLine()
+		if errors.Is(err, ErrFrameTooLarge) {
+			return false, err
+		}
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
 			if flush() {
-				return true
+				return true, nil
 			}
 		} else if v, ok := strings.CutPrefix(line, "data:"); ok {
-			if data.Len() > 0 {
-				data.WriteByte('\n')
+			if err := appendEventData(&data, strings.TrimPrefix(v, " "), fr.max,
+				"an SSE event of an HTTP reply", raiseRelay); err != nil {
+				return false, err
 			}
-			data.WriteString(strings.TrimPrefix(v, " "))
 		}
 		if err != nil {
-			return flush()
+			return flush(), nil
 		}
 	}
 }
@@ -537,9 +555,12 @@ func (r *httpRelay) getLoop() {
 		} else {
 			var n countingReader
 			n.r = resp.Body
-			r.readEvents(&n, "", "")
+			// Over the cap: reopen after the backoff, which a stream that
+			// failed does not reset (a server that floods every stream
+			// would otherwise be read at full rate).
+			_, ferr := r.readEvents(&n, "", "")
 			resp.Body.Close()
-			if n.n > 0 {
+			if n.n > 0 && ferr == nil {
 				backoff = time.Second
 			}
 		}
