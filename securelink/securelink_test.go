@@ -497,7 +497,7 @@ func TestAnotherKeyCannotResumeASession(t *testing.T) {
 	orig, _ := connect(owner)
 	// The thief knows the id (it is no secret) and names it.
 	th := &ResumeClient{Prologue: "p", Static: thief, PeerStatic: s.Public}
-	th.s = NewSession(orig.ID, nil)
+	th.SetSession(NewSession(orig.ID, nil))
 	got, resumed := connect(th)
 	if resumed || got.ID == orig.ID {
 		t.Errorf("another key resumed %s", orig.ID)

@@ -73,6 +73,23 @@ type ResumeServer struct {
 // Serve runs the handshake on c and attaches it to its session, a resumed
 // one or a new one. On error c is closed.
 func (sv *ResumeServer) Serve(ctx context.Context, c Conn) (s *Session, resumed bool, err error) {
+	return sv.ServeWith(ctx, c, nil)
+}
+
+// ServeWith is Serve with one more check for this connection only, run
+// inside the handshake after Verify (and again with it at registration):
+// a refusal sends nothing back. It is for a transport set up for one peer
+// (a WebRTC channel a device asked for inside its tunnel): another key's
+// handshake must not complete on it, not complete and then be cut. It
+// narrows Verify; it cannot change who the peer is (Verify's Accepted).
+func (sv *ResumeServer) ServeWith(ctx context.Context, c Conn, check func(Hello) error) (s *Session, resumed bool, err error) {
+	verify := func(h Hello) (Accepted, error) {
+		a, err := sv.Verify(h)
+		if err == nil && check != nil {
+			err = check(h)
+		}
+		return a, err
+	}
 	var old *Session
 	var peerRecv uint64
 	var welcome resumeWelcome
@@ -81,7 +98,7 @@ func (sv *ResumeServer) Serve(ctx context.Context, c Conn) (s *Session, resumed 
 		if sv.Verify == nil {
 			return Accepted{}, errors.New("securelink: no Verifier")
 		}
-		a, err := sv.Verify(h)
+		a, err := verify(h)
 		if err != nil {
 			return Accepted{}, err
 		}
@@ -129,7 +146,7 @@ func (sv *ResumeServer) Serve(ctx context.Context, c Conn) (s *Session, resumed 
 	// after proveWithin.
 	var stale []*Session
 	sv.mu.Lock()
-	if _, err := sv.Verify(hello); err != nil {
+	if _, err := verify(hello); err != nil {
 		sv.mu.Unlock()
 		_ = t.Close()
 		return nil, false, err
@@ -212,6 +229,29 @@ type ResumeClient struct {
 }
 
 // Session is the current session (nil before the first Connect).
+// SetSession makes s the client's session: the next Connect asks to
+// resume it. For tests (a hello naming a chosen id) and for a client that
+// keeps its session across a restart of its own.
+func (cl *ResumeClient) SetSession(s *Session) {
+	cl.mu.Lock()
+	cl.s = s
+	cl.mu.Unlock()
+}
+
+// ErrNotThisPeer is OnlyKey's refusal.
+var ErrNotThisPeer = errors.New("securelink: another key than the one this transport was set up for")
+
+// OnlyKey is a ServeWith check that accepts the one static key.
+func OnlyKey(static []byte) func(Hello) error {
+	want := append([]byte(nil), static...)
+	return func(h Hello) error {
+		if subtle.ConstantTimeCompare(want, h.Static) != 1 {
+			return ErrNotThisPeer
+		}
+		return nil
+	}
+}
+
 func (cl *ResumeClient) Session() *Session {
 	cl.mu.Lock()
 	defer cl.mu.Unlock()

@@ -255,3 +255,29 @@ func TestClosingAStreamWhileDisconnectedDeliversWhatWasWritten(t *testing.T) {
 	}
 	<-closed
 }
+
+// dun's WebRTC channel is set up for one device: another member's key is
+// refused INSIDE the handshake (nothing sent back), not completed and cut.
+func TestAChannelForOneDeviceRefusesAnotherKeyInsideTheHandshake(t *testing.T) {
+	want, s := keys(t)
+	other := mustKey(t)
+	var handed atomic.Int32
+	sv := &ResumeServer{Prologue: "p", Static: s, Verify: allowAll,
+		OnSession: func(*Session, Accepted) { handed.Add(1) }}
+	serve := func(k Keypair) (initErr, servErr error) {
+		ca, sa, cut := dropPair()
+		defer cut()
+		served := make(chan error, 1)
+		go func() { _, _, err := sv.ServeWith(t.Context(), sa, OnlyKey(want.Public)); served <- err }()
+		cl := &ResumeClient{Prologue: "p", Static: k, PeerStatic: s.Public}
+		_, _, initErr = cl.Connect(t.Context(), ca)
+		return initErr, <-served
+	}
+	ie, se := serve(other)
+	if !errors.Is(se, ErrNotThisPeer) || ie == nil || handed.Load() != 0 {
+		t.Errorf("another key: init %v serve %v handed %d", ie, se, handed.Load())
+	}
+	if ie, se = serve(want); ie != nil || se != nil || handed.Load() != 1 {
+		t.Errorf("the device: init %v serve %v handed %d", ie, se, handed.Load())
+	}
+}
