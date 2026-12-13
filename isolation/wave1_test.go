@@ -234,14 +234,16 @@ func TestTaintsAreOwnerOnly(t *testing.T) {
 	}
 }
 
-func TestALinkOptionIsRefusedUntilBuilt(t *testing.T) {
-	dialed := false
-	_, err := NewRemoteHost(t.Context(), func(context.Context) (io.ReadWriteCloser, error) {
-		dialed = true
-		return nil, errors.New("no")
-	}, RemoteHostOptions{Link: LinkOptions{TreeMaxBytes: 1 << 40}})
-	if !errors.Is(err, ErrNotImplemented) || dialed {
-		t.Fatalf("got %v, dialed %v", err, dialed)
+func TestAnInvalidLinkOptionIsRefusedBeforeAnyDial(t *testing.T) {
+	for _, l := range []LinkOptions{{Window: 64 << 20}, {Window: 1024}, {Window: -1}, {TreeMaxBytes: -1}, {TreeMaxFiles: -1}} {
+		dialed := false
+		_, err := NewRemoteHost(t.Context(), func(context.Context) (io.ReadWriteCloser, error) {
+			dialed = true
+			return nil, errors.New("no")
+		}, RemoteHostOptions{Link: l})
+		if err == nil || !strings.Contains(err.Error(), "RemoteHostOptions.Link") || dialed {
+			t.Errorf("%+v: got %v, dialed %v", l, err, dialed)
+		}
 	}
 }
 

@@ -19,13 +19,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 )
-
-// streamWindow is a stream's initial credit, in bytes, each way.
-const streamWindow = 64 << 10
 
 // maxChunk is the most one stream.data carries.
 const maxChunk = 32 << 10
@@ -44,6 +42,13 @@ type Peer struct {
 	Identity Identity
 	// Hello is the far end's handshake.
 	Hello Hello
+
+	// cfg is what this end states and enforces (peerConfig); win is the
+	// window its streams use: streamWindow until the handshake, then the
+	// smaller of the two ends' (link.go). Atomic: the read loop reads it
+	// for every stream frame, and the client sets it after Dial's call.
+	cfg peerConfig
+	win atomic.Int64
 
 	nextID  atomic.Int64
 	pmu     sync.Mutex
@@ -73,9 +78,9 @@ type Hello struct {
 	Version  string   `json:"version"`
 	Role     string   `json:"role"` // "client", "host", "box"
 	Features []string `json:"features,omitempty"`
-	// Window is this side's initial receive credit per stream (LinkOptions.
-	// Window); a stream will use the smaller end's. 0: the fixed
-	// streamWindow, which is all this version sends (design §1, wave 2).
+	// Window is this side's maximum receive credit per stream
+	// (LinkOptions.Window, resolved); a stream uses the smaller end's. 0 (a
+	// 1.0 end, which sends none): the fixed 64 KiB.
 	Window int `json:"window,omitempty"`
 }
 
@@ -99,18 +104,51 @@ type rpcErrorDetail struct {
 	Fields json.RawMessage `json:"fields,omitempty"`
 }
 
-// Features this build offers.
-var features = []string{"pty", "jobs", "expose", "udp", "workspaces", "edit"}
+// Features this build offers. "tree.gzip": tree.push and tree.changes
+// take encoding "gzip" (treewire.go).
+var features = []string{"pty", "jobs", "expose", "udp", "workspaces", "edit", "tree.gzip"}
+
+// peerConfig is what one end states in its Hello and enforces: its link
+// limits, and (for the tests that play an older end) its version and
+// features.
+type peerConfig struct {
+	link     LinkOptions // resolved
+	version  string
+	features []string
+	// window is what the Hello states: link.Window, or 0 for a 1.0 end
+	// (which states none, and whose window is then streamWindow).
+	window int
+}
+
+// newPeerConfig is this build's end with link's limits; link was checked.
+func newPeerConfig(link LinkOptions) peerConfig {
+	l := link.resolved()
+	return peerConfig{link: l, version: ProtocolVersion, features: features, window: l.Window}
+}
+
+// hello is this end's handshake as role.
+func (c peerConfig) hello(role string) Hello {
+	return Hello{Version: c.version, Role: role, Features: c.features, Window: c.window}
+}
+
+// ownWindow is the most this end will buffer per stream.
+func (c peerConfig) ownWindow() int {
+	if c.window <= 0 {
+		return streamWindow
+	}
+	return c.window
+}
 
 // newPeer starts reading rw. client is true for the side that numbers its
 // streams odd and sends the first hello.
-func newPeer(rw io.ReadWriteCloser, client bool, role string, id Identity, h Handler) *Peer {
+func newPeer(rw io.ReadWriteCloser, client bool, role string, id Identity, h Handler, cfg peerConfig) *Peer {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &Peer{
-		rw: rw, r: bufio.NewReaderSize(rw, 64<<10), handler: h, Identity: id,
+		rw: rw, r: bufio.NewReaderSize(rw, 64<<10), handler: h, Identity: id, cfg: cfg,
 		pending: map[int64]chan *frame{}, streams: map[uint64]*Stream{}, farGone: map[uint64]bool{},
 		ctx: ctx, cancel: cancel, done: make(chan struct{}),
 	}
+	p.win.Store(streamWindow)
 	if client {
 		p.nextStream.Store(1)
 		p.farFloor = 2
@@ -122,11 +160,16 @@ func newPeer(rw io.ReadWriteCloser, client bool, role string, id Identity, h Han
 	return p
 }
 
-// Dial makes the client end of a link and does the handshake.
+// Dial makes the client end of a link and does the handshake, with the
+// default LinkOptions (a RemoteHost takes its own: RemoteHostOptions.Link).
 func Dial(ctx context.Context, rw io.ReadWriteCloser, h Handler) (*Peer, error) {
-	p := newPeer(rw, true, "client", Identity{}, h)
+	return dialPeer(ctx, rw, h, newPeerConfig(LinkOptions{}))
+}
+
+func dialPeer(ctx context.Context, rw io.ReadWriteCloser, h Handler, cfg peerConfig) (*Peer, error) {
+	p := newPeer(rw, true, "client", Identity{}, h, cfg)
 	var far Hello
-	if err := p.Call(ctx, "isolation.hello", Hello{Version: ProtocolVersion, Role: "client", Features: features}, &far); err != nil {
+	if err := p.Call(ctx, "isolation.hello", cfg.hello("client"), &far); err != nil {
 		p.Close()
 		return nil, err
 	}
@@ -135,16 +178,28 @@ func Dial(ctx context.Context, rw io.ReadWriteCloser, h Handler) (*Peer, error) 
 		return nil, err
 	}
 	p.Hello = far
+	p.win.Store(int64(streamWindowOf(cfg.ownWindow(), far.Window)))
 	return p, nil
 }
 
 // Accept makes the serving end of a link: it answers the handshake (role
-// "host" or "box") and serves calls with h as id.
+// "host" or "box") and serves calls with h as id, with the default
+// LinkOptions (ServeHost takes its own: ServeHostConfig.Link).
 func Accept(rw io.ReadWriteCloser, role string, id Identity, h Handler) *Peer {
+	return acceptPeer(rw, role, id, h, newPeerConfig(LinkOptions{}))
+}
+
+func acceptPeer(rw io.ReadWriteCloser, role string, id Identity, h Handler, cfg peerConfig) *Peer {
 	// The identity is set before the read loop starts: a first call that
 	// arrives at once is decided as who the transport said.
-	return newPeer(rw, false, role, id, h)
+	return newPeer(rw, false, role, id, h, cfg)
 }
+
+// window is the receive credit a stream on this link uses, each way.
+func (p *Peer) window() int { return int(p.win.Load()) }
+
+// offers is true when the far end's Hello lists feature.
+func (p *Peer) offers(feature string) bool { return slices.Contains(p.Hello.Features, feature) }
 
 func compatible(v string) error {
 	major := func(s string) string { m, _, _ := strings.Cut(s, "."); return m }
@@ -278,7 +333,10 @@ func (p *Peer) readLoop(role string) {
 						return
 					}
 					p.Hello = far
-					_ = p.reply(f.ID, Hello{Version: ProtocolVersion, Role: role, Features: features}, nil)
+					// Before the reply: the far end may send on a stream
+					// the moment it has it, and must find this window.
+					p.win.Store(int64(streamWindowOf(p.cfg.ownWindow(), far.Window)))
+					_ = p.reply(f.ID, p.cfg.hello(role), nil)
 					helloDone = true
 					continue
 				}
@@ -363,6 +421,7 @@ var errKinds = []struct {
 }{
 	{"not_found", ErrNotFound}, {"not_implemented", ErrNotImplemented}, {"closed", ErrClosed},
 	{"denied", ErrDenied}, {"busy", ErrBusy}, {"cgroup_unused", ErrCgroupUnused},
+	{"tree_limit", ErrTreeLimit},
 }
 
 func encodeErr(err error) *rpcError {
@@ -508,7 +567,7 @@ func (p *Peer) AcceptStream(id uint64, datagram bool) *Stream {
 }
 
 func (p *Peer) addStream(id uint64, datagram bool) *Stream {
-	s := &Stream{p: p, id: id, datagram: datagram, named: true, credit: streamWindow}
+	s := &Stream{p: p, id: id, datagram: datagram, named: true, credit: p.window()}
 	s.cond = sync.NewCond(&s.mu)
 	p.smu.Lock()
 	if old := p.streams[id]; old != nil {
@@ -584,7 +643,7 @@ func (p *Peer) streamFrame(method string, raw json.RawMessage) {
 			return
 		}
 		// Data can beat the call that names the stream: hold it.
-		s = &Stream{p: p, id: m.ID, credit: streamWindow}
+		s = &Stream{p: p, id: m.ID, credit: p.window()}
 		s.cond = sync.NewCond(&s.mu)
 		p.streams[m.ID] = s
 		p.held++
@@ -603,12 +662,13 @@ func (p *Peer) streamFrame(method string, raw json.RawMessage) {
 			s.mu.Unlock()
 			return // after its own close: late, drop
 		}
-		if !s.datagram && s.unread+s.granted+len(b) > streamWindow {
+		win := p.window()
+		if !s.datagram && s.unread+s.granted+len(b) > win {
 			s.mu.Unlock()
 			p.fail(fmt.Errorf("isolation: stream %d: the far end sent past its credit", s.id))
 			return
 		}
-		if s.datagram && s.unread+len(b) > streamWindow {
+		if s.datagram && s.unread+len(b) > win {
 			break // a datagram over the window: drop it, as udp would
 		}
 		s.buf = append(s.buf, b)
@@ -675,7 +735,7 @@ func (s *Stream) Read(b []byte) (int, error) {
 	}
 	grant := 0
 	// No credit back once the far end finished sending: it will not use it.
-	if s.granted >= streamWindow/2 && s.rclose == nil {
+	if s.granted >= s.p.window()/2 && s.rclose == nil {
 		grant, s.granted = s.granted, 0
 	}
 	s.mu.Unlock()

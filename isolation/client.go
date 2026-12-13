@@ -422,30 +422,64 @@ func (r *RemoteScope) Watch(ctx context.Context, path string, fn func(FileEvent)
 }
 
 // PushTree and Changes: the box-level tree operations, on a scope that
-// serves them.
+// serves them. The tar goes gzipped when the far end offers tree.gzip
+// (treewire.go); what comes back is bounded by this end's LinkOptions.
 func (r *RemoteScope) PushTree(ctx context.Context, dir string, tar io.Reader) error {
-	st := r.c().p.OpenStream(false)
+	c := r.c()
+	if c.err != nil {
+		return c.err
+	}
+	enc := treeEncoding(c.p)
+	st := c.p.OpenStream(false)
 	defer st.Close()
 	go func() {
-		if _, err := io.Copy(st, ctxReader{ctx, tar}); err != nil {
+		w := treeWriter(st, enc)
+		_, err := io.Copy(w, ctxReader{ctx, tar})
+		if err == nil {
+			err = w.Close()
+		}
+		if err != nil {
 			_ = st.CloseWithError(err)
 			return
 		}
 		_ = st.CloseWrite()
 	}()
-	return r.call(ctx, "tree.push", map[string]any{"dir": dir, "stream": st.ID()}, nil)
+	return r.call(ctx, "tree.push", treeParams{Dir: dir, Stream: st.ID(), Encoding: enc}, nil)
 }
 
 func (r *RemoteScope) Changes(ctx context.Context, dir string, tar io.Writer) ([]string, error) {
-	st := r.c().p.OpenStream(false)
+	c := r.c()
+	if c.err != nil {
+		return nil, c.err
+	}
+	enc := treeEncoding(c.p)
+	st := c.p.OpenStream(false)
 	defer st.Close()
 	copied := make(chan error, 1)
-	go func() { _, err := io.Copy(tar, st); copied <- err }()
+	go func() {
+		tr, err := treeReader(st, enc, c.p.cfg.link)
+		if err == nil {
+			_, err = io.Copy(tar, tr)
+		}
+		if err != nil {
+			// Stop the sender: its writes fail, so its call ends.
+			st.Close()
+		}
+		copied <- err
+	}()
 	var out struct{ Deleted []string }
-	if err := r.call(ctx, "tree.changes", map[string]any{"dir": dir, "stream": st.ID()}, &out); err != nil {
+	err := r.call(ctx, "tree.changes", treeParams{Dir: dir, Stream: st.ID(), Encoding: enc}, &out)
+	if err != nil {
+		st.Close()
+		if cerr := <-copied; errors.Is(cerr, ErrTreeLimit) {
+			return nil, cerr
+		}
 		return nil, err
 	}
-	return out.Deleted, <-copied
+	if cerr := <-copied; cerr != nil {
+		return nil, cerr
+	}
+	return out.Deleted, nil
 }
 
 func (r *RemoteScope) Dial(ctx context.Context, network, addr string) (Conn, error) {

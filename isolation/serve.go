@@ -354,15 +354,15 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 		}
 
 	case "tree.push", "tree.changes":
-		var in struct {
-			Dir    string `json:"dir"`
-			Stream uint64 `json:"stream"`
-		}
+		var in treeParams
 		if err := json.Unmarshal(raw, &in); err != nil {
 			return nil, err
 		}
 		if s.cfg.Tree == nil {
 			return nil, fmt.Errorf("%w: %s", ErrNotImplemented, method)
+		}
+		if err := checkEncoding(in.Encoding); err != nil {
+			return nil, err
 		}
 		if err := s.gate(ctx, p, method, in.Dir, nil); err != nil {
 			return nil, err
@@ -370,9 +370,23 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 		st := p.AcceptStream(in.Stream, false)
 		if method == "tree.push" {
 			defer st.Close()
-			return nil, s.cfg.Tree.PushTree(ctx, in.Dir, st)
+			// This end's limits, whatever the far end sent: decoded and
+			// bounded before the Tree sees a byte (treewire.go).
+			tr, err := treeReader(st, in.Encoding, p.cfg.link)
+			if err != nil {
+				return nil, err
+			}
+			err = s.cfg.Tree.PushTree(ctx, in.Dir, tr)
+			if lerr := tr.limitErr(); lerr != nil {
+				return nil, lerr // the cause; the Tree's error only quotes it
+			}
+			return nil, err
 		}
-		deleted, err := s.cfg.Tree.Changes(ctx, in.Dir, st)
+		w := treeWriter(st, in.Encoding)
+		deleted, err := s.cfg.Tree.Changes(ctx, in.Dir, w)
+		if cerr := w.Close(); err == nil {
+			err = cerr
+		}
 		_ = st.CloseWithError(err)
 		return map[string][]string{"deleted": deleted}, err
 
