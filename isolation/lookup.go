@@ -30,6 +30,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -63,8 +64,12 @@ type LookupOptions struct {
 	// its symlinks followed one component at a time, and each link's
 	// target is checked against the roots (also as resolved: macOS /tmp is
 	// /private/tmp) BEFORE anything at the target is looked at, so a link
-	// out of the tree is denied whether or not its target exists. Roots
-	// and paths are compared as spelled. Empty: the box's whole view.
+	// out of the tree is denied whether or not its target exists. A root
+	// is matched as spelled AND as resolved (/tmp/x covers /private/tmp/x
+	// on macOS); a path is resolved only once it is inside a root, so a
+	// path spelled through a link outside every root (/tmp/y against the
+	// root /private/tmp) is denied: pass both spellings (BoxInfo.Tree and
+	// TreeResolved) to cover both. Empty: the box's whole view.
 	Within []string `json:"within,omitempty"`
 }
 
@@ -144,7 +149,14 @@ func parseLookupRef(ref, dir, home string) lookupRef {
 		}
 		s = u.Path
 	}
-	if h, p, err := net.SplitHostPort(s); err == nil && !strings.ContainsRune(h, '/') && h != "" {
+	// A bare host:port is an address only when the host is one: an IP, or
+	// a name for this scope's loopback (localhost, the hostname). Any other
+	// name:N ("main.go:3") is a path with its line, relative to dir (dun):
+	// a message names files far more often than remote hosts, and a remote
+	// host would be "not a local address" anyway. Found.Kind says which way
+	// it was read (file or dir; tcp or http).
+	if h, p, err := net.SplitHostPort(s); err == nil && !strings.ContainsRune(h, '/') && h != "" &&
+		(net.ParseIP(h) != nil || localHost(h)) {
 		if n, err := strconv.Atoi(p); err == nil && n > 0 && n < 65536 {
 			return lookupRef{network: true, host: h, port: n}
 		}
@@ -281,20 +293,22 @@ func (s *LocalScope) Lookup(ctx context.Context, refs []string, opts LookupOptio
 // symlink inside the tree must not carry the lookup out of it), then stat.
 func (s *LocalScope) lookupPath(f *Found, p lookupRef, within []string) {
 	if len(within) > 0 {
-		roots := make([]string, 0, len(within))
+		roots := make([]string, 0, 2*len(within))
 		for _, r := range within {
 			if filepath.IsAbs(r) {
 				roots = append(roots, filepath.Clean(r))
 			}
 		}
-		if !underAny(p.path, roots) {
-			f.Reason = "denied" // from the path alone: nothing touched
-			return
-		}
-		for _, r := range roots {
+		// Each root as resolved too, before the path is looked at: this
+		// touches the roots, never the path.
+		for _, r := range slices.Clone(roots) {
 			if rr, err := filepath.EvalSymlinks(r); err == nil && rr != r {
 				roots = append(roots, rr)
 			}
+		}
+		if !underAny(p.path, roots) {
+			f.Reason = "denied" // from the path alone: nothing of it touched
+			return
 		}
 		if !resolvesWithin(p.path, roots) {
 			f.Reason = "denied"

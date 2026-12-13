@@ -252,6 +252,12 @@ type BoxInfo struct {
 	// boxes are nodes, uses (leases on endpoints) are edges.
 	Uses      []UseInfo `json:"uses,omitempty"`
 	Published []string  `json:"published,omitempty"`
+	// TreeResolved is Spec.Tree with its symlinks resolved in the BOX's own
+	// namespace (macOS: /tmp/x is /private/tmp/x), as the box's paths will
+	// spell it: a caller matching paths from the box's output against its
+	// tree (Lookup's Within) passes both. Empty with no Tree, or when the
+	// box could not resolve it.
+	TreeResolved string `json:"tree_resolved,omitempty"`
 	// Reattach is Spec.Reattach as asked.
 	Reattach bool `json:"reattach,omitempty"`
 	// Machine is the history of the machine the box runs on, as the fleet

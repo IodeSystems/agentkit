@@ -446,28 +446,6 @@ func TestNoRedialEndsEveryBoxOnTheFirstDrop(t *testing.T) {
 	}
 }
 
-// waitServing returns once the socket exists: Serve listens in its own
-// goroutine, so a dial before that finds nothing. It looks rather than
-// dials, so no link reaches Accept; a dial after this is queued by the
-// listener even before the accept loop runs.
-func waitServing(t *testing.T, path string, done chan error) {
-	t.Helper()
-	tick := time.NewTicker(5 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSocket != 0 {
-			return
-		}
-		select {
-		case err := <-done:
-			t.Fatalf("the host agent ended before serving: %v", err)
-		case <-t.Context().Done():
-			t.Fatal("the host agent never served")
-		case <-tick.C:
-		}
-	}
-}
-
 // serveAgent runs a socket host agent for the test.
 func serveAgent(t *testing.T, cfg HostAgentConfig) string {
 	t.Helper()
@@ -480,10 +458,12 @@ func serveAgent(t *testing.T, cfg HostAgentConfig) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := ha.Listen(path); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- ha.Serve(ctx, path) }()
-	waitServing(t, path, done)
+	go func() { done <- ha.Serve(ctx) }()
 	t.Cleanup(func() {
 		cancel()
 		if err := <-done; err != nil {

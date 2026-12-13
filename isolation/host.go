@@ -256,15 +256,17 @@ func (h *LocalHost) event(ev Event) {
 
 // localBox is one live box.
 type localBox struct {
-	h       *LocalHost
-	id      string
-	spec    Spec
-	pv      Provided
-	owner   string
-	created time.Time
-	st      *Started
-	scope   *RemoteScope
-	stop    context.CancelFunc // ends the event watch
+	h     *LocalHost
+	id    string
+	spec  Spec
+	pv    Provided
+	owner string
+	// treeResolved is BoxInfo.TreeResolved.
+	treeResolved string
+	created      time.Time
+	st           *Started
+	scope        *RemoteScope
+	stop         context.CancelFunc // ends the event watch
 
 	mu       sync.Mutex
 	handles  int
@@ -345,6 +347,12 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (Box, Resolution, er
 	}
 	b := &localBox{h: h, id: id, spec: spec, pv: pv, owner: who.ID, created: time.Now(),
 		st: st, scope: scope, pushed: map[string]bool{}, gone: make(chan struct{}), handles: 1}
+	if spec.Tree != "" {
+		// Resolved by the box agent, in the box's namespace, once.
+		if fs, err := scope.Lookup(ctx, []string{spec.Tree}, LookupOptions{}); err == nil && len(fs) == 1 && fs[0].Kind == FoundDir {
+			b.treeResolved = fs[0].Path
+		}
+	}
 	watch, stop := context.WithCancel(context.Background())
 	b.stop = stop
 	go b.watch(watch)
@@ -437,7 +445,7 @@ func (b *localBox) info() BoxInfo {
 	u, _ := b.st.Usage()
 	u.WallMS = time.Since(b.created).Milliseconds()
 	return BoxInfo{ID: b.id, Spec: b.spec.Redacted(), Provided: b.pv, Owner: b.owner, Created: b.created, Attached: attached, Usage: u,
-		Reattach: b.spec.Reattach}
+		Reattach: b.spec.Reattach, TreeResolved: b.treeResolved}
 }
 
 // Open is a new handle on a live box; it stops the orphan timer.

@@ -38,15 +38,15 @@ type HostAgentConfig struct {
 }
 
 // HostAgent is a socket host agent as a value: its LocalHost is the
-// caller's (dun-agent's own in-process calls), Serve runs until its ctx
-// ends, and Close releases every box (dun: a signal must end the boxes, not
+// caller's (dun-agent's own in-process calls), Listen binds its socket
+// (the ready point), Serve accepts until its ctx ends, and Close releases every box (dun: a signal must end the boxes, not
 // leave them to their orphan timers).
 type HostAgent struct {
 	cfg HostAgentConfig
 	h   *LocalHost
 
 	mu     sync.Mutex
-	lns    map[*net.UnixListener]bool
+	ln     *net.UnixListener // Listen's
 	peers  map[*Peer]bool
 	closed bool
 }
@@ -65,20 +65,28 @@ func NewHostAgent(cfg HostAgentConfig) (*HostAgent, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &HostAgent{cfg: cfg, h: h, lns: map[*net.UnixListener]bool{}, peers: map[*Peer]bool{}}, nil
+	return &HostAgent{cfg: cfg, h: h, peers: map[*Peer]bool{}}, nil
 }
 
 // Host is the agent's LocalHost.
 func (a *HostAgent) Host() *LocalHost { return a.h }
 
-// Serve serves the host on a unix socket at path (mode 0600) until ctx ends
-// (nil) or the listener fails. A socket at path that ANSWERS is another
-// host agent's: Serve returns ErrBusy and removes nothing. Only a socket
-// that refuses (left by a dead agent) is replaced; anything at path that is
-// not a socket is an error. The parent directory is made 0700 when missing;
-// an existing one that group or others can write is refused (another uid
-// could swap the socket).
-func (a *HostAgent) Serve(ctx context.Context, path string) error {
+// Listen binds the host's unix socket at path (mode 0600): when it
+// returns nil, a client can dial path, so a caller (cmd/box-agent, a test)
+// signals ready AFTER Listen and never races the bind. A socket at path
+// that ANSWERS is another host agent's: Listen returns ErrBusy and removes
+// nothing. Only a socket that refuses (left by a dead agent) is replaced;
+// anything at path that is not a socket is an error. The parent directory
+// is made 0700 when missing; an existing one that group or others can
+// write is refused (another uid could swap the socket). One Listen per
+// agent.
+func (a *HostAgent) Listen(path string) error {
+	a.mu.Lock()
+	ln0 := a.ln
+	a.mu.Unlock()
+	if ln0 != nil {
+		return fmt.Errorf("isolation: the host agent already listens on %s", ln0.Addr())
+	}
 	if err := socketDir(filepath.Dir(path)); err != nil {
 		return err
 	}
@@ -97,6 +105,14 @@ func (a *HostAgent) Serve(ctx context.Context, path string) error {
 	if len(path) >= maxSocketPath {
 		return fmt.Errorf("isolation: socket path %s is %d bytes, at most %d", path, len(path), maxSocketPath-1)
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return ErrClosed
+	}
+	if a.ln != nil {
+		return fmt.Errorf("isolation: the host agent already listens on %s", a.ln.Addr())
+	}
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		return err
@@ -106,20 +122,23 @@ func (a *HostAgent) Serve(ctx context.Context, path string) error {
 		ln.Close()
 		return err
 	}
+	a.ln = ln
+	return nil
+}
+
+// Serve accepts links on Listen's socket until ctx ends (nil), Close
+// (nil), or the listener fails. It needs Listen first.
+func (a *HostAgent) Serve(ctx context.Context) error {
 	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		ln.Close()
+	ln, closed := a.ln, a.closed
+	a.mu.Unlock()
+	if closed {
 		return ErrClosed
 	}
-	a.lns[ln] = true
-	a.mu.Unlock()
-	defer func() {
-		a.mu.Lock()
-		delete(a.lns, ln)
-		a.mu.Unlock()
-		ln.Close()
-	}()
+	if ln == nil {
+		return errors.New("isolation: HostAgent.Serve before Listen")
+	}
+	defer ln.Close()
 	stop := context.AfterFunc(ctx, func() { ln.Close() })
 	defer stop()
 	for {
@@ -166,16 +185,13 @@ func (a *HostAgent) Close() error {
 		return nil
 	}
 	a.closed = true
-	lns := make([]*net.UnixListener, 0, len(a.lns))
-	for ln := range a.lns {
-		lns = append(lns, ln)
-	}
+	ln := a.ln
 	ps := make([]*Peer, 0, len(a.peers))
 	for p := range a.peers {
 		ps = append(ps, p)
 	}
 	a.mu.Unlock()
-	for _, ln := range lns {
+	if ln != nil {
 		ln.Close()
 	}
 	for _, p := range ps {

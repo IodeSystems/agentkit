@@ -49,7 +49,13 @@ func serve(path string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	serr := ha.Serve(ctx, path)
+	if err := ha.Listen(path); err != nil {
+		_ = ha.Close()
+		return err
+	}
+	// The ready point: the socket is bound, a client may dial it now.
+	fmt.Fprintf(os.Stderr, "box-agent: serving %s\n", path)
+	serr := ha.Serve(ctx)
 	if cerr := ha.Close(); serr == nil {
 		serr = cerr
 	}

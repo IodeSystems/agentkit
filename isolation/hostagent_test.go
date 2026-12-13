@@ -31,13 +31,16 @@ func sockDir(t *testing.T) string {
 	return d
 }
 
-// startAgent runs ha.Serve on path until the test ends.
+// startAgent binds path and serves on it until the test ends: Listen is
+// the ready point, so nothing waits for the bind.
 func startAgent(t *testing.T, ha *HostAgent, path string) chan error {
 	t.Helper()
+	if err := ha.Listen(path); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- ha.Serve(ctx, path) }()
-	waitServing(t, path, done)
+	go func() { done <- ha.Serve(ctx) }()
 	t.Cleanup(func() { cancel(); ha.Close() })
 	return done
 }
@@ -62,11 +65,7 @@ func TestServeRefusesALiveSocketAndReplacesAStaleOne(t *testing.T) {
 
 	second := newAgent(t, HostAgentConfig{})
 	defer second.Close()
-	// Bounded: an agent that wrongly takes the socket over serves until its
-	// ctx ends, and returns nil then.
-	bctx, bcancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer bcancel()
-	if err := second.Serve(bctx, path); !errors.Is(err, ErrBusy) {
+	if err := second.Listen(path); !errors.Is(err, ErrBusy) {
 		t.Fatalf("a second agent on a live socket: %v, want ErrBusy", err)
 	}
 	if c, err := net.Dial("unix", path); err != nil {
@@ -84,26 +83,11 @@ func TestServeRefusesALiveSocketAndReplacesAStaleOne(t *testing.T) {
 	ln.SetUnlinkOnClose(false)
 	ln.Close()
 	third := newAgent(t, HostAgentConfig{})
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- third.Serve(ctx, stale) }()
-	t.Cleanup(func() { cancel(); third.Close() })
-	// The stale file is already there, so wait for it to ANSWER.
-	tick := time.NewTicker(5 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		c, err := net.Dial("unix", stale)
-		if err == nil {
-			c.Close()
-			break
-		}
-		select {
-		case err := <-done:
-			t.Fatalf("a stale socket was not replaced: %v", err)
-		case <-t.Context().Done():
-			t.Fatal("a stale socket was not replaced")
-		case <-tick.C:
-		}
+	startAgent(t, third, stale)
+	if c, err := net.Dial("unix", stale); err != nil {
+		t.Fatalf("a stale socket was not replaced: %v", err)
+	} else {
+		c.Close()
 	}
 
 	file := filepath.Join(filepath.Dir(path), "file")
@@ -112,7 +96,7 @@ func TestServeRefusesALiveSocketAndReplacesAStaleOne(t *testing.T) {
 	}
 	fourth := newAgent(t, HostAgentConfig{})
 	defer fourth.Close()
-	if err := fourth.Serve(t.Context(), file); err == nil || errors.Is(err, ErrBusy) {
+	if err := fourth.Listen(file); err == nil || errors.Is(err, ErrBusy) {
 		t.Errorf("a regular file at the path: %v, want a not-a-socket error", err)
 	}
 	if _, err := os.Stat(file); err != nil {
@@ -147,7 +131,7 @@ func TestTheSocketDirIsMade0700(t *testing.T) {
 	}
 	other := newAgent(t, HostAgentConfig{})
 	defer other.Close()
-	if err := other.Serve(t.Context(), filepath.Join(open, "host.sock")); !errors.Is(err, ErrDenied) {
+	if err := other.Listen(filepath.Join(open, "host.sock")); !errors.Is(err, ErrDenied) {
 		t.Errorf("a world-writable socket dir: %v, want ErrDenied", err)
 	}
 }
@@ -352,7 +336,7 @@ func TestATooLongSocketPathIsRefusedByLength(t *testing.T) {
 	path := filepath.Join(sockDir(t), strings.Repeat("d", maxSocketPath), "s.sock")
 	ha := newAgent(t, HostAgentConfig{})
 	defer ha.Close()
-	if err := ha.Serve(t.Context(), path); err == nil || !strings.Contains(err.Error(), "bytes, at most") {
+	if err := ha.Listen(path); err == nil || !strings.Contains(err.Error(), "bytes, at most") {
 		t.Errorf("a %d-byte socket path: %v", len(path), err)
 	}
 }
