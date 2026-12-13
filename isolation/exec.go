@@ -113,6 +113,8 @@ type ExitStatus struct {
 	// TimedOut is set when Timeout (not ctx) ended it.
 	TimedOut bool  `json:"timed_out,omitempty"`
 	Usage    Usage `json:"usage"`
+	// Provided is what the run was isolated by (BoxInfo.Provided).
+	Provided Provided `json:"provided"`
 }
 
 // JobInfo is one background job.

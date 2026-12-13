@@ -3,42 +3,131 @@ package isolation
 import (
 	"context"
 	"os/exec"
+	"runtime"
+	"slices"
+	"sync"
 )
+
+// OneShot is one exec in a box of its own, as an *exec.Cmd.
+type OneShot struct {
+	Cmd *exec.Cmd
+	// Resolution is how the provider was picked: its Hints say what a
+	// Prefer miss would need. Provided is what the box delivers.
+	Resolution Resolution
+	Provided   Provided
+	// Release reads the usage of the box's cgroup (when Limits or
+	// CgroupParent made one), kills anything left in it (cgroup.kill: a
+	// process that escaped the group with setsid), removes it and the box's
+	// scratch. It is safe whether or not Cmd ever started, and idempotent:
+	// defer it right after Command returns. It owns the cgroup directory's
+	// FD, open from Command until Release, so it must not run before
+	// Cmd.Start. A started Cmd that never ran in the cgroup is
+	// ErrCgroupUnused.
+	Release func() (Usage, error)
+}
 
 // Command is the one-shot path, for a caller whose contract is *exec.Cmd
 // (aw4's sandbox.Command: 13 call sites set Stdout/Stderr themselves and
-// run it through proc, which adds Setpgid, a group SIGKILL Cancel, WaitDelay,
-// its own cgroup, nice and the OOM preference).
+// run it through proc, which adds Setpgid, a group SIGKILL Cancel,
+// WaitDelay, nice and the OOM preference).
 //
-// It returns the command for one exec in a box of its own: for KindBwrap,
-// pasta → bwrap → argv, with no box agent inside, so behaviour and start
-// time are today's. The namespace dies with the command (bwrap
-// --unshare-pid: pid 1 exits; --die-with-parent; --new-session). The
-// caller owns everything os/exec owns: streams, Cancel, WaitDelay, Run.
-// ex's streams, Timeout and grace fields are ignored here: they are the
-// caller's exec.Cmd settings. ex.Env and ex.Secrets are applied.
+// For KindBwrap it is pasta → bwrap → argv with no box agent, so behaviour
+// and start time are today's. The namespace dies with the command (bwrap
+// --unshare-pid: pid 1 exits; --die-with-parent; --new-session). The caller
+// owns everything os/exec owns: streams, Cancel, WaitDelay, Run. ex's
+// streams, Timeout and grace fields are ignored here: they are the caller's
+// exec.Cmd settings. ex.Argv, Dir, Env and Secrets apply.
 //
-// release reads the usage of the box's cgroup (when Limits or CgroupParent
-// made one), kills anything left in it (cgroup.kill: a process that escaped
-// the group with setsid), removes it and the box's scratch. It is never nil
-// when err is nil, is safe to call whether or not cmd ever started, and is
-// idempotent: defer it right after Command returns. It owns the cgroup
-// directory's FD: open from Command until release, so it must not run
-// before cmd.Start.
+// The provider is spec.Kind, else Resolve(spec.Policy or DefaultPolicy)
+// over the cached probes; either way the chosen provider is PROBED AGAIN
+// now and the Require checked against that: the cache never grants one.
 //
-// With a cgroup, cmd.SysProcAttr carries UseCgroupFD and CgroupFD. A
-// caller that REPLACES SysProcAttr (aw4's proc.Run sets Setpgid on a new
-// one) silently runs the box outside its cgroup: no limits, no peak. Merge
-// into it instead. release reports that case as ErrCgroupUnused rather than
-// reading it as zero usage.
+// With a cgroup, Cmd.SysProcAttr carries UseCgroupFD and CgroupFD. A caller
+// that REPLACES SysProcAttr (aw4's proc.Run sets Setpgid on a new one)
+// silently runs the box outside its cgroup: merge into it instead.
 //
 // Command does not look argv[0] up on the host (aw4's adapter does, to keep
-// its *exec.Error); a missing binary inside the box exits 127 from bwrap's
-// exec, which the adapter's lookup has already ruled out.
-func Command(ctx context.Context, spec Spec, ex ExecSpec) (cmd *exec.Cmd, release func() (Usage, error), err error) {
-	d, err := driverFor(spec.Kind)
+// its *exec.Error shape).
+func Command(ctx context.Context, spec Spec, ex ExecSpec) (*OneShot, error) {
+	res, fresh, err := pick(spec)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return d.Command(ctx, spec, ex)
+	spec.Kind = res.Kind
+	one, err := driverOf(res.Kind).Command(ctx, spec, ex)
+	if err != nil {
+		return nil, err
+	}
+	one.Resolution = res
+	one.Provided = provided(fresh)
+	return one, nil
+}
+
+// Reprober is optional: a driver whose full Probe starts something (bwrap's
+// throwaway user namespace) offers a cheaper one for box start, where the
+// box's own start makes that check and fails closed on it.
+type Reprober interface {
+	Reprobe() Probe
+}
+
+// pick resolves spec's provider and re-probes it: what Create and Command
+// share.
+func pick(spec Spec) (Resolution, Probe, error) {
+	pol := DefaultPolicy
+	if spec.Policy != nil {
+		pol = *spec.Policy
+	}
+	var res Resolution
+	if spec.Kind != "" {
+		if driverOf(spec.Kind) == nil {
+			return Resolution{}, Probe{}, &UnavailableError{Kind: spec.Kind, Reason: "no such provider"}
+		}
+		if p := probeOf(spec.Kind); !p.Available {
+			return Resolution{}, Probe{}, &UnavailableError{Kind: spec.Kind, Reason: p.Reason}
+		}
+		// An explicit kind is the policy's only provider.
+		pol.Providers = []Kind{spec.Kind}
+	}
+	res, err := Resolve(pol, Probes(), hostDistro())
+	if err != nil {
+		return Resolution{}, Probe{}, err
+	}
+	d := driverOf(res.Kind)
+	var fresh Probe
+	if r, ok := d.(Reprober); ok {
+		fresh = r.Reprobe()
+	} else {
+		fresh = d.Probe()
+	}
+	fresh.Kind = res.Kind
+	if !fresh.Available {
+		return Resolution{}, Probe{}, &UnavailableError{Kind: res.Kind, Reason: fresh.Reason}
+	}
+	var missing []Guarantee
+	for _, g := range pol.Require {
+		if !fresh.Meets(g) {
+			missing = append(missing, g)
+		}
+	}
+	if missing != nil {
+		return Resolution{}, Probe{}, &UnmetError{Require: pol.Require, Closest: res.Kind, Missing: missing}
+	}
+	res.Delivered = slices.Clone(fresh.Guarantees)
+	return res, fresh, nil
+}
+
+var hostDistro = sync.OnceValue(HostDistro)
+
+func provided(p Probe) Provided {
+	return Provided{Kind: p.Kind, Version: p.Version, Arch: runtime.GOARCH, Guarantees: slices.Clone(p.Guarantees)}
+}
+
+// probeOf is kind's cached probe.
+func probeOf(k Kind) Probe {
+	for _, p := range Probes() {
+		if p.Kind == k {
+			return p
+		}
+	}
+	return Probe{Kind: k, Reason: "no such provider"}
 }

@@ -5,62 +5,50 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"net"
 	"time"
 )
 
-// Kind names how a box is isolated. Every kind presents the same Linux
-// interface inside the box.
+// Kind names an isolation provider. Every kind but seatbelt presents the
+// same Linux interface inside.
 type Kind string
 
 const (
-	// KindBwrap is bubblewrap (user, pid, mount namespaces) inside a pasta
-	// network namespace: Linux, unprivileged, ~0.1 s to start. aw4's local
-	// default.
+	// KindLandlock: the host's userland with writes scoped by Landlock (no
+	// namespaces; reads stay open). ~0 start.
+	KindLandlock Kind = "landlock"
+	// KindBwrap: bubblewrap (user, pid, mount, ipc, uts namespaces) inside a
+	// pasta network namespace. ~0.1 s start. aw4's local default.
 	KindBwrap Kind = "bwrap"
-	// KindDocker is rootless docker: no docker group, no root socket (a root
-	// socket is refused), never a docker socket mounted in. Not built yet.
+	// KindDocker: rootless docker only (a root socket is refused; no docker
+	// socket is ever mounted in).
 	KindDocker Kind = "docker-rootless"
-	// KindLima is a lima/vz Linux VM on macOS, the host's own arch. Not built
-	// yet.
+	// KindLima: a lima/vz Linux VM (macOS), the host's own arch.
 	KindLima Kind = "lima"
-	// KindHost is no isolation at all: the owner's explicit off-switch (aw4's
-	// AW4_SANDBOX=off). A driver never picks it on its own.
+	// KindSeatbelt: macOS sandbox-exec. Not Linux inside.
+	KindSeatbelt Kind = "seatbelt"
+	// KindHost: no isolation, the owner's explicit choice. Resolve never
+	// picks it unless Policy.Providers names it.
 	KindHost Kind = "host"
 )
 
-// Network is a box's network policy.
-type Network string
-
-const (
-	// NetEgress (the default): the internet, but not the host's loopback or
-	// its own addresses, except Spec.HostPorts.
-	NetEgress Network = "egress"
-	// NetNone: a loopback only.
-	NetNone Network = "none"
-	// NetFull: the host's network as is. An owner's choice, never a default.
-	NetFull Network = "full"
-)
-
 // Mount is one path the box sees from the host. Src and Dst are absolute;
-// Dst defaults to Src. A missing Src is an error at Create, not a silent skip.
+// Dst defaults to Src. A missing Src is an error at Create, not a skip.
 type Mount struct {
 	Src string `json:"src"`
 	Dst string `json:"dst,omitempty"`
 	RW  bool   `json:"rw,omitempty"`
 }
 
-// Overlay is a read-only lower directory seen at Dst through an overlay whose
-// upper layer is the box's own tmpfs: writes land in the box and are gone
-// when it is destroyed, the lower is never written (aw4's Go module cache).
+// Overlay is a read-only lower seen at Dst through an overlay whose upper is
+// the box's own tmpfs: writes land in the box and are gone with it, the
+// lower is never written (cache.no-poison for a module cache).
 type Overlay struct {
 	Lower string `json:"lower"`
 	Dst   string `json:"dst"`
 }
 
-// Limits are the box's cgroup v2 limits. Zero is unset. Sizes are bytes.
-// Limits that are set and cannot be applied fail Create (fail closed).
+// Limits are cgroup v2 limits. Zero is unset. Sizes are bytes. Limits that
+// are set and cannot be applied fail Create (fail closed).
 type Limits struct {
 	MemoryHigh int64 `json:"memory_high,omitempty"`
 	MemoryMax  int64 `json:"memory_max,omitempty"`
@@ -74,257 +62,254 @@ type Limits struct {
 func (l Limits) IsZero() bool { return l == Limits{} }
 
 // Spec is what an engine asks for when it creates a box: policy, decided by
-// the engine, applied by the driver.
+// the engine, applied by a provider.
 type Spec struct {
-	Kind Kind `json:"kind"`
+	// Kind picks the provider outright. Empty: Policy resolves it (Resolve);
+	// a nil Policy is DefaultPolicy.
+	Kind   Kind    `json:"kind,omitempty"`
+	Policy *Policy `json:"policy,omitempty"`
+
 	// Tree is the directory the box works in, read-write at the same path.
-	// When it holds .git (a directory, or a worktree's gitdir file), the git
-	// common dir (config, hooks, refs) is read-only and only the object store
-	// and a worktree's own gitdir stay writable: a command cannot plant a
-	// hook, set core.hooksPath or move a branch. Which directory is the tree
-	// (the repository root, say) is the caller's choice.
+	// When it holds .git (a directory, or a worktree's gitdir file),
+	// fs.git-ro applies: hooks, config and refs read-only; the object store
+	// and a worktree's own gitdir (index, HEAD) read-write. Which directory
+	// is the tree is the caller's choice.
 	Tree string `json:"tree,omitempty"`
 	// Mounts are extra binds, read-only unless RW.
 	Mounts []Mount `json:"mounts,omitempty"`
 	// Overlays are read-only lowers with a per-box upper.
 	Overlays []Overlay `json:"overlays,omitempty"`
-	// Hide is extra directories replaced by an empty tmpfs, on top of the
-	// kind's own (for bwrap: /home, /run, /tmp, /mnt, /media, /srv, /var/tmp
-	// and $HOME).
+	// Hide is extra directories emptied, on top of the provider's own (for
+	// bwrap: /home, /run, /tmp, /mnt, /media, /srv, /var/tmp and $HOME).
 	Hide []string `json:"hide,omitempty"`
-	// Network defaults to NetEgress.
+
+	// Network is the preset (default NetEgress); Rules refine it, first
+	// match wins, the preset is the tail (network.go).
 	Network Network `json:"network,omitempty"`
-	// HostPorts are host loopback TCP ports the box reaches at 127.0.0.1
-	// (aw4's test Postgres on 5433). Only with NetEgress.
-	HostPorts []int  `json:"host_ports,omitempty"`
-	Limits    Limits `json:"limits,omitempty"`
-	// CgroupParent is a delegated cgroup v2 directory the box's own cgroup is
-	// made IN (a child, so the parent's memory.peak still counts the box: aw4
-	// passes its session's cgroup). The box's processes start in the child
-	// (clone3 CLONE_INTO_CGROUP: nothing runs outside it, even briefly).
-	// Empty: the host's configured parent, else none, and then Limits that
-	// are set fail Create. A host agent refuses a parent outside its own.
+	Rules   []Rule  `json:"rules,omitempty"`
+	// HostPorts are host loopback TCP ports the box reaches at 127.0.0.1:
+	// shorthand for egress allow rules to loopback. Only with NetEgress.
+	HostPorts []int `json:"host_ports,omitempty"`
+
+	Limits Limits `json:"limits,omitempty"`
+	// CgroupParent is a delegated cgroup v2 directory the box's own cgroup
+	// is made IN (a child, so the parent's memory.peak still counts the box:
+	// aw4 passes its session's cgroup). The box's first process is cloned
+	// straight into it (clone3 CLONE_INTO_CGROUP). Empty: the host's
+	// configured parent, else none, and then Limits that are set fail. A
+	// host agent refuses a parent outside its own.
 	CgroupParent string `json:"cgroup_parent,omitempty"`
-	// Env is the box's base environment, KEY=VALUE: every Exec starts from it
-	// and adds its own. Nothing of the agent's own environment is inherited.
-	// Never put a secret here: it lives as long as the box (ExecSpec.Secrets).
+
+	// Env is the box's base environment, KEY=VALUE: every exec starts from
+	// it. Nothing of the agent's own environment is inherited. Never put a
+	// secret here: it lives as long as the box (ExecSpec.Secrets).
 	Env []string `json:"env,omitempty"`
+	// MCP is the box's configured MCP servers (owner-set; mcp.go).
+	MCP []MCPServer `json:"mcp,omitempty"`
+
 	// Orphan is how long the box outlives the link that created it, should
-	// that link drop and no one reattach (Host.Open). 0 means the host's
-	// default; negative means until Host.Destroy (a dund session box that
-	// sits idle for days: the engine owns that lifetime). The host agent owns
-	// the timed cleanup, not the engine.
+	// that link drop and no one reattach (Host.Open). 0: the host's default;
+	// negative: until Host.Destroy (a dund session box idle for days). The
+	// host agent owns the timed cleanup, not the engine.
 	Orphan time.Duration `json:"orphan,omitempty"`
-	// Labels are the engine's own, round-tripped verbatim (session, run id).
-	// They are the RECOVERY KEY: an engine that lost a box's id (a crash
-	// between Create and its own write) finds it again with Host.List and
-	// its labels.
+	// Labels are the engine's own, round-tripped verbatim. They are the
+	// RECOVERY KEY: an engine that lost a box's id finds it with Host.List.
 	Labels map[string]string `json:"labels,omitempty"`
 }
 
-// Redacted is s without its Env (which a box keeps for its life, and a
-// listing must not show).
+// Redacted is s without what a listing must not show: Env, and each MCP
+// server's env values.
 func (s Spec) Redacted() Spec {
 	s.Env = nil
+	if s.MCP != nil {
+		m := make([]MCPServer, len(s.MCP))
+		for i, v := range s.MCP {
+			m[i] = v.Redacted()
+		}
+		s.MCP = m
+	}
 	return s
 }
 
-// BoxInfo is what a host says about one of its boxes. Spec is the box's
+// Provided is what a box (or one run) was actually delivered by: recorded on
+// BoxInfo, ExitStatus and OneShot, so a downgrade is never silent. Whether
+// an engine refuses a result on it is the engine's decision.
+type Provided struct {
+	Kind Kind `json:"kind"`
+	// Version is the provider's own (bwrap 0.11.1, a landlock ABI).
+	Version string `json:"version,omitempty"`
+	// Arch is the box's machine arch (GOARCH names). Never emulated.
+	Arch       string      `json:"arch"`
+	Guarantees []Guarantee `json:"guarantees"`
+}
+
+// BoxInfo is what a host says about one of its boxes. Spec is
 // Spec.Redacted(): what an engine shows, and recreates the box from after a
 // host reboot (which loses every box).
 type BoxInfo struct {
-	ID      string    `json:"id"`
-	Spec    Spec      `json:"spec"`
-	Created time.Time `json:"created"`
+	ID       string    `json:"id"`
+	Spec     Spec      `json:"spec"`
+	Provided Provided  `json:"provided"`
+	Created  time.Time `json:"created"`
 	// Attached is false while the box is orphaned and its timer runs.
-	Attached bool  `json:"attached"`
-	Usage    Usage `json:"usage"`
+	Attached   bool  `json:"attached"`
+	Workspaces int   `json:"workspaces"`
+	Usage      Usage `json:"usage"`
 }
 
-// Usage is what a box (or one run in it) used.
+// Usage is what a box, workspace or run used.
 type Usage struct {
 	WallMS int64 `json:"wall_ms,omitempty"`
 	// CPUMS is user + system.
 	CPUMS int64 `json:"cpu_ms,omitempty"`
-	// MemoryPeak is the cgroup's memory.peak (it includes page cache), or
-	// for a single exec without a cgroup of its own, the max RSS of the
-	// process tree. 0 is unknown.
+	// MemoryPeak is the cgroup's memory.peak (it counts page cache), or for
+	// an exec without a cgroup of its own the max RSS of its tree. 0 is
+	// unknown.
 	MemoryPeak    int64 `json:"memory_peak,omitempty"`
 	MemoryCurrent int64 `json:"memory_current,omitempty"`
 	// MemoryAnon and MemoryFile are memory.stat's anon and file at the
-	// sample: memory.peak counts page cache, which inflates a p90 read as
-	// the run's own need.
+	// sample: anon is the run's own need, file the cache that inflates peak.
 	MemoryAnon int64 `json:"memory_anon,omitempty"`
 	MemoryFile int64 `json:"memory_file,omitempty"`
 }
 
-// Capacity is what a host offers: placement reads it; this package does not
+// Capacity is what a host offers. Placement reads it; this package does not
 // place.
 type Capacity struct {
 	Arch     string `json:"arch"`
 	OS       string `json:"os"`
+	Distro   Distro `json:"distro"`
 	Cores    int    `json:"cores"`
 	MemTotal int64  `json:"mem_total"`
-	// Kinds are the kinds a driver reports it can start here, each with the
-	// reason when it cannot. "Proven by a passed run" is the engine's record.
-	Kinds []KindStatus `json:"kinds"`
-	// Held is the boxes live now and what they hold.
+	// Kinds is every provider's probe here. A probe never grants a Require:
+	// Create probes the picked provider again and fails closed.
+	Kinds []Probe `json:"kinds"`
+	// Held is the boxes live now.
 	Held []BoxInfo `json:"held,omitempty"`
-}
-
-// KindStatus says whether a kind can start on a host.
-type KindStatus struct {
-	Kind      Kind   `json:"kind"`
-	Available bool   `json:"available"`
-	Reason    string `json:"reason,omitempty"`
 }
 
 // Health is a host's load sample.
 type Health struct {
 	Load1    float64 `json:"load1"`
 	MemAvail int64   `json:"mem_avail"`
-	// PSI some avg10 for memory and cpu, -1 when the kernel has none.
+	// PSI some avg10 for memory and cpu; -1 when the kernel has none.
 	MemPressure float64 `json:"mem_pressure"`
 	CPUPressure float64 `json:"cpu_pressure"`
 	Boxes       int     `json:"boxes"`
 }
 
-// Host is one machine's isolations. A host agent serves it; a Client speaks
-// it over the wire; a Local (in-process) host implements it directly.
+// Host is one machine's isolations: capacity, then boxes. A host agent
+// serves it; a Client speaks it over the wire.
 type Host interface {
 	Capacity(ctx context.Context) (Capacity, error)
 	Health(ctx context.Context) (Health, error)
-	// Create starts a box. It fails closed: a kind that cannot run, a mount
-	// that is missing, a limit that cannot be applied is an error and
-	// nothing runs.
-	Create(ctx context.Context, spec Spec) (Box, error)
+	// Create starts a box. It fails closed: an unmet Require (probed again
+	// now, never from the cache), a missing mount, a limit that cannot be
+	// applied, a rule the provider cannot enforce, and nothing runs. A
+	// Prefer miss runs, with Hints in the Resolution.
+	Create(ctx context.Context, spec Spec) (Box, Resolution, error)
 	List(ctx context.Context) ([]BoxInfo, error)
-	// Open reattaches to a live box (after an engine restart, or from another
-	// link), stopping its orphan timer.
+	// Open reattaches to a live box, stopping its orphan timer.
 	Open(ctx context.Context, id string) (Box, error)
-	// Destroy kills everything in the box and removes it. Destroying a box
-	// that is gone is not an error.
+	// Destroy kills everything in the box and removes it. A box that is
+	// gone is not an error.
 	Destroy(ctx context.Context, id string) error
-	// MCP starts a network-local MCP server the host's owner configured
-	// under name (a VPN-only service, a LAN database), run under the host
-	// agent's own policy with no box, and returns its stdio. Box.MCP is the
-	// separate list of servers that need a box's tree. Either may be empty.
-	MCP(ctx context.Context, name string) (io.ReadWriteCloser, error)
+
+	// The host's own network-local MCP servers (a VPN-only service, a LAN
+	// database), run under the host agent's policy with no box.
+	MCPHost
+
 	Close() error
 }
 
-// Box is one isolation. Paths are the box's own (for bwrap, the same as the
-// host's for Tree and mounts).
+// Box is one isolation (OS + network). It is itself a Scope (the box's
+// default workspace: its tree, its env), and holds named Workspaces.
 type Box interface {
 	ID() string
 	Info(ctx context.Context) (BoxInfo, error)
 
-	// Exec starts argv in the box. The returned Process streams to the
-	// spec's writers; Wait gives the exit.
-	Exec(ctx context.Context, spec ExecSpec) (Process, error)
-	// Job reattaches to a background job by id, replaying its kept output
-	// from byte offset from (clamped to JobInfo.RingStart: the caller sees
-	// what was dropped as RingStart-from). Jobs lists them.
-	Job(ctx context.Context, id string, from int64) (Process, error)
-	Jobs(ctx context.Context) ([]JobInfo, error)
-	// Events calls fn for each job that ends, until ctx is done, so an
-	// engine wakes a session without polling Jobs.
-	Events(ctx context.Context, fn func(Event)) error
+	Scope
 
-	FS
+	// Workspace starts (or, with the same Name and Owner, reattaches to)
+	// one agent's slice of the box: its leases acquired all or none.
+	Workspace(ctx context.Context, spec WorkspaceSpec) (Workspace, error)
+	Workspaces(ctx context.Context) ([]WorkspaceInfo, error)
 
 	// PushTree unpacks a tar stream at dir (created when missing) and
-	// records a manifest; Changes reports what differs from it since.
+	// records a manifest; Changes writes a tar of the regular files and
+	// links under dir added or changed since the last PushTree to dir (all,
+	// when there was none) and returns the paths deleted since.
 	PushTree(ctx context.Context, dir string, tar io.Reader) error
-	// Changes writes a tar of the regular files and links under dir that
-	// were added or changed since the last PushTree to dir (all of them when
-	// there was none), and returns the paths deleted since.
 	Changes(ctx context.Context, dir string, tar io.Writer) (deleted []string, err error)
-
-	// Dial connects to a TCP address inside the box (box to host: a dev
-	// server shows in the desk's preview).
-	Dial(ctx context.Context, addr string) (net.Conn, error)
-	// Expose listens at addr inside the box and calls dial for every
-	// connection (host to box). Close the returned io.Closer to stop.
-	Expose(ctx context.Context, addr string, dial func(context.Context) (net.Conn, error)) (io.Closer, error)
-
-	// MCP starts the MCP server the host's owner configured under name and
-	// returns its stdio. Only configured servers run: the caller names one,
-	// it does not supply a command.
-	MCP(ctx context.Context, name string) (io.ReadWriteCloser, error)
 
 	SetLimits(ctx context.Context, l Limits) error
 	Usage(ctx context.Context) (Usage, error)
 
-	// Close drops this handle; the box keeps running (subject to its orphan
-	// timer). Host.Destroy ends it.
+	// Close drops this handle; the box keeps running (subject to its
+	// orphan timer). Host.Destroy ends it.
 	Close() error
 }
 
-// FS is a box's file operations. Paths are absolute inside the box.
-type FS interface {
-	// ReadFile reads up to limit bytes from off (limit <= 0: to the end,
-	// capped by the protocol's MaxRead).
-	ReadFile(ctx context.Context, path string, off, limit int64) ([]byte, error)
-	// WriteFile creates or truncates path with data, its parent created.
-	WriteFile(ctx context.Context, path string, data []byte, perm fs.FileMode) error
-	Stat(ctx context.Context, path string) (FileInfo, error)
-	ReadDir(ctx context.Context, path string) ([]FileInfo, error)
-	// Remove removes path; recursive for a directory with entries. A path
-	// that is gone is not an error.
-	Remove(ctx context.Context, path string, recursive bool) error
-}
+// Scope is the uniform access surface (Carl, 2026-12-12: the isolation
+// layer also PROVIDES ACCESS to what it isolates). A Box and a Workspace
+// are both Scopes, locally or through a host agent, and every call on one
+// is authorized at the agent by the caller's link identity and recorded in
+// the box's event record (access.go).
+type Scope interface {
+	// Exec starts argv (exec.go). In a workspace the env is the box's, then
+	// the workspace's leases' config, then the exec's own.
+	Exec(ctx context.Context, spec ExecSpec) (Process, error)
+	// Job reattaches to a background job, replaying its kept output from
+	// byte offset from (clamped to JobInfo.RingStart: what was dropped is
+	// RingStart-from).
+	Job(ctx context.Context, id string, from int64) (Process, error)
+	Jobs(ctx context.Context) ([]JobInfo, error)
 
-// Event is something that happened in a box.
-type Event struct {
-	Kind string   `json:"kind"` // "job.end"
-	Job  *JobInfo `json:"job,omitempty"`
-}
+	FS
 
-// PortLister is optional: a Box that implements it lists the TCP ports
-// listening in its network namespace, so the desk's preview finds a dev
-// server the model did not name.
-type PortLister interface {
-	Listeners(ctx context.Context) ([]int, error)
-}
+	// Dial connects to network ("tcp" or "udp") addr inside the scope's
+	// network: host to box (a dev server in the desk's preview). It is an
+	// INGRESS to the box and goes through its rules. For udp each Write is
+	// one datagram, each Read one datagram.
+	Dial(ctx context.Context, network, addr string) (Conn, error)
+	// Expose listens at network addr inside the box and calls dial for
+	// every connection (tcp) or peer (udp): box to host (aw4's Postgres at
+	// 127.0.0.1:5433 inside). It is an EGRESS from the box and goes through
+	// its rules. Close the returned io.Closer to stop.
+	Expose(ctx context.Context, network, addr string, dial func(context.Context) (Conn, error)) (io.Closer, error)
+	// Listeners is the TCP and UDP sockets listening in the box's network
+	// namespace, with the owner when known (the desk's preview finds a dev
+	// server the model did not name).
+	Listeners(ctx context.Context) ([]Listener, error)
 
-// Watcher is optional (dun's editor wants it, aw4 does not): a Box that
-// implements it reports changes under a path until ctx is done.
-type Watcher interface {
-	Watch(ctx context.Context, path string, fn func(FileEvent)) error
-}
+	MCPHost
 
-// FileInfo is a file's stat. Name is the base name; Link the target of a
-// symlink.
-type FileInfo struct {
-	Name    string      `json:"name"`
-	Size    int64       `json:"size"`
-	Mode    fs.FileMode `json:"mode"`
-	ModTime time.Time   `json:"mtime"`
-	Link    string      `json:"link,omitempty"`
-}
-
-// FileEvent is one change a Watcher saw.
-type FileEvent struct {
-	Path string `json:"path"`
-	Op   string `json:"op"` // create, write, remove, rename
+	// Events replays the box's record from sequence from, then streams
+	// new events to fn until ctx is done: access (who opened which port,
+	// fetched which file), job ends, leases, edits.
+	Events(ctx context.Context, from int64, fn func(Event)) error
 }
 
 // Errors. They survive the wire: a Client returns the same sentinel (via
 // errors.Is) a local implementation would.
 var (
-	// ErrNotFound: no such box, job, file or MCP server.
+	// ErrNotFound: no such box, workspace, job, file, lease or MCP server.
 	ErrNotFound = errors.New("isolation: not found")
-	// ErrNotImplemented: the kind or the agent does not offer the operation.
+	// ErrNotImplemented: the provider or agent does not offer it (yet).
 	ErrNotImplemented = errors.New("isolation: not implemented")
-	// ErrClosed: the link or the box is gone.
+	// ErrClosed: the link, box or workspace is gone.
 	ErrClosed = errors.New("isolation: closed")
-	// ErrDenied: the policy refuses it (a path outside the box, an MCP
-	// server nobody configured).
+	// ErrDenied: the policy or the caller's identity refuses it (a path
+	// outside the scope, an owner-only call from another link).
 	ErrDenied = errors.New("isolation: denied")
+	// ErrBusy: an exclusive lease is held and the wait ran out.
+	ErrBusy = errors.New("isolation: busy")
+	// ErrCgroupUnused: a started command never ran in the box's cgroup
+	// (its SysProcAttr was replaced, so no limit applied).
+	ErrCgroupUnused = errors.New("isolation: the box's cgroup never held a process (was cmd.SysProcAttr replaced? its CgroupFD must be kept)")
 )
 
-// UnavailableError is Create's error when a kind cannot run here: an
+// UnavailableError is the error when a provider cannot run here: an
 // environment gap (bwrap missing, no /dev/net/tun, no delegated cgroup for
 // the limits asked), not the command's failure. Nothing ran.
 type UnavailableError struct {
@@ -333,10 +318,5 @@ type UnavailableError struct {
 }
 
 func (e *UnavailableError) Error() string {
-	return fmt.Sprintf("isolation: kind %s cannot run here: %s", e.Kind, e.Reason)
+	return fmt.Sprintf("isolation: %s cannot run here: %s", e.Kind, e.Reason)
 }
-
-// ErrCgroupUnused is release's error when a started command never ran in
-// the box's cgroup: its SysProcAttr was replaced and the limits did not
-// apply.
-var ErrCgroupUnused = errors.New("isolation: the box's cgroup never held a process (was cmd.SysProcAttr replaced? its CgroupFD must be kept)")

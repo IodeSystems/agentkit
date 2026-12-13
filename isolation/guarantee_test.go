@@ -1,0 +1,116 @@
+package isolation
+
+import (
+	"errors"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+)
+
+var (
+	bwrapHere    = Probe{Kind: KindBwrap, Available: true, StartCost: 100e6, Guarantees: kindCan[KindBwrap]}
+	landlockHere = Probe{Kind: KindLandlock, Available: true, StartCost: 1e6, Guarantees: landlockGuarantees(4)}
+	bwrapMissing = Probe{Kind: KindBwrap, Reason: "bwrap (bubblewrap) is not installed"}
+	hostHere     = Probe{Kind: KindHost, Available: true, Guarantees: []Guarantee{GEnvClean, GLinuxSame}}
+	ubuntu2404   = Distro{ID: "ubuntu", Like: []string{"debian"}, Version: "24.04"}
+)
+
+func TestResolvePicksTheProviderMeetingMostPrefersThenTheCheapest(t *testing.T) {
+	pol := Policy{Require: []Guarantee{GFSWriteScoped, GEnvClean}, Prefer: []Guarantee{GFSHideHostData, GProcPidNS}}
+	r, err := Resolve(pol, []Probe{landlockHere, bwrapHere}, ubuntu2404)
+	if err != nil || r.Kind != KindBwrap || len(r.Missed) != 0 {
+		t.Fatalf("got %+v %v, want bwrap missing nothing", r, err)
+	}
+	// With no Prefer, the cheaper landlock wins.
+	r, _ = Resolve(Policy{Require: pol.Require}, []Probe{bwrapHere, landlockHere}, ubuntu2404)
+	if r.Kind != KindLandlock {
+		t.Errorf("got %s, want the cheaper landlock", r.Kind)
+	}
+}
+
+// A Prefer miss runs, and says which provider would add it and how to get
+// it on this distro.
+func TestAPreferMissRunsWithAHintNamingTheFix(t *testing.T) {
+	pol := Policy{Require: []Guarantee{GFSWriteScoped}, Prefer: []Guarantee{GFSHideHostData, GProcPidNS}}
+	r, err := Resolve(pol, []Probe{landlockHere, bwrapMissing}, ubuntu2404)
+	if err != nil || r.Kind != KindLandlock {
+		t.Fatalf("got %+v %v", r, err)
+	}
+	if !slices.Equal(r.Missed, pol.Prefer) || len(r.Hints) != 1 || r.Hints[0].Kind != KindBwrap {
+		t.Fatalf("hints: %+v", r)
+	}
+	s := r.Hints[0].String()
+	for _, want := range []string{"fs.hide-host-data", "apt install bubblewrap passt", "apparmor_restrict_unprivileged_userns"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("hint lacks %q:\n%s", want, s)
+		}
+	}
+}
+
+// Nothing meets Require: refuse, naming each missing guarantee.
+func TestAnUnmetRequireFailsClosedNamingWhatIsMissing(t *testing.T) {
+	_, err := Resolve(DefaultPolicy, []Probe{landlockHere, bwrapMissing, hostHere}, Distro{ID: "fedora"})
+	var ue *UnmetError
+	if !errors.As(err, &ue) {
+		t.Fatalf("got %v, want *UnmetError", err)
+	}
+	if ue.Closest != KindLandlock || !slices.Contains(ue.Missing, GProcPidNS) || !slices.Contains(ue.Missing, GNetPolicy) {
+		t.Errorf("%+v", ue)
+	}
+	if !strings.Contains(err.Error(), "dnf install bubblewrap") {
+		t.Errorf("no fedora fix in:\n%v", err)
+	}
+}
+
+// Landlock's TCP port confinement is not net.policy: a require of net.policy
+// is never met by it.
+func TestAGuaranteeMetInPartNeverSatisfiesARequire(t *testing.T) {
+	_, err := Resolve(Policy{Require: []Guarantee{GNetPolicy}}, []Probe{landlockHere}, ubuntu2404)
+	if err == nil {
+		t.Fatal("landlock met net.policy")
+	}
+	if _, err := Resolve(Policy{Require: []Guarantee{GNetTCPPorts}}, []Probe{landlockHere}, ubuntu2404); err != nil {
+		t.Errorf("net.tcp-ports: %v", err)
+	}
+}
+
+func TestTheHostIsPickedOnlyWhenTheOwnerNamesIt(t *testing.T) {
+	pol := Policy{Require: []Guarantee{GEnvClean}}
+	r, err := Resolve(pol, []Probe{hostHere, bwrapMissing}, ubuntu2404)
+	if err == nil {
+		t.Fatalf("picked %s without the owner naming host", r.Kind)
+	}
+	pol.Providers = []Kind{KindHost}
+	if r, err := Resolve(pol, []Probe{hostHere}, ubuntu2404); err != nil || r.Kind != KindHost {
+		t.Errorf("named host: %+v %v", r, err)
+	}
+}
+
+func TestAnUnknownGuaranteeIsRefused(t *testing.T) {
+	if _, err := Resolve(Policy{Require: []Guarantee{"fs.hide-home"}}, []Probe{bwrapHere}, ubuntu2404); err == nil {
+		t.Error("accepted fs.hide-home")
+	}
+}
+
+// The one-shot path records what it ran under.
+func TestACommandRecordsItsProviderVersionArchAndGuarantees(t *testing.T) {
+	needBwrap(t, NetEgress)
+	one, err := Command(t.Context(), Spec{}, ExecSpec{Argv: []string{"true"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer one.Release()
+	p := one.Provided
+	if p.Kind != KindBwrap || p.Version == "" || p.Arch != runtime.GOARCH || !slices.Contains(p.Guarantees, GProcReap) {
+		t.Errorf("%+v", p)
+	}
+}
+
+func TestRedactEnvHidesSecretsAndDSNPasswords(t *testing.T) {
+	got := RedactEnv([]string{"PORT=3000", "PGPASSWORD=x", "API_KEY=y", "DATABASE_URL=postgres://u:pw@h/db"})
+	want := []string{"PORT=3000", "PGPASSWORD=<redacted>", "API_KEY=<redacted>", "DATABASE_URL=postgres://<redacted>@h/db"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %v", got)
+	}
+}

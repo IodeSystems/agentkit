@@ -36,10 +36,11 @@ func needBwrap(t *testing.T, net Network) {
 func box(t *testing.T, spec Spec, script string, env ...string) (string, string, int) {
 	t.Helper()
 	ex := ExecSpec{Argv: []string{"bash", "-c", script}, Env: append([]string{"PATH=" + os.Getenv("PATH")}, env...)}
-	cmd, release, err := Command(context.Background(), spec, ex)
+	one, err := Command(context.Background(), spec, ex)
 	if err != nil {
 		t.Fatal(err)
 	}
+	cmd, release := one.Cmd, one.Release
 	defer release()
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
@@ -190,7 +191,7 @@ func TestMountsAreReadOnlyUnlessRWAndAMissingOneRunsNothing(t *testing.T) {
 	if strings.Contains(out, "RO-WRITABLE") || !strings.Contains(out, "rw-writable") {
 		t.Errorf("mounts:\n%s%s", out, errb)
 	}
-	_, _, err := Command(context.Background(), Spec{Mounts: []Mount{{Src: filepath.Join(ro, "missing")}}}, ExecSpec{Argv: []string{"true"}})
+	_, err := Command(context.Background(), Spec{Mounts: []Mount{{Src: filepath.Join(ro, "missing")}}}, ExecSpec{Argv: []string{"true"}})
 	if err == nil {
 		t.Error("a missing mount started a box")
 	}
@@ -237,10 +238,11 @@ func TestTheEnvIsExactlyTheSpecsThenTheExecsThenSecrets(t *testing.T) {
 	needBwrap(t, NetEgress)
 	t.Setenv("ISOLATION_HOST_ONLY", "leak")
 	ex := ExecSpec{Argv: []string{"env"}, Env: []string{"B=exec", "A=exec"}, Secrets: []string{"TOKEN=s3"}}
-	cmd, release, err := Command(context.Background(), Spec{Env: []string{"A=spec", "PATH=/usr/bin:/bin"}}, ex)
+	one, err := Command(context.Background(), Spec{Env: []string{"A=spec", "PATH=/usr/bin:/bin"}}, ex)
 	if err != nil {
 		t.Fatal(err)
 	}
+	cmd, release := one.Cmd, one.Release
 	defer release()
 	out, err := cmd.Output()
 	if err != nil {
@@ -263,7 +265,7 @@ func TestPortsAndNetworkThatDisagreeAreRefusedBeforeAnythingRuns(t *testing.T) {
 		{Network: "lan"},
 		{Tree: "relative"},
 	} {
-		if _, _, err := Command(context.Background(), s, ExecSpec{Argv: []string{"true"}}); err == nil {
+		if _, err := Command(context.Background(), s, ExecSpec{Argv: []string{"true"}}); err == nil {
 			t.Errorf("%+v was accepted", s)
 		}
 	}
@@ -271,7 +273,7 @@ func TestPortsAndNetworkThatDisagreeAreRefusedBeforeAnythingRuns(t *testing.T) {
 
 func TestLimitsWithNoCgroupParentFailClosed(t *testing.T) {
 	needBwrap(t, NetEgress)
-	_, _, err := Command(context.Background(), Spec{Limits: Limits{MemoryMax: 1 << 30}}, ExecSpec{Argv: []string{"true"}})
+	_, err := Command(context.Background(), Spec{Limits: Limits{MemoryMax: 1 << 30}}, ExecSpec{Argv: []string{"true"}})
 	var ue *UnavailableError
 	if !errors.As(err, &ue) {
 		t.Fatalf("got %v, want *UnavailableError", err)
@@ -280,7 +282,7 @@ func TestLimitsWithNoCgroupParentFailClosed(t *testing.T) {
 
 func TestTheStubKindsFailClosed(t *testing.T) {
 	for _, k := range []Kind{KindDocker, KindLima, KindHost, "nope"} {
-		_, _, err := Command(context.Background(), Spec{Kind: k}, ExecSpec{Argv: []string{"true"}})
+		_, err := Command(context.Background(), Spec{Kind: k}, ExecSpec{Argv: []string{"true"}})
 		var ue *UnavailableError
 		if !errors.As(err, &ue) {
 			t.Errorf("%s: got %v, want *UnavailableError", k, err)
@@ -322,7 +324,7 @@ func TestABoxRunsInItsOwnCgroupUnderTheParentAndReleaseRemovesIt(t *testing.T) {
 	spec := Spec{CgroupParent: parent, Limits: Limits{MemoryMax: 512 << 20, Pids: 256}}
 	// A leftover that left its process group: release's cgroup.kill ends it.
 	ex := ExecSpec{Argv: []string{"bash", "-c", `cat /proc/self/cgroup; setsid sleep 600 </dev/null >/dev/null 2>&1 & head -c 8000000 /dev/zero | tail -c 1`}, Env: []string{"PATH=" + os.Getenv("PATH")}}
-	cmd, release, err := Command(context.Background(), spec, ex)
+	one, err := Command(context.Background(), spec, ex)
 	if err != nil {
 		var ue *UnavailableError
 		if errors.As(err, &ue) {
@@ -330,6 +332,7 @@ func TestABoxRunsInItsOwnCgroupUnderTheParentAndReleaseRemovesIt(t *testing.T) {
 		}
 		t.Fatal(err)
 	}
+	cmd, release := one.Cmd, one.Release
 	defer release()
 	out, err := cmd.Output()
 	if err != nil {
@@ -368,7 +371,7 @@ func TestABoxRunsInItsOwnCgroupUnderTheParentAndReleaseRemovesIt(t *testing.T) {
 func TestAReplacedSysProcAttrIsReportedNotReadAsZeroUsage(t *testing.T) {
 	needBwrap(t, NetEgress)
 	parent := cgroupParent(t)
-	cmd, release, err := Command(context.Background(), Spec{CgroupParent: parent}, ExecSpec{Argv: []string{"true"}})
+	one, err := Command(context.Background(), Spec{CgroupParent: parent}, ExecSpec{Argv: []string{"true"}})
 	if err != nil {
 		var ue *UnavailableError
 		if errors.As(err, &ue) {
@@ -376,6 +379,7 @@ func TestAReplacedSysProcAttrIsReportedNotReadAsZeroUsage(t *testing.T) {
 		}
 		t.Fatal(err)
 	}
+	cmd, release := one.Cmd, one.Release
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Run(); err != nil {
 		t.Fatal(err)
@@ -388,7 +392,7 @@ func TestAReplacedSysProcAttrIsReportedNotReadAsZeroUsage(t *testing.T) {
 func TestReleaseIsSafeWhenTheCommandNeverStarted(t *testing.T) {
 	needBwrap(t, NetEgress)
 	parent := cgroupParent(t)
-	_, release, err := Command(context.Background(), Spec{CgroupParent: parent}, ExecSpec{Argv: []string{"true"}})
+	one, err := Command(context.Background(), Spec{CgroupParent: parent}, ExecSpec{Argv: []string{"true"}})
 	if err != nil {
 		var ue *UnavailableError
 		if errors.As(err, &ue) {
@@ -396,7 +400,7 @@ func TestReleaseIsSafeWhenTheCommandNeverStarted(t *testing.T) {
 		}
 		t.Fatal(err)
 	}
-	if _, err := release(); err != nil {
+	if _, err := one.Release(); err != nil {
 		t.Errorf("release: %v", err)
 	}
 	entries, _ := os.ReadDir(parent)
@@ -446,10 +450,11 @@ func TestABoxListenerIsNotPublishedOnTheHost(t *testing.T) {
 	script := `import socket,sys
 s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
 s.bind(("0.0.0.0",` + strconv.Itoa(port) + `)); s.listen(); print("ready",flush=True); sys.stdin.read()`
-	cmd, release, err := Command(context.Background(), Spec{}, ExecSpec{Argv: []string{"python3", "-c", script}, Env: []string{"PATH=" + os.Getenv("PATH")}})
+	one, err := Command(context.Background(), Spec{}, ExecSpec{Argv: []string{"python3", "-c", script}, Env: []string{"PATH=" + os.Getenv("PATH")}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	cmd, release := one.Cmd, one.Release
 	defer release()
 	stdin, _ := cmd.StdinPipe()
 	stdout, _ := cmd.StdoutPipe()

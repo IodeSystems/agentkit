@@ -35,6 +35,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // dnsAddr is where pasta answers DNS inside an egress box, forwarding to the
@@ -51,11 +52,47 @@ func init() { Register(bwrapDriver{}) }
 
 func (bwrapDriver) Kind() Kind { return KindBwrap }
 
-func (bwrapDriver) Available() error {
-	if _, err := exec.LookPath("bwrap"); err != nil {
-		return &UnavailableError{Kind: KindBwrap, Reason: "bwrap (bubblewrap) is not installed"}
+// Probe: bwrap on PATH and able to make a user namespace (Ubuntu 24.04's
+// AppArmor refuses one by default); pasta and /dev/net/tun for net.policy;
+// cgroup v2 for limits.cgroup.
+func (d bwrapDriver) Probe() Probe { return d.probe(true) }
+
+// Reprobe is the probe at box start: the same checks but the throwaway
+// user namespace, which the box's own start makes (and fails closed on).
+func (d bwrapDriver) Reprobe() Probe { return d.probe(false) }
+
+func (bwrapDriver) probe(userns bool) Probe {
+	p := Probe{Kind: KindBwrap, StartCost: 100 * time.Millisecond}
+	path, err := exec.LookPath("bwrap")
+	if err != nil {
+		p.Reason = "bwrap (bubblewrap) is not installed"
+		return p
 	}
-	return nil
+	if v, err := bwrapVersion(path); err == nil {
+		p.Version = v
+	}
+	if !userns {
+		// checked by the box's own start
+	} else if out, err := exec.Command(path, "--unshare-user", "--ro-bind", "/", "/", "true").CombinedOutput(); err != nil {
+		p.Reason = "bwrap cannot make a user namespace here: " + strings.TrimSpace(string(out))
+		if b, _ := os.ReadFile("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"); strings.TrimSpace(string(b)) == "1" {
+			p.Reason += " (AppArmor restricts unprivileged user namespaces)"
+		}
+		return p
+	}
+	p.Available = true
+	p.Guarantees = []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GEnvClean, GLinuxSame}
+	_, perr := exec.LookPath("pasta")
+	_, terr := os.Stat("/dev/net/tun")
+	if perr == nil && terr == nil {
+		p.Guarantees = append(p.Guarantees, GNetPolicy)
+	} else {
+		p.Detail = map[string]string{"net.policy": "needs pasta (passt) and /dev/net/tun"}
+	}
+	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err == nil {
+		p.Guarantees = append(p.Guarantees, GLimitsCgroup)
+	}
+	return p
 }
 
 // hostFacts is what a box's argv depends on from the host: read per box, so
@@ -125,28 +162,33 @@ func newScratch() (string, error) {
 	return dir, nil
 }
 
-func (d bwrapDriver) Command(ctx context.Context, spec Spec, ex ExecSpec) (*exec.Cmd, func() (Usage, error), error) {
+func (d bwrapDriver) Command(ctx context.Context, spec Spec, ex ExecSpec) (*OneShot, error) {
 	spec.Network = netOf(spec)
 	if err := validate(spec, ex); err != nil {
-		return nil, nil, err
+		return nil, err
+	}
+	if len(spec.Rules) > 0 {
+		// Rules are enforced by nftables in the box's netns (model step 2).
+		// Until then a rule is refused, never run unenforced.
+		return nil, &UnavailableError{Kind: KindBwrap, Reason: "network rules are not enforced by bwrap yet; only the none, egress and full presets"}
 	}
 	h, err := readHostFacts(spec.Network)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	scratch, err := newScratch()
 	if err != nil {
-		return nil, nil, fmt.Errorf("isolation: box scratch: %w", err)
+		return nil, fmt.Errorf("isolation: box scratch: %w", err)
 	}
 	var cg *boxCgroup
 	if spec.CgroupParent != "" || !spec.Limits.IsZero() {
 		if spec.CgroupParent == "" {
 			_ = os.RemoveAll(scratch)
-			return nil, nil, &UnavailableError{Kind: KindBwrap, Reason: "limits were asked and no cgroup parent was given to apply them under"}
+			return nil, &UnavailableError{Kind: KindBwrap, Reason: "limits were asked and no cgroup parent was given to apply them under"}
 		}
 		if cg, err = newCgroup(KindBwrap, spec.CgroupParent, spec.Limits); err != nil {
 			_ = os.RemoveAll(scratch)
-			return nil, nil, err
+			return nil, err
 		}
 	}
 	args, err := bwrapArgv(h, spec, ex, scratch)
@@ -155,7 +197,7 @@ func (d bwrapDriver) Command(ctx context.Context, spec Spec, ex ExecSpec) (*exec
 			_, _ = cg.release(false)
 		}
 		_ = os.RemoveAll(scratch)
-		return nil, nil, err
+		return nil, err
 	}
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	cmd.Dir = "/"
@@ -181,7 +223,23 @@ func (d bwrapDriver) Command(ctx context.Context, spec Spec, ex ExecSpec) (*exec
 		})
 		return use, rerr
 	}
-	return cmd, release, nil
+	return &OneShot{Cmd: cmd, Release: release}, nil
+}
+
+var bwrapVersions sync.Map // path → version
+
+// bwrapVersion is `bwrap --version`, once per binary path.
+func bwrapVersion(path string) (string, error) {
+	if v, ok := bwrapVersions.Load(path); ok {
+		return v.(string), nil
+	}
+	out, err := exec.Command(path, "--version").Output()
+	if err != nil {
+		return "", err
+	}
+	v := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(out)), "bubblewrap"))
+	bwrapVersions.Store(path, v)
+	return v, nil
 }
 
 func (d bwrapDriver) Start(ctx context.Context, spec Spec, agentPath string) (*Started, error) {

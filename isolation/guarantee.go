@@ -1,0 +1,275 @@
+package isolation
+
+// Policy and provider resolution (isolation model §2a, Carl 2026-12-12:
+// "determine if the available providers exist").
+//
+// A project or session asks for GUARANTEES, not a kind. Every driver probes
+// what it can deliver on this machine (Driver.Probe); Resolve picks the
+// first provider that meets every Require, ranked by how many Prefer items
+// it meets, then by start cost. Nothing meets Require: fail closed, naming
+// each missing guarantee and how to get it (hints.go). The pick misses a
+// Prefer that another provider would meet: run, and return a Hint so the
+// downgrade is said once, with its fix. A box records the provider and the
+// guarantees it was delivered with (BoxInfo.Guarantees): a run under
+// landlock is distinguishable from one under bwrap.
+//
+// Landlock is not a fallback by fiat: it is a provider that meets fewer
+// guarantees, used only when the policy's Require allows it.
+
+import (
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Guarantee is one thing an isolation provider promises the code inside.
+type Guarantee string
+
+const (
+	// GFSWriteScoped: writes only to the tree, tmp and leased paths.
+	GFSWriteScoped Guarantee = "fs.write-scoped"
+	// GFSHideHostData: the host's data is not visible: /home and $HOME,
+	// /run (the daemon's, ssh-agent's, docker's and D-Bus's sockets), /tmp,
+	// /mnt, /media, /srv, /var/tmp (aw4's set).
+	GFSHideHostData Guarantee = "fs.hide-host-data"
+	// GFSGitRO: in the tree's git, hooks, config and refs are read-only;
+	// the object store and a worktree's own gitdir (index, HEAD) are
+	// read-write.
+	GFSGitRO Guarantee = "fs.git-ro"
+	// GCacheNoPoison: no owner's or daemon's cache is written from inside
+	// (Go build and module caches, pnpm, XDG cache): the box's writes to a
+	// shared cache land in its own overlay upper, or in caches of its own.
+	GCacheNoPoison Guarantee = "cache.no-poison"
+	// GProcPidNS: the code cannot see or signal host processes.
+	GProcPidNS Guarantee = "proc.pid-ns"
+	// GProcReap: nothing outlives the call, the engine's death included
+	// (group kill, die-with-parent, pid namespace, cgroup.kill, setsid).
+	GProcReap Guarantee = "proc.reap"
+	// GNetPolicy: network rules are enforced for every protocol (Spec.Network,
+	// Spec.Rules).
+	GNetPolicy Guarantee = "net.policy"
+	// GNetTCPPorts: TCP connect and bind are confined to the ports the rules
+	// name (landlock ABI 4+). Not net.policy: no address rules, no UDP.
+	GNetTCPPorts Guarantee = "net.tcp-ports"
+	// GLimitsCgroup: memory, cpu and pids limits apply.
+	GLimitsCgroup Guarantee = "limits.cgroup"
+	// GEnvClean: the environment starts empty.
+	GEnvClean Guarantee = "env.clean"
+	// GLinuxSame: the same Linux userland as CI (the host's or an image's).
+	GLinuxSame Guarantee = "linux.same"
+)
+
+// AllGuarantees is the vocabulary, in the model's table order.
+var AllGuarantees = []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GNetTCPPorts, GLimitsCgroup, GEnvClean, GLinuxSame}
+
+// DefaultPolicy is a nil Spec.Policy: the box guarantees what aw4's sandbox
+// guarantees today, and nothing weaker runs.
+var DefaultPolicy = Policy{
+	Require: []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GEnvClean},
+	Prefer:  []Guarantee{GLimitsCgroup},
+}
+
+// Policy is what a project asks of the box its code runs in (dun.json,
+// .dun/isolation.json, aw4's config).
+type Policy struct {
+	Require []Guarantee `json:"require,omitempty"`
+	Prefer  []Guarantee `json:"prefer,omitempty"`
+	// Providers, when set, is the only kinds considered, in this order
+	// (ranking by Prefer and cost is replaced by it). KindHost is only ever
+	// picked when it is named here: no isolation is the owner's explicit
+	// choice, never a ranking's.
+	Providers []Kind `json:"providers,omitempty"`
+}
+
+// Probe is what a driver found it can do on this machine. There is no
+// "partial": a guarantee met in part is split into the parts actually
+// delivered (net.tcp-ports beside net.policy), so a Require is never met by
+// half of it. A probe is cached for reports and resolution, and repeated
+// at every box start: the cache never grants a Require.
+type Probe struct {
+	Kind       Kind        `json:"kind"`
+	Available  bool        `json:"available"`
+	Reason     string      `json:"reason,omitempty"`
+	Version    string      `json:"version,omitempty"`
+	Guarantees []Guarantee `json:"guarantees,omitempty"`
+	// StartCost is the typical time to a running command.
+	StartCost time.Duration `json:"start_cost"`
+	// Detail is the probe's facts (a landlock ABI, a bwrap version).
+	Detail map[string]string `json:"detail,omitempty"`
+}
+
+// Meets reports whether p delivers g in full.
+func (p Probe) Meets(g Guarantee) bool { return p.Available && slices.Contains(p.Guarantees, g) }
+
+// Resolution is the provider Resolve picked.
+type Resolution struct {
+	Kind Kind `json:"kind"`
+	// Guarantees is what the pick delivers of what was asked (Require and
+	// Prefer); Delivered is everything it delivers.
+	Guarantees []Guarantee `json:"guarantees"`
+	Delivered  []Guarantee `json:"delivered"`
+	// Missed is the Prefer items the pick does not meet.
+	Missed []Guarantee `json:"missed,omitempty"`
+	// Hints say which other provider would meet some of Missed, and how to
+	// get it. Empty when none would.
+	Hints []Hint `json:"hints,omitempty"`
+}
+
+// UnmetError is Resolve's error when no available provider meets Require.
+// Missing maps each required guarantee no provider meets to the kinds that
+// would (were they available), and Hints says how to get them.
+type UnmetError struct {
+	Require []Guarantee
+	// Closest is the available provider that met the most of Require, and
+	// Missing what it lacks.
+	Closest Kind
+	Missing []Guarantee
+	Hints   []Hint
+}
+
+func (e *UnmetError) Error() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "isolation: no provider here meets the policy's requirements")
+	if e.Closest != "" {
+		fmt.Fprintf(&b, "; the closest, %s, lacks %s", e.Closest, joinG(e.Missing))
+	} else {
+		fmt.Fprintf(&b, "; none is available (%s required)", joinG(e.Require))
+	}
+	for _, h := range e.Hints {
+		b.WriteString("\n")
+		b.WriteString(h.String())
+	}
+	return b.String()
+}
+
+func joinG(gs []Guarantee) string {
+	s := make([]string, len(gs))
+	for i, g := range gs {
+		s[i] = string(g)
+	}
+	return strings.Join(s, ", ")
+}
+
+// Resolve picks a provider for pol from probes (Probes() for this
+// machine's). It never runs anything.
+func Resolve(pol Policy, probes []Probe, distro Distro) (Resolution, error) {
+	for _, g := range append(slices.Clone(pol.Require), pol.Prefer...) {
+		if !slices.Contains(AllGuarantees, g) {
+			return Resolution{}, fmt.Errorf("isolation: %q is not a guarantee (%s)", g, joinG(AllGuarantees))
+		}
+	}
+	byKind := map[Kind]Probe{}
+	for _, p := range probes {
+		byKind[p.Kind] = p
+	}
+	var cands []Probe
+	if len(pol.Providers) > 0 {
+		for _, k := range pol.Providers {
+			if p, ok := byKind[k]; ok {
+				cands = append(cands, p)
+			}
+		}
+	} else {
+		for _, p := range probes {
+			if p.Kind != KindHost {
+				cands = append(cands, p)
+			}
+		}
+		// Ranked: Prefer met, then start cost; stable, so probe order breaks
+		// the remaining ties.
+		sort.SliceStable(cands, func(i, j int) bool {
+			ni, nj := countMet(cands[i], pol.Prefer), countMet(cands[j], pol.Prefer)
+			if ni != nj {
+				return ni > nj
+			}
+			return cands[i].StartCost < cands[j].StartCost
+		})
+	}
+	for _, p := range cands {
+		if !p.Available || countMet(p, pol.Require) < len(pol.Require) {
+			continue
+		}
+		r := Resolution{Kind: p.Kind, Delivered: slices.Clone(p.Guarantees)}
+		for _, g := range append(slices.Clone(pol.Require), pol.Prefer...) {
+			if p.Meets(g) && !slices.Contains(r.Guarantees, g) {
+				r.Guarantees = append(r.Guarantees, g)
+			}
+		}
+		for _, g := range pol.Prefer {
+			if !p.Meets(g) {
+				r.Missed = append(r.Missed, g)
+			}
+		}
+		r.Hints = hintsFor(p.Kind, r.Missed, probes, distro)
+		return r, nil
+	}
+	e := &UnmetError{Require: slices.Clone(pol.Require)}
+	best := -1
+	for _, p := range cands {
+		if n := countMet(p, pol.Require); p.Available && n > best {
+			best, e.Closest = n, p.Kind
+			e.Missing = nil
+			for _, g := range pol.Require {
+				if !p.Meets(g) {
+					e.Missing = append(e.Missing, g)
+				}
+			}
+		}
+	}
+	want := e.Missing
+	if e.Closest == "" {
+		want = pol.Require
+	}
+	e.Hints = hintsFor(e.Closest, want, probes, distro)
+	return Resolution{}, e
+}
+
+func countMet(p Probe, gs []Guarantee) int {
+	n := 0
+	for _, g := range gs {
+		if p.Meets(g) {
+			n++
+		}
+	}
+	return n
+}
+
+var (
+	probeOnce sync.Once
+	probes    []Probe
+)
+
+// Probes is every registered driver's probe on this machine, run once per
+// process and cached (a probe may start a throwaway bwrap). It is what
+// Capacity.Kinds reports.
+func Probes() []Probe {
+	probeOnce.Do(func() { probes = probeAll() })
+	return slices.Clone(probes)
+}
+
+func probeAll() []Probe {
+	driversMu.RLock()
+	ds := make([]Driver, 0, len(drivers))
+	for _, d := range drivers {
+		ds = append(ds, d)
+	}
+	driversMu.RUnlock()
+	sort.Slice(ds, func(i, j int) bool { return kindOrder(ds[i].Kind()) < kindOrder(ds[j].Kind()) })
+	out := make([]Probe, len(ds))
+	for i, d := range ds {
+		out[i] = d.Probe()
+		out[i].Kind = d.Kind()
+	}
+	return out
+}
+
+// kindOrder is the probe listing's order: the model's table.
+func kindOrder(k Kind) int {
+	if i := slices.Index([]Kind{KindLandlock, KindBwrap, KindDocker, KindLima, KindSeatbelt, KindHost}, k); i >= 0 {
+		return i
+	}
+	return 100
+}

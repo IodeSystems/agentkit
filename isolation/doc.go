@@ -11,6 +11,18 @@
 // POLICY or PLACEMENT: which tree, which ports, which limits, which host. The
 // engine (dun, the aw4 daemon) decides those and passes them in as a Spec.
 //
+// # Four concerns (the isolation model, Carl 2026-12-12)
+//
+//	Capacity            where can it run?            Host (Capacity, Probes)
+//	OS isolation        what can the code touch?     Box, picked by guarantees (guarantee.go)
+//	Network isolation   who can it talk to?          rules on the Box (network.go)
+//	Resource isolation  how do agents share a box?   Workspace + leases (workspace.go)
+//
+// Across all of them, one access surface (Scope: exec, fs with streaming
+// Put/Get and Edit, tcp/udp Dial/Expose, Listeners, MCP, Events), the same
+// for a box and a workspace, local or remote, authorized per link identity
+// and recorded (access.go).
+//
 // # Shape
 //
 //	engine ── Host ──(wire, any io.ReadWriteCloser)── host agent ── driver

@@ -10,33 +10,43 @@ package isolation
 // an error naming both, a lower MINOR on either side disables features the
 // other lacks (features lists them: "pty", "jobs", "watch", "expose", "mcp").
 //
-// Methods (params carry "box" for every box.* method when spoken to a host
-// agent, which multiplexes its boxes on one link; a box agent ignores it):
+// Methods. Every box-level call carries "box" when spoken to a host agent
+// (which multiplexes its boxes on one link) and "ws" when aimed at a
+// workspace rather than the box's default scope. Each is authorized by the
+// link's Identity before it runs, and recorded (access.go).
 //
 //	host.capacity  host.health  host.create {spec}  host.list
 //	host.open {id}  host.destroy {id}
-//	box.info  box.exec {spec, stdin, stdout, stderr: stream ids}  box.job {id}
-//	box.jobs  box.signal {proc, sig}  box.resize {proc, size}  box.detach
-//	fs.read  fs.write  fs.stat  fs.readdir  fs.remove  fs.watch
-//	tree.push {dir, stream}  tree.changes {dir, stream}
-//	port.dial {addr, stream}  port.expose {addr} → (agent calls) port.accept {stream}
-//	mcp.open {name, stream}
-//	box.limits  box.usage
+//	mcp.servers  mcp.set {servers} (owner)  mcp.open {name, stream}
+//	box.info  box.limits  box.usage  box.events {from}
+//	ws.start {spec}  ws.list  ws.info  ws.leases  ws.port {name}  ws.close
+//	exec.start {spec, stdin, stdout, stderr: stream ids}  exec.job {id, from}
+//	exec.jobs  exec.signal  exec.resize  exec.background {name}  exec.detach
+//	fs.read  fs.write  fs.stat  fs.readdir  fs.remove  fs.edit  fs.watch
+//	fs.put {path, perm, stream} → sum   fs.get {path, stream} → sum
+//	tree.push {dir, stream}  tree.changes {dir, stream} → deleted
+//	net.dial {network, addr, stream}  net.expose {network, addr}
+//	  → (agent calls) net.accept {expose, stream}
+//	net.listeners
 //
 // Notifications:
 //
-//	proc.exit {proc, status}
+//	exec.exit {proc, status}   box.event {event}
 //	stream.data {id, data (base64)}  stream.close {id, err}  stream.credit {id, n}
 //
 // Streams are numbered by whoever opens them (odd: the client side, even:
-// the server side, so neither needs to ask). A sender may have at most the
-// credit its peer granted in flight (64 KiB initially, re-granted as the
-// peer's reader consumes), so one stalled stream (a reader not draining a
-// tar) never blocks the link's other streams or its RPCs.
+// the server side, so neither needs to ask). A byte stream (exec stdio, a
+// file, a tar, a tcp connection, MCP stdio) is ordered bytes; a DATAGRAM
+// stream (udp) keeps each stream.data as one datagram. A sender may have at
+// most the credit its peer granted in flight (64 KiB initially, re-granted
+// as the peer's reader consumes), so one stalled stream (a reader not
+// draining a tar) never blocks the link's other streams or its RPCs; a
+// datagram that does not fit the credit is dropped, as udp would.
 //
 // Errors cross as JSON-RPC errors whose data.kind names a sentinel
-// ("not_found", "not_implemented", "closed", "denied", "unavailable") so
-// errors.Is works on the far side.
+// ("not_found", "not_implemented", "closed", "denied", "busy",
+// "unavailable", "unmet", "conflict") with the typed error's fields, so
+// errors.Is and errors.As work on the far side.
 
 // ProtocolVersion is this package's wire version.
 const ProtocolVersion = "1.0"
