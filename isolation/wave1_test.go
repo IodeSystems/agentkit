@@ -121,7 +121,6 @@ func TestARedactedReportKeepsCountsAndDropsWhatIsLeft(t *testing.T) {
 
 func TestEveryUnbuiltHostSettingIsRefused(t *testing.T) {
 	for field, cfg := range map[string]LocalHostConfig{
-		"Docker":           {Docker: DockerConfig{NetHelper: "x@sha256:0"}},
 		"ResourceSample":   {ResourceSample: time.Second},
 		"Lima":             {Lima: LimaConfig{Instance: "default"}},
 		"Policy.Resources": {Policy: HostPolicy{Resources: map[string]ResourceRegistration{"pg": {}}}},
@@ -140,7 +139,6 @@ func TestEveryUnbuiltSpecFieldIsRefusedBeforeAProbe(t *testing.T) {
 	}
 	defer h.Close()
 	for field, spec := range map[string]Spec{
-		"Image":     {Image: "x@sha256:0"},
 		"Resources": {Resources: []Resource{{Name: "db"}}},
 		"Reattach":  {Reattach: true},
 		"Target":    {Target: "pool:gpu"},

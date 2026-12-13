@@ -43,6 +43,13 @@ type Started struct {
 	// ran its agent (a *BootstrapError when it did not).
 	Stderr    func() string
 	Bootstrap func() error
+	// Hostname is the box's own hostname when it has one of its own (a
+	// docker box's is its container's), "" when it shares the host's
+	// (bwrap's new UTS namespace starts with the host's name). The host
+	// serves the box with it (ServeConfig.Hostname): a Lookup gate that
+	// read the host's own name would wave through a ref the box agent
+	// takes as its loopback, and dial it ungated.
+	Hostname string
 }
 
 var (
@@ -83,7 +90,6 @@ func (s stub) Start(context.Context, Spec, string) (*Started, error) {
 }
 
 func init() {
-	Register(stub{KindDocker, "rootless docker is not built yet (model order step 4)"})
 	Register(stub{KindLima, "lima is not built yet (model order step 4)"})
 	Register(stub{KindSeatbelt, "seatbelt is not built yet"})
 }

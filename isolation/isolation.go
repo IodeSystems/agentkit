@@ -22,7 +22,8 @@ const (
 	// pasta network namespace. ~0.1 s start. aw4's local default.
 	KindBwrap Kind = "bwrap"
 	// KindDocker: rootless docker only (a root socket is refused; no docker
-	// socket is ever mounted in).
+	// socket is ever mounted in). A container of a pinned image (docker.go);
+	// ~1.5 s start, more with egress (a holder and its table first).
 	KindDocker Kind = "docker-rootless"
 	// KindLima: a lima/vz Linux VM (macOS), the host's own arch.
 	KindLima Kind = "lima"
@@ -132,8 +133,9 @@ type Spec struct {
 	// Image is the box's root filesystem, "name@sha256:<digest>" ONLY: a
 	// tag names whatever the registry says today, so it is refused, and
 	// nothing is pulled at Acquire (the host's owner provisions images).
-	// Docker only; set on any other kind it is an error. Not built yet
-	// (design §4): any value is ErrNotImplemented.
+	// Docker only (docker.go); set on any other kind it is an error, and a
+	// docker box without one is unavailable. The image must be the host's
+	// arch: there is no emulation.
 	Image string `json:"image,omitempty"`
 	// Resources are box-scoped services from providers (a database, a
 	// cache), acquired after the box starts and removed at Release
@@ -281,6 +283,10 @@ type BoxInfo struct {
 	TreeResolved string `json:"tree_resolved,omitempty"`
 	// Reattach is Spec.Reattach as asked.
 	Reattach bool `json:"reattach,omitempty"`
+	// Hostname is the box's own hostname when it has one (docker: its
+	// container's name), as Lookup inside the box reads it; "" when the box
+	// has the host's. A server of the box gates Lookup's refs by it.
+	Hostname string `json:"hostname,omitempty"`
 	// Machine is the history of the machine the box runs on, as the fleet
 	// knows it (reuse.go); zero on a LocalHost, which keeps none.
 	Machine MachineHistory `json:"machine,omitzero"`

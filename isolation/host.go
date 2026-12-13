@@ -106,18 +106,24 @@ type LocalHostConfig struct {
 	MCPAuth MCPAuth
 }
 
-// DockerConfig configures the rootless docker driver (design §4). The
-// driver speaks the `docker` CLI: no SDK, no dependency.
+// DockerConfig configures the rootless docker driver (design §4,
+// docker.go). The driver speaks the `docker` CLI: no SDK, no dependency.
+// The zero value is a valid config: the user's rootless socket, the host's
+// AgentPath, no egress.
 type DockerConfig struct {
-	// Host is the rootless socket; "" = unix://$XDG_RUNTIME_DIR/docker.sock.
-	// A rootful socket is refused.
+	// Host is the rootless socket, "unix://<absolute path>"; "" =
+	// unix://$XDG_RUNTIME_DIR/docker.sock. A socket that is not the user's
+	// own, or a daemon that is not rootless, is refused.
 	Host string
 	// AgentPath is the linux box-agent of the IMAGE's arch, bind-mounted
 	// read-only at /.isolation/box-agent ("" = LocalHostConfig.AgentPath).
+	// It must run in the image (a static binary: CGO_ENABLED=0), and be a
+	// BoxAgentMain (cmd/box-agent), which keeps only the Spec's environment.
 	AgentPath string
-	// NetHelper is an owner-pinned image digest holding nft, run once per
-	// box with NET_ADMIN in the box's netns to load the egress table before
-	// the agent starts. Empty: net.policy is not claimed and NetEgress is
+	// NetHelper is an owner-pinned image ("name@sha256:<digest>") holding
+	// nft and sleep: the holder of each egress box's netns, and the loader
+	// of its egress table (with NET_ADMIN, in that netns only) before the
+	// agent starts. Empty: net.policy is not claimed and NetEgress is
 	// refused (fail closed); NetNone and NetFull run.
 	NetHelper string
 }
@@ -140,8 +146,6 @@ func unbuiltConfig(cfg LocalHostConfig) error {
 		return fmt.Errorf("isolation: LocalHostConfig.%s: %w (design %s)", field, ErrNotImplemented, section)
 	}
 	switch {
-	case cfg.Docker != DockerConfig{}:
-		return set("Docker", "§4")
 	case cfg.ResourceSample != 0:
 		return set("ResourceSample", "§4b")
 	case cfg.Lima != LimaConfig{}:
@@ -158,9 +162,13 @@ func unbuiltSpec(spec Spec) error {
 	set := func(field, section string) error {
 		return fmt.Errorf("isolation: Spec.%s: %w (design %s)", field, ErrNotImplemented, section)
 	}
+	if spec.Image != "" {
+		// A tag is refused here, before any pick: docker.go.
+		if err := checkImageRef(spec.Image); err != nil {
+			return fmt.Errorf("isolation: Spec.Image: %w", err)
+		}
+	}
 	switch {
-	case spec.Image != "":
-		return set("Image", "§4")
 	case len(spec.Resources) > 0:
 		return set("Resources", "§4b")
 	case spec.Reattach:
@@ -215,6 +223,7 @@ func (h *LocalHost) Decisions() *Decisions { return h.cfg.Decisions }
 // the new probes.
 func (h *LocalHost) Reprobe() []Probe {
 	clearProbes()
+	h.docker.clearProbe()
 	return h.probes()
 }
 
@@ -223,6 +232,10 @@ func (h *LocalHost) Reprobe() []Probe {
 func (h *LocalHost) probes() []Probe {
 	ps := Probes()
 	for i := range ps {
+		if ps[i].Kind == KindDocker {
+			ps[i] = h.docker.cachedProbe() // this host's config, not the process's
+			ps[i].Kind = KindDocker
+		}
 		ps[i] = declare(ps[i], h.cfg.Declared)
 	}
 	return ps
@@ -237,6 +250,10 @@ type LocalHost struct {
 	cfg    LocalHostConfig
 	root   *LocalScope
 	leases map[string]LeaseProvider
+	// docker is this host's docker driver (docker.go): its config, its
+	// probe cache, its instance lock and the reaper of dead instances'
+	// containers.
+	docker *dockerDriver
 
 	mu     sync.Mutex
 	boxes  map[string]*localBox
@@ -265,6 +282,9 @@ func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
 	if err := unbuiltConfig(cfg); err != nil {
 		return nil, err
 	}
+	if err := checkDockerConfig(cfg.Docker); err != nil {
+		return nil, err
+	}
 	if err := checkHostPolicy(cfg.Policy); err != nil {
 		return nil, err
 	}
@@ -291,8 +311,13 @@ func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
 	// The root box relays its "http" MCP servers with the host's MCPAuth
 	// (mcp.go): it is the person's, and its servers are the person's.
 	root.relay = newMCPRelayHost(cfg.MCPAuth, root.rec)
-	return &LocalHost{cfg: cfg, root: root, leases: leases, boxes: map[string]*localBox{}, taints: taints}, nil
+	return &LocalHost{cfg: cfg, root: root, leases: leases, boxes: map[string]*localBox{}, taints: taints,
+		docker: newDockerDriver(cfg.Docker, cfg.AgentPath)}, nil
 }
+
+// drivers is the host's own drivers (hostRules.drivers): its docker, which
+// probes and starts with this host's DockerConfig and instance.
+func (h *LocalHost) drivers() map[Kind]Driver { return map[Kind]Driver{KindDocker: h.docker} }
 
 func rootProvided() Provided { return Provided{Kind: KindHost, Arch: runtime.GOARCH} }
 
@@ -331,10 +356,12 @@ type localBox struct {
 	owner string
 	// treeResolved is BoxInfo.TreeResolved.
 	treeResolved string
-	created      time.Time
-	st           *Started
-	scope        *RemoteScope
-	stop         context.CancelFunc // ends the event watch
+	// hostname is BoxInfo.Hostname: the box's own (Started.Hostname).
+	hostname string
+	created  time.Time
+	st       *Started
+	scope    *RemoteScope
+	stop     context.CancelFunc // ends the event watch
 
 	mu      sync.Mutex
 	handles int
@@ -398,7 +425,7 @@ func (h *LocalHost) applyPolicy(ctx context.Context, who Identity, spec Spec, cr
 	if err != nil {
 		return Spec{}, Spec{}, nil, err
 	}
-	return spec, box, &hostRules{floor: pol.Floor, declared: h.cfg.Declared, verified: verified}, nil
+	return spec, box, &hostRules{floor: pol.Floor, declared: h.cfg.Declared, verified: verified, drivers: h.drivers()}, nil
 }
 
 // cloneForFilter copies what a Filter may change in place, so its rewrite
@@ -516,7 +543,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 		start.Mounts = append(slices.Clone(bound.Mounts), grantMounts(g)...)
 	}
 
-	st, err := driverOf(res.Kind).Start(ctx, start, h.cfg.AgentPath)
+	st, err := hr.driver(res.Kind).Start(ctx, start, h.cfg.AgentPath)
 	if err != nil {
 		return nil, Resolution{}, err
 	}
@@ -535,6 +562,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	}
 	// What THIS box gets (forSpec), not the driver's probe-wide claim.
 	pv := provided(fresh)
+	pv.Image = st.Provided.Image // the digest that ran (docker)
 	if err := h.initBox(ctx, scope, pv, secEnv, secFiles); err != nil {
 		_ = scope.Close()
 		_ = st.Kill()
@@ -542,7 +570,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 		h.releaseFailed(Taint{Box: id, Owner: who.ID, Labels: spec.Labels}, st)
 		return nil, Resolution{}, fmt.Errorf("isolation: box.init: %w", err)
 	}
-	b := &localBox{h: h, id: id, spec: spec, pv: pv, owner: who.ID, created: time.Now(),
+	b := &localBox{h: h, id: id, spec: spec, pv: pv, owner: who.ID, created: time.Now(), hostname: st.Hostname,
 		st: st, scope: scope, pushed: map[TreeRef]bool{}, handles: 1,
 		ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}}
 	if spec.Tree != "" {
@@ -651,7 +679,7 @@ func (b *localBox) info() BoxInfo {
 	u, _ := b.st.Usage()
 	u.WallMS = time.Since(b.created).Milliseconds()
 	return BoxInfo{ID: b.id, Spec: b.spec.Redacted(), Provided: b.pv, Owner: b.owner, Created: b.created, Attached: attached, Usage: u, Workspaces: nws,
-		Reattach: b.spec.Reattach, TreeResolved: b.treeResolved}
+		Reattach: b.spec.Reattach, TreeResolved: b.treeResolved, Hostname: b.hostname}
 }
 
 // Open is a new handle on a live box; it stops the orphan timer.
@@ -956,6 +984,9 @@ func (h *LocalHost) Close() error {
 		}
 	}
 	_ = h.root.Close()
+	// After every box: the instance lock says this host is alive to a
+	// peer's reaper (docker.go), and it is alive until its boxes are gone.
+	h.docker.close()
 	return errors.Join(errs...)
 }
 

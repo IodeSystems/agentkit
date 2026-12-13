@@ -182,15 +182,31 @@ var egressRules = egressTable(nil)
 // egressTable is the firewall with the spec's allow rules (nftAllow) ahead
 // of the private-range reject: they are the only way through it.
 func egressTable(allow []string) string {
+	return egressTableWith([]string{"ip daddr " + dnsAddr + " accept"}, allow)
+}
+
+// egressTableWith is the table with pass (the box's resolver: pasta's DNS
+// address here, the container's nameservers for docker) after loopback and
+// before the allow rules. One table, two drivers: the reject ranges are
+// written once.
+func egressTableWith(pass, allow []string) string {
 	var b strings.Builder
 	b.WriteString("table inet box {\n\tchain out {\n\t\ttype filter hook output priority 0; policy accept;\n")
-	b.WriteString("\t\toif \"lo\" accept\n\t\tip daddr " + dnsAddr + " accept\n")
-	for _, l := range allow {
+	for _, l := range egressChain(pass, allow) {
 		b.WriteString("\t\t" + l + "\n")
 	}
-	b.WriteString("\t\tip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } reject\n")
-	b.WriteString("\t\tip6 daddr { fc00::/7, fe80::/10 } reject\n\t}\n}\n")
+	b.WriteString("\t}\n}\n")
 	return b.String()
+}
+
+// egressChain is the chain's rules in order: what a read-back compares
+// against (docker.go).
+func egressChain(pass, allow []string) []string {
+	out := append([]string{`oif "lo" accept`}, pass...)
+	out = append(out, allow...)
+	return append(out,
+		"ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } reject",
+		"ip6 daddr { fc00::/7, fe80::/10 } reject")
 }
 
 // nftAllow turns a spec's Rules into nft accept lines. bwrap enforces ONE

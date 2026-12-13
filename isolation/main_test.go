@@ -13,6 +13,10 @@ import (
 // `<agent> box`, and the tests pass os.Args[0] as the agent, so no binary
 // is built.
 func TestMain(m *testing.M) {
+	if sc := os.Getenv(fakeDockerEnv); sc != "" {
+		// The docker CLI, faked (docker_test.go): a scenario's daemon.
+		os.Exit(fakeDocker(sc, os.Args[1:]))
+	}
 	if len(os.Args) == 2 && os.Args[1] == "listen" {
 		// A leftover for the cleanup tests: listen on loopback, say the
 		// port, live until stdin closes (the test, or the test binary,
@@ -50,5 +54,7 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	dockerTestCleanup() // the images and files the docker tests made
+	os.Exit(code)
 }

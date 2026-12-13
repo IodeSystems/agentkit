@@ -16,8 +16,11 @@ package isolation
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
+	"slices"
+	"strings"
 )
 
 // ServeBoxAgent serves a LocalScope on rw until the link closes, then ends
@@ -85,11 +88,52 @@ func (StdioLink) Close() error {
 }
 
 // BoxAgentMain is a box agent's main: the link is stdio, the scope's env
-// and working directory the process's own (the box gave them).
+// and working directory the process's own (the box gave them). A box
+// whose agent starts with an environment the Spec did not give (docker:
+// the image's ENV, and the PATH, HOSTNAME and HOME docker adds) names the
+// keys that are the Spec's in boxEnvKeys; only those are kept, so env.clean
+// means the same in every kind.
 func BoxAgentMain() error {
 	dir, err := os.Getwd()
 	if err != nil {
 		dir = "/"
 	}
-	return ServeBoxAgent(StdioLink{}, LocalConfig{Env: os.Environ(), Dir: dir})
+	env, err := boxEnv(os.Environ())
+	if err != nil {
+		return err
+	}
+	return ServeBoxAgent(StdioLink{}, LocalConfig{Env: env, Dir: dir})
+}
+
+// boxEnvKeys is the variable a driver sets on a box agent whose process
+// environment is not the Spec's alone: a JSON array of the keys to keep.
+// It is never in the box's own environment.
+const boxEnvKeys = "AGENTKIT_ISOLATION_ENV_KEYS"
+
+// boxEnv is env as the box's execs get it: all of it without boxEnvKeys,
+// else only the keys it names. A value that is not a JSON array of keys
+// is an error: an agent that cannot tell which variables are the Spec's
+// does not serve with the image's.
+func boxEnv(env []string) ([]string, error) {
+	var keys []string
+	found := false
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, boxEnvKeys+"="); ok {
+			found = true
+			if err := json.Unmarshal([]byte(v), &keys); err != nil {
+				return nil, fmt.Errorf("isolation: %s is not a JSON array of keys: %w", boxEnvKeys, err)
+			}
+		}
+	}
+	if !found {
+		return env, nil
+	}
+	out := []string{}
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		if k != boxEnvKeys && slices.Contains(keys, k) {
+			out = append(out, kv)
+		}
+	}
+	return out, nil
 }
