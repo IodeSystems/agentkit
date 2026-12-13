@@ -77,7 +77,8 @@ type sessionKey struct{}
 // to forget. A Host with none (not a LocalHost) is the fail-closed default.
 type ServeHostConfig struct {
 	// Events is the record the served scopes' access events are kept in
-	// (ServeConfig.Events; nil: none kept).
+	// (ServeConfig.Events; nil: none kept), and host.mcp's opens with them:
+	// each one's decision, as a box's mcp.open is recorded (hostmcp.go).
 	Events func(Event) Event
 	// Link is this end's link limits (link.go): its stream window and the
 	// most a tree pushed to it may unpack. An invalid value makes every
@@ -234,22 +235,16 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 		}
 		return ps, nil
 	case "host.taints", "host.clear-taint":
-		// The owner's only: a taint's report names what was left on the
-		// machine (processes, paths, listeners).
-		if !who.Owner {
-			return nil, fmt.Errorf("%w: %s is the owner's", ErrDenied, method)
-		}
-		th, ok := s.h.(interface {
-			Taints(context.Context) ([]Taint, error)
-			ClearTaint(context.Context, string) error
-		})
+		// The owner's, or a grant's (OpTaintRead, OpTaintClear): a taint's
+		// report names what was left on the machine (taintaccess.go).
+		th, ok := s.h.(taintHost)
 		if !ok {
 			return nil, fmt.Errorf("%w: %s", ErrNotImplemented, method)
 		}
 		if method == "host.taints" {
-			return th.Taints(hctx)
+			return s.taints(hctx, th, who)
 		}
-		return nil, th.ClearTaint(hctx, in.ID)
+		return nil, s.clearTaint(hctx, th, who, in.ID)
 	case "host.capacity":
 		return s.h.Capacity(hctx)
 	case "host.health":
@@ -649,15 +644,18 @@ func (rh *RemoteHost) Release(ctx context.Context, id string, opts ReleaseOption
 	return out.Report, nil
 }
 
-// Taints is the host's tainted boxes with their reports (the owner's link
-// only: ErrDenied otherwise).
+// Taints is the host's tainted boxes with their reports. The owner reads
+// every one whole; anyone else what the host's Authorizer grants it: the
+// boxes it may clear (OpTaintClear) whole, every other one Redacted when
+// it may read (OpTaintRead), and ErrDenied with neither.
 func (rh *RemoteHost) Taints(ctx context.Context) ([]Taint, error) {
 	var out []Taint
 	return out, rh.peer().Call(ctx, "host.taints", hostParams{As: rh.as(ctx)}, &out)
 }
 
-// ClearTaint clears box's taint at the host: a person's act (the owner's
-// link only).
+// ClearTaint clears box's taint at the host: a person's act, the owner's
+// or one the Authorizer grants OpTaintClear on box (ErrDenied otherwise).
+// The host records it as host.taint-cleared, with who.
 func (rh *RemoteHost) ClearTaint(ctx context.Context, box string) error {
 	return rh.peer().Call(ctx, "host.clear-taint", hostParams{As: rh.as(ctx), ID: box}, nil)
 }

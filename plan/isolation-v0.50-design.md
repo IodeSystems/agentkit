@@ -102,8 +102,11 @@ OneShot.Release func() (Usage, CleanupReport, error) // was func() (Usage, error
   memory.
 - The report is actionable and OWNER ONLY: a non-owner's Release, Event or Health gets the report with
   ProcessesLeft, PathsLeft and ListenersLeft emptied (Clean, Left and the errors stay).
-- Wire, owner only (the `ownerOnly` set): `host.taints` returns `[]Taint` (what is left, not just ids) and
-  `host.clear-taint {box}`. Client: `RemoteHost.Taints(ctx) ([]Taint, error)` and `RemoteHost.ClearTaint(ctx,
+- Wire: `host.taints` returns `[]Taint` (what is left, not just ids) and `host.clear-taint {box}`. The owner's,
+  or a grant's (dun + aw4, 2026-12-13): `OpTaintRead` (Target `"*"`, `TaintReadAll`) and `OpTaintClear`
+  (Target and Box the box), asked of the Authorizer for a non-owner only (Sideways), so with none or no
+  grant it stays owner-only. Redaction follows the grant: a box the caller may clear comes back whole (it
+  never clears blind), every other one Redacted under a read grant; neither grant is ErrDenied. Client: `RemoteHost.Taints(ctx) ([]Taint, error)` and `RemoteHost.ClearTaint(ctx,
   box) error`, with `LocalHost.Taints`/`ClearTaint` the same. `Health.Tainted` lists the ids; the full Taint is
   through `host.taints`. Clearing writes through the TaintStore (which now stores `[]Taint`), and each clear
   is a `host.taint-cleared {box, who}` event in the root box's record.
@@ -1271,16 +1274,19 @@ Through Root() alone, granting a session the host's MCP servers meant granting i
 
 ```go
 MCP(ctx context.Context, name string) (MCPConn, error) // wire: host.mcp {name, stream, dial} → {transport, url}
-MCPList(ctx context.Context) ([]MCPEntry, error)       // wire: host.mcp-list → [{name, transport}]
+MCPList(ctx context.Context) ([]MCPEntry, error)       // wire: host.mcp-list → [{name, transport, askable}]
 type MCPTransport string
-type MCPEntry struct{ Name string; Transport MCPTransport }
+type MCPEntry struct{ Name string; Transport MCPTransport; Askable bool }
 ```
 
 - MCP returns the conn only, no Root handle. It is gated exactly as mcp.open on the root box: Op "mcp.open"
   (OpProjectMCP for a project server), Target the name, the root box's labels, guarantees and Provided, Who,
   Link. A non-owner is Sideways, so it fails closed without an Authorizer. Root() is unchanged.
-- MCPList shows only the servers the same gate would let the caller open (a Pending is not waited on and not
-  listed), names and resolved transports only: no URL, no headers.
+- MCPList shows only the servers the same gate would let the caller open, names and resolved transports only:
+  no URL, no headers. A Pending is not waited on: it is listed `Askable` (an open would ask a person); a
+  Deny is not listed.
+- Over a link, every host.mcp open is an "access" event in `ServeHostConfig.Events`, as a box's mcp.open is
+  (the Access the gate decided with; Denied when refused).
 - (a) A drop ends an open conn: reads and writes return `*HostUnavailableError` (also ErrGone under
   NoRedial), never a hang. A redial does not revive it.
 - (b) LocalHost.Close (so HostAgent.Close) closes every conn MCP handed out, without waiting for them.

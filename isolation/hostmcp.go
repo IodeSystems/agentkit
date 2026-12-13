@@ -14,9 +14,17 @@ package isolation
 //
 // MCPList answers "which servers may I open", so it filters through the
 // same gate: listing a server the caller may not open would leak the
-// host's configuration (a server's name often names the customer). It
-// carries names and transports only; a URL is for the host agent, and
-// headers never leave it (design §13).
+// host's configuration (a server's name often names the customer). A
+// server the Authorizer answers Pending for is listed Askable: the
+// implementor chose to ask a person about it, so the caller may ask too,
+// and naming it is the implementor's call, not a leak. It carries names
+// and transports only; a URL is for the host agent, and headers never
+// leave it (design §13).
+//
+// Record: over a link, every host.mcp open's decision is an "access" event
+// in ServeHostConfig.Events, as a box's mcp.open is in ServeConfig.Events
+// (Op, Who, Link, Target, and Denied when refused): granting a session a
+// server without the root box must not also take its opens off the record.
 //
 // Lifetime (aw4): a conn is the host's to end. LocalHost.Close (and so
 // HostAgent.Close) closes every conn MCP handed out, without waiting on
@@ -47,6 +55,10 @@ type MCPTransport string
 type MCPEntry struct {
 	Name      string       `json:"name"`
 	Transport MCPTransport `json:"transport"`
+	// Askable: the Authorizer answered Pending, so an open asks a person
+	// (and waits on Decisions). The listing itself asked nobody. False for
+	// a server the caller may open now.
+	Askable bool `json:"askable,omitempty"`
 }
 
 // transport is m's Transport with the inference MCPServer documents: ""
@@ -100,7 +112,12 @@ func (h *LocalHost) MCP(ctx context.Context, name string) (MCPConn, error) {
 		return MCPConn{}, err
 	}
 	m := h.rootMCPServer(ctx, name)
-	if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, h.rootMCPAccess(ctx, m)); err != nil {
+	a := h.rootMCPAccess(ctx, m)
+	err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, a)
+	if rec, ok := ctx.Value(mcpRecordKey{}).(func(Access, error)); ok {
+		rec(a, err)
+	}
+	if err != nil {
 		return MCPConn{}, err
 	}
 	conn, err := h.root.MCP(context.WithoutCancel(ctx), name)
@@ -137,8 +154,9 @@ func (h *LocalHost) MCP(ctx context.Context, name string) (MCPConn, error) {
 
 // MCPList is the root box's servers the caller may open, each asked of
 // mcp.open's gate with the Access MCP would ask with. A Pending answer is
-// not waited on and the server is not listed: a listing never asks a
-// person, and a server the caller may not open yet is not one it may open.
+// not waited on: the server is listed Askable (an open would ask a
+// person), and the listing asks nobody. A Deny, or an Authorizer error,
+// leaves it out.
 func (h *LocalHost) MCPList(ctx context.Context) ([]MCPEntry, error) {
 	if err := h.mcpOpen(ctx); err != nil {
 		return nil, err
@@ -149,24 +167,20 @@ func (h *LocalHost) MCPList(ctx context.Context) ([]MCPEntry, error) {
 	}
 	out := []MCPEntry{}
 	for _, m := range list {
-		if h.mayOpen(ctx, h.rootMCPAccess(ctx, m.MCPServer)) {
+		switch peek(ctx, h.cfg.Authorizer, h.rootMCPAccess(ctx, m.MCPServer)) {
+		case Allow:
 			out = append(out, MCPEntry{Name: m.Name, Transport: m.transport()})
+		case Pending:
+			out = append(out, MCPEntry{Name: m.Name, Transport: m.transport(), Askable: true})
 		}
 	}
 	return out, nil
 }
 
-// mayOpen is authorize's verdict without waiting on a Pending: the same
-// fail-closed default (no Authorizer: exactly the Sideways calls are
-// refused), and only an Allow passes.
-func (h *LocalHost) mayOpen(ctx context.Context, a Access) bool {
-	az := h.cfg.Authorizer
-	if az == nil {
-		return !a.Sideways
-	}
-	dec, err := az(ctx, a)
-	return err == nil && dec.Verdict == Allow
-}
+// mcpRecordKey carries host.mcp's recorder to the Host's gate: the Host
+// builds the Access and decides, so only it can hand the record the
+// Access it decided with (a grant's labels and Provided included).
+type mcpRecordKey struct{}
 
 func (h *LocalHost) mcpOpen(ctx context.Context) error {
 	h.mu.Lock()
@@ -263,7 +277,9 @@ func (s *hostServer) handleMCP(ctx context.Context, p *Peer, method string, raw 
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, err
 	}
-	conn, err := s.h.MCP(ctx, in.Name)
+	rctx, recorded := s.recordingMCP(ctx, in.Name)
+	conn, err := s.h.MCP(rctx, in.Name)
+	recorded(err)
 	if err != nil {
 		return nil, err
 	}
@@ -285,6 +301,41 @@ func (s *hostServer) handleMCP(ctx context.Context, p *Peer, method string, raw 
 	}
 	go pipe(c, p.AcceptStream(in.Stream, false))
 	return hostMCPResult{Transport: MCPDial}, nil
+}
+
+// recordingMCP is ctx with host.mcp's recorder, and the call to make once
+// the Host's MCP returns. The Host's gate records its decision through
+// the recorder, with the Access it decided with. A Host that never calls
+// it (one outside this package, a RemoteHost relaying to another host
+// agent) gets the open recorded by done, with the Access the link knows,
+// so no open goes unrecorded; an error other than a denial there is not a
+// decision and is not recorded.
+func (s *hostServer) recordingMCP(ctx context.Context, name string) (context.Context, func(error)) {
+	if s.cfg.Events == nil {
+		return ctx, func(error) {}
+	}
+	var mu sync.Mutex
+	recorded := false
+	rec := func(a Access, err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if recorded {
+			return
+		}
+		recorded = true
+		ev := Event{Kind: "access", Access: &a}
+		if err != nil {
+			ev.Denied = err.Error()
+		}
+		s.cfg.Events(ev)
+	}
+	who := IdentityFrom(ctx)
+	done := func(err error) {
+		if err == nil || errors.Is(err, ErrDenied) {
+			rec(Access{Who: who, Link: linkFrom(ctx), Op: "mcp.open", Target: name, Sideways: !who.Owner}, err)
+		}
+	}
+	return context.WithValue(ctx, mcpRecordKey{}, rec), done
 }
 
 // MCP opens the host's root box server name over the link (host.mcp), as
