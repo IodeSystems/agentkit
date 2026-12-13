@@ -75,7 +75,7 @@ func TestADifferentMajorVersionIsRefusedAtTheHandshake(t *testing.T) {
 	a, b := net.Pipe()
 	srv := Accept(b, "box", Identity{}, nil)
 	defer srv.Close()
-	cl := newPeer(a, true, "client", nil)
+	cl := newPeer(a, true, "client", Identity{}, nil)
 	defer cl.Close()
 	err := cl.Call(t.Context(), "isolation.hello", Hello{Version: "9.0"}, nil)
 	if err == nil {
@@ -87,7 +87,7 @@ func TestACallBeforeTheHandshakeIsDenied(t *testing.T) {
 	a, b := net.Pipe()
 	srv := Accept(b, "box", Identity{}, func(context.Context, *Peer, string, json.RawMessage) (any, error) { return "ran", nil })
 	defer srv.Close()
-	cl := newPeer(a, true, "client", nil)
+	cl := newPeer(a, true, "client", Identity{}, nil)
 	defer cl.Close()
 	if err := cl.Call(t.Context(), "fs.read", nil, nil); !errors.Is(err, ErrDenied) {
 		t.Errorf("got %v", err)

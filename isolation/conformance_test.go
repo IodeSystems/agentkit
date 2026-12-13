@@ -390,7 +390,7 @@ func TestAFinishedExecLeavesNoStreamOnEitherEnd(t *testing.T) {
 	// The server's last close frames may still be in flight: wait on them
 	// through a round trip (a call is answered after every earlier frame).
 	r.Jobs(t.Context())
-	if n := count(r.p); n != 0 {
+	if n := count(r.Peer()); n != 0 {
 		t.Errorf("client holds %d streams", n)
 	}
 	if n := count(srv); n != 0 {

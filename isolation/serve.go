@@ -54,12 +54,20 @@ type ServeConfig struct {
 // ServeScope answers a link's calls from cfg.Scope. It returns at once; the
 // link serves until it closes.
 func ServeScope(rw io.ReadWriteCloser, role string, id Identity, cfg ServeConfig) *Peer {
-	s := &server{cfg: cfg, procs: map[string]*servedProc{}, exposes: map[string]io.Closer{}}
+	s := newServer(cfg, nil)
 	return Accept(rw, role, id, s.handle)
+}
+
+// newServer is one served scope. who, when set, is the identity its calls
+// are decided as (a Host handle's opener, on a link several share);
+// otherwise the link's.
+func newServer(cfg ServeConfig, who *Identity) *server {
+	return &server{cfg: cfg, who: who, procs: map[string]*servedProc{}, exposes: map[string]io.Closer{}}
 }
 
 type server struct {
 	cfg     ServeConfig
+	who     *Identity
 	mu      sync.Mutex
 	procs   map[string]*servedProc
 	exposes map[string]io.Closer
@@ -88,13 +96,17 @@ func (s *server) owns(id Identity) bool {
 // exposures and streams belong to the link that made them (per-link maps),
 // so another link cannot name them.
 func (s *server) gate(ctx context.Context, p *Peer, op, target string, extra func(*Access)) error {
-	a := Access{Who: p.Identity, Labels: s.cfg.Labels, Op: op, Box: s.cfg.Box, Target: target,
+	id := p.Identity
+	if s.who != nil {
+		id = *s.who
+	}
+	a := Access{Who: id, Labels: s.cfg.Labels, Op: op, Box: s.cfg.Box, Target: target,
 		Owner: s.cfg.Owner, TargetGuarantees: s.cfg.Guarantees}
-	a.Sideways = !s.owns(p.Identity)
+	a.Sideways = !s.owns(id)
 	unconfined := false
 	if s.cfg.Root && isRootOp(op) {
 		unconfined = true
-		if !p.Identity.Owner {
+		if !id.Owner {
 			a.Op, a.Sideways = OpRootExec, true
 		}
 	}
@@ -102,7 +114,7 @@ func (s *server) gate(ctx context.Context, p *Peer, op, target string, extra fun
 		extra(&a)
 	}
 	var err error
-	if ownerOnly[op] && !s.owns(p.Identity) {
+	if ownerOnly[op] && !s.owns(id) {
 		err = fmt.Errorf("%w: %s is the owner's", ErrDenied, op)
 	} else {
 		err = authorize(ctx, s.cfg.Authorizer, s.cfg.Decisions, a)
@@ -533,9 +545,14 @@ func (s *server) proc(raw json.RawMessage) (*servedProc, procParams, error) {
 	return p, in, nil
 }
 
-// keyboard pumps a client's stdin stream into the process's Stdin. At the
-// stream's end a pipe stdin is closed (the command reads EOF); a pty is
-// kept for the next attachment to type into.
+// keyboard pumps a client's stdin stream into the process's Stdin. Only a
+// CLEAN end (the client's Stdin().Close: CloseWrite, io.EOF) closes a pipe
+// stdin, so the command reads EOF; a pty is kept for the next attachment.
+// A keyboard that went away (a reset, the client's link failing: dund
+// restarting) is not a closed stdin: a job keeps it, or a session's main
+// job would read EOF and exit because its client dropped. A process's
+// Stdin that is itself remote (a box's, behind a host agent) is aborted,
+// never closed, for the same reason one hop further in.
 func (s *server) keyboard(p *Peer, id uint64, proc Process, closeAtEOF bool) {
 	st := p.AcceptStream(id, false)
 	w := proc.Stdin()
@@ -546,9 +563,14 @@ func (s *server) keyboard(p *Peer, id uint64, proc Process, closeAtEOF bool) {
 	go func() {
 		defer st.Close()
 		r := bufio.NewReader(st)
-		_, _ = io.Copy(w, r)
-		if closeAtEOF {
+		_, err := io.Copy(w, r)
+		switch {
+		case err == nil && closeAtEOF:
 			_ = w.Close()
+		case err != nil:
+			if ab, ok := w.(interface{ Abort() error }); ok {
+				_ = ab.Abort()
+			}
 		}
 	}()
 }

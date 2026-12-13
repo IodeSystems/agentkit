@@ -1,0 +1,595 @@
+package isolation
+
+// A Host over a link: ServeHost (the host agent's side, dun-agent) answers
+// host.* calls from any Host, and RemoteHost (the client's side, dund) is a
+// Host whose Box values survive the link: it redials and reopens them.
+//
+// Identity is the transport's (UnixPeerIdentity: SO_PEERCRED), fixed for
+// the link. An OWNER link (the person's own uid) may act as any session it
+// names (WithSession, RemoteHostOptions.As): the calls are then decided as
+// Identity{ID: session}, not Owner, so one owner link carrying several
+// sessions keeps them Sideways to each other; with no session it is the
+// person, who owns every box and the root box. A non-owner link cannot
+// name a session: it is who the transport says.
+//
+// Every Open (and Acquire, and Root) on the link is a HANDLE: the box's
+// Scope served as the identity that opened it, addressed by box.call.
+// Streams and callbacks (net.accept, host.apply) share the link. A link
+// that drops closes its handles, which starts each box's orphan timer.
+
+import (
+	"context"
+	crand "crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net"
+	"os"
+	"strconv"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// ErrGone is a box that ended while its client could not reach the host
+// (its orphan timer fired, its main job exited): a reconnect found it
+// released. It is also ErrNotFound.
+var ErrGone = errors.New("isolation: the box ended while its host was unreachable")
+
+type goneError struct{ id string }
+
+func (e goneError) Error() string { return ErrGone.Error() + ": " + e.id }
+func (e goneError) Is(t error) bool {
+	return t == ErrGone || t == ErrNotFound
+}
+
+// UnixPeerIdentity is the identity of a unix socket's peer, from the
+// kernel (SO_PEERCRED): "unix:<uid>", Owner when the peer runs as this
+// process's user.
+func UnixPeerIdentity(c *net.UnixConn) (Identity, error) {
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return Identity{}, err
+	}
+	var cred *syscall.Ucred
+	var cerr error
+	if err := raw.Control(func(fd uintptr) {
+		cred, cerr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+	}); err != nil {
+		return Identity{}, err
+	}
+	if cerr != nil {
+		return Identity{}, cerr
+	}
+	return Identity{ID: "unix:" + strconv.Itoa(int(cred.Uid)), Owner: int(cred.Uid) == os.Getuid()}, nil
+}
+
+// WithSession is ctx naming the session a RemoteHost call acts as.
+func WithSession(ctx context.Context, session string) context.Context {
+	return context.WithValue(ctx, sessionKey{}, session)
+}
+
+type sessionKey struct{}
+
+// ServeHostConfig is a served Host's decisions on the link.
+type ServeHostConfig struct {
+	Authorizer Authorizer
+	Decisions  *Decisions
+	// Record receives the served scopes' access events (nil: none kept).
+	Record func(Event) Event
+}
+
+// ServeHost answers link's calls from h. It returns at once; the link
+// serves until it closes, and then its handles are closed.
+func ServeHost(rw io.ReadWriteCloser, link Identity, h Host, cfg ServeHostConfig) *Peer {
+	s := &hostServer{h: h, cfg: cfg, link: link, handles: map[string]*hostHandle{}}
+	p := Accept(rw, "host", link, s.handle)
+	go func() {
+		<-p.Done()
+		s.mu.Lock()
+		hs := s.handles
+		s.handles = map[string]*hostHandle{}
+		s.mu.Unlock()
+		for _, hh := range hs {
+			_ = hh.box.Close()
+		}
+	}()
+	return p
+}
+
+type hostServer struct {
+	h    Host
+	cfg  ServeHostConfig
+	link Identity
+
+	mu      sync.Mutex
+	handles map[string]*hostHandle
+	next    int
+}
+
+type hostHandle struct {
+	box Box
+	srv *server
+	who Identity
+}
+
+// who is the identity a call acts as.
+func (s *hostServer) who(as string) (Identity, error) {
+	if as == "" {
+		return s.link, nil
+	}
+	if !s.link.Owner {
+		return Identity{}, fmt.Errorf("%w: only the owner's link may act as a session", ErrDenied)
+	}
+	return Identity{ID: as}, nil
+}
+
+type hostParams struct {
+	As      string `json:"as,omitempty"`
+	Spec    *Spec  `json:"spec,omitempty"`
+	ID      string `json:"id,omitempty"`
+	Handle  string `json:"handle,omitempty"`
+	Discard bool   `json:"discard,omitempty"`
+	Apply   string `json:"apply,omitempty"` // the client's token for host.apply
+	Limits  Limits `json:"limits,omitzero"`
+}
+
+type openResult struct {
+	Handle     string      `json:"handle"`
+	Info       BoxInfo     `json:"info"`
+	Resolution *Resolution `json:"resolution,omitempty"`
+}
+
+type applyParams struct {
+	Token   string   `json:"token"`
+	Stream  uint64   `json:"stream"`
+	Deleted []string `json:"deleted,omitempty"`
+}
+
+func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw json.RawMessage) (any, error) {
+	if method == "box.call" {
+		var in boxCall
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		hh := s.handleOf(in.Handle)
+		if hh == nil {
+			return nil, fmt.Errorf("isolation: handle %s: %w", in.Handle, ErrNotFound)
+		}
+		return hh.srv.handle(ctx, p, in.Method, in.Params)
+	}
+	var in hostParams
+	if len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+	}
+	who, err := s.who(in.As)
+	if err != nil {
+		return nil, err
+	}
+	hctx := WithIdentity(ctx, who)
+	switch method {
+	case "host.capacity":
+		return s.h.Capacity(hctx)
+	case "host.health":
+		return s.h.Health(hctx)
+	case "host.endpoints":
+		return s.h.Endpoints(hctx)
+	case "host.resolve":
+		if in.Spec == nil {
+			return nil, errors.New("isolation: no spec")
+		}
+		return s.h.Resolve(hctx, *in.Spec)
+	case "host.acquire":
+		if in.Spec == nil {
+			return nil, errors.New("isolation: no spec")
+		}
+		// The box outlives this call: the link's handles end it, not ctx.
+		b, res, err := s.h.Acquire(WithIdentity(context.WithoutCancel(ctx), who), *in.Spec)
+		if err != nil {
+			return nil, err
+		}
+		return s.keep(hctx, b, who, false, &res)
+	case "host.open":
+		b, err := s.h.Open(hctx, in.ID)
+		if err != nil {
+			return nil, err
+		}
+		return s.keep(hctx, b, who, false, nil)
+	case "host.root":
+		b, err := s.h.Root(hctx)
+		if err != nil {
+			return nil, err
+		}
+		return s.keep(hctx, b, who, true, nil)
+	case "host.list":
+		all, err := s.h.List(hctx)
+		if err != nil {
+			return nil, err
+		}
+		if who.Owner {
+			return all, nil
+		}
+		// A session sees its own boxes: another's labels are not its to read.
+		var mine []BoxInfo
+		for _, bi := range all {
+			if bi.Owner == who.ID {
+				mine = append(mine, bi)
+			}
+		}
+		return mine, nil
+	case "host.release":
+		opts := ReleaseOptions{Discard: in.Discard}
+		if in.Apply != "" {
+			token := in.Apply
+			opts.Apply = func(tar io.Reader, deleted []string) error {
+				st := p.OpenStream(false)
+				go func() {
+					if _, err := io.Copy(st, tar); err != nil {
+						_ = st.CloseWithError(err)
+						return
+					}
+					_ = st.CloseWrite()
+				}()
+				err := p.Call(ctx, "host.apply", applyParams{Token: token, Stream: st.ID(), Deleted: deleted}, nil)
+				st.Close()
+				return err
+			}
+		}
+		return nil, s.h.Release(hctx, in.ID, opts)
+	case "box.info", "box.close", "box.setlimits", "box.usage":
+		hh := s.handleOf(in.Handle)
+		if hh == nil {
+			if method == "box.close" {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("isolation: handle %s: %w", in.Handle, ErrNotFound)
+		}
+		switch method {
+		case "box.info":
+			return hh.box.Info(hctx)
+		case "box.usage":
+			return hh.box.Usage(hctx)
+		case "box.setlimits":
+			return nil, hh.box.SetLimits(hctx, in.Limits)
+		default:
+			s.mu.Lock()
+			delete(s.handles, in.Handle)
+			s.mu.Unlock()
+			return nil, hh.box.Close()
+		}
+	}
+	return nil, fmt.Errorf("%w: %s", ErrNotImplemented, method)
+}
+
+func (s *hostServer) handleOf(id string) *hostHandle {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.handles[id]
+}
+
+// keep serves b as a handle on this link, decided as who.
+func (s *hostServer) keep(ctx context.Context, b Box, who Identity, root bool, res *Resolution) (openResult, error) {
+	info, err := b.Info(ctx)
+	if err != nil {
+		_ = b.Close()
+		return openResult{}, err
+	}
+	cfg := ServeConfig{Scope: b, Tree: b, Box: info.ID, Owner: info.Owner, Root: root,
+		Labels: info.Spec.Labels, Guarantees: info.Provided.Guarantees,
+		Authorizer: s.cfg.Authorizer, Decisions: s.cfg.Decisions, Record: s.cfg.Record}
+	w := who
+	s.mu.Lock()
+	s.next++
+	id := "h" + strconv.Itoa(s.next)
+	s.handles[id] = &hostHandle{box: b, srv: newServer(cfg, &w), who: who}
+	s.mu.Unlock()
+	return openResult{Handle: id, Info: info, Resolution: res}, nil
+}
+
+// RemoteHostOptions configures a RemoteHost.
+type RemoteHostOptions struct {
+	// As is the session calls act as when ctx names none (WithSession).
+	As string
+	// OnBoxGone is told when a reconnect finds a box released (its Box
+	// then returns ErrGone).
+	OnBoxGone func(id string)
+	// OnReconnect is told after each redial and reopen.
+	OnReconnect func()
+}
+
+// RemoteHost is a Host over a link it redials.
+type RemoteHost struct {
+	dial func(context.Context) (io.ReadWriteCloser, error)
+	opts RemoteHostOptions
+	ctx  context.Context
+	stop context.CancelFunc
+	mux  *clientMux
+
+	mu      sync.Mutex
+	p       *Peer
+	up      chan struct{} // closed while connected
+	boxes   map[*remoteBox]bool
+	applies map[string]func(io.Reader, []string) error
+	closed  bool
+}
+
+// NewRemoteHost dials and handshakes; later drops are redialed.
+func NewRemoteHost(ctx context.Context, dial func(context.Context) (io.ReadWriteCloser, error), opts RemoteHostOptions) (*RemoteHost, error) {
+	hctx, stop := context.WithCancel(context.Background())
+	rh := &RemoteHost{dial: dial, opts: opts, ctx: hctx, stop: stop, mux: newClientMux(),
+		boxes: map[*remoteBox]bool{}, applies: map[string]func(io.Reader, []string) error{}}
+	p, err := rh.connect(ctx)
+	if err != nil {
+		stop()
+		return nil, err
+	}
+	rh.p = p
+	go rh.watch(p)
+	return rh, nil
+}
+
+func (rh *RemoteHost) connect(ctx context.Context) (*Peer, error) {
+	rw, err := rh.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return Dial(ctx, rw, rh.handle)
+}
+
+// handle serves the host's callbacks: an exposure's connection, an Apply.
+func (rh *RemoteHost) handle(ctx context.Context, p *Peer, method string, raw json.RawMessage) (any, error) {
+	if method != "host.apply" {
+		return rh.mux.handle(ctx, p, method, raw)
+	}
+	var in applyParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, err
+	}
+	rh.mu.Lock()
+	fn := rh.applies[in.Token]
+	rh.mu.Unlock()
+	st := p.AcceptStream(in.Stream, false)
+	defer st.Close()
+	if fn == nil {
+		return nil, fmt.Errorf("isolation: apply %s: %w", in.Token, ErrNotFound)
+	}
+	return nil, fn(st, in.Deleted)
+}
+
+// watch redials when p drops, with jittered backoff, then reopens every box.
+func (rh *RemoteHost) watch(p *Peer) {
+	<-p.Done()
+	delay := time.Second
+	for {
+		rh.mu.Lock()
+		closed := rh.closed
+		rh.mu.Unlock()
+		if closed {
+			return
+		}
+		ctx, cancel := context.WithTimeout(rh.ctx, 30*time.Second)
+		np, err := rh.connect(ctx)
+		cancel()
+		if err == nil {
+			rh.mu.Lock()
+			rh.p = np
+			bs := make([]*remoteBox, 0, len(rh.boxes))
+			for b := range rh.boxes {
+				bs = append(bs, b)
+			}
+			rh.mu.Unlock()
+			for _, b := range bs {
+				b.reopen(np)
+			}
+			if rh.opts.OnReconnect != nil {
+				rh.opts.OnReconnect()
+			}
+			go rh.watch(np)
+			return
+		}
+		t := time.NewTimer(delay + time.Duration(rand.Int64N(int64(delay)/5+1)))
+		select {
+		case <-rh.ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+		delay = min(delay*2, 30*time.Second)
+	}
+}
+
+func (rh *RemoteHost) peer() *Peer {
+	rh.mu.Lock()
+	defer rh.mu.Unlock()
+	return rh.p
+}
+
+func (rh *RemoteHost) as(ctx context.Context) string {
+	if s, ok := ctx.Value(sessionKey{}).(string); ok {
+		return s
+	}
+	return rh.opts.As
+}
+
+func (rh *RemoteHost) Capacity(ctx context.Context) (Capacity, error) {
+	var out Capacity
+	return out, rh.peer().Call(ctx, "host.capacity", hostParams{As: rh.as(ctx)}, &out)
+}
+
+func (rh *RemoteHost) Health(ctx context.Context) (Health, error) {
+	var out Health
+	return out, rh.peer().Call(ctx, "host.health", hostParams{As: rh.as(ctx)}, &out)
+}
+
+func (rh *RemoteHost) Endpoints(ctx context.Context) ([]EndpointInfo, error) {
+	var out []EndpointInfo
+	return out, rh.peer().Call(ctx, "host.endpoints", hostParams{As: rh.as(ctx)}, &out)
+}
+
+func (rh *RemoteHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) {
+	var out Resolution
+	return out, rh.peer().Call(ctx, "host.resolve", hostParams{As: rh.as(ctx), Spec: &spec}, &out)
+}
+
+func (rh *RemoteHost) Acquire(ctx context.Context, spec Spec) (Box, Resolution, error) {
+	var out openResult
+	p := rh.peer()
+	if err := p.Call(ctx, "host.acquire", hostParams{As: rh.as(ctx), Spec: &spec}, &out); err != nil {
+		return nil, Resolution{}, err
+	}
+	var res Resolution
+	if out.Resolution != nil {
+		res = *out.Resolution
+	}
+	return rh.track(p, out, rh.as(ctx), false), res, nil
+}
+
+func (rh *RemoteHost) Open(ctx context.Context, id string) (Box, error) {
+	var out openResult
+	p := rh.peer()
+	if err := p.Call(ctx, "host.open", hostParams{As: rh.as(ctx), ID: id}, &out); err != nil {
+		return nil, err
+	}
+	return rh.track(p, out, rh.as(ctx), false), nil
+}
+
+func (rh *RemoteHost) Root(ctx context.Context) (Box, error) {
+	var out openResult
+	p := rh.peer()
+	if err := p.Call(ctx, "host.root", hostParams{As: rh.as(ctx)}, &out); err != nil {
+		return nil, err
+	}
+	return rh.track(p, out, rh.as(ctx), true), nil
+}
+
+func (rh *RemoteHost) List(ctx context.Context) ([]BoxInfo, error) {
+	var out []BoxInfo
+	return out, rh.peer().Call(ctx, "host.list", hostParams{As: rh.as(ctx)}, &out)
+}
+
+// Release runs opts.Apply HERE: the host calls back with each pushed
+// tree's changes, and an Apply error keeps the box.
+func (rh *RemoteHost) Release(ctx context.Context, id string, opts ReleaseOptions) error {
+	in := hostParams{As: rh.as(ctx), ID: id, Discard: opts.Discard}
+	if opts.Apply != nil && !opts.Discard {
+		in.Apply = crand.Text()
+		rh.mu.Lock()
+		rh.applies[in.Apply] = opts.Apply
+		rh.mu.Unlock()
+		defer func() { rh.mu.Lock(); delete(rh.applies, in.Apply); rh.mu.Unlock() }()
+	}
+	return rh.peer().Call(ctx, "host.release", in, nil)
+}
+
+// Close ends the link and stops redialing. The boxes are not released:
+// their handles close with the link, and their orphan timers decide.
+func (rh *RemoteHost) Close() error {
+	rh.mu.Lock()
+	rh.closed = true
+	p := rh.p
+	rh.mu.Unlock()
+	rh.stop()
+	return p.Close()
+}
+
+var _ Host = (*RemoteHost)(nil)
+
+func (rh *RemoteHost) track(p *Peer, out openResult, as string, root bool) *remoteBox {
+	b := &remoteBox{rh: rh, id: out.Info.ID, as: as, root: root}
+	b.RemoteScope = &RemoteScope{mux: rh.mux}
+	b.conn.Store(&scopeConn{p: p, handle: out.Handle})
+	rh.mu.Lock()
+	rh.boxes[b] = true
+	rh.mu.Unlock()
+	return b
+}
+
+// remoteBox is a Box over a RemoteHost: its Scope is a RemoteScope whose
+// link and handle the host swaps on a reconnect.
+type remoteBox struct {
+	*RemoteScope
+	rh   *RemoteHost
+	id   string
+	as   string
+	root bool
+}
+
+// reopen takes a new handle on p after a redial, or marks the box gone.
+func (b *remoteBox) reopen(p *Peer) {
+	method, in := "host.open", hostParams{As: b.as, ID: b.id}
+	if b.root {
+		method = "host.root"
+	}
+	var out openResult
+	err := p.Call(b.rh.ctx, method, in, &out)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			b.conn.Store(&scopeConn{p: p, err: goneError{b.id}})
+			b.rh.mu.Lock()
+			delete(b.rh.boxes, b)
+			b.rh.mu.Unlock()
+			if b.rh.opts.OnBoxGone != nil {
+				b.rh.opts.OnBoxGone(b.id)
+			}
+			return
+		}
+		b.conn.Store(&scopeConn{p: p, err: err})
+		return
+	}
+	b.conn.Store(&scopeConn{p: p, handle: out.Handle})
+}
+
+func (b *remoteBox) ID() string { return b.id }
+
+func (b *remoteBox) hostCall(ctx context.Context, method string, in hostParams, out any) error {
+	c := b.c()
+	if c.err != nil {
+		return c.err
+	}
+	in.Handle = c.handle
+	return c.p.Call(ctx, method, in, out)
+}
+
+func (b *remoteBox) Info(ctx context.Context) (BoxInfo, error) {
+	var out BoxInfo
+	return out, b.hostCall(ctx, "box.info", hostParams{}, &out)
+}
+
+func (b *remoteBox) Usage(ctx context.Context) (Usage, error) {
+	var out Usage
+	return out, b.hostCall(ctx, "box.usage", hostParams{}, &out)
+}
+
+func (b *remoteBox) SetLimits(ctx context.Context, l Limits) error {
+	return b.hostCall(ctx, "box.setlimits", hostParams{Limits: l}, nil)
+}
+
+func (b *remoteBox) Workspace(ctx context.Context, spec WorkspaceSpec) (Workspace, error) {
+	return nil, fmt.Errorf("isolation: workspaces: %w (model step 2, next)", ErrNotImplemented)
+}
+func (b *remoteBox) Workspaces(ctx context.Context) ([]WorkspaceInfo, error) { return nil, nil }
+func (b *remoteBox) Publish(ctx context.Context, p Publish) (Endpoint, error) {
+	return Endpoint{}, fmt.Errorf("isolation: publish: %w", ErrNotImplemented)
+}
+func (b *remoteBox) Unpublish(ctx context.Context, name string) error {
+	return fmt.Errorf("isolation: unpublish: %w", ErrNotImplemented)
+}
+func (b *remoteBox) Endpoints(ctx context.Context) ([]EndpointInfo, error) { return nil, nil }
+
+// Close detaches this handle (the box lives on, per its orphan timer).
+func (b *remoteBox) Close() error {
+	b.rh.mu.Lock()
+	delete(b.rh.boxes, b)
+	b.rh.mu.Unlock()
+	err := b.hostCall(context.Background(), "box.close", hostParams{}, nil)
+	if errors.Is(err, ErrGone) {
+		return nil
+	}
+	return err
+}
+
+var _ Box = (*remoteBox)(nil)

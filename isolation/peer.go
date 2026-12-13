@@ -100,10 +100,10 @@ var features = []string{"pty", "jobs", "expose", "udp", "workspaces", "edit"}
 
 // newPeer starts reading rw. client is true for the side that numbers its
 // streams odd and sends the first hello.
-func newPeer(rw io.ReadWriteCloser, client bool, role string, h Handler) *Peer {
+func newPeer(rw io.ReadWriteCloser, client bool, role string, id Identity, h Handler) *Peer {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &Peer{
-		rw: rw, r: bufio.NewReaderSize(rw, 64<<10), handler: h,
+		rw: rw, r: bufio.NewReaderSize(rw, 64<<10), handler: h, Identity: id,
 		pending: map[int64]chan *frame{}, streams: map[uint64]*Stream{}, farGone: map[uint64]bool{},
 		ctx: ctx, cancel: cancel, done: make(chan struct{}),
 	}
@@ -120,7 +120,7 @@ func newPeer(rw io.ReadWriteCloser, client bool, role string, h Handler) *Peer {
 
 // Dial makes the client end of a link and does the handshake.
 func Dial(ctx context.Context, rw io.ReadWriteCloser, h Handler) (*Peer, error) {
-	p := newPeer(rw, true, "client", h)
+	p := newPeer(rw, true, "client", Identity{}, h)
 	var far Hello
 	if err := p.Call(ctx, "isolation.hello", Hello{Version: ProtocolVersion, Role: "client", Features: features}, &far); err != nil {
 		p.Close()
@@ -137,9 +137,9 @@ func Dial(ctx context.Context, rw io.ReadWriteCloser, h Handler) (*Peer, error) 
 // Accept makes the serving end of a link: it answers the handshake (role
 // "host" or "box") and serves calls with h as id.
 func Accept(rw io.ReadWriteCloser, role string, id Identity, h Handler) *Peer {
-	p := newPeer(rw, false, role, h)
-	p.Identity = id
-	return p
+	// The identity is set before the read loop starts: a first call that
+	// arrives at once is decided as who the transport said.
+	return newPeer(rw, false, role, id, h)
 }
 
 func compatible(v string) error {
@@ -460,6 +460,11 @@ type Stream struct {
 	granted int
 }
 
+// ErrStreamReset is what a reader gets when the far end Closed its stream
+// (gone, not done) rather than ending its sending with CloseWrite (io.EOF):
+// a keyboard that went away, not a stdin that was closed.
+var ErrStreamReset = errors.New("isolation: the far end closed the stream")
+
 // held streams and their bytes are bounded: a far end that names streams
 // it never uses, or sends past its credit, is broken or hostile, and the
 // link fails rather than buffer without end.
@@ -608,9 +613,12 @@ func (p *Peer) streamFrame(method string, raw json.RawMessage) {
 		s.credit += m.N
 	case "stream.close":
 		if s.rclose == nil {
-			if m.Err != "" {
+			switch {
+			case m.Err != "":
 				s.rclose = errors.New(m.Err)
-			} else {
+			case m.Reset:
+				s.rclose = ErrStreamReset
+			default:
 				s.rclose = io.EOF
 			}
 		}
