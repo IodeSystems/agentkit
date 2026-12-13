@@ -1,0 +1,634 @@
+package main
+
+// exec.go: `trust exec ID`, the target's side, run as root by sudo (one
+// sudoers line). Ported line by line from iodesystems/trust's exec.go; the
+// differences are the transport (the claim and the report go over a
+// securelink link to trust, pinned both ways, instead of HTTPS) and where
+// the secrets come from (with the claim, see below). It trusts nothing the
+// caller says but the grant's ID: everything else comes from root-owned
+// files (/etc/trust/exec.json, the pinned /etc/trust/trust.pub, the host
+// key) and from trust, and is checked here:
+//
+//   - the grant's signature, by the pinned trust key, over its canonical
+//     bytes (a strict re-encode), and that it is the grant asked for (ID);
+//   - sha256(script) is the grant's script_sha256;
+//   - its host is one of this machine's names;
+//   - now is within not_before..not_after;
+//   - its run_as user exists;
+//   - the claim's secret NAMES are exactly the grant's: a server cannot add
+//     an environment variable to a root run (LD_PRELOAD, say) by sending
+//     it along;
+//   - its ID and nonce were never used here (/var/lib/trust/used, appended
+//     and fsynced before the script starts). That root-owned file is the
+//     ONLY used record exec reads: a vault a user's agent unlocks is a file
+//     that user can edit or roll back.
+//
+// Then it runs `bash -c SCRIPT trust ARGS...` as run_as, the arguments as
+// argv only, with a clean environment (PATH, HOME, USER, LOGNAME, SHELL,
+// LANG, TRUST_GRANT, and the grant's secrets), stdin /dev/null, its own
+// process group, a time limit; keeps the last max_output bytes of stdout
+// and stderr; masks every secret value in them (secretmask); and reports
+// the result to trust with the result token the claim returned.
+//
+// Secrets: trust sends the run's values with the claim (RunClaim.Secrets),
+// inside the link. secrets_dir (a root 0600 file per NAME) is the old
+// path, read only when it is configured AND the claim carries no values:
+// for the cut-over from trust's HTTP claim, and then to be deleted.
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/iodesystems/agentkit/secretmask"
+	"github.com/iodesystems/agentkit/securelink"
+	"github.com/iodesystems/agentkit/trust"
+)
+
+const defaultExecConfig = "/etc/trust/exec.json"
+
+// geteuid and expectedOwner are os.Geteuid; tests replace them (the
+// ownership checks expect root's files, and tests run as a user).
+var (
+	geteuid       = os.Geteuid
+	expectedOwner = os.Geteuid
+)
+
+// ExecConfig is /etc/trust/exec.json on a target. Root's, like every file
+// it names.
+type ExecConfig struct {
+	// URL is trust's link: wss://trust.example.com/link, or unix:///path.
+	URL string `json:"url"`
+	// TrustLink is trust's pinned X25519 link key (hex, `trust identity`).
+	TrustLink string `json:"trust_link"`
+	// TrustPub is the pinned trust signing key (`trust pubkey`).
+	TrustPub string `json:"trust_pub,omitempty"`
+	// Used records the grants run here, one line each.
+	Used string `json:"used,omitempty"`
+	// Names this host answers to in a grant's host (default: its hostname,
+	// full and short).
+	Names []string `json:"names,omitempty"`
+	// HostKey is this host's link key (`trust exec --init`); trust knows
+	// this host by it, and accepts no other for its grants.
+	HostKey string `json:"host_key,omitempty"`
+	// SecretsDir is the old path (see the file comment); no default.
+	SecretsDir string `json:"secrets_dir,omitempty"`
+	// Timeout ends a script that runs longer ("15m").
+	Timeout string `json:"timeout,omitempty"`
+	// MaxOutput is how many bytes of stdout and of stderr are kept (the
+	// last ones; 65536).
+	MaxOutput int `json:"max_output,omitempty"`
+}
+
+func (c *ExecConfig) defaults() error {
+	if c.URL == "" {
+		return errors.New("url: trust's link address")
+	}
+	if c.TrustLink == "" {
+		return errors.New("trust_link: trust's pinned link key (trust identity)")
+	}
+	if c.TrustPub == "" {
+		c.TrustPub = "/etc/trust/trust.pub"
+	}
+	if c.Used == "" {
+		c.Used = "/var/lib/trust/used"
+	}
+	if c.HostKey == "" {
+		c.HostKey = "/etc/trust/host.key"
+	}
+	if c.Timeout == "" {
+		c.Timeout = "15m"
+	}
+	if c.MaxOutput <= 0 || c.MaxOutput > trust.MaxOutput {
+		c.MaxOutput = trust.MaxOutput
+	}
+	if len(c.Names) == 0 {
+		hn, err := os.Hostname()
+		if err != nil {
+			return err
+		}
+		c.Names = []string{hn}
+		if short, _, _ := strings.Cut(hn, "."); short != hn {
+			c.Names = append(c.Names, short)
+		}
+	}
+	return nil
+}
+
+// owned refuses a file (or directory) that is not the expected owner's
+// (the effective user's, so root's under sudo), is writable by others, or
+// is a link. Secret files must not be readable by others either.
+func owned(path string, secret bool) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	switch {
+	case fi.Mode()&os.ModeSymlink != 0:
+		return fmt.Errorf("%s: a link; name the file itself", path)
+	case !ok || int(st.Uid) != expectedOwner():
+		return fmt.Errorf("%s: not owned by uid %d", path, expectedOwner())
+	case fi.Mode().Perm()&0o022 != 0:
+		return fmt.Errorf("%s: mode %v: writable by others", path, fi.Mode().Perm())
+	case secret && fi.Mode().Perm()&0o077 != 0:
+		return fmt.Errorf("%s: mode %v: a secret must be 0600", path, fi.Mode().Perm())
+	}
+	return nil
+}
+
+// loadExecConfig reads the config. As root, only the default path: sudo
+// lets the requester pass any arguments, and a config of theirs would name
+// a key of theirs.
+func loadExecConfig(path string) (ExecConfig, error) {
+	var c ExecConfig
+	if path == "" && geteuid() != 0 {
+		path = os.Getenv("TRUST_EXEC_CONFIG")
+	}
+	if path == "" {
+		path = defaultExecConfig
+	}
+	if geteuid() == 0 && path != defaultExecConfig {
+		return c, fmt.Errorf("as root, the config is %s only", defaultExecConfig)
+	}
+	if err := owned(path, false); err != nil {
+		return c, err
+	}
+	if err := owned(filepath.Dir(path), false); err != nil {
+		return c, err
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return c, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
+		return c, fmt.Errorf("%s: %w", path, err)
+	}
+	return c, c.defaults()
+}
+
+// ── checking a grant ──
+
+type verifier struct {
+	pub   ed25519.PublicKey
+	names []string
+	now   time.Time
+	// lookup finds run_as (user.Lookup).
+	lookup func(string) (*user.User, error)
+}
+
+const clockSkew = time.Minute
+
+// verify checks claim c against grant id: everything but the used record
+// and the secrets.
+func (v verifier) verify(id string, c trust.RunClaim) (trust.RunGrant, *user.User, error) {
+	canon, err1 := base64.StdEncoding.DecodeString(c.Grant)
+	sig, err2 := base64.StdEncoding.DecodeString(c.Signature)
+	if err1 != nil || err2 != nil {
+		return trust.RunGrant{}, nil, errors.New("the grant or its signature is not base64")
+	}
+	g, err := trust.ParseRunGrant(v.pub, canon, sig)
+	if err != nil {
+		return g, nil, err
+	}
+	if g.ID != id {
+		return g, nil, fmt.Errorf("trust sent grant %s, not %s", g.ID, id)
+	}
+	if got := trust.ScriptSHA256(c.Script); got != g.ScriptSHA256 {
+		return g, nil, fmt.Errorf("the script's sha256 is %s, not the grant's %s", got, g.ScriptSHA256)
+	}
+	if !slices.Contains(v.names, g.Host) {
+		return g, nil, fmt.Errorf("the grant is for host %s; this is %s", g.Host, strings.Join(v.names, ", "))
+	}
+	nb, _ := time.Parse(time.RFC3339, g.NotBefore)
+	na, _ := time.Parse(time.RFC3339, g.NotAfter)
+	if v.now.Before(nb.Add(-clockSkew)) {
+		return g, nil, fmt.Errorf("the grant is valid from %s (check the clock)", g.NotBefore)
+	}
+	if v.now.After(na) {
+		return g, nil, fmt.Errorf("the grant expired at %s", g.NotAfter)
+	}
+	u, err := v.lookup(g.RunAs)
+	if err != nil {
+		return g, nil, fmt.Errorf("run_as %s: %w", g.RunAs, err)
+	}
+	return g, u, nil
+}
+
+// claimSecrets is the run's secrets: the claim's, whose names must be the
+// grant's exactly; or, with none in the claim and secrets_dir configured,
+// the old files.
+func claimSecrets(g trust.RunGrant, c trust.RunClaim, secretsDir string) (map[string]string, error) {
+	if len(c.Secrets) == 0 && secretsDir != "" {
+		out := map[string]string{}
+		src := dirSecrets(secretsDir)
+		for _, n := range g.Secrets {
+			val, err := src(n)
+			if err != nil {
+				return nil, err
+			}
+			out[n] = val
+		}
+		return out, nil
+	}
+	names := make([]string, 0, len(c.Secrets))
+	for n := range c.Secrets {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	want := slices.Clone(g.Secrets)
+	sort.Strings(want)
+	if !slices.Equal(names, want) {
+		return nil, fmt.Errorf("trust sent secrets %v; the grant names %v: exactly the grant's are set", names, want)
+	}
+	return c.Secrets, nil
+}
+
+// ── the used record ──
+
+var errUsed = errors.New("this grant was used here already: a grant runs once")
+
+// recordUse appends id and nonce to the used file, unless either is in it:
+// locked, and fsynced before it returns.
+func recordUse(path, id, nonce string, now time.Time) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := owned(dir, false); err != nil {
+		return err
+	}
+	_, statErr := os.Stat(path)
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := owned(path, false); err != nil {
+		return err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return err
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		fs := strings.Fields(l)
+		if len(fs) >= 2 && (fs[0] == id || fs[1] == nonce) {
+			return errUsed
+		}
+	}
+	if _, err := fmt.Fprintf(f, "%s %s %s\n", id, nonce, now.UTC().Format(time.RFC3339)); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if errors.Is(statErr, os.ErrNotExist) {
+		if d, err := os.Open(dir); err == nil {
+			d.Sync()
+			d.Close()
+		}
+	}
+	return nil
+}
+
+// ── secrets ──
+
+type secretSource func(name string) (string, error)
+
+func dirSecrets(dir string) secretSource {
+	return func(name string) (string, error) {
+		if !trust.SecretNameRE.MatchString(name) {
+			return "", fmt.Errorf("secret %q: not a secret name", name)
+		}
+		p := filepath.Join(dir, name)
+		if err := owned(p, true); err != nil {
+			return "", fmt.Errorf("secret %s is not on this host as %s: %w", name, p, err)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimRight(string(b), "\r\n"), nil
+	}
+}
+
+// scrub masks every secret value in what a script printed. When the output
+// was cut (only its tail kept), the first bytes, which may be the end of a
+// secret, are dropped too, up to the first mask.
+func scrub(m *secretmask.Masker, longest int, out []byte, cut bool) string {
+	t := m.String(string(out))
+	if cut && longest > 1 {
+		n := min(longest-1, len(t))
+		if first := strings.Index(t, secretmask.Mask); first >= 0 {
+			n = min(n, first)
+		}
+		t = t[n:]
+	}
+	return strings.ToValidUTF8(t, "�")
+}
+
+// tail keeps the last max bytes written to it.
+type tail struct {
+	max int
+	b   []byte
+	cut bool
+}
+
+func (t *tail) Write(p []byte) (int, error) {
+	t.b = append(t.b, p...)
+	if len(t.b) > t.max {
+		t.b = append([]byte(nil), t.b[len(t.b)-t.max:]...)
+		t.cut = true
+	}
+	return len(p), nil
+}
+
+// ── running ──
+
+type runSpec struct {
+	g       trust.RunGrant
+	script  string
+	u       *user.User
+	secrets map[string]string
+	timeout time.Duration
+	keep    int
+}
+
+func cleanEnv(u *user.User, id string, secrets map[string]string) []string {
+	env := []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=" + u.HomeDir,
+		"USER=" + u.Username, "LOGNAME=" + u.Username, "SHELL=/bin/bash", "LANG=C.UTF-8", "TRUST_GRANT=" + id}
+	names := make([]string, 0, len(secrets))
+	for n := range secrets {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		env = append(env, n+"="+secrets[n])
+	}
+	return env
+}
+
+func runScript(sp runSpec) trust.LiftResult {
+	res := trust.LiftResult{Started: time.Now().UTC().Format(time.RFC3339)}
+	ctx, cancel := context.WithTimeout(context.Background(), sp.timeout)
+	defer cancel()
+	// The script is one argv string; the args are argv after it, never text.
+	cmd := exec.CommandContext(ctx, "/bin/bash", append([]string{"-c", sp.script, "trust"}, sp.g.Args...)...)
+	cmd.Env = cleanEnv(sp.u, sp.g.ID, sp.secrets)
+	cmd.Dir = "/"
+	if fi, err := os.Stat(sp.u.HomeDir); err == nil && fi.IsDir() {
+		cmd.Dir = sp.u.HomeDir
+	}
+	attr := &syscall.SysProcAttr{Setpgid: true}
+	if cred, err := credential(sp.u); err != nil {
+		res.ExitCode, res.Error = -1, err.Error()
+		return res
+	} else if cred != nil {
+		attr.Credential = cred
+	}
+	cmd.SysProcAttr = attr
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 5 * time.Second
+	var out, errb = &tail{max: sp.keep}, &tail{max: sp.keep}
+	cmd.Stdout, cmd.Stderr = out, errb // stdin: nil is /dev/null
+	err := cmd.Run()
+	res.Finished = time.Now().UTC().Format(time.RFC3339)
+	var ee *exec.ExitError
+	switch {
+	case err == nil:
+	case errors.As(err, &ee):
+		res.ExitCode = ee.ExitCode()
+		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			res.ExitCode = 128 + int(ws.Signal())
+		}
+	default:
+		res.ExitCode, res.Error = -1, err.Error()
+	}
+	if ctx.Err() == context.DeadlineExceeded {
+		res.Error = fmt.Sprintf("killed after %s", sp.timeout)
+	}
+	vals, longest := []string{}, 0
+	for _, v := range sp.secrets {
+		vals, longest = append(vals, v), max(longest, len(v))
+	}
+	m := secretmask.New(vals)
+	res.Stdout, res.Stderr = scrub(m, longest, out.b, out.cut), scrub(m, longest, errb.b, errb.cut)
+	res.Truncated = out.cut || errb.cut
+	res.Error = scrub(m, longest, []byte(res.Error), false)
+	return res
+}
+
+// credential is the run_as user's uid, gid and groups, or nil to run as
+// this process is.
+func credential(u *user.User) (*syscall.Credential, error) {
+	uid, err1 := strconv.Atoi(u.Uid)
+	gid, err2 := strconv.Atoi(u.Gid)
+	if err1 != nil || err2 != nil {
+		return nil, fmt.Errorf("run_as %s: uid %s gid %s", u.Username, u.Uid, u.Gid)
+	}
+	if uid == os.Geteuid() && gid == os.Getegid() {
+		return nil, nil
+	}
+	if os.Geteuid() != 0 {
+		return nil, fmt.Errorf("run_as %s needs trust exec to run as root", u.Username)
+	}
+	c := &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}
+	ids, _ := u.GroupIds()
+	for _, g := range ids {
+		if n, err := strconv.Atoi(g); err == nil {
+			c.Groups = append(c.Groups, uint32(n))
+		}
+	}
+	if c.Groups == nil {
+		c.Groups = []uint32{uint32(gid)}
+	}
+	return c, nil
+}
+
+// ── the whole of trust exec ──
+
+// claimer is trust's side of a run, as the target sees it: a *trust.Client
+// over the link (tests use an Authority in-process).
+type claimer interface {
+	ClaimRun(ctx context.Context, id string) (trust.RunClaim, error)
+	ReportRun(ctx context.Context, id, token string, res trust.LiftResult) error
+}
+
+// execOutcome is what trust exec prints with --json.
+type execOutcome struct {
+	ID    string `json:"id"`
+	State string `json:"state"`
+	trust.LiftResult
+}
+
+// execDeps is what execGrant reaches outside itself, for tests.
+type execDeps struct {
+	dial   func(ctx context.Context, cfg ExecConfig, me securelink.Identity, pin trust.TrustKeys) (claimer, error)
+	lookup func(string) (*user.User, error)
+	run    func(runSpec) trust.LiftResult
+	now    func() time.Time
+}
+
+func realDeps() execDeps {
+	return execDeps{
+		dial: func(ctx context.Context, cfg ExecConfig, me securelink.Identity, pin trust.TrustKeys) (claimer, error) {
+			// No proxy from the environment: as root, nothing but
+			// exec.json decides where it connects (the link is pinned
+			// regardless).
+			return trust.Dial(ctx, cfg.URL, me, pin, trust.DialOptions{Timeout: 30 * time.Second})
+		},
+		lookup: user.Lookup, run: runScript, now: time.Now,
+	}
+}
+
+// execGrant claims, checks and runs grant id; the outcome's state is ok,
+// failed or error.
+func execGrant(cfg ExecConfig, id string, d execDeps) execOutcome {
+	fail := func(f string, a ...any) execOutcome {
+		return execOutcome{ID: id, State: "error", LiftResult: trust.LiftResult{ExitCode: -1, Error: fmt.Sprintf(f, a...)}}
+	}
+	if !trust.GrantIDRE.MatchString(id) {
+		return fail("%q is not a grant id", id)
+	}
+	if err := owned(cfg.TrustPub, false); err != nil {
+		return fail("the pinned trust key: %v", err)
+	}
+	pb, err := os.ReadFile(cfg.TrustPub)
+	if err != nil {
+		return fail("%v", err)
+	}
+	pub, err := trust.ParsePub(string(pb))
+	if err != nil {
+		return fail("%s: %v", cfg.TrustPub, err)
+	}
+	link, err := hex.DecodeString(cfg.TrustLink)
+	if err != nil || len(link) != 32 {
+		return fail("trust_link: not a hex X25519 key")
+	}
+	timeout, err := time.ParseDuration(cfg.Timeout)
+	if err != nil || timeout <= 0 {
+		return fail("timeout %q: not a duration", cfg.Timeout)
+	}
+	hk, err := readHostKey(cfg.HostKey)
+	if err != nil {
+		return fail("the host key: %v (trust exec --init makes it)", err)
+	}
+	pin := trust.TrustKeys{Ed25519: pub}
+	copy(pin.X25519[:], link)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout+time.Minute)
+	defer cancel()
+	cl, err := d.dial(ctx, cfg, hk, pin)
+	if err != nil {
+		return fail("trust is not reachable at %s: %v", cfg.URL, err)
+	}
+
+	// Claim it: the grant, the script, the result token, the secrets.
+	c, err := cl.ClaimRun(ctx, id)
+	if err != nil {
+		return fail("claiming the grant: %v", err)
+	}
+	report := func(o execOutcome) execOutcome {
+		if err := cl.ReportRun(context.WithoutCancel(ctx), id, c.ResultToken, o.LiftResult); err != nil {
+			fmt.Fprintf(os.Stderr, "trust exec: reporting the result to trust: %v\n", err)
+		}
+		return o
+	}
+
+	v := verifier{pub: pub, names: cfg.Names, now: d.now(), lookup: d.lookup}
+	g, u, err := v.verify(id, c)
+	if err != nil {
+		return report(fail("refused: %v", err))
+	}
+	secrets, err := claimSecrets(g, c, cfg.SecretsDir)
+	if err != nil {
+		return report(fail("refused: %v", err))
+	}
+	if _, err := credential(u); err != nil {
+		return report(fail("refused: %v", err))
+	}
+	if err := recordUse(cfg.Used, g.ID, g.Nonce, d.now()); err != nil {
+		return report(fail("refused: %v", err))
+	}
+	res := d.run(runSpec{g: g, script: c.Script, u: u, secrets: secrets, timeout: timeout, keep: cfg.MaxOutput})
+	o := execOutcome{ID: id, State: "ok", LiftResult: res}
+	switch {
+	case res.Error != "" && res.ExitCode == -1:
+		o.State = "error"
+	case res.ExitCode != 0 || res.Error != "":
+		o.State = "failed"
+	}
+	return report(o)
+}
+
+// ── the host key ──
+
+const hostKeyHeader = "# trust host link key (X25519 private, hex): SECRET, root's, 0600\n"
+
+func readHostKey(path string) (securelink.Keypair, error) {
+	if err := owned(path, true); err != nil {
+		return securelink.Keypair{}, err
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return securelink.Keypair{}, err
+	}
+	priv, err := hex.DecodeString(trust.LastLine(string(b)))
+	if err != nil || len(priv) != 32 {
+		return securelink.Keypair{}, fmt.Errorf("%s: not a host key", path)
+	}
+	return securelink.KeypairFromPrivate(priv)
+}
+
+// initHostKey makes the host key (or reads the one there) and prints its
+// identity, to enroll with trust. O_EXCL: a key (or a link planted where
+// it goes) is never written through or replaced.
+func initHostKey(cfg ExecConfig, w io.Writer) error {
+	k, err := readHostKey(cfg.HostKey)
+	if errors.Is(err, os.ErrNotExist) {
+		k, err = securelink.GenerateKeypair()
+		if err != nil {
+			return err
+		}
+		f, ferr := os.OpenFile(cfg.HostKey, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if ferr != nil {
+			return ferr
+		}
+		_, err = f.WriteString(hostKeyHeader + hex.EncodeToString(k.Private) + "\n")
+		if err == nil {
+			err = f.Sync()
+		}
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+	}
+	if err != nil {
+		return err
+	}
+	pub := k.PublicKey()
+	fmt.Fprintf(w, "host key %s\nhost %s, link key %s\nfingerprint %s\nenroll it: trust enroll --name %s (with this key), or approve its host.enroll\n",
+		cfg.HostKey, cfg.Names[0], hex.EncodeToString(pub[:]), securelink.Fingerprint(pub[:]), cfg.Names[0])
+	return nil
+}

@@ -1,0 +1,244 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"flag"
+	"io"
+	"os"
+	"os/user"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/iodesystems/agentkit/trust"
+)
+
+// cliFlags is iodesystems/trust's cli.go, command by command (at 5a8fc51):
+// every flag it has, this has.
+var cliFlags = map[string][]string{
+	"serve":       {"config"},
+	"enroll":      {"env", "product", "name", "url", "wait"},
+	"sign":        {"env", "product", "comment", "o", "name", "socket", "timeout", "requester", "context-host", "link", "resubmit-of"},
+	"request run": {"env", "socket", "json", "host", "as", "script", "arg", "secret", "reason", "wait", "timeout", "requester", "context-host", "link", "resubmit-of"},
+	"status":      {"env", "socket", "json"},
+	"wait":        {"env", "socket", "json", "timeout", "approved"},
+	"exec":        {"config", "json", "init"},
+	"pubkey":      {"config", "url", "env"},
+}
+
+func find(cmds []*command, path []string) *command {
+	for _, c := range cmds {
+		if c.name == path[0] {
+			if len(path) == 1 {
+				return c
+			}
+			return find(c.sub, path[1:])
+		}
+	}
+	return nil
+}
+
+func TestEveryCommandAndFlagOfTrustsCLIIsHere(t *testing.T) {
+	for path, flags := range cliFlags {
+		c := find(commands(), strings.Fields(path))
+		if c == nil || c.flags == nil {
+			t.Errorf("no command %q", path)
+			continue
+		}
+		fs := flag.NewFlagSet(path, flag.ContinueOnError)
+		c.flags(&app{}, fs)
+		for _, f := range flags {
+			if fs.Lookup(f) == nil {
+				t.Errorf("%s: no --%s", path, f)
+			}
+		}
+	}
+}
+
+func TestTheExitCodesAreTrusts(t *testing.T) {
+	if []int{exitOK, exitFailed, exitError, exitRejected, exitExpired, exitWaiting, exitResubmit}[6] != 6 ||
+		exitOK != 0 || exitFailed != 1 || exitError != 2 || exitRejected != 3 || exitExpired != 4 || exitWaiting != 5 {
+		t.Fatal("exit codes moved")
+	}
+	for st, want := range map[trust.State]int{trust.StateOK: 0, trust.StateFailed: 1, trust.StateError: 2, trust.StateRejected: 3,
+		trust.StateResubmit: 6, trust.StateExpired: 4, trust.StatePending: 5, trust.StateApproved: 5, trust.StateRunning: 5} {
+		if got := stateExit(st, false); got != want {
+			t.Errorf("%s: %d, want %d", st, got, want)
+		}
+	}
+	if stateExit(trust.StateApproved, true) != 0 {
+		t.Error("wait --approved: approved is 0")
+	}
+	var out, errb bytes.Buffer
+	if code := runCLI([]string{"trust", "status"}, strings.NewReader(""), &out, &errb); code != exitError {
+		t.Errorf("status with no ID: %d", code)
+	}
+	if code := runCLI([]string{"trust", "request", "run", "--nope"}, strings.NewReader(""), &out, &errb); code != exitError {
+		t.Errorf("an unknown flag: %d", code)
+	}
+	if code := runCLI([]string{"trust", "nosuch"}, strings.NewReader(""), &out, &errb); code != exitError {
+		t.Errorf("an unknown command: %d", code)
+	}
+	if code := runCLI([]string{"trust", "sign", "-comment", "x", "f"}, strings.NewReader(""), &out, &errb); code != 1 {
+		t.Errorf("sign (reserved) exits 1 as trust's sign did on an error: %d", code)
+	}
+}
+
+func TestFlagsTakeOneDashOrTwoAndInterleaveWithArguments(t *testing.T) {
+	fs := flag.NewFlagSet("x", flag.ContinueOnError)
+	var host string
+	var args listFlag
+	var j bool
+	fs.StringVar(&host, "host", "", "")
+	fs.Var(&args, "arg", "")
+	fs.BoolVar(&j, "json", false, "")
+	pos, err := parseArgs(fs, []string{"ID", "-host", "h1", "--arg", "a", "MORE", "--json", "-arg=b", "--", "--host", "-x"})
+	if err != nil || host != "h1" || !j || !slices.Equal(args, listFlag{"a", "b"}) || !slices.Equal(pos, []string{"ID", "MORE", "--host", "-x"}) {
+		t.Fatal(pos, host, args, j, err)
+	}
+}
+
+func FuzzParseArgs(f *testing.F) {
+	for _, seed := range []string{"ID --host h --as u", "-host=h ID -- -x", "--json ID --arg a --arg b", "--", "-", "--host", "ID --nope"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		args := strings.Fields(s)
+		fs := flag.NewFlagSet("x", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		var l listFlag
+		fs.String("host", "", "")
+		fs.Var(&l, "arg", "")
+		fs.Bool("json", false, "")
+		pos, err := parseArgs(fs, args)
+		if err != nil {
+			return
+		}
+		for _, p := range pos {
+			if !slices.Contains(args, p) {
+				t.Fatalf("argument %q was not in %q", p, args)
+			}
+		}
+		if len(pos)+len(l) > len(args) {
+			t.Fatalf("more out than in: %q %q", pos, l)
+		}
+	})
+}
+
+// ── the whole flow through the CLI, on a real local agent ──
+
+type cliWorld struct {
+	sock, dir string
+	ag        *trust.Agent
+}
+
+func newCLIWorld(t *testing.T) *cliWorld {
+	t.Helper()
+	dir := tdir(t)
+	w := &cliWorld{dir: dir, sock: filepath.Join(dir, "run", "agent.sock")}
+	v, err := trust.CreateVault(filepath.Join(dir, "vault"), []byte("correct horse"), 1000, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+	w.ag = &trust.Agent{VaultPath: filepath.Join(dir, "vault")}
+	ln, err := w.ag.Listen(w.sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { w.ag.Serve(ctx, ln, time.Hour); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	t.Setenv("TRUST_SOCKET", w.sock)
+	t.Setenv("TRUST_URL", "")
+	return w
+}
+
+// as runs the CLI as the client whose key is in file key.
+func (w *cliWorld) as(t *testing.T, key, stdin string, args ...string) (int, string, string) {
+	t.Helper()
+	t.Setenv("TRUST_KEY", filepath.Join(w.dir, key))
+	var out, errb bytes.Buffer
+	a := &app{name: "trust", stdin: strings.NewReader(stdin), stdout: &out, stderr: &errb, ctx: t.Context()}
+	code := a.run(args)
+	return code, out.String(), errb.String()
+}
+
+func TestTheCLIUnlocksEnrollsAsksDecidesAndExecRunsTheGrantOnce(t *testing.T) {
+	if _, err := os.Stat("/bin/bash"); err != nil {
+		t.Skip("no /bin/bash")
+	}
+	w := newCLIWorld(t)
+	if code, _, e := w.as(t, "owner.key", "correct horse\n\n", "unlock"); code != 0 {
+		t.Fatal(code, e)
+	}
+	if code, _, e := w.as(t, "owner.key", "npm-s3cr3t-token-77\n", "secret", "set", "NPM"); code != 0 {
+		t.Fatal(code, e)
+	}
+	// The target enrolls with its host key; the owner approves.
+	hostKey := filepath.Join(w.dir, "target.key")
+	code, _, e := w.as(t, "target.key", "", "enroll", "--name", "target")
+	if code != 0 {
+		t.Fatal(code, e)
+	}
+	_, out, _ := w.as(t, "owner.key", "", "pending", "--json")
+	var pend []trust.View
+	json.Unmarshal([]byte(out), &pend)
+	if len(pend) != 1 || pend[0].Kind != trust.KindEnroll {
+		t.Fatalf("%s", out)
+	}
+	if code, _, e := w.as(t, "owner.key", "", "decide", pend[0].ID, "approve"); code != 0 {
+		t.Fatal(code, e)
+	}
+	// The requester asks for a run (flags after the first argument-free
+	// position, one dash and two).
+	me, _ := user.Current()
+	script := filepath.Join(w.dir, "s.sh")
+	os.WriteFile(script, []byte("echo \"hello $1\"; echo \"npm=$NPM\"\n"), 0o644)
+	code, out, e = w.as(t, "owner.key", "", "request", "run", "-host", "target", "--as", me.Username, "--script", script, "--arg", "world", "--secret", "NPM")
+	if code != 0 {
+		t.Fatal(code, e)
+	}
+	id := strings.TrimSpace(out)
+	if code, _, _ := w.as(t, "owner.key", "", "status", id); code != exitWaiting {
+		t.Fatalf("pending status: %d", code)
+	}
+	if code, _, e := w.as(t, "owner.key", "", "decide", id, "approve"); code != 0 {
+		t.Fatal(code, e)
+	}
+	// The target's exec, configured as root's would be (owned by us here).
+	_, pub, _ := w.as(t, "owner.key", "", "pubkey")
+	pubPath := filepath.Join(w.dir, "trust.pub")
+	os.WriteFile(pubPath, []byte(pub), 0o644)
+	sockPub, _ := os.ReadFile(w.sock + ".pub")
+	hk, _ := os.ReadFile(hostKey)
+	os.WriteFile(filepath.Join(w.dir, "host.key"), []byte(hostKeyHeader+string(hk)), 0o600)
+	cfg := ExecConfig{URL: "unix://" + w.sock, TrustLink: strings.TrimSpace(string(sockPub)), TrustPub: pubPath, Used: filepath.Join(w.dir, "lib", "used"),
+		Names: []string{"target"}, HostKey: filepath.Join(w.dir, "host.key"), Timeout: "1m"}
+	cb, _ := json.Marshal(cfg)
+	cfgPath := filepath.Join(w.dir, "exec.json")
+	os.WriteFile(cfgPath, cb, 0o644)
+	code, out, e = w.as(t, "x.key", "", "exec", "--config", cfgPath, id)
+	if code != 0 || out != "hello world\nnpm=***\n" {
+		t.Fatalf("exec: %d %q %s", code, out, e)
+	}
+	code, out, _ = w.as(t, "owner.key", "", "status", "--json", id)
+	var v trust.View
+	json.Unmarshal([]byte(out), &v)
+	if code != 0 || v.State != trust.StateOK || v.Result.Stdout != "hello world\nnpm=***\n" {
+		t.Fatalf("status after the run: %d %s", code, out)
+	}
+	if code, _, e := w.as(t, "x.key", "", "exec", "--config", cfgPath, id); code != exitError {
+		t.Fatalf("a second exec of one grant: %d %s", code, e)
+	}
+	// identity prints both keys; the fingerprint is the link key's.
+	_, out, _ = w.as(t, "owner.key", "", "identity")
+	if !strings.Contains(out, "ed25519 ed25519:") || !strings.Contains(out, "fingerprint ") {
+		t.Fatal(out)
+	}
+}
