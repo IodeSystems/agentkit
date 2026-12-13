@@ -680,6 +680,19 @@ id, runs in its own goroutine, and its ctx ends with the connection; return
 `Manager.Notify(serverID, "notifications/roots/list_changed", nil)` tells the
 server the list changed. Works on stdio and HTTP.
 
+**Frame cap.** Every frame a server sends is read under a cap, so one endless
+line from a broken or hostile server (a remote one over HTTP above all) cannot
+exhaust the host's memory: a stdio line, an HTTP JSON body, an SSE line, and the
+data of one SSE event. The default, `mcpmgr.DefaultMaxFrameBytes`, is 256 MiB,
+far above any legitimate tool result. Raise it per server with
+`MCPConfig.MaxFrameBytes` (`maxFrameBytes` in JSON), for every server started
+after with `Manager.SetMaxFrameBytes(n)`, or for a relay with
+`HTTPRelayConfig.MaxFrameBytes`; 0 means the default. Past the cap the read
+stops and the error is a `*mcpmgr.FrameTooLargeError` (`errors.Is(err,
+mcpmgr.ErrFrameTooLarge)`) naming the cap and the option. A stdio server's
+connection is then closed and its process torn down; on HTTP only that request
+fails.
+
 ## 10. Reliable typed extraction — `structured`
 
 The features compose. To get *guaranteed* typed data out of a model, the

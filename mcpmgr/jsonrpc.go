@@ -20,7 +20,6 @@ package mcpmgr
 // protocol.go sits on top and knows about initialize/tools/call.
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -86,8 +85,20 @@ type stdioClient struct {
 
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
-	stdout *bufio.Reader
+	stdout *frameReader
 	stderr io.ReadCloser
+	// stdoutPipe is the read end under stdout, closed when a frame passes
+	// the cap: the server, mid-write, then gets EPIPE instead of blocking
+	// on a pipe nobody reads, and the ladder's first rung usually suffices.
+	stdoutPipe io.ReadCloser
+	// maxFrame is the frame cap (framecap.go); 0 = the default.
+	maxFrame int64
+	// readBytes counts what was read from stdout: a test's proof that a
+	// read past the cap stopped near it.
+	readBytes atomic.Int64
+	// failed is why the read loop ended the connection (a frame over the
+	// cap), returned to callers instead of errTransportClosed.
+	failed atomic.Pointer[error]
 
 	// writeMu serializes frame writes. Concurrent callers must not interleave
 	// halves of two JSON lines on the subprocess's stdin.
@@ -114,9 +125,12 @@ type stdioClient struct {
 	done        chan struct{}
 	closeOnce   sync.Once
 	cleanupOnce sync.Once
+	// cleaned is closed when the teardown ladder has finished: the process
+	// is reaped and its pipes closed.
+	cleaned chan struct{}
 }
 
-func newStdioClient(command string, env, args []string) *stdioClient {
+func newStdioClient(command string, env, args []string, maxFrame int64) *stdioClient {
 	life, cancel := context.WithCancel(context.Background())
 	return &stdioClient{
 		life:       life,
@@ -126,6 +140,8 @@ func newStdioClient(command string, env, args []string) *stdioClient {
 		env:        env,
 		pending:    make(map[string]chan *rpcResponse),
 		done:       make(chan struct{}),
+		cleaned:    make(chan struct{}),
+		maxFrame:   maxFrame,
 	}
 }
 
@@ -173,9 +189,12 @@ func (c *stdioClient) start() error {
 	c.cmd = cmd
 	c.stdin = stdin
 	c.stderr = stderr
-	// No size cap on the reader: a tool result is a single line and can
-	// legitimately be megabytes. bufio.Reader grows; bufio.Scanner would not.
-	c.stdout = bufio.NewReader(stdout)
+	// A tool result is a single line and can legitimately be megabytes:
+	// the reader grows (a bufio.Scanner would not), up to the frame cap
+	// (framecap.go) and no further.
+	c.stdoutPipe = stdout
+	c.stdout = newFrameReader(countReader{stdout, &c.readBytes}, c.maxFrame,
+		"a line from the server's stdout", raiseManager)
 
 	go c.readLoop()
 	return nil
@@ -190,13 +209,52 @@ func (c *stdioClient) closeDone() {
 	c.closeOnce.Do(func() { close(c.done); c.cancelLife() })
 }
 
+// countReader adds what it reads to n.
+type countReader struct {
+	r io.Reader
+	n *atomic.Int64
+}
+
+func (c countReader) Read(p []byte) (int, error) {
+	k, err := c.r.Read(p)
+	c.n.Add(int64(k))
+	return k, err
+}
+
+// closedErr is what a call on a finished connection returns: why the read
+// loop ended it, when it did, else errTransportClosed.
+func (c *stdioClient) closedErr() error {
+	if p := c.failed.Load(); p != nil {
+		return *p
+	}
+	return errTransportClosed
+}
+
+// fail ends the connection from the read loop: a frame over the cap leaves
+// the stream mid-line, with no way back to a frame boundary. Callers get
+// err; the teardown ladder runs off the read loop, as close() would run it
+// (cleanupOnce: a later close() waits for it and does nothing twice).
+func (c *stdioClient) fail(err error) {
+	err = fmt.Errorf("%w (the connection was closed)", err)
+	c.failed.CompareAndSwap(nil, &err)
+	if c.stdoutPipe != nil {
+		_ = c.stdoutPipe.Close()
+	}
+	c.closeDone()
+	go func() { _ = c.close() }()
+}
+
 // readLoop consumes the server's stdout until it dies or we close it.
 func (c *stdioClient) readLoop() {
 	// Whatever ends the loop, in-flight callers must stop waiting.
 	defer c.closeDone()
 
 	for {
-		line, err := c.stdout.ReadString('\n')
+		line, err := c.stdout.readLine()
+		if errors.Is(err, ErrFrameTooLarge) {
+			c.fail(err)
+			return
+		}
 		if err != nil {
 			return
 		}
@@ -336,7 +394,7 @@ func (c *stdioClient) writeFrame(msg any) error {
 func (c *stdioClient) call(ctx context.Context, method string, params, out any) error {
 	select {
 	case <-c.done:
-		return errTransportClosed
+		return c.closedErr()
 	case <-ctx.Done():
 		return ctx.Err()
 	default:
@@ -384,7 +442,7 @@ func (c *stdioClient) call(ctx context.Context, method string, params, out any) 
 		case resp = <-ch:
 		default:
 			abandon()
-			return errTransportClosed
+			return c.closedErr()
 		}
 	}
 
@@ -426,6 +484,7 @@ func (c *stdioClient) close() error {
 
 	var closeErr error
 	c.cleanupOnce.Do(func() {
+		defer close(c.cleaned)
 		if c.stdin != nil {
 			if err := c.stdin.Close(); err != nil {
 				closeErr = fmt.Errorf("close stdin: %w", err)

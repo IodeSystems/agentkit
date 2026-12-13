@@ -248,6 +248,21 @@ func fakeServerMain(scenario string) {
 			if scenario == "cancel-out" && p.Name == "hold" {
 				continue // never answers: the client has to give up
 			}
+			if p.Name == "flood" {
+				// The frame cap's case: one frame that never ends. 32 MiB
+				// with no newline, then back to reading stdin, so a client
+				// with no cap waits forever (and its test times out) while
+				// a client that hung up kills this write with EPIPE.
+				conn.mu.Lock()
+				conn.out.WriteString(`{"jsonrpc":"2.0","id":` + string(msg.ID) + `,"result":{"content":[{"type":"text","text":"`)
+				chunk := strings.Repeat("x", 64<<10)
+				for range 512 {
+					conn.out.WriteString(chunk)
+				}
+				conn.out.Flush()
+				conn.mu.Unlock()
+				continue
+			}
 			if scenario == "refresh" && p.Name == "ping" {
 				// Process-lifetime state: a restart would reset it.
 				refreshCalls++
@@ -354,6 +369,14 @@ func fakeCallResult(name string, args map[string]any) map[string]any {
 		return map[string]any{
 			"content": []any{
 				map[string]any{"type": "text", "text": strings.Repeat("x", 4<<20)},
+			},
+		}
+	case "big20":
+		// A legitimate result well past "big", still far under the
+		// default frame cap: the cap must not cut it.
+		return map[string]any{
+			"content": []any{
+				map[string]any{"type": "text", "text": strings.Repeat("y", 20<<20)},
 			},
 		}
 	case "allblocks":
