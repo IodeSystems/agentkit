@@ -80,6 +80,12 @@ type CleanupReport struct {
 	Resources     []ResourceRelease `json:"resources,omitempty"`
 	ResourcesLeft []string          `json:"resources_left,omitempty"`
 	Errors        []string          `json:"errors,omitempty"`
+	// ChangesLost names each pushed tree (its dir, and why) whose changes
+	// could not be read out of the box at a Release with Apply: the read
+	// failed or missed ReleaseOptions.ApplyTimeout (a box that stopped its
+	// agent, a link gone). The box was released anyway and Apply never saw
+	// those changes. Not a leftover: Clean does not read it.
+	ChangesLost []string `json:"changes_lost,omitempty"`
 }
 
 // LeftCounts is how much of each list a release left: the part of what is

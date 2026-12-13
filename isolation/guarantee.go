@@ -35,9 +35,16 @@ const (
 	// /run (the daemon's, ssh-agent's, docker's and D-Bus's sockets), /tmp,
 	// /mnt, /media, /srv, /var/tmp (aw4's set).
 	GFSHideHostData Guarantee = "fs.hide-host-data"
-	// GFSGitRO: in the tree's git, hooks, config and refs are read-only;
-	// the object store and a worktree's own gitdir (index, HEAD) are
-	// read-write.
+	// GFSGitRO: in the tree's git, hooks, config, refs and every file
+	// that tells git where its repository or more config is (the tree's
+	// .git file; a linked worktree's commondir, gitdir and config.worktree)
+	// are read-only; the object store and a worktree's own gitdir (index,
+	// HEAD, logs, per-worktree refs) are read-write. Not covered, and git
+	// reads them: the work tree and the index, so submodule checkouts and
+	// nested repositories (gitro.go says how a host runs git on a tree a
+	// box wrote), and objects/info/alternates (read redirection, no
+	// command). Not claimed for a tree whose hooks or config the box can
+	// write anyway (core.hooksPath in the tree, a symlinked .git).
 	GFSGitRO Guarantee = "fs.git-ro"
 	// GCacheNoPoison: no owner's or daemon's cache is written from inside
 	// (Go build and module caches, pnpm, XDG cache): the box's writes to a

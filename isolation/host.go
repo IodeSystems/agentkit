@@ -1166,12 +1166,41 @@ func (h *LocalHost) release(ctx context.Context, b *localBox, opts ReleaseOption
 // runRelease is r, the one run of b's release that release started.
 func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts ReleaseOptions, why string) (CleanupReport, error) {
 	var errs []error
+	var lost []string
 	if !opts.Discard && opts.Apply != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		if t := opts.ApplyTimeout; t >= 0 {
+			if t == 0 {
+				t = defaultApplyTimeout
+			}
+			ctx, cancel = context.WithTimeout(context.Background(), t)
+		}
+		// Every other box process stopped while its trees are read
+		// (quiesce.go); best effort: an agent that cannot (ErrNotImplemented)
+		// or does not answer leaves the read to its own guards.
+		stopped := b.scope.quiesce(ctx, true) == nil
+		spool := b.st.scratchDir
+		if spool == "" {
+			spool = h.scratchRoot
+		}
 		for _, ref := range refs {
-			if err := applyChanges(b.scope, ref, opts.Apply); err != nil {
+			read, err := applyChanges(ctx, b.scope, ref, spool, opts.Apply)
+			switch {
+			case err == nil:
+			case !read:
+				lost = append(lost, ref.Dir+": "+err.Error())
+			default:
 				errs = append(errs, fmt.Errorf("isolation: box %s: bring back %s: %w", b.id, ref.Dir, err))
 			}
 		}
+		if stopped {
+			// A fresh deadline: the read's may be spent, and the box's
+			// resources are released by verbs that run in it.
+			cctx, ccancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_ = b.scope.quiesce(cctx, false)
+			ccancel()
+		}
+		cancel()
 		if len(errs) > 0 {
 			// The changes did not come back: keep the box so nothing is
 			// lost; the engine retries the Release or Discards. The box
@@ -1221,6 +1250,10 @@ func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts 
 	if wsErr != nil {
 		errs = append(errs, wsErr)
 		rep.Errors = append(rep.Errors, wsErr.Error())
+	}
+	if len(lost) > 0 {
+		rep.ChangesLost = lost
+		errs = append(errs, fmt.Errorf("isolation: box %s: released, its changes not brought back: %s", b.id, strings.Join(lost, "; ")))
 	}
 	r.rep, r.err, r.ran = rep, errors.Join(errs...), true
 	h.disk.unhold(b.diskHold) // its mounts are gone with it
@@ -1284,23 +1317,34 @@ func (h *LocalHost) releaseFailed(of Taint, st *Started) {
 }
 
 // applyChanges spools dir's changes (a tar, then the deletions: they are
-// known only once the tar is written) to a temp file and hands both to
-// apply in one call.
-func applyChanges(sc *RemoteScope, where TreeRef, apply func(TreeRef, io.Reader, []string) error) error {
-	f, err := os.CreateTemp("", "isolation-changes-*.tar")
+// known only once the tar is written) to a temp file in spool and hands both
+// to apply in one call. read is false when the box's side failed (the
+// Changes call: ctx's deadline, the link, the box), true once the changes
+// are spooled and the error, if any, is the host's (the spool) or Apply's.
+//
+// The spool is the box's own scratch dir on the host (bwrap, docker: the
+// part the box does not see, removed with it, and measured with it against
+// ScratchMax and the disk floors), else the host's ScratchDir: never the
+// host's /tmp, where up to the link's tree limit (GiBs) sat outside every
+// floor.
+func applyChanges(ctx context.Context, sc *RemoteScope, where TreeRef, spool string, apply func(TreeRef, io.Reader, []string) error) (read bool, err error) {
+	if err := os.MkdirAll(spool, 0o700); err != nil {
+		return true, err
+	}
+	f, err := os.CreateTemp(spool, ".changes-*.tar")
 	if err != nil {
-		return err
+		return true, err
 	}
 	defer os.Remove(f.Name())
 	defer f.Close()
-	deleted, err := sc.Changes(context.Background(), where.Dir, f)
+	deleted, err := sc.Changes(ctx, where.Dir, f)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return err
+		return true, err
 	}
-	return apply(where, f, deleted)
+	return true, apply(where, f, deleted)
 }
 
 // Root is the host itself as a box: unconfined, so the owner's only

@@ -463,6 +463,10 @@ func (a *agentWorkspaces) wsStart(ctx context.Context, in wsStartParams) (info W
 			undo = append(undo, func() { _ = os.Remove(p) })
 		}
 	}
+	// What the host rendered is never box output: Changes leaves it out for
+	// the box's life (a .env.local holding a lease's DSN would otherwise
+	// ride a pushed tree back to the engine's worktree at Release).
+	a.box.localFS.addRendered(files...)
 	box := a.box
 	box.exec.mu.Lock()
 	env := slices.Clone(box.exec.env)

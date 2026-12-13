@@ -122,24 +122,17 @@ func makeScratch(root string) (dir string, lock *os.File, err error) {
 }
 
 // removeScratch removes a scratch dir whole. An overlay's work/work is
-// left mode 000 by the kernel: it is made enterable first, and so is any
-// directory the box made unreadable (os.RemoveAll never follows a link).
-func removeScratch(dir string) error {
-	err := os.RemoveAll(dir)
-	if err == nil {
-		return nil
-	}
-	_ = filepath.WalkDir(dir, func(p string, e fs.DirEntry, werr error) error {
-		if e != nil && e.IsDir() {
-			_ = os.Chmod(p, 0o700)
-		}
-		if werr != nil && e != nil && e.IsDir() {
-			_ = os.Chmod(p, 0o700)
-		}
-		return nil
-	})
-	return os.RemoveAll(dir)
-}
+// left mode 000 by the kernel, and a box can leave any directory so: each
+// is made enterable through its own fd, never by path (a chmod by path
+// followed a link the box planted onto the owner's file), and the walk
+// holds bounded fds whatever the depth (rmtree_linux.go).
+func removeScratch(dir string) error { return removeTree(dir, true) }
+
+// removeScratchLeft is removeScratch for a box whose release found its
+// processes still alive (survivors): they can still write the tree, so
+// nothing in it is made writable; it is removed as it stands, and what
+// stays is reported (PathsLeft).
+func removeScratchLeft(dir string, survivors bool) error { return removeTree(dir, !survivors) }
 
 // dirBytes is dir's allocated bytes, not following links or crossing
 // file systems (a box's scratch holds only what it wrote).
