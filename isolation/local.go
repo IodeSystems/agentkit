@@ -54,6 +54,9 @@ type LocalScope struct {
 
 	mu  sync.Mutex
 	mcp []MCPServer
+	// relay is set on a host agent's root box only (NewLocalHost): nil
+	// refuses every "http" server (errHTTPNotHere).
+	relay *mcpRelayHost
 }
 
 // NewLocalScope makes a scope.
@@ -151,6 +154,9 @@ func (s *LocalScope) SetMCPServers(ctx context.Context, servers []MCPServer) err
 		if err := m.checkTransport(); err != nil {
 			return err
 		}
+		if m.Transport == MCPHTTP && s.relay == nil {
+			return errHTTPNotHere(m.Name)
+		}
 	}
 	s.mu.Lock()
 	s.mcp = append([]MCPServer(nil), servers...)
@@ -171,16 +177,25 @@ func (s *LocalScope) mcpServer(name string) (MCPServer, error) {
 }
 
 // MCP starts name: a stdio server as a process of its own group (killed on
-// Close), or an HTTP one as a dialer to its URL from here.
+// Close), a dial one as a dialer to its URL from here, and an http one (the
+// root box's) as a relay HERE, Stdio-shaped, so the credentials stay in
+// this process (mcpRelayHost).
 func (s *LocalScope) MCP(ctx context.Context, name string) (MCPConn, error) {
 	m, err := s.mcpServer(name)
 	if err != nil {
 		return MCPConn{}, err
 	}
 	if m.Transport == MCPHTTP {
-		// The host agent as the HTTP client, relaying messages: not built.
-		// Never fall back to dial, which would hand the client the server.
-		return MCPConn{}, fmt.Errorf("isolation: MCP server %q: transport http: %w (design §13)", name, ErrNotImplemented)
+		// Never fall back to dial, which would hand the client the server
+		// and need it to hold the token.
+		if s.relay == nil {
+			return MCPConn{}, errHTTPNotHere(name)
+		}
+		rw, err := s.relay.open(ctx, m)
+		if err != nil {
+			return MCPConn{}, err
+		}
+		return MCPConn{Stdio: rw}, nil
 	}
 	if m.URL != "" {
 		u, err := url.Parse(m.URL)

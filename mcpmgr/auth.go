@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 )
 
 // ErrUnauthorized is what errors.Is matches for an *UnauthorizedError: the
@@ -22,18 +23,29 @@ import (
 // help. It means "log in again", not "the server is broken".
 var ErrUnauthorized = errors.New("mcp: unauthorized")
 
-// UnauthorizedError is a 401 that survived the refresh-and-retry.
-// WWWAuthenticate is the challenge as the server sent it; an MCP server puts
-// resource_metadata in it (RFC 9728), which is where OAuth discovery starts —
-// see mcpauth.ParseWWWAuthenticate.
+// UnauthorizedError is a 401 that survived the refresh-and-retry, or, on the
+// HTTP relay only (relay.go), a 403 that carried a challenge (MCP's
+// insufficient_scope). WWWAuthenticate is the challenge as the server sent
+// it; an MCP server puts resource_metadata in it (RFC 9728), which is where
+// OAuth discovery starts — see mcpauth.ParseWWWAuthenticate.
 type UnauthorizedError struct {
-	URL             string
+	URL string
+	// Status is 401 or 403; 0 reads as 401 (the HTTP client's, which
+	// refreshes on 401 only, leaves it unset).
+	Status          int
 	WWWAuthenticate string
 	Body            string // the first 512 bytes of the response body
 }
 
+func (e *UnauthorizedError) status() int {
+	if e.Status == 0 {
+		return 401
+	}
+	return e.Status
+}
+
 func (e *UnauthorizedError) Error() string {
-	return fmt.Sprintf("mcp: HTTP 401 from %s — the server refused the credentials: %s", e.URL, e.Body)
+	return fmt.Sprintf("mcp: HTTP %d from %s — the server refused the credentials: %s", e.status(), e.URL, e.Body)
 }
 
 func (e *UnauthorizedError) Is(target error) bool { return target == ErrUnauthorized }
@@ -84,4 +96,49 @@ func (a *authHooks) refresh(ctx context.Context, sent, wwwAuthenticate string) e
 		}
 	}
 	return a.OnUnauthorized(ctx, wwwAuthenticate)
+}
+
+// ChallengeGate makes the HTTP relay's concurrent challenges run ONE
+// refresh. The relay's headers are a whole http.Header from a host hook,
+// not one Authorization value, so "someone already refreshed" cannot be
+// read off the value the way authHooks.refresh does; a generation counter
+// says it instead. A request remembers the generation it was built in; when
+// it is challenged and the generation has moved, a refresh ran since it was
+// sent, and it shares that refresh's outcome instead of running another
+// (which may be a person's passkey prompt). Each relay has its own unless
+// HTTPRelayConfig.Gate shares one: several relays to one server with one
+// credential (several sessions on one host) then share their refreshes too.
+type ChallengeGate struct {
+	// gate is a one-slot semaphore, not a mutex, so a caller waiting
+	// behind an interactive refresh can give up on its own ctx.
+	gate    chan struct{}
+	gen     atomic.Uint64
+	lastErr error // the last refresh's outcome, under gate
+}
+
+// NewChallengeGate is a gate no refresh has run through.
+func NewChallengeGate() *ChallengeGate { return &ChallengeGate{gate: make(chan struct{}, 1)} }
+
+func (g *ChallengeGate) generation() uint64 { return g.gen.Load() }
+
+// refresh runs fn unless a refresh already ran since generation sent.
+func (g *ChallengeGate) refresh(ctx context.Context, sent uint64, fn func(context.Context) error) error {
+	select {
+	case g.gate <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-g.gate }()
+	if g.gen.Load() != sent {
+		return g.lastErr
+	}
+	err := fn(ctx)
+	if err != nil && ctx.Err() != nil {
+		// This caller gave up: not an outcome to hand the others, who
+		// run the refresh themselves.
+		return err
+	}
+	g.lastErr = err
+	g.gen.Add(1)
+	return err
 }

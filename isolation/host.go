@@ -90,8 +90,11 @@ type LocalHostConfig struct {
 	Declared *Declaration
 	// Secrets resolves SecretRefs (design §9). nil: any ref is refused.
 	Secrets SecretResolver
-	// MCPAuth supplies headers and re-authentication for "http" MCP
-	// servers this host reaches for its clients (design §13).
+	// MCPAuth supplies headers and re-authentication for the root box's
+	// "http" MCP servers, which this host agent reaches for its clients
+	// (design §13; built, unlike the fields above it). It is called here
+	// only: no header, token or Reauth crosses a link. nil: no headers,
+	// and a challenge is the server's *mcpmgr.UnauthorizedError.
 	MCPAuth MCPAuth
 }
 
@@ -141,8 +144,6 @@ func unbuiltConfig(cfg LocalHostConfig) error {
 		return set("Declared", "§7")
 	case cfg.Secrets != nil:
 		return set("Secrets", "§9")
-	case cfg.MCPAuth != nil:
-		return set("MCPAuth", "§13")
 	}
 	return nil
 }
@@ -248,7 +249,11 @@ func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
 		}
 	}
 	cfg.Root.Provided = rootProvided()
-	return &LocalHost{cfg: cfg, root: NewLocalScope(cfg.Root), leases: leases, boxes: map[string]*localBox{}, taints: taints}, nil
+	root := NewLocalScope(cfg.Root)
+	// The root box relays its "http" MCP servers with the host's MCPAuth
+	// (mcp.go): it is the person's, and its servers are the person's.
+	root.relay = newMCPRelayHost(cfg.MCPAuth, root.rec)
+	return &LocalHost{cfg: cfg, root: root, leases: leases, boxes: map[string]*localBox{}, taints: taints}, nil
 }
 
 func rootProvided() Provided { return Provided{Kind: KindHost, Arch: runtime.GOARCH} }

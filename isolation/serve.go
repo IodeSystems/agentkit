@@ -509,14 +509,17 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 		if err := json.Unmarshal(raw, &in); err != nil {
 			return nil, err
 		}
-		project := false
+		project, relayed := false, false
 		if list, err := s.cfg.Scope.MCPServers(ctx); err == nil {
 			for _, m := range list {
-				if m.Name == in.Name && m.Source == "project" {
-					project = true
+				if m.Name == in.Name {
+					project = project || m.Source == "project"
+					relayed = relayed || m.Transport == MCPHTTP
 				}
 			}
 		}
+		// The gate first: a refused open makes no relay, so nothing is
+		// dialed and no Headers or Reauth runs (design §13).
 		if err := s.gate(ctx, p, "mcp.open", in.Name, func(a *Access) {
 			if project {
 				a.Op, a.Sideways = OpProjectMCP, true
@@ -524,6 +527,13 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 		}); err != nil {
 			return nil, err
 		}
+		if relayed && method == "mcp.dial" {
+			// An http server is relayed at the host agent and never
+			// dialed from the caller's side: no fallback.
+			return nil, fmt.Errorf("isolation: %s is relayed by the host agent, never dialed", in.Name)
+		}
+		// An http server's relay answers as Stdio, so it rides the same
+		// stream a stdio server's process does: the far end sees messages.
 		conn, err := s.cfg.Scope.MCP(linkCtx(p), in.Name)
 		if err != nil {
 			return nil, err

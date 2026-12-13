@@ -29,6 +29,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -690,6 +691,85 @@ func (b *remoteBox) reopen(p *Peer) {
 }
 
 func (b *remoteBox) ID() string { return b.id }
+
+// MCP is the box's server over this link, with the host's reach in its
+// errors: when the link to the host is down, opening the server and every
+// read or write on an open one is a *HostUnavailableError naming the host
+// (RemoteHostOptions.Name). There is no fallback: the client never
+// connects to the server itself, so a host it cannot reach is a server it
+// cannot use (design §13).
+func (b *remoteBox) MCP(ctx context.Context, name string) (MCPConn, error) {
+	c := b.c()
+	conn, err := b.RemoteScope.MCP(ctx, name)
+	if err != nil {
+		return MCPConn{}, b.rh.unavailable(c.p, err)
+	}
+	if conn.Stdio != nil {
+		conn.Stdio = &hostStdio{rwc: conn.Stdio, rh: b.rh, p: c.p}
+	}
+	if dial := conn.Dial; dial != nil {
+		conn.Dial = func(ctx context.Context) (Conn, error) {
+			p := b.c().p
+			cn, err := dial(ctx)
+			if err != nil {
+				return nil, b.rh.unavailable(p, err)
+			}
+			return cn, nil
+		}
+	}
+	return conn, nil
+}
+
+// unavailable is err as a *HostUnavailableError when it is the link to the
+// host going down (p's own ErrClosed, or p is done), else err. A far end's
+// ErrClosed (a box that closed) arrives as a decoded remote error, not the
+// sentinel itself, so it stays what it is.
+func (rh *RemoteHost) unavailable(p *Peer, err error) error {
+	down := err == ErrClosed
+	if !down && p != nil {
+		select {
+		case <-p.Done():
+			down = true
+		default:
+		}
+	}
+	if !down {
+		return err
+	}
+	return &HostUnavailableError{Host: rh.opts.Name, Err: err}
+}
+
+// hostStdio is a relayed server's stream whose errors say when the host
+// went away: a link that drops fails every stream on it with ErrClosed
+// (Peer.fail), which is the host being unreachable, not the server ending.
+type hostStdio struct {
+	rwc    io.ReadWriteCloser
+	rh     *RemoteHost
+	p      *Peer
+	closed atomic.Bool
+}
+
+func (h *hostStdio) wrap(err error) error {
+	if err == nil || h.closed.Load() || errors.Is(err, io.EOF) {
+		return err
+	}
+	return h.rh.unavailable(h.p, err)
+}
+
+func (h *hostStdio) Read(b []byte) (int, error) {
+	n, err := h.rwc.Read(b)
+	return n, h.wrap(err)
+}
+
+func (h *hostStdio) Write(b []byte) (int, error) {
+	n, err := h.rwc.Write(b)
+	return n, h.wrap(err)
+}
+
+func (h *hostStdio) Close() error {
+	h.closed.Store(true)
+	return h.rwc.Close()
+}
 
 func (b *remoteBox) hostCall(ctx context.Context, method string, in hostParams, out any) error {
 	c := b.c()
