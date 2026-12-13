@@ -1,0 +1,611 @@
+package main
+
+// agentcmds.go: serve, enroll, sign, pubkey, and the local agent's own
+// commands (init, identity, unlock, lock, secret, totp, verify, decide,
+// pending). These exit 1 on an error, as trust's serve/enroll/sign did.
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/iodesystems/agentkit/securelink"
+	"github.com/iodesystems/agentkit/trust"
+)
+
+// AgentConfig is `trust serve --config`'s file (all optional).
+type AgentConfig struct {
+	Vault    string `json:"vault,omitempty"`
+	Socket   string `json:"socket,omitempty"`
+	Policy   string `json:"policy,omitempty"`
+	Audit    string `json:"audit,omitempty"`
+	IdleLock string `json:"idle_lock,omitempty"` // "15m"; "0s": never
+	// Listen, when set, also serves the link on HTTP (/link, /healthz):
+	// enrolled hosts only, with trust's own key. TLS with TLSCert and
+	// TLSKey; without them plain HTTP, for a proxy that terminates TLS
+	// (the link is Noise end to end either way).
+	Listen  string `json:"listen,omitempty"`
+	TLSCert string `json:"tls_cert,omitempty"`
+	TLSKey  string `json:"tls_key,omitempty"`
+}
+
+func defaultVault() string { return filepath.Join(configDir(), "vault") }
+
+func serveCmd() *command {
+	return &command{name: "serve", short: "run the local agent (locked until trust unlock)",
+		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
+			var cfgPath string
+			fs.StringVar(&cfgPath, "config", filepath.Join(configDir(), "agent.json"), "the agent's configuration file (missing: the defaults)")
+			return func(pos []string) error {
+				if err := nArgs(pos, 0, "no arguments"); err != nil {
+					return err
+				}
+				var cfg AgentConfig
+				if b, err := os.ReadFile(cfgPath); err == nil {
+					dec := json.NewDecoder(bytes.NewReader(b))
+					dec.DisallowUnknownFields()
+					if err := dec.Decode(&cfg); err != nil {
+						return fmt.Errorf("%s: %w", cfgPath, err)
+					}
+				} else if !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				return a.serve(cfg)
+			}
+		}}
+}
+
+func (a *app) serve(cfg AgentConfig) error {
+	if cfg.Vault == "" {
+		cfg.Vault = defaultVault()
+	}
+	if cfg.Socket == "" {
+		cfg.Socket = defaultSocket()
+	}
+	ag := &trust.Agent{VaultPath: cfg.Vault, AuditPath: cfg.Audit, OnNotify: func(v trust.View) {
+		fmt.Fprintf(a.stderr, "trust: %s %s from %s waits for you: trust pending, trust decide %s approve|deny\n", v.Kind, v.ID, v.From, v.ID)
+	}}
+	if cfg.Policy != "" {
+		p, err := trust.LoadPolicy(cfg.Policy)
+		if err != nil {
+			return err
+		}
+		ag.Policy = p
+	}
+	if cfg.IdleLock != "" {
+		d, err := time.ParseDuration(cfg.IdleLock)
+		if err != nil {
+			return fmt.Errorf("idle_lock: %w", err)
+		}
+		if d == 0 {
+			d = -1
+		}
+		ag.IdleLock = d
+	}
+	ln, err := ag.Listen(cfg.Socket)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(a.ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if cfg.Listen != "" {
+		rs, err := ag.RemoteServer()
+		if err != nil {
+			return err
+		}
+		hl, err := net.Listen("tcp", cfg.Listen)
+		if err != nil {
+			return err
+		}
+		hs := &http.Server{Handler: rs.HTTPHandler(securelink.WSOptions{}), ReadHeaderTimeout: 10 * time.Second}
+		go func() {
+			<-ctx.Done()
+			hs.Close()
+		}()
+		go func() {
+			if cfg.TLSCert != "" {
+				_ = hs.ServeTLS(hl, cfg.TLSCert, cfg.TLSKey)
+			} else {
+				_ = hs.Serve(hl)
+			}
+		}()
+		fmt.Fprintf(a.stderr, "trust: the link on %s (/link, /healthz)\n", cfg.Listen)
+	}
+	fmt.Fprintf(a.stderr, "trust: agent on %s, locked: trust unlock\n", cfg.Socket)
+	err = ag.Serve(ctx, ln, time.Minute)
+	if ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+func enrollCmd() *command {
+	return &command{name: "enroll", short: "ask trust to enroll this client's key as a host (a person approves)",
+		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
+			var o linkOpts
+			var product, name string
+			var names listFlag
+			var wait, replace bool
+			o.flags(fs)
+			fs.StringVar(&product, "product", "", "signing products are reserved: refused when set")
+			fs.StringVar(&name, "name", "", "the host name to enroll as (default this machine's)")
+			fs.Var(&names, "also", "another name it answers to (repeat)")
+			fs.StringVar(&o.url, "url", "", "trust's link address (default TRUST_URL, else the local agent)")
+			fs.BoolVar(&wait, "wait", false, "wait until the enrollment is decided")
+			fs.BoolVar(&replace, "replace", false, "replace an enrolled name's key or names (shown as a REPLACEMENT)")
+			return func(pos []string) error {
+				if err := nArgs(pos, 0, "no arguments"); err != nil {
+					return err
+				}
+				if product != "" {
+					return errors.New("--product: signing products are reserved, not served yet")
+				}
+				if name == "" {
+					hn, err := os.Hostname()
+					if err != nil {
+						return err
+					}
+					name, _, _ = strings.Cut(hn, ".")
+				}
+				c, err := a.link(o)
+				if err != nil {
+					return err
+				}
+				defer c.Close()
+				v, err := c.Enroll(a.ctx, name, names, replace)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(a.stderr, "enroll %s: %s, %s\n", name, v.State, v.ID)
+				if !wait {
+					return nil
+				}
+				if v, err = a.waitView(c, v, 30*time.Minute, false); err != nil {
+					return err
+				}
+				if v.State != trust.StateClaimed {
+					return fmt.Errorf("enroll %s: %s %s", name, v.State, v.DecisionReason)
+				}
+				fmt.Fprintf(a.stderr, "enrolled as %s\n", name)
+				return nil
+			}
+		}}
+}
+
+func signCmd() *command {
+	return &command{name: "sign", short: "reserved: minisign signatures are not served by this trust yet",
+		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
+			var o linkOpts
+			var co ctxOpts
+			var product, comment, out, name string
+			var timeout time.Duration
+			o.flags(fs)
+			fs.StringVar(&product, "product", "", "the product to sign for")
+			fs.StringVar(&comment, "comment", "", "the trusted comment")
+			fs.StringVar(&out, "o", "", "the signature file (default FILE.minisig; - is stdout)")
+			fs.StringVar(&name, "name", "", "the file's name on the page")
+			fs.DurationVar(&timeout, "timeout", 30*time.Minute, "how long to wait for the signature")
+			co.flags(fs)
+			return func([]string) error {
+				// KindSign is defined and reserved (trust/types.go): a
+				// per-product key, never trust's, through a Signers hook.
+				return errors.New("sign: signing requests are reserved (KindSign) and not served yet; use iodesystems/trust's sign")
+			}
+		}}
+}
+
+// keysOf is trust's two public keys: from the local agent or a delegated
+// trust (--url), or, with --vault, from the vault itself.
+func (a *app) keysOf(o linkOpts, vault string) (trust.KeysInfo, error) {
+	if vault != "" {
+		pass, err := a.readLine("passphrase: ", true)
+		if err != nil {
+			return trust.KeysInfo{}, err
+		}
+		v, err := trust.OpenVault(vault, []byte(pass))
+		if err != nil {
+			return trust.KeysInfo{}, err
+		}
+		defer v.Close()
+		return trust.KeysInfo{Ed25519: v.Signer().Public().(ed25519.PublicKey), X25519: v.LinkKey().PublicKey()}, nil
+	}
+	c, err := a.link(o)
+	if err != nil {
+		return trust.KeysInfo{}, err
+	}
+	defer c.Close()
+	return c.Keys(a.ctx)
+}
+
+func pubkeyCmd() *command {
+	return &command{name: "pubkey", short: "print the trust public key, to pin on targets as /etc/trust/trust.pub",
+		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
+			var o linkOpts
+			var vault string
+			fs.StringVar(&vault, "config", "", "the vault file: read its key (asks for the passphrase)")
+			fs.StringVar(&o.url, "url", "", "trust's link address (default TRUST_URL, else the local agent)")
+			fs.StringVar(&o.env, "env", ".env.local", "the env file with TRUST_URL")
+			fs.StringVar(&o.socket, "socket", "", "the local agent's socket")
+			return func(pos []string) error {
+				if err := nArgs(pos, 0, "no arguments"); err != nil {
+					return err
+				}
+				k, err := a.keysOf(o, vault)
+				if err != nil {
+					return err
+				}
+				fmt.Fprint(a.stdout, trust.PubText(k.Ed25519))
+				return nil
+			}
+		}}
+}
+
+func (a *app) printIdentity(k trust.KeysInfo) {
+	fmt.Fprintf(a.stdout, "ed25519 %s %s\nx25519 %s\nfingerprint %s\n", trust.KeyID(k.Ed25519), base64.StdEncoding.EncodeToString(k.Ed25519),
+		hex.EncodeToString(k.X25519[:]), securelink.Fingerprint(k.X25519[:]))
+}
+
+func initCmd() *command {
+	return &command{name: "init", short: "make a vault: trust's keys, under a passphrase",
+		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
+			var vault string
+			var iter int
+			fs.StringVar(&vault, "vault", defaultVault(), "the vault file (never overwritten)")
+			fs.IntVar(&iter, "iterations", trust.DefaultIterations, "PBKDF2-SHA256 iterations")
+			return func(pos []string) error {
+				if err := nArgs(pos, 0, "no arguments"); err != nil {
+					return err
+				}
+				p1, err := a.readLine("new passphrase: ", true)
+				if err != nil {
+					return err
+				}
+				p2, err := a.readLine("again: ", true)
+				if err != nil {
+					return err
+				}
+				if p1 != p2 {
+					return errors.New("the passphrases differ")
+				}
+				v, err := trust.CreateVault(vault, []byte(p1), iter, false)
+				if err != nil {
+					return err
+				}
+				defer v.Close()
+				fmt.Fprintf(a.stderr, "vault %s\n", vault)
+				a.printIdentity(trust.KeysInfo{Ed25519: v.Signer().Public().(ed25519.PublicKey), X25519: v.LinkKey().PublicKey()})
+				fmt.Fprintln(a.stderr, "next: trust serve, trust unlock, trust totp enroll")
+				return nil
+			}
+		}}
+}
+
+func identityCmd() *command {
+	return &command{name: "identity", short: "print trust's keys: the signing key's ID and the link key's fingerprint",
+		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
+			var o linkOpts
+			var vault string
+			o.flags(fs)
+			fs.StringVar(&o.url, "url", "", "trust's link address")
+			fs.StringVar(&vault, "vault", "", "read the vault itself (asks for the passphrase)")
+			return func(pos []string) error {
+				if err := nArgs(pos, 0, "no arguments"); err != nil {
+					return err
+				}
+				k, err := a.keysOf(o, vault)
+				if err != nil {
+					return err
+				}
+				a.printIdentity(k)
+				return nil
+			}
+		}}
+}
+
+func unlockCmd() *command {
+	return &command{name: "unlock", short: "unlock the local agent: passphrase and TOTP code; this client becomes its owner",
+		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
+			var o linkOpts
+			o.flags(fs)
+			return func(pos []string) error {
+				if err := nArgs(pos, 0, "no arguments"); err != nil {
+					return err
+				}
+				c, err := a.link(o)
+				if err != nil {
+					return err
+				}
+				defer c.Close()
+				pass, err := a.readLine("passphrase: ", true)
+				if err != nil {
+					return err
+				}
+				code, _ := a.readLine("TOTP code (empty if none is enrolled): ", false)
+				if err := c.Call(a.ctx, trust.MAgentUnlock, trust.UnlockParams{Passphrase: pass, Code: code}, nil); err != nil {
+					return err
+				}
+				fmt.Fprintln(a.stderr, "unlocked")
+				return nil
+			}
+		}}
+}
+
+func ownerCall(name, short string, method string) *command {
+	return &command{name: name, short: short, flags: func(a *app, fs *flag.FlagSet) func([]string) error {
+		var o linkOpts
+		o.flags(fs)
+		return func(pos []string) error {
+			if err := nArgs(pos, 0, "no arguments"); err != nil {
+				return err
+			}
+			c, err := a.link(o)
+			if err != nil {
+				return err
+			}
+			defer c.Close()
+			return c.Call(a.ctx, method, struct{}{}, nil)
+		}
+	}}
+}
+
+func lockCmd() *command {
+	return ownerCall("lock", "lock the local agent: its vault and pending requests leave memory", trust.MAgentLock)
+}
+
+func secretCmds() []*command {
+	call := func(a *app, o linkOpts, method string, in, out any) error {
+		c, err := a.link(o)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		return c.Call(a.ctx, method, in, out)
+	}
+	return []*command{
+		{name: "set", short: "set NAME from stdin (one value; --key K=... for more)", flags: func(a *app, fs *flag.FlagSet) func([]string) error {
+			var o linkOpts
+			var key string
+			var expires time.Duration
+			o.flags(fs)
+			fs.StringVar(&key, "key", "value", "the key the value is stored under (NAME/KEY)")
+			fs.DurationVar(&expires, "expires", 0, "rotate by: from now (0: no expiry)")
+			return func(pos []string) error {
+				if err := nArgs(pos, 1, "NAME"); err != nil {
+					return err
+				}
+				val, err := a.readLine("value: ", true)
+				if err != nil {
+					return err
+				}
+				p := trust.SecretParams{Name: pos[0], Values: map[string]string{key: val}}
+				if expires > 0 {
+					p.Expires = time.Now().Add(expires)
+				}
+				return call(a, o, trust.MSecretSet, p, nil)
+			}
+		}},
+		{name: "get", short: "print NAME's values", flags: func(a *app, fs *flag.FlagSet) func([]string) error {
+			var o linkOpts
+			var asJSON bool
+			o.flags(fs)
+			fs.BoolVar(&asJSON, "json", false, "print JSON")
+			return func(pos []string) error {
+				if err := nArgs(pos, 1, "NAME"); err != nil {
+					return err
+				}
+				var s trust.VaultSecret
+				if err := call(a, o, trust.MSecretGet, trust.SecretParams{Name: pos[0]}, &s); err != nil {
+					return err
+				}
+				if asJSON {
+					b, _ := json.MarshalIndent(s, "", "  ")
+					a.stdout.Write(append(b, '\n'))
+					return nil
+				}
+				for _, k := range sortedKeys(s.Values) {
+					fmt.Fprintf(a.stdout, "%s=%s\n", k, s.Values[k])
+				}
+				return nil
+			}
+		}},
+		{name: "list", short: "the secrets' names", flags: func(a *app, fs *flag.FlagSet) func([]string) error {
+			var o linkOpts
+			o.flags(fs)
+			return func(pos []string) error {
+				var names []string
+				if err := call(a, o, trust.MSecretList, struct{}{}, &names); err != nil {
+					return err
+				}
+				for _, n := range names {
+					fmt.Fprintln(a.stdout, n)
+				}
+				return nil
+			}
+		}},
+		{name: "rm", short: "remove NAME", flags: func(a *app, fs *flag.FlagSet) func([]string) error {
+			var o linkOpts
+			o.flags(fs)
+			return func(pos []string) error {
+				if err := nArgs(pos, 1, "NAME"); err != nil {
+					return err
+				}
+				return call(a, o, trust.MSecretRm, trust.SecretParams{Name: pos[0]}, nil)
+			}
+		}},
+	}
+}
+
+func totpEnrollCmd() *command {
+	return &command{name: "enroll", short: "enroll a TOTP seed: shows an otpauth:// URI, then asks for a code",
+		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
+			var o linkOpts
+			var account, code string
+			o.flags(fs)
+			fs.StringVar(&account, "account", "", "the account name the authenticator shows")
+			fs.StringVar(&code, "code", "", "a code from the CURRENT seed (to replace one)")
+			return func(pos []string) error {
+				c, err := a.link(o)
+				if err != nil {
+					return err
+				}
+				defer c.Close()
+				var res trust.TOTPEnrollResult
+				if err := c.Call(a.ctx, trust.MTOTPEnroll, trust.TOTPEnrollParams{Account: account, Code: code}, &res); err != nil {
+					return err
+				}
+				fmt.Fprintln(a.stdout, res.URI)
+				nc, err := a.readLine("a code from the new seed: ", false)
+				if err != nil {
+					return err
+				}
+				return c.Call(a.ctx, trust.MTOTPConfirm, trust.TOTPEnrollParams{Code: nc}, nil)
+			}
+		}}
+}
+
+func verifyCmd() *command {
+	return &command{name: "verify", short: "check a permit (Trust-Permit header) or a run grant against trust.pub",
+		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
+			var pubPath, permit, aud, method, path, grant, sig string
+			fs.StringVar(&pubPath, "pub", "/etc/trust/trust.pub", "the pinned trust key")
+			fs.StringVar(&permit, "permit", "", "the Trust-Permit header value")
+			fs.StringVar(&aud, "aud", "", "the permit's service (scheme://host:port)")
+			fs.StringVar(&method, "method", "GET", "the request's method")
+			fs.StringVar(&path, "path", "/", "the request's path")
+			fs.StringVar(&grant, "grant", "", "a run grant's canonical bytes, base64")
+			fs.StringVar(&sig, "signature", "", "the grant's signature, base64")
+			return func(pos []string) error {
+				b, err := os.ReadFile(pubPath)
+				if err != nil {
+					return err
+				}
+				pub, err := trust.ParsePub(string(b))
+				if err != nil {
+					return err
+				}
+				var out any
+				switch {
+				case permit != "":
+					out, err = trust.VerifyPermit(pub, permit, aud, method, path, time.Now(), nil)
+				case grant != "":
+					canon, e1 := base64.StdEncoding.DecodeString(grant)
+					s, e2 := base64.StdEncoding.DecodeString(sig)
+					if e1 != nil || e2 != nil {
+						return errors.New("--grant and --signature are base64")
+					}
+					out, err = trust.ParseRunGrant(pub, canon, s)
+				default:
+					return usage("--permit or --grant")
+				}
+				if err != nil {
+					return err
+				}
+				j, _ := json.MarshalIndent(out, "", "  ")
+				a.stdout.Write(append(j, '\n'))
+				return nil
+			}
+		}}
+}
+
+func decideCmd() *command {
+	return &command{name: "decide", short: "decide a pending request: ID approve|deny|resubmit",
+		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
+			var o linkOpts
+			var reason, code string
+			var narrow listFlag
+			o.flags(fs)
+			fs.StringVar(&reason, "reason", "", "why (needed for resubmit: what to change)")
+			fs.StringVar(&code, "code", "", "a TOTP code: makes the decision fresh (policy may need it)")
+			fs.Var(&narrow, "narrow", "DIMENSION=VALUE: approve less than asked (repeat)")
+			return func(pos []string) error {
+				if err := nArgs(pos, 2, "ID and approve|deny|resubmit"); err != nil {
+					return err
+				}
+				p := trust.DecideParams{ID: pos[0], Reason: reason, Code: code}
+				switch pos[1] {
+				case "approve":
+					p.Verdict = trust.Approve
+				case "deny":
+					p.Verdict = trust.Deny
+				case "resubmit":
+					p.Verdict = trust.Resubmit
+				default:
+					return usage("%q: approve, deny or resubmit", pos[1])
+				}
+				for _, n := range narrow {
+					dim, val, ok := strings.Cut(n, "=")
+					if !ok {
+						return usage("--narrow %q: DIMENSION=VALUE", n)
+					}
+					p.Narrowed = append(p.Narrowed, trust.Change{Dimension: dim, Approved: val})
+				}
+				c, err := a.link(o)
+				if err != nil {
+					return err
+				}
+				defer c.Close()
+				var v trust.View
+				if err := c.Call(a.ctx, trust.MAgentDecide, p, &v); err != nil {
+					return err
+				}
+				fmt.Fprintf(a.stderr, "%s %s: %s\n", v.Kind, v.ID, v.State)
+				return nil
+			}
+		}}
+}
+
+func pendingCmd() *command {
+	return &command{name: "pending", short: "the requests waiting for you",
+		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
+			var o linkOpts
+			var asJSON bool
+			o.flags(fs)
+			fs.BoolVar(&asJSON, "json", false, "print JSON")
+			return func(pos []string) error {
+				c, err := a.link(o)
+				if err != nil {
+					return err
+				}
+				defer c.Close()
+				var vs []trust.View
+				if err := c.Call(a.ctx, trust.MAgentPending, struct{}{}, &vs); err != nil {
+					return err
+				}
+				if asJSON {
+					b, _ := json.MarshalIndent(vs, "", "  ")
+					a.stdout.Write(append(b, '\n'))
+					return nil
+				}
+				for _, v := range vs {
+					fmt.Fprintf(a.stdout, "%s %s from %s", v.ID, v.Kind, v.From)
+					switch v.Kind {
+					case trust.KindRun:
+						fmt.Fprintf(a.stdout, ": run on %s as %s, sha256 %s, args %q, secrets %v\n%s\n", v.Host, v.RunAs, v.ScriptSHA256, v.Args, v.Secrets, v.Script)
+					case trust.KindSecret:
+						fmt.Fprintf(a.stdout, ": secret %s for box %q\n", v.Ref, v.Box)
+					case trust.KindPermit:
+						fmt.Fprintf(a.stdout, ": %s %s%s\n", v.Method, v.Aud, v.Path)
+					default:
+						fmt.Fprintln(a.stdout)
+					}
+					for _, w := range v.Warnings {
+						fmt.Fprintf(a.stdout, "  ! %s\n", w)
+					}
+				}
+				return nil
+			}
+		}}
+}

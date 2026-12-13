@@ -52,7 +52,7 @@ func newSessionID() string {
 // reconnects.
 type ResumeServer struct {
 	Prologue string
-	Static   Keypair
+	Static   Identity
 	// Verify decides each handshake (its Reply is replaced by the welcome).
 	// It is asked again when a NEW session is registered, under the lock
 	// CloseWhere takes, so a key removed between the two never keeps a
@@ -235,7 +235,7 @@ func (sv *ResumeServer) CloseWhere(f func(*Session) bool, reason error) {
 // resumed by each Connect.
 type ResumeClient struct {
 	Prologue   string
-	Static     Keypair
+	Static     Identity
 	PeerStatic []byte
 	Random     io.Reader
 	// OnSession sees a new session (the first, or the responder lost the

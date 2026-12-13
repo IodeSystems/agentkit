@@ -1,0 +1,420 @@
+package trust
+
+// The Authority's link server: it takes accepted Conns (a unix socket's,
+// or a WebSocket's from securelink.WSAccept), runs the responder's Noise
+// handshake with trust's X25519 key, and serves the RPC. Peers are pinned
+// through Hosts: a key Hosts does not know is refused at the handshake,
+// unless AllowEnroll, when it may only ask to enroll (host.enroll) and
+// follow its own request. Every call looks the peer up again, so a
+// replaced key stops working on links already open.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/iodesystems/agentkit/securelink"
+)
+
+// Peer is who is calling: its key, and its record when enrolled.
+type Peer struct {
+	Pub      [32]byte
+	Host     HostRecord
+	Enrolled bool
+	// Conn is the accepted connection (a *net.UnixConn on the local
+	// socket), for a method that needs more than the key.
+	Conn net.Conn
+}
+
+// Method is one extra RPC method (the local agent's lock, unlock, secret
+// management, decide).
+type Method struct {
+	// Locked: served while the server has no Authority (unlock, status).
+	Locked bool
+	// Anyone: served to an unenrolled peer (never set for owner methods).
+	Anyone bool
+	// Owner: only an enrolled owner (HostRecord.Owner) may call it.
+	Owner bool
+	Call  func(ctx context.Context, p Peer, params json.RawMessage) (any, error)
+}
+
+// Server serves an Authority on securelink links.
+type Server struct {
+	// Static is the link's own key (trust's X25519, usually Keys.X25519()).
+	Static securelink.Identity
+	// Authority is the authority served; an error (ErrLocked) means only
+	// Locked methods are served, to any peer that passed PeerCheck.
+	Authority func() (*Authority, error)
+	// AllowEnroll lets an unknown key through the handshake to ask to
+	// enroll.
+	AllowEnroll bool
+	// Extra methods, by name; they shadow nothing (a core name is refused).
+	Extra map[string]Method
+	// HandshakeTimeout bounds the handshake (0: 10s).
+	HandshakeTimeout time.Duration
+	// MaxInflight bounds concurrent calls per link (0: 16).
+	MaxInflight int
+	// OnCall, when set, sees every call before it is served (the local
+	// agent's idle timer).
+	OnCall func(method string)
+	// NoOwners serves no peer as an owner (a network listener: owner is
+	// the local socket's, never a remote's).
+	NoOwners bool
+}
+
+func (s *Server) authority() (*Authority, error) {
+	if s.Authority == nil {
+		return nil, ErrLocked
+	}
+	return s.Authority()
+}
+
+// lookup is p as the authority knows it now.
+func (s *Server) lookup(ctx context.Context, pub [32]byte) (HostRecord, bool) {
+	a, err := s.authority()
+	if err != nil {
+		return HostRecord{}, false
+	}
+	h, err := a.h.Hosts.Lookup(ctx, pub)
+	if s.NoOwners {
+		h.Owner = false
+	}
+	return h, err == nil
+}
+
+// verify is the handshake's decision.
+func (s *Server) verify(ctx context.Context) securelink.Verifier {
+	return func(h securelink.Hello) (securelink.Accepted, error) {
+		var pub [32]byte
+		copy(pub[:], h.Static)
+		if _, err := s.authority(); err != nil {
+			return securelink.Accepted{Attrs: map[string]string{"locked": "1"}}, nil // only Locked methods
+		}
+		if rec, ok := s.lookup(ctx, pub); ok {
+			return securelink.Accepted{ID: rec.Name}, nil
+		}
+		if s.AllowEnroll {
+			return securelink.Accepted{Attrs: map[string]string{"enrolled": "0"}}, nil
+		}
+		return securelink.Accepted{}, fmt.Errorf("%w: %s", securelink.ErrUnknownKey, securelink.Fingerprint(h.Static))
+	}
+}
+
+// ServeConn runs the handshake on c and serves it until it ends. nc is the
+// underlying connection when there is one (for Peer.Conn), else nil.
+func (s *Server) ServeConn(ctx context.Context, c securelink.Conn, nc net.Conn) error {
+	to := s.HandshakeTimeout
+	if to <= 0 {
+		to = 10 * time.Second
+	}
+	hctx, cancel := context.WithTimeout(ctx, to)
+	t, acc, err := securelink.Respond(hctx, c, securelink.RespConfig{Prologue: Prologue, Static: s.Static, Verify: s.verify(ctx)})
+	cancel()
+	if err != nil {
+		return err
+	}
+	defer t.Close()
+	var pub [32]byte
+	copy(pub[:], acc.Static)
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	go func() { <-ctx.Done(); t.Close() }()
+
+	stream := t.Stream()
+	lr := newLineReader(stream)
+	var wmu sync.Mutex
+	write := func(m rpcMsg) {
+		b, err := encodeLine(m)
+		if err != nil {
+			b, _ = encodeLine(rpcMsg{ID: m.ID, Error: toRPCError(err)})
+		}
+		wmu.Lock()
+		defer wmu.Unlock()
+		if _, err := stream.Write(b); err != nil {
+			t.Close()
+		}
+	}
+	n := s.MaxInflight
+	if n <= 0 {
+		n = 16
+	}
+	slots := make(chan struct{}, n)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for {
+		line, err := lr.next()
+		if err != nil {
+			stop()
+			return err
+		}
+		var m rpcMsg
+		if err := json.Unmarshal(line, &m); err != nil || m.Method == "" {
+			stop()
+			return fmt.Errorf("%w: not an RPC request", ErrInvalid)
+		}
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-slots }()
+			res, err := s.call(ctx, pub, nc, m.Method, m.Params)
+			out := rpcMsg{ID: m.ID}
+			if err != nil {
+				out.Error = toRPCError(err)
+			} else if out.Result, err = json.Marshal(res); err != nil {
+				out.Error = toRPCError(err)
+			}
+			write(out)
+		}()
+	}
+}
+
+func decode[T any](raw json.RawMessage) (T, error) {
+	var v T
+	if len(raw) == 0 {
+		return v, nil
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return v, fmt.Errorf("%w: params: %v", ErrInvalid, err)
+	}
+	return v, nil
+}
+
+// call serves one method for the peer with key pub.
+func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method string, raw json.RawMessage) (any, error) {
+	if s.OnCall != nil {
+		s.OnCall(method)
+	}
+	p := Peer{Pub: pub, Conn: nc}
+	p.Host, p.Enrolled = s.lookup(ctx, pub)
+	a, aerr := s.authority()
+	if m, ok := s.Extra[method]; ok {
+		switch {
+		case aerr != nil && !m.Locked:
+			return nil, aerr
+		case !p.Enrolled && !m.Anyone && aerr == nil:
+			return nil, fmt.Errorf("%w: this key is not enrolled", ErrUnknown)
+		case m.Owner && !(p.Enrolled && p.Host.Owner):
+			return nil, fmt.Errorf("%w: %s is for the owner", ErrForbidden, method)
+		}
+		return m.Call(ctx, p, raw)
+	}
+	if aerr != nil {
+		return nil, aerr
+	}
+	who := HostRequester(p.Host)
+	if !p.Enrolled {
+		if !s.AllowEnroll {
+			// Unknown now: replaced, or removed, since the handshake.
+			return nil, fmt.Errorf("%w: this key is not enrolled", ErrUnknown)
+		}
+		// An unenrolled key (AllowEnroll) may enroll and follow that.
+		who = Requester{Kind: RequesterHost, ID: securelink.KeyID(pub[:]), Name: "unenrolled " + securelink.Fingerprint(pub[:]), Host: &HostRecord{Pub: pub}}
+		switch method {
+		case mHostEnroll, mRequestStatus, mRequestWait, mTrustKeys:
+		default:
+			return nil, fmt.Errorf("%w: this key is not enrolled", ErrUnknown)
+		}
+	}
+	switch method {
+	case mTrustKeys:
+		return KeysInfo{Ed25519: a.SigningKey(), X25519: a.LinkKey()}, nil
+	case mSecretAsk:
+		q, err := decode[askParams[SecretAsk]](raw)
+		if err != nil {
+			return nil, err
+		}
+		v, pd, err := a.AskSecret(ctx, who, q.Ask, q.Request)
+		return answer(v, pd, err)
+	case mPermitAsk:
+		q, err := decode[askParams[PermitAsk]](raw)
+		if err != nil {
+			return nil, err
+		}
+		v, pd, err := a.AskPermit(ctx, who, q.Ask, q.Request)
+		return answer(v, pd, err)
+	case mGrantAsk:
+		q, err := decode[askParams[GrantAsk]](raw)
+		if err != nil {
+			return nil, err
+		}
+		v, pd, err := a.AskGrant(ctx, who, q.Ask, q.Request)
+		return answer(v, pd, err)
+	case mRunRequest:
+		q, err := decode[LiftAsk](raw)
+		if err != nil {
+			return nil, err
+		}
+		r, err := a.RequestRun(ctx, who, q)
+		if err != nil {
+			return nil, err
+		}
+		return a.View(r), nil
+	case mRequestStatus:
+		q, err := decode[idParams](raw)
+		if err != nil {
+			return nil, err
+		}
+		r, err := a.Status(ctx, who, q.ID)
+		if err != nil {
+			return nil, err
+		}
+		return a.View(r), nil
+	case mRequestWait:
+		q, err := decode[idParams](raw)
+		if err != nil {
+			return nil, err
+		}
+		r, err := a.Wait(ctx, who, q.ID, q.From, time.Duration(q.WithinMS)*time.Millisecond)
+		if err != nil {
+			return nil, err
+		}
+		return a.View(r), nil
+	case mRunClaim:
+		q, err := decode[idParams](raw)
+		if err != nil {
+			return nil, err
+		}
+		return a.ClaimRun(ctx, p.Host, q.ID)
+	case mRunReport:
+		q, err := decode[reportParams](raw)
+		if err != nil {
+			return nil, err
+		}
+		return struct{}{}, a.ReportRun(ctx, p.Host, q.ID, q.Token, q.Result)
+	case mHostEnroll:
+		q, err := decode[enrollParams](raw)
+		if err != nil {
+			return nil, err
+		}
+		if p.Enrolled && !q.Replace {
+			return nil, fmt.Errorf("%w: this key is enrolled already", ErrConflict)
+		}
+		// The key is the link's, never the body's.
+		r, err := a.Enroll(ctx, pub, q.Name, q.Names, q.Replace)
+		if err != nil {
+			return nil, err
+		}
+		return a.View(r), nil
+	case mRequestList:
+		if !who.owner() {
+			return nil, fmt.Errorf("%w: %s is for the owner", ErrForbidden, method)
+		}
+		q, err := decode[listParams](raw)
+		if err != nil {
+			return nil, err
+		}
+		rs, err := a.List(ctx, Filter{State: q.State, Kind: q.Kind})
+		if err != nil {
+			return nil, err
+		}
+		out := make([]View, 0, len(rs))
+		for _, r := range rs {
+			out = append(out, a.View(r))
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("%w: no method %q", ErrInvalid, method)
+}
+
+func answer[T any](v T, p Pending, err error) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	if p.ID != "" {
+		return askResult[T]{Pending: &p}, nil
+	}
+	return askResult[T]{Value: &v}, nil
+}
+
+// ServeListener accepts on ln (a unix socket) until ctx ends; check, when
+// set, decides each connection before the handshake (the local agent's
+// SO_PEERCRED check). Each connection is framed with securelink.FrameConn.
+func (s *Server) ServeListener(ctx context.Context, ln net.Listener, check func(net.Conn) error) error {
+	stop := context.AfterFunc(ctx, func() { ln.Close() })
+	defer stop()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for {
+		nc, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
+			continue
+		}
+		if check != nil {
+			if err := check(nc); err != nil {
+				nc.Close()
+				continue
+			}
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = s.ServeConn(ctx, securelink.FrameConn(nc), nc)
+		}()
+	}
+}
+
+// HandleWS is the /link handler: a WebSocket upgrade (securelink.WSAccept,
+// Origin checked by opts), then ServeConn.
+func (s *Server) HandleWS(opts securelink.WSOptions) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := securelink.WSAccept(w, r, opts)
+		if err != nil {
+			return
+		}
+		_ = s.ServeConn(r.Context(), c, nil)
+	})
+}
+
+// HealthPath is the health check a proxy polls. It answers 200 "ok" to
+// anyone, with no authentication, touching no state: it says nothing
+// about the vault (not even locked or unlocked) or any request, so it is
+// safe to expose wherever /link is.
+const HealthPath = "/healthz"
+
+// LinkPath is where the WebSocket link is served.
+const LinkPath = "/link"
+
+// HTTPHandler is `trust serve`'s whole HTTP surface: LinkPath (HandleWS)
+// and HealthPath, nothing else (404). No ServeMux: its path cleaning
+// answers "//healthz" or "/healthz/.." with a redirect, and a health check
+// must never be a 3xx (a proxy follows it to the wrong place, or reads it
+// as down).
+func (s *Server) HTTPHandler(opts securelink.WSOptions) http.Handler {
+	ws := s.HandleWS(opts)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case HealthPath:
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				w.Header().Set("Allow", "GET, HEAD")
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				_, _ = w.Write([]byte("ok\n"))
+			}
+		case LinkPath:
+			ws.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
