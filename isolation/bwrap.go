@@ -382,6 +382,10 @@ type prepared struct {
 	events string
 	evf    *os.File
 	ev     netEvents
+	// control is the resolver's control FIFO, ctlf the host's end (flush
+	// requests: netEvents.control), opened and closed with evf.
+	control string
+	ctlf    *os.File
 
 	killOnce sync.Once
 	killed   int
@@ -471,6 +475,9 @@ func (b *prepared) release(started bool) (Usage, CleanupReport, error) {
 		left := b.marks.settle()
 		if b.evf != nil {
 			_ = b.evf.Close()
+		}
+		if b.ctlf != nil {
+			_ = b.ctlf.Close()
 		}
 		scratchBytes := dirBytes(b.scratch)
 		if err := removeScratch(b.scratch); err != nil {
@@ -584,7 +591,7 @@ func (d bwrapDriver) prepareWith(spec Spec, ex ExecSpec, agent string, o bwrapNe
 	b := &prepared{scratch: scratch, lock: lock, marks: newBoxMarks()}
 	unlock := func() { lock.Close() }
 	if dp != nil {
-		if b.events, err = writeGuardScratch(scratch, dp, upstream, h.nft); err != nil {
+		if b.events, b.control, err = writeGuardScratch(scratch, dp, upstream, h.nft); err != nil {
 			_ = os.RemoveAll(scratch)
 			unlock()
 			return nil, fmt.Errorf("isolation: box resolver: %w", err)
@@ -672,6 +679,11 @@ func (d bwrapDriver) startWith(ctx context.Context, spec Spec, agentPath string,
 			_, _, _ = b.release(false)
 			return nil, fmt.Errorf("isolation: the box resolver's events: %w", err)
 		}
+		if b.ctlf, err = os.OpenFile(b.control, os.O_RDWR, 0); err != nil {
+			_, _, _ = b.release(false)
+			return nil, fmt.Errorf("isolation: the box resolver's control: %w", err)
+		}
+		b.ev.control(b.ctlf)
 		go b.ev.read(b.evf)
 	}
 	cmd := exec.Command(b.argv[0], b.argv[1:]...)
@@ -737,7 +749,7 @@ func (d bwrapDriver) startWith(ctx context.Context, spec Spec, agentPath string,
 	}
 	st.Stderr = stderr.String
 	if b.evf != nil {
-		st.OnNetEvent = b.ev.set
+		st.OnNetEvent, st.NetFlush = b.ev.set, b.ev.flush
 	}
 	st.Bootstrap = func() error {
 		<-waited
@@ -964,6 +976,21 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 		}
 		a = append(a, "--tmpfs", d)
 	}
+	// bwrap's --dev is a tmpfs bwrap takes no --size for ("--size must be
+	// followed by --tmpfs", 0.11), writable by the box and unsized: half
+	// the host's RAM, /dev/shm (a plain directory in it) included. So a
+	// sized box gets /dev/shm as a tmpfs of its own at the box's tmpfs
+	// size, and /dev itself remounted read-only after the last bind into
+	// it (devRO, below): its few nodes and symlinks are bwrap's, and
+	// nothing the box writes can grow it. The GPU nodes are --dev-binds
+	// ON it, made before the remount and not changed by it; a device
+	// node's writes are the device's, not the file system's (/dev/null
+	// takes them, /dev/pts is its own devpts). Unsized (TmpfsMax
+	// negative, or a bwrap without --size), the argv is as before.
+	devRO := h.tmpfsSize > 0
+	if devRO {
+		tmpfs("/dev/shm")
+	}
 	// The GPU card list's tmpfs is the box's to write too: sized like
 	// every other (design §15), its binds as they are.
 	for g := bwrapGPUArgs(spec.gpu); len(g) > 0; g = g[1:] {
@@ -1002,6 +1029,9 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 		a = append(a, "--ro-bind", h.agent, agentInBox)
 	}
 	a = append(a, orderedBindsIn(spec, scratch)...)
+	if devRO {
+		a = append(a, "--remount-ro", "/dev")
+	}
 	a = append(a, "--clearenv")
 	env := append(append(append([]string(nil), spec.Env...), ex.Env...), ex.Secrets...)
 	for _, kv := range env {

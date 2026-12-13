@@ -3,10 +3,12 @@ package isolation
 import (
 	"bytes"
 	"context"
+	"debug/elf"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -24,10 +26,11 @@ import (
 // The docker tests run for real against the user's rootless daemon, and
 // skip when there is none. The base image is pulled by digest once, only
 // when it is not here already, and kept (a cache, not the tests' own).
-// Everything else they make is removed: the nft helper image (committed
-// from the base with this host's nft, so no network and no build cache),
-// the static box agent, and every container (each test checks its host
-// instance left none).
+// Everything else they make is removed: the agent image and the nft
+// helper image (committed from the base, so no network and no build
+// cache), and every container (each test checks its host instance left
+// none). The box agent is the test binary itself (TestMain), never a
+// binary built for the run.
 
 // testDockerBase is the base image: alpine, pinned.
 const testDockerBase = "alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc"
@@ -37,8 +40,11 @@ const testDockerBase = "alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3
 const fakeDockerEnv = "ISOLATION_FAKE_DOCKER"
 
 type dockerEnv struct {
-	cli    dockerCLI
-	agent  string // a static box agent (CGO_ENABLED=0): it runs in alpine
+	cli   dockerCLI
+	agent string // the box agent: the test binary (TestMain)
+	// base is the image the boxes run: testDockerBase when the agent is
+	// static, else that plus the agent's loader and libraries (agentImage).
+	base   string
 	helper string // the nft helper, pinned; "" when this host's nft cannot be bundled
 	why    string // the skip
 	noNft  string // why helper is ""
@@ -102,22 +108,104 @@ func setupDocker() *dockerEnv {
 		return &dockerEnv{why: err.Error()}
 	}
 	dockerCleanups = append(dockerCleanups, func() { os.RemoveAll(dir) })
-	env := &dockerEnv{cli: cli, agent: filepath.Join(dir, "box-agent")}
-	gobin := filepath.Join(runtime.GOROOT(), "bin", "go")
-	build := exec.Command(gobin, "build", "-o", env.agent, "./cmd/box-agent")
-	build.Dir = ".."
-	build.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := build.CombinedOutput(); err != nil {
-		return &dockerEnv{why: fmt.Sprintf("build a static box agent: %v: %s", err, out)}
+	agent, err := os.Executable()
+	if err != nil {
+		return &dockerEnv{why: err.Error()}
 	}
-	env.helper, env.noNft = commitNftHelper(cli, dir)
+	env := &dockerEnv{cli: cli, agent: agent}
+	base, why := agentImage(cli, dir, agent)
+	if why != "" {
+		return &dockerEnv{why: "the test binary cannot be the box agent in " + testDockerBase + ": " + why}
+	}
+	env.base = base
+	env.helper, env.noNft = commitNftHelper(cli, dir, base)
 	return env
 }
 
-// commitNftHelper makes the nft helper image from the base and this
-// host's nft with its libraries and loader (a wrapper runs it through the
-// loader, so it works on musl): a container, docker cp, docker commit.
-func commitNftHelper(cli dockerCLI, dir string) (ref, why string) {
+// agentImage is the image the docker tests' boxes run, the test binary
+// (os.Executable, TestMain) as their agent. A static binary (CGO_ENABLED=0
+// go test) runs in alpine as it is: testDockerBase. One `go test` linked
+// with cgo (its default where a C compiler is) names glibc's loader, which
+// musl's alpine has not, so this commits the base plus this host's loader
+// and the libraries ldd names, each at its own path: the binary then runs
+// unchanged. It is the agent's runtime only (no glibc tools are added); a
+// host whose ldd names no absolute loader is a skip, not a build.
+func agentImage(cli dockerCLI, dir, agent string) (ref, why string) {
+	ef, err := elf.Open(agent)
+	if err != nil {
+		return "", err.Error()
+	}
+	dynamic := slices.ContainsFunc(ef.Progs, func(p *elf.Prog) bool { return p.Type == elf.PT_INTERP })
+	ef.Close()
+	if !dynamic {
+		return testDockerBase, ""
+	}
+	out, err := exec.Command("ldd", agent).Output()
+	if err != nil {
+		return "", "ldd " + agent + ": " + err.Error()
+	}
+	root := filepath.Join(dir, "agentroot")
+	n := 0
+	for _, f := range strings.Fields(string(out)) {
+		if !filepath.IsAbs(f) {
+			continue
+		}
+		b, err := os.ReadFile(f) // through its symlinks: the file itself, at the name the binary asks for
+		if err != nil {
+			return "", err.Error()
+		}
+		dst := filepath.Join(root, f)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return "", err.Error()
+		}
+		if err := os.WriteFile(dst, b, 0o755); err != nil {
+			return "", err.Error()
+		}
+		n++
+	}
+	if n == 0 {
+		return "", "ldd names no library of a dynamic binary"
+	}
+	return commitImage(cli, "agent", testDockerBase, map[string]string{root + "/.": "/"})
+}
+
+// commitImage commits from plus files (host path → container path, docker
+// cp's syntax) as agentkit-isolation-test-<what>:<pid>, removed when the
+// run ends, and returns it by digest (the driver takes no tag).
+func commitImage(cli dockerCLI, what, from string, files map[string]string) (ref, why string) {
+	ctx := context.Background()
+	c, err := cli.run(ctx, nil, "create", "--label", "agentkit.isolation.test="+what, "--entrypoint", "true", from)
+	if err != nil {
+		return "", err.Error()
+	}
+	id := strings.TrimSpace(string(c))
+	defer cli.run(ctx, nil, "rm", "-f", id)
+	srcs := slices.Sorted(maps.Keys(files))
+	for _, src := range srcs {
+		if _, err := cli.run(ctx, nil, "cp", src, id+":"+files[src]); err != nil {
+			return "", err.Error()
+		}
+	}
+	repo := "agentkit-isolation-test-" + what
+	sweepDeadTestImages(ctx, cli, repo)
+	tag := repo + ":" + strconv.Itoa(os.Getpid())
+	img, err := cli.run(ctx, nil, "commit", id, tag)
+	if err != nil {
+		return "", err.Error()
+	}
+	dockerCleanups = append(dockerCleanups, func() { _, _ = cli.run(context.Background(), nil, "rmi", tag) })
+	ref = repo + "@" + strings.TrimSpace(string(img))
+	if _, err := cli.run(ctx, nil, "image", "inspect", "--format", "{{.Id}}", ref); err != nil {
+		return "", "the committed image has no digest ref: " + err.Error()
+	}
+	return ref, ""
+}
+
+// commitNftHelper makes the nft helper image from base (agentImage: the
+// box agent runs in it, as the resolver) and this host's nft with its
+// libraries and loader (a wrapper runs it through the loader, so it works
+// on musl): a container, docker cp, docker commit.
+func commitNftHelper(cli dockerCLI, dir, base string) (ref, why string) {
 	nft := findNft()
 	if nft == "" {
 		return "", "nft is not installed here"
@@ -157,47 +245,23 @@ func commitNftHelper(cli dockerCLI, dir string) (ref, why string) {
 	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
 		return "", err.Error()
 	}
-	ctx := context.Background()
-	c, err := cli.run(ctx, nil, "create", "--label", "agentkit.isolation.test=nft-helper", "--entrypoint", "true", testDockerBase)
-	if err != nil {
-		return "", err.Error()
-	}
-	id := strings.TrimSpace(string(c))
-	defer cli.run(ctx, nil, "rm", "-f", id)
-	if _, err := cli.run(ctx, nil, "cp", stage, id+":/nftlib"); err != nil {
-		return "", err.Error()
-	}
-	if _, err := cli.run(ctx, nil, "cp", wrapper, id+":/usr/sbin/nft"); err != nil {
-		return "", err.Error()
-	}
-	sweepDeadHelperImages(ctx, cli)
-	tag := "agentkit-isolation-test-nft:" + strconv.Itoa(os.Getpid())
-	img, err := cli.run(ctx, nil, "commit", id, tag)
-	if err != nil {
-		return "", err.Error()
-	}
-	dockerCleanups = append(dockerCleanups, func() { _, _ = cli.run(context.Background(), nil, "rmi", tag) })
-	ref = "agentkit-isolation-test-nft@" + strings.TrimSpace(string(img))
-	if _, err := cli.run(ctx, nil, "image", "inspect", "--format", "{{.Id}}", ref); err != nil {
-		return "", "the committed helper has no digest ref: " + err.Error()
-	}
-	return ref, ""
+	return commitImage(cli, "nft", base, map[string]string{stage: "/nftlib", wrapper: "/usr/sbin/nft"})
 }
 
-// sweepDeadHelperImages removes the nft helper images of test binaries that
-// are gone. The helper is tagged with its binary's pid and removed by
-// dockerCleanups when that binary exits normally, so a binary that was
-// killed (a timeout, a stopped run) leaves its image behind; the tag prefix
-// is this test's alone, and only a pid that is no longer alive is swept. A
-// pid reused by an unrelated process only delays the sweep. rmi without -f:
-// an image something still uses stays.
-func sweepDeadHelperImages(ctx context.Context, cli dockerCLI) {
-	out, err := cli.run(ctx, nil, "images", "--format", "{{.Repository}}:{{.Tag}}", "agentkit-isolation-test-nft")
+// sweepDeadTestImages removes repo's images (commitImage's) of test
+// binaries that are gone. Each is tagged with its binary's pid and removed
+// by dockerCleanups when that binary exits normally, so a binary that was
+// killed (a timeout, a stopped run) leaves its image behind; the repo is
+// this test's alone, and only a pid that is no longer alive is swept. A
+// pid reused by an unrelated process only delays the sweep. rmi without
+// -f: an image something still uses stays.
+func sweepDeadTestImages(ctx context.Context, cli dockerCLI, repo string) {
+	out, err := cli.run(ctx, nil, "images", "--format", "{{.Repository}}:{{.Tag}}", repo)
 	if err != nil {
 		return
 	}
 	for _, ref := range strings.Fields(string(out)) {
-		pid, err := strconv.Atoi(strings.TrimPrefix(ref, "agentkit-isolation-test-nft:"))
+		pid, err := strconv.Atoi(strings.TrimPrefix(ref, repo+":"))
 		if err != nil || pid <= 0 || pid == os.Getpid() {
 			continue
 		}
@@ -241,10 +305,11 @@ func dockerHost(t *testing.T, env *dockerEnv, helper bool, mod func(*LocalHostCo
 	return h
 }
 
-// dockerSpec is a box of the base with a PATH (the environment is the
-// Spec's alone: the image's PATH does not reach the box).
+// dockerSpec is a box of the agent image (agentImage) with a PATH (the
+// environment is the Spec's alone: the image's PATH does not reach the
+// box). Only after needDocker: the image is the run's.
 func dockerSpec(n Network) Spec {
-	return Spec{Kind: KindDocker, Image: testDockerBase, Network: n, Env: []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}}
+	return Spec{Kind: KindDocker, Image: dockerEnvV.base, Network: n, Env: []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}}
 }
 
 func acquireDocker(t *testing.T, h *LocalHost, spec Spec) Box {
@@ -615,7 +680,7 @@ func TestADockerBoxRunsExecAndMovesFiles(t *testing.T) {
 	spec.Env = append(spec.Env, "FOO=bar")
 	b := acquireDocker(t, h, spec)
 	info, _ := b.Info(t.Context())
-	if info.Provided.Kind != KindDocker || info.Provided.Image != testDockerBase || info.Hostname == "" {
+	if info.Provided.Kind != KindDocker || info.Provided.Image != env.base || info.Hostname == "" {
 		t.Errorf("info: %+v", info)
 	}
 	out, code := sh(t, b, `echo "foo=$FOO"; id -u; pwd; hostname; cat in.txt; env | cut -d= -f1 | sort | tr '\n' ' '`)

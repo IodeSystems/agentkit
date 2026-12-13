@@ -426,7 +426,7 @@ func (x *boxHandle) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 	if err != nil {
 		return nil, err
 	}
-	return x.RemoteScope.Exec(ctx, spec)
+	return x.b.flushOnWait(x.RemoteScope.Exec(ctx, spec))
 }
 
 // Exec resolves the exec's SecretRefs at the host agent, as the box's.
@@ -435,7 +435,7 @@ func (w *hostWorkspace) Exec(ctx context.Context, spec ExecSpec) (Process, error
 	if err != nil {
 		return nil, err
 	}
-	return w.RemoteScope.Exec(ctx, spec)
+	return w.b.flushOnWait(w.RemoteScope.Exec(ctx, spec))
 }
 
 // Exec resolves the exec's SecretRefs for the root box (env only).

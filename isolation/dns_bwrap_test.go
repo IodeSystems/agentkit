@@ -414,14 +414,23 @@ func TestALocalHostMeasuresNetDomainsAndReportsDenialsAsEvents(t *testing.T) {
 	if m, err := boxQuery(t.Context(), box, "udp", dnsGuardIP+":53", "pypi.org", dnsTypeA); err != nil || m.Header.rcode() != dnsRcodeNXDomain {
 		t.Fatalf("%v %+v", err, m)
 	}
-	if !waitFor(5*time.Second, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return slices.ContainsFunc(evs, func(e Event) bool {
-			return e.Kind == "net.dns-deny" && e.DNS != nil && e.DNS.Name == "pypi.org" && e.Access != nil && e.Access.Box == box.ID()
-		})
-	}) {
-		t.Fatalf("no net.dns-deny for pypi.org with the box's id: %+v", evs)
+	// The real resolver's flush (its control FIFO): once it returns the
+	// denial is an event, with no wait of the test's own.
+	flushStart := time.Now()
+	h.box(box.ID()).st.NetFlush()
+	if d := time.Since(flushStart); d >= netFlushTimeout {
+		t.Errorf("the resolver's flush ran out (%s): its marker never came back", d)
+	}
+	mu.Lock()
+	got := slices.ContainsFunc(evs, func(e Event) bool {
+		return e.Kind == "net.dns-deny" && e.DNS != nil && e.DNS.Name == "pypi.org" && e.Access != nil && e.Access.Box == box.ID()
+	})
+	mu.Unlock()
+	if !got {
+		t.Fatalf("no net.dns-deny for pypi.org with the box's id after a flush: %+v", evs)
+	}
+	if !denialInRecord(t, box, "pypi.org") {
+		t.Error("the denial is not in the box's record (Box.Events)")
 	}
 	p := h.bwrap.cachedProbe()
 	if !p.Meets(GNetDomains) {
