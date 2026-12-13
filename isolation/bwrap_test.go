@@ -242,11 +242,11 @@ func TestAFirewallThatFailsToLoadIsABootstrapFailure(t *testing.T) {
 		t.Skip(err)
 	}
 	h.nft = "/bin/false" // a load that fails
-	scratch, err := newScratch(egressRules)
+	scratch, lock, err := newScratch(t.TempDir(), egressRules)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(scratch)
+	defer lock.Close()
 	marker := filepath.Join(t.TempDir(), "ran")
 	argv, err := bwrapArgv(h, Spec{Kind: KindBwrap, Network: NetEgress, Mounts: []Mount{{Src: filepath.Dir(marker), RW: true}}}, ExecSpec{Argv: []string{"touch", marker}}, scratch)
 	if err != nil {

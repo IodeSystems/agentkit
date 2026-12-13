@@ -304,6 +304,8 @@ func (k *keyed) Verify(ctx context.Context, key []byte, h isolation.MemberHello)
 
 // memberOpt is a test member's shape.
 type memberOpt struct {
+	// disk is the member host's DiskPolicy (a floor it cannot meet).
+	disk     isolation.DiskPolicy
 	pool     string
 	slots    int
 	key      *securelink.Keypair
@@ -485,7 +487,10 @@ func (f *fixture) startMember(o memberOpt) *testMember {
 		f.t.Fatal(err)
 	}
 	h, err := isolation.NewLocalHost(isolation.LocalHostConfig{AgentPath: self, Authorizer: ManagerDecides,
-		Declared: o.declared, Secrets: o.secrets, Taints: o.taints,
+		Declared: o.declared, Secrets: o.secrets, Taints: o.taints, Disk: o.disk,
+		// The member's scratch (and its reaper and disk floor) is the
+		// test's, never the user's real cache dir.
+		ScratchDir: f.t.TempDir(),
 		OnEvent: func(ev isolation.Event) {
 			tm.mu.Lock()
 			tm.hostEv = append(tm.hostEv, ev)

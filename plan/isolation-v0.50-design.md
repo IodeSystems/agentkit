@@ -1645,3 +1645,77 @@ TestAllSeesEveryCardAndClaimsNoScope, TestAnUnknownGPUFailsCreate, TestAGPUBoxCa
 TestExclusiveRefusesACardAHostProcessHoldsHere (ErrBusy naming the serving pid; query only),
 TestAGPUBoxWhoseCheckCannotRunClaimsNoGPU, TestADockerBoxWithOneCardSeesThatCard (a local ubuntu digest,
 never pulled), TestANoGPUBoxArgvIsByteIdentical; plus fake-driver/fake-nvidia-smi unit tests.
+
+## 15. Disk budgets, cache trimming and scratch bounds (as built; Carl, v0.50.0: isolation owns disk build-up)
+
+Motivation: on a consumer's desktop the Go build caches mounted into boxes reached ~800 GB (the shared go-build
+cache 555 GB); remote hosts held 16-19 GB of untrimmed caches; box scratch dirs leaked. Files: disk.go (types,
+budgets, floors, sweep), cachetrim.go (kind rules, hour buckets), cachefs*.go + fstatat_linux_*.go (fd-relative
+walk/delete), scratch.go (scratch lock, reaper, tmpfs sizes), diskhost.go (LocalHost hooks), dockerprune.go.
+
+```go
+type CacheKind string // "go-build" | "go-mod" | "pnpm-store" | "generic-lru"
+type CacheBudget struct{ Kind CacheKind; MaxBytes int64; MinAge, MaxAge time.Duration }
+NamedMount.Cache *CacheBudget
+LocalHostConfig.{ScratchDir string; ScratchMax, TmpfsMax int64; Disk DiskPolicy}
+type DiskPolicy struct{ Paths []string; MinFree int64; MinFreePct float64; Stores map[string]CacheBudget
+	Sweep time.Duration } // Sweep: deviation (0 = 10 min, <0 = off)
+Spec.{ScratchMax, TmpfsMax int64}      // <0 = none / unsized
+CleanupReport.ScratchBytes int64
+Health.{Disk []DiskUsage; Warnings []string}
+type DiskUsage struct{ Path string; Free, Total int64; Caches []CacheUsage }
+type CacheUsage struct{ Name string; Kind CacheKind; Bytes int64; Entries int; Budget *CacheBudget; OverBudget bool
+	Reason string; Measured time.Time } // Reason, Measured: deviation (busy/not measured)
+AtCapacityError.Reason string // deviation: the floor's text, shown as is
+Event.Disk *DiskNotice        // disk.trim, disk.reap, disk.scratch-over, disk.prune
+DockerConfig.{Prune *CacheBudget; PruneBuildCache bool}
+```
+
+- Only NamedMount.Cache and Disk.Stores are ever trimmed. A Spec's Tree, plain Mounts and Overlay lowers are never:
+  one that overlaps a budgeted root is refused (HostPolicyError Rule "Disk") at Acquire and Resolve.
+- Roots are checked at NewLocalHost: absolute and clean, not /, not $HOME or above it, not overlapping the scratch
+  or state dir, not a link, a directory owned by the host's uid, one budget per directory. Unknown kind: refused.
+- Walks and deletes are fd-relative on Linux (openat O_DIRECTORY|O_NOFOLLOW, fstatat AT_SYMLINK_NOFOLLOW, unlinkat),
+  st_dev checked on every opened dir: no symlink redirects a delete, no file system is crossed. A link at a go-build
+  shard position is skipped; a link named as an entry is removed itself. macOS: measured by Lstat, never trimmed
+  (Health warning), since package syscall has no fd-relative delete there.
+- Kind rules: go-build deletes only `*-a`/`*-d` inside 00..ff (a -d directory whole); README, trim.txt, fuzz/ and
+  the rest untouched (tested by `go build` against the trimmed cache). generic-lru: top-level entries by their
+  newest mtime. go-mod/pnpm-store: never per entry; an instance (Src, or each keyed 64-hex child) is cleared whole
+  when the mount is over MaxBytes (oldest instance first) or its newest entry is past MaxAge, never while a live
+  box holds it (`busy: mounted by N boxes` in Health), never with an entry younger than MinAge. The clear renames
+  the instance aside under the hold lock (one call), then deletes it with chmod u+w (read-only modcache).
+  Pressure alone never clears a whole kind.
+- Order by mtime HOUR buckets (Go refreshes an entry's mtime at most hourly): a measure keeps bytes/entries per
+  hour, a trim deletes the oldest hours, re-statting each entry just before deleting it. Memory is per hour.
+- Holds: Acquire holds the resolved dirs of its budgeted named mounts from before start to after release (and
+  re-makes them after taking the hold). A per-entry kind held as an overlay lower is not trimmed.
+- Floor: watched = Disk.Paths + scratch dir + state dir + each budget root; floor = max(MinFree, MinFreePct of
+  total), default 5%. Acquire checks statfs ONLY; below a floor it starts (or joins) that file system's background
+  pressure trim and refuses at once: `*AtCapacityError{Name: "disk:<path>", RetryAfter: 30s}`, text "the disk
+  holding <path> has 3% free (floor 5%); free space or set Disk.MinFreePct" (MinFree: bytes, Disk.MinFree).
+  Command (bwrap) applies the default floor to its scratch root the same way (errors.Is ErrAtCapacity).
+- Sweep (10 min, first at start): measure each cache (single flight per cache), enforce cap/age, pressure-trim
+  any low file system, reap leaked scratch, docker prune. Health never walks: it shows the last measure.
+- Fleet (minimal change in place.go/manager.go): a member's disk AtCapacityError marks it at capacity until
+  RetryAfter (checkLocked refuses it) and placement moves on; Manager.Health appends each member's Disk and
+  Warnings prefixed with the member id. MemberInfo is unchanged.
+- Where box paths live (bwrap): /tmp and overlay uppers ON DISK in `<ScratchDir>/box-*` (overlays moved from
+  --tmp-overlay to --overlay with a disk upper: a behavior change); $HOME, /run, the hidden dirs, Spec.Hide and a GPU
+  box's card list (/proc/driver/nvidia/gpus, §14) are tmpfs in RAM, each `--size TmpfsMax` (default min(ScratchMax, 1 GiB), else 1 GiB; probed: no --size = a Health
+  warning). Docker: /tmp tmpfs sized ScratchMax (else TmpfsMax), /run/isolation and Hide TmpfsMax. Point caches
+  (GOCACHE, UV_CACHE_DIR, XDG_CACHE_HOME) at /tmp or a named mount, never $HOME.
+- ScratchMax is measured, not a quota (no unprivileged per-dir quota on ext4/btrfs): a LocalHost samples each
+  bwrap box's scratch every 5 s and releases one over it (disk.scratch-over); docker's is a hard tmpfs size.
+  Command and lima refuse a ScratchMax. ScratchBytes is measured at bwrap release (0 for docker/lima).
+- Leaked scratch: each scratch holds `lock`, flocked for the box's life (made as .lock-new, flocked, renamed in).
+  The reaper removes only dirs whose lock it can take (dead holder), never a held one, never one with no lock
+  (older versions: counted, untouched). Event disk.reap {path, dirs, bytes}.
+- Store inventory: box scratch (dies with box; leaks reaped), box tmpfs (dies with namespace), named mounts
+  (Cache, else warned), StateDir (never trimmed: a deleted handle is a leaked resource; Stores["state"] refused),
+  docker (Prune), lease/resource providers' data (the provider's; Stores by path if the owner keeps a store),
+  the Release change spool (removed after Apply).
+- Docker prune: only objects with the driver's labels, filtered server-side and re-checked client-side; stopped
+  containers of a dead instance (lock rule) or exited past MinAge; dangling labeled volumes likewise; unused
+  labeled images past MaxAge or over MaxBytes (rmi without -f); build cache only with PruneBuildCache.
+- Tests: disk_test.go, dockerprune_test.go (fake CLI + real daemon), fleet TestAMemberBelowADiskFloorIsSkippedNotFailed.

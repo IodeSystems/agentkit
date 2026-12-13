@@ -157,9 +157,12 @@ type member struct {
 	gone          bool
 	preempt       time.Time
 	idle          time.Time // when used last fell to 0
-	subs          map[*func(time.Time)]bool
-	hostAdmin     bool // the member grants this Manager its host-wide acts
-	held          int  // slots the member's other sessions hold (member.load)
+	// diskFull: the member refused an Acquire below a disk floor
+	// (isolation's *AtCapacityError "disk:<path>"); no placement until.
+	diskFull  time.Time
+	subs      map[*func(time.Time)]bool
+	hostAdmin bool // the member grants this Manager its host-wide acts
+	held      int  // slots the member's other sessions hold (member.load)
 	// adopted is the member's boxes this instance found at hello: never
 	// released by the reconcile sweep (a restarted Manager's boxes).
 	adopted map[string]bool
@@ -1352,6 +1355,14 @@ func (m *Manager) Health(ctx context.Context) (isolation.Health, error) {
 		h.MemPressure = max(h.MemPressure, mh.MemPressure)
 		h.CPUPressure = max(h.CPUPressure, mh.CPUPressure)
 		h.Boxes += mh.Boxes
+		// Each member's disks and warnings, named for it.
+		for _, du := range mh.Disk {
+			du.Path = ms[i].id + ":" + du.Path
+			h.Disk = append(h.Disk, du)
+		}
+		for _, w := range mh.Warnings {
+			h.Warnings = append(h.Warnings, ms[i].id+": "+w)
+		}
 	}
 	ts, _ := m.Taints(ctx)
 	for _, t := range ts {

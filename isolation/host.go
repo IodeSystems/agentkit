@@ -131,6 +131,23 @@ type LocalHostConfig struct {
 	// crosses a link. nil: no headers, and a challenge is the server's
 	// *mcpmgr.UnauthorizedError.
 	MCPAuth MCPAuth
+
+	// ScratchDir is the root of every bwrap box's on-disk scratch (its
+	// /tmp, overlay uppers; scratch.go). "" = os.UserCacheDir()/
+	// agentkit-isolation. The reaper (leaked scratch of dead boxes, by
+	// their locks) and the disk floor watch it.
+	ScratchDir string
+	// ScratchMax is a box's scratch bound when its Spec sets none
+	// (Spec.ScratchMax): measured for bwrap (a box over it is released),
+	// a tmpfs size for docker; not applied to a lima box. 0: none.
+	ScratchMax int64
+	// TmpfsMax is each box tmpfs's size when its Spec sets none
+	// (Spec.TmpfsMax). 0: min(ScratchMax, 1 GiB), else 1 GiB.
+	TmpfsMax int64
+	// Disk is the cache budgets' and disk floors' policy (design §15,
+	// disk.go). The zero value keeps a 5% floor on the scratch and state
+	// dirs' file systems and budgets nothing beyond NamedMount.Cache.
+	Disk DiskPolicy
 }
 
 // DockerConfig configures the rootless docker driver (design §4,
@@ -153,6 +170,17 @@ type DockerConfig struct {
 	// agent starts. Empty: net.policy is not claimed and NetEgress is
 	// refused (fail closed); NetNone and NetFull run.
 	NetHelper string
+	// Prune, when set, removes the driver's OWN objects on each disk sweep
+	// (dockerprune.go): stopped containers, dangling volumes and unused
+	// images carrying its labels (agentkit.isolation.*), aged at least
+	// MinAge, older than MaxAge, or, for images, while their total is over
+	// MaxBytes. An unlabeled object is never touched: the daemon is shared
+	// with everything else the user runs. Kind is "" or generic-lru.
+	Prune *CacheBudget
+	// PruneBuildCache adds docker's build cache to Prune (docker builder
+	// prune, by MaxAge and MaxBytes). It is shared with every other user
+	// of the daemon, so it is pruned only when this is set.
+	PruneBuildCache bool
 }
 
 // LimaConfig configures the lima driver (design §5): one box per inner
@@ -342,6 +370,12 @@ type LocalHost struct {
 	rqMu     sync.Mutex
 	rq       map[string]*resQueue
 
+	// Disk (disk.go, diskhost.go): budgets and floors, the scratch root,
+	// and how often a box's scratch is sampled against its ScratchMax.
+	disk         *diskManager
+	scratchRoot  string
+	scratchEvery time.Duration
+
 	// gpu is where the host's GPU facts are read (gpu.go; a test's fake),
 	// gpus who holds which card.
 	gpu  gpuSource
@@ -401,6 +435,9 @@ func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
 	// The cards the host has now, so a Health can say which went missing
 	// (the driver's /proc list: no process run).
 	h.gpus.known, _ = h.gpu.procGPUs()
+	if err := h.setupDisk(); err != nil {
+		return nil, err
+	}
 	if cfg.StateDir != "" {
 		if h.state, err = openResState(cfg.StateDir, h.instance); err != nil {
 			return nil, err
@@ -408,6 +445,7 @@ func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
 		// What a dead run left, before this one takes a box.
 		h.reapResources(context.Background())
 	}
+	h.disk.run() // the first sweep reaps a dead run's scratch, in the background
 	return h, nil
 }
 
@@ -487,6 +525,9 @@ type localBox struct {
 	wsPending map[string]bool
 	// res is the box's resources (resourcehost.go).
 	res *boxResHost
+	// diskHold is the box's use of budgeted caches, until its release
+	// (disk.go): a whole kind is never cleared under it.
+	diskHold *diskHold
 	// takesRes: the box has a facts directory (boxTakesResources), so it
 	// can take a resource.
 	takesRes bool
@@ -507,8 +548,11 @@ func (h *LocalHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) 
 	if spec.CgroupParent == "" && spec.Cgroup == "" {
 		spec.CgroupParent = h.cfg.CgroupParent
 	}
-	_, box, hr, err := h.applyPolicy(ctx, IdentityFrom(ctx), spec, false)
+	filtered, box, hr, err := h.applyPolicy(ctx, IdentityFrom(ctx), spec, false)
 	if err != nil {
+		return Resolution{}, err
+	}
+	if err := h.disk.refuseOverlap(filtered); err != nil {
 		return Resolution{}, err
 	}
 	if _, err := h.gpu.plan(ctx, box); err != nil {
@@ -619,6 +663,11 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	if err := h.refuseTainted(); err != nil {
 		return nil, Resolution{}, err
 	}
+	// statfs only: below a floor, the trim starts in the background and
+	// this Acquire is refused at once (disk.go).
+	if err := h.disk.admit(); err != nil {
+		return nil, Resolution{}, err
+	}
 	if spec.CgroupParent == "" && spec.Cgroup == "" {
 		spec.CgroupParent = h.cfg.CgroupParent // before pick: it decides limits.cgroup
 	}
@@ -628,6 +677,21 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	if err != nil {
 		return nil, Resolution{}, err
 	}
+	if err := h.disk.refuseOverlap(spec); err != nil {
+		return nil, Resolution{}, err
+	}
+	// The budgeted caches it mounts are held from here to its release.
+	hdirs, hov := h.cacheDirs(who.ID, spec)
+	dhold, err := h.disk.hold(hdirs, hov)
+	if err != nil {
+		return nil, Resolution{}, err
+	}
+	keptHold := false
+	defer func() {
+		if !keptHold {
+			h.disk.unhold(dhold)
+		}
+	}()
 	res, fresh, err := pick(bound, hr)
 	if err != nil {
 		return nil, Resolution{}, err
@@ -730,6 +794,9 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 		start.Mounts = append(slices.Clone(bound.Mounts), grantMounts(g)...)
 	}
 
+	if err := h.scratchFor(res.Kind, &start); err != nil {
+		return nil, Resolution{}, err
+	}
 	st, err := hr.driver(res.Kind).Start(ctx, start, h.cfg.AgentPath)
 	if err != nil {
 		return nil, Resolution{}, err
@@ -779,7 +846,8 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	}
 	b := &localBox{h: h, id: id, spec: spec, pv: pv, owner: who.ID, created: time.Now(), hostname: st.Hostname,
 		st: st, scope: scope, pushed: map[TreeRef]bool{}, handles: 1,
-		ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}, res: newBoxResHost(), takesRes: takesRes, gpus: gholds}
+		ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}, res: newBoxResHost(), takesRes: takesRes, gpus: gholds, diskHold: dhold}
+	keptHold = true // the box's release lets it go
 	if st.OnNetEvent != nil {
 		st.OnNetEvent(func(ev Event) {
 			ev.Access = &Access{Box: id}
@@ -798,6 +866,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	watch, stop := context.WithCancel(context.Background())
 	b.stop = stop
 	go b.watch(watch)
+	h.watchScratch(watch, b, start.ScratchMax)
 	go func() {
 		// A box that ends on its own (the agent crashed, the main process
 		// of a kind that has one) is released, not left in the list.
@@ -1097,7 +1166,8 @@ func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts 
 		rep.Errors = append(rep.Errors, wsErr.Error())
 	}
 	r.rep, r.err, r.ran = rep, errors.Join(errs...), true
-	h.gpus.free(b.id) // its cards, once nothing of it runs
+	h.disk.unhold(b.diskHold) // its mounts are gone with it
+	h.gpus.free(b.id)         // its cards, once nothing of it runs
 	h.forget(b, r)
 	close(r.done)
 	h.event(Event{Kind: "box.release", Access: &Access{Box: b.id, Target: why}, Cleanup: &rep})
@@ -1223,6 +1293,7 @@ func (h *LocalHost) Health(ctx context.Context) (Health, error) {
 	hl.Boxes = len(h.boxes)
 	h.mu.Unlock()
 	hl.Tainted = h.taintedIDs()
+	h.diskHealth(&hl)
 	if gs, err := h.gpu.procGPUs(); err == nil {
 		hl.GPUs = h.gpus.states(gs, true)
 		for _, g := range hl.GPUs {
@@ -1295,6 +1366,7 @@ func (h *LocalHost) Close() error {
 		}
 	}
 	_ = h.root.Close()
+	h.disk.close()
 	// After every box: the instance lock says this host is alive to a
 	// peer's reaper (docker.go), and it is alive until its boxes are gone.
 	h.docker.close()

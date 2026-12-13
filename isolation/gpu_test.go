@@ -195,6 +195,16 @@ func TestTheGPUPlanBindsOnlyTheRequestedCardsNodes(t *testing.T) {
 	if j := strings.Join(a, " "); strings.Contains(j, "nvidia0") || strings.Contains(j, "0000:03:00.0") || strings.Contains(j, "caps") {
 		t.Fatalf("the other card or the caps reach the box: %s", j)
 	}
+	// In a box's argv the card list's tmpfs is sized like every other
+	// (design §15): --size right before it, the rest in order.
+	h := hostFacts{bwrap: "/usr/bin/bwrap", home: "/home/u", tmpfsSize: 1 << 20}
+	full, err := bwrapArgv(h, Spec{Kind: KindBwrap, Network: NetNone, gpu: p}, ExecSpec{Argv: []string{"true"}}, "/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j, w := strings.Join(full, " "), strings.Join(want[:len(want)-5], " ")+" --size 1048576 "+strings.Join(want[len(want)-5:], " "); !strings.Contains(j, w) {
+		t.Fatalf("the GPU card list's tmpfs is not sized in place:\n%s\nwant within\n%s", j, w)
+	}
 	p.libs = []gpuNode{{"/usr/lib/libcuda.so.620", dockerGPULib + "/libcuda.so.1"}}
 	d := strings.Join(dockerGPUArgs(p), " ")
 	if !strings.Contains(d, "--device "+filepath.Join(s.dev, "nvidia1")+":/dev/nvidia1:rw") || strings.Contains(d, "nvidia0") ||
@@ -234,7 +244,13 @@ func TestAPlanFailsWhenANodeTheBoxNeedsIsMissing(t *testing.T) {
 // TestANoGPUBoxArgvIsByteIdentical pins today's boxes: with GPUs empty
 // the argv is the one before GPU support existed (checked against the
 // base commit), with no nvidia node, no driver bind, no /proc bind and no
-// CUDA variable, on bwrap and on docker.
+// CUDA variable, on bwrap and on docker. One deliberate change since,
+// from the disk budgets (design §15, scratch.go): every tmpfs is sized.
+// Docker's /tmp and /run/isolation carry ",size=1073741824" (the 1 GiB
+// default: no ScratchMax, no TmpfsMax); bwrap puts "--size 1073741824"
+// before each --tmpfs when its hostFacts.tmpfsSize is set (prepareWith
+// sets it when bwrap has --size) and nothing else moves; at 0 it is the
+// old argv exactly.
 func TestANoGPUBoxArgvIsByteIdentical(t *testing.T) {
 	h := hostFacts{pasta: "/usr/bin/pasta", bwrap: "/usr/bin/bwrap", nft: "/usr/sbin/nft", home: "/home/u", uid: 1000, gid: 1000,
 		resolv: "/run/systemd/resolve/stub-resolv.conf", hidden: []string{"/home", "/run", "/tmp"}, agent: "/opt/agent"}
@@ -246,11 +262,27 @@ func TestANoGPUBoxArgvIsByteIdentical(t *testing.T) {
 	if !reflect.DeepEqual(a, wantB) {
 		t.Fatalf("bwrap argv changed:\n%q\nwant\n%q", a, wantB)
 	}
+	h.tmpfsSize = 1 << 30
+	sized, err := bwrapArgv(h, Spec{Kind: KindBwrap, Network: NetEgress, Tree: "/work", Env: []string{"PATH=/usr/bin:/bin"}}, ExecSpec{Argv: []string{"/run/isolation/agent", "box"}}, "/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantSized []string
+	for _, s := range wantB {
+		if s == "--tmpfs" {
+			wantSized = append(wantSized, "--size", "1073741824")
+		}
+		wantSized = append(wantSized, s)
+	}
+	if !reflect.DeepEqual(sized, wantSized) {
+		t.Fatalf("sized bwrap argv changed:\n%q\nwant\n%q", sized, wantSized)
+	}
+	a = append(a, sized...)
 	d, err := dockerCreateArgs(Spec{Kind: KindDocker, Image: testDockerBase, Network: NetNone, Tree: "/work", Env: []string{"PATH=/usr/bin:/bin"}}, "box-x", "", "/opt/agent", []string{"--label", "k=v"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantD := []string{"create", "-i", "--rm", "--init", "--pull", "never", "--name", "box-x", "--network", "none", "--hostname", "box-x", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--log-driver", "none", "--user", "0:0", "--label", "k=v", "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777", "--tmpfs", "/run/isolation:rw,nosuid,nodev,mode=0755", "--mount", "type=bind,src=/opt/agent,dst=/.isolation/box-agent,readonly", "--mount", "type=bind,src=/work,dst=/work", "--env", "PATH=/usr/bin:/bin", "--env", "AGENTKIT_ISOLATION_ENV_KEYS=[\"PATH\"]", "--workdir", "/work", "--entrypoint", "/.isolation/box-agent", testDockerBase, "box"}
+	wantD := []string{"create", "-i", "--rm", "--init", "--pull", "never", "--name", "box-x", "--network", "none", "--hostname", "box-x", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--log-driver", "none", "--user", "0:0", "--label", "k=v", "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777,size=1073741824", "--tmpfs", "/run/isolation:rw,nosuid,nodev,mode=0755,size=1073741824", "--mount", "type=bind,src=/opt/agent,dst=/.isolation/box-agent,readonly", "--mount", "type=bind,src=/work,dst=/work", "--env", "PATH=/usr/bin:/bin", "--env", "AGENTKIT_ISOLATION_ENV_KEYS=[\"PATH\"]", "--workdir", "/work", "--entrypoint", "/.isolation/box-agent", testDockerBase, "box"}
 	if !reflect.DeepEqual(d, wantD) {
 		t.Fatalf("docker argv changed:\n%q\nwant\n%q", d, wantD)
 	}

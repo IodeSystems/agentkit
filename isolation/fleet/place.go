@@ -236,6 +236,8 @@ func (m *Manager) checkLocked(mb *member, spec isolation.Spec, who isolation.Ide
 			return no(false, "member %s is full (%d slots, %d held by its other managers' sessions)", mb.id, mb.slots, mb.held)
 		}
 		return no(false, "member %s is full (%d slots)", mb.id, mb.slots)
+	case clock().Before(mb.diskFull):
+		return no(false, "member %s is below a disk floor (at capacity until %s)", mb.id, mb.diskFull.UTC().Format(time.RFC3339))
 	case p.MaxUses > 0 && rec != nil && rec.History.Uses >= p.MaxUses:
 		return no(false, "member %s has run %d boxes, its pool's MaxUses", mb.id, rec.History.Uses)
 	case p.MaxAge > 0 && rec != nil && clock().Sub(rec.History.Since) > p.MaxAge:
@@ -621,6 +623,7 @@ func (m *Manager) Acquire(ctx context.Context, spec isolation.Spec) (isolation.B
 			m.mu.Unlock()
 		}
 	}()
+place:
 	for {
 		m.mu.Lock()
 		if m.closed {
@@ -667,6 +670,18 @@ func (m *Manager) Acquire(ctx context.Context, spec isolation.Spec) (isolation.B
 	}
 	b, res, err := m.acquireAt(ctx, actx, mb, c.fwd)
 	if err != nil {
+		// acquireAt gave the reservation back (unuse) already.
+		var ac *isolation.AtCapacityError
+		if errors.As(err, &ac) && strings.HasPrefix(ac.Name, "disk:") {
+			// The member is below a disk floor (isolation disk.go): it is
+			// at capacity, not failed. It takes nothing until its hint
+			// passes, and the Spec is placed again, elsewhere.
+			m.mu.Lock()
+			mb.diskFull = clock().Add(max(ac.RetryAfter, time.Second))
+			m.mu.Unlock()
+			m.event(Event{Kind: "box.place-retry", Pool: mb.pool, Member: mb.id, Reason: ac.Error()})
+			goto place
+		}
 		return nil, isolation.Resolution{}, err
 	}
 	id := mb.id + "/" + b.ID()

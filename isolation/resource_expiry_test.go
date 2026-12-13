@@ -213,8 +213,10 @@ func TestABoxWhoseAgentDiesReleasesItsResourcesAtOnce(t *testing.T) {
 	if p.inUse() != 1 {
 		t.Fatal("not held")
 	}
-	// The box agent is the exec's parent: kill it, as a crash would.
-	_, _ = job(t, b, "kill -9 $PPID")
+	// The box agent is the exec's parent: kill it, as a crash would. The
+	// Exec's own reply races the agent's death ("isolation: closed"), so
+	// its error says nothing: the box.release below is the check.
+	_, _ = b.Exec(t.Context(), ExecSpec{Argv: []string{"sh", "-c", "kill -9 $PPID"}, Background: true})
 	ev := evs.waitFor(t, "box.release", b.ID())
 	if ev.Access.Target != "ended" {
 		t.Errorf("box.release: %q, want the box's own end", ev.Access.Target)

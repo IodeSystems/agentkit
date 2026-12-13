@@ -58,6 +58,10 @@ type Started struct {
 	// GPU's compute apps are matched against (Usage.GPUs). Nil: not
 	// measured.
 	Pids func() []int
+	// scratchDir is the box's on-disk scratch on the host (bwrap's), for
+	// the LocalHost's ScratchMax sample (scratch.go); "" for a kind whose
+	// scratch is not the host's to measure.
+	scratchDir string
 }
 
 var (
