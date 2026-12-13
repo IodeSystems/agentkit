@@ -275,9 +275,9 @@ func TestConfigIsReadUnprivilegedAndMustBeOwnedAndNotWritableByOthers(t *testing
 		t.Fatalf("a group-writable config: %v", err)
 	}
 	os.Chmod(p, 0o644)
-	link := filepath.Join(dir, "link.json")
-	os.Symlink(p, link)
-	if _, err := loadExecConfig(link); err == nil || !strings.Contains(err.Error(), "link") {
+	alias := filepath.Join(dir, "alias.json")
+	os.Symlink(p, alias)
+	if _, err := loadExecConfig(alias); err == nil || !strings.Contains(err.Error(), "a link;") {
 		t.Fatalf("a config through a link: %v", err)
 	}
 	expectedOwner = func() int { return os.Geteuid() + 1 }
@@ -321,8 +321,8 @@ func TestExecInitNeverWritesThroughALinkOrOverAKey(t *testing.T) {
 	victim := filepath.Join(dir, "victim")
 	os.Symlink(victim, cfg.HostKey)
 	var out strings.Builder
-	if err := initHostKey(cfg, &out); err == nil {
-		t.Fatal("init wrote through a link")
+	if err := initHostKey(cfg, &out); err == nil || !strings.Contains(err.Error(), "a link;") {
+		t.Fatalf("init wrote through a link: %v", err)
 	}
 	if _, err := os.Stat(victim); err == nil {
 		t.Fatal("the link's target was created")
@@ -338,6 +338,18 @@ func TestExecInitNeverWritesThroughALinkOrOverAKey(t *testing.T) {
 	if again, _ := os.ReadFile(cfg.HostKey); string(again) != string(first) {
 		t.Fatal("a second init replaced the key")
 	}
+	// A key that appears between the read and the create is not
+	// replaced: the create is O_EXCL.
+	os.Remove(cfg.HostKey)
+	beforeCreate = func() { os.WriteFile(cfg.HostKey, []byte("planted\n"), 0o600) }
+	defer func() { beforeCreate = func() {} }()
+	if err := initHostKey(cfg, &out); err == nil {
+		t.Fatal("init wrote over a key created meanwhile")
+	}
+	if b, _ := os.ReadFile(cfg.HostKey); string(b) != "planted\n" {
+		t.Fatalf("%q", b)
+	}
+	beforeCreate = func() {}
 	os.WriteFile(cfg.HostKey, []byte("garbage\n"), 0o600)
 	if err := initHostKey(cfg, &out); err == nil {
 		t.Fatal("init replaced an unreadable key")

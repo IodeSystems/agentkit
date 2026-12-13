@@ -585,6 +585,10 @@ func execGrant(cfg ExecConfig, id string, d execDeps) execOutcome {
 
 // ── the host key ──
 
+// beforeCreate runs between the read and the create (tests put a file
+// there: the O_EXCL is what keeps it).
+var beforeCreate = func() {}
+
 const hostKeyHeader = "# trust host link key (X25519 private, hex): SECRET, root's, 0600\n"
 
 func readHostKey(path string) (securelink.Keypair, error) {
@@ -608,6 +612,7 @@ func readHostKey(path string) (securelink.Keypair, error) {
 func initHostKey(cfg ExecConfig, w io.Writer) error {
 	k, err := readHostKey(cfg.HostKey)
 	if errors.Is(err, os.ErrNotExist) {
+		beforeCreate()
 		k, err = securelink.GenerateKeypair()
 		if err != nil {
 			return err
