@@ -1,0 +1,204 @@
+package trust
+
+// Run grants, ported from iodesystems/trust's grant.go byte for byte in
+// what matters: the struct's field order, the canonical encoding, the
+// "trust grant v1\n" domain, and the strict re-encode on parse. A grant the
+// live trust server signs verifies here and the reverse
+// (testdata/trust-vectors.json was produced by trust's own SignGrant).
+//
+// A grant is what trust signs when a run request is approved, and what
+// `trust exec` on the target checks before it runs anything. Its encoding
+// is canonical: encoding/json of RunGrant (fields in the struct's order, no
+// spaces, no HTML escaping, nil lists as []), and nothing else is accepted:
+// the verifier re-encodes what it parsed and refuses bytes that differ.
+// What is signed is DomainGrant followed by those bytes, so a grant
+// signature can never be read as any other kind of signature by this key.
+//
+// What changed from trust's: signing goes through crypto.Signer (the key
+// may live in a vault or be split later); the type is RunGrant, because
+// Grant is the profile grant Trust.Grant returns.
+
+import (
+	"bytes"
+	"crypto"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// RunGrant is a signed permission to run one script, once, on one host, as
+// one user, with these arguments. Field order is the canonical order.
+type RunGrant struct {
+	V            int      `json:"v"`
+	Kind         string   `json:"kind"`
+	ID           string   `json:"id"`
+	ScriptSHA256 string   `json:"script_sha256"`
+	Host         string   `json:"host"`
+	RunAs        string   `json:"run_as"`
+	Args         []string `json:"args"`
+	Secrets      []string `json:"secrets"`
+	NotBefore    string   `json:"not_before"`
+	NotAfter     string   `json:"not_after"`
+	Nonce        string   `json:"nonce"`
+}
+
+// The field checks, trust's exactly.
+var (
+	HostNameRE   = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$`)
+	UserNameRE   = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	SecretNameRE = regexp.MustCompile(`^[A-Z_][A-Z0-9_]{0,63}$`)
+	sha256HexRE  = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	GrantIDRE    = regexp.MustCompile(`^[0-9a-f]{16,64}$`)
+)
+
+// Limits on what a run may carry (trust's).
+const (
+	MaxScript  = 100 << 10 // under Linux's 128 KiB limit on one argv string (bash -c SCRIPT)
+	MaxArgs    = 64
+	MaxArgLen  = 4096
+	MaxSecrets = 16
+)
+
+// Canonical is the grant's one encoding.
+func (g RunGrant) Canonical() []byte {
+	if g.Args == nil {
+		g.Args = []string{}
+	}
+	if g.Secrets == nil {
+		g.Secrets = []string{}
+	}
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(g); err != nil {
+		panic(err) // strings and ints only
+	}
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n"))
+}
+
+// CheckRunFields checks what a run request (and so its grant) may contain.
+func CheckRunFields(script, host, runAs string, args, secrets []string) error {
+	switch {
+	case len(script) == 0 || len(script) > MaxScript:
+		return fmt.Errorf("script: 1..%d bytes", MaxScript)
+	case !utf8.ValidString(script) || strings.ContainsRune(script, 0):
+		return errors.New("script: UTF-8 text with no NUL bytes")
+	case !HostNameRE.MatchString(host):
+		return fmt.Errorf("host %q: a host name or address", host)
+	case !UserNameRE.MatchString(runAs):
+		return fmt.Errorf("run_as %q: a user name", runAs)
+	case len(args) > MaxArgs:
+		return fmt.Errorf("at most %d args", MaxArgs)
+	case len(secrets) > MaxSecrets:
+		return fmt.Errorf("at most %d secrets", MaxSecrets)
+	}
+	for i, a := range args {
+		if len(a) > MaxArgLen || !utf8.ValidString(a) || strings.ContainsRune(a, 0) {
+			return fmt.Errorf("arg %d: UTF-8, no NUL, at most %d bytes", i+1, MaxArgLen)
+		}
+	}
+	seen := map[string]bool{}
+	for _, s := range secrets {
+		if !SecretNameRE.MatchString(s) || seen[s] {
+			return fmt.Errorf("secret %q: an environment variable name (A-Z, 0-9, _), once each", s)
+		}
+		seen[s] = true
+	}
+	return nil
+}
+
+// ScriptSHA256 is the hex SHA-256 of a script, as a grant names it.
+func ScriptSHA256(script string) string {
+	h := sha256.Sum256([]byte(script))
+	return hex.EncodeToString(h[:])
+}
+
+// randomHex is n random bytes in hex.
+func randomHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic(err) // crypto/rand does not fail on supported platforms
+	}
+	return hex.EncodeToString(b)
+}
+
+// SignRunGrant is the canonical bytes and their signature by s (an Ed25519
+// signer: Sign(rand, DomainGrant‖canon, crypto.Hash(0))).
+func SignRunGrant(s crypto.Signer, g RunGrant) (canon, sig []byte, err error) {
+	canon = g.Canonical()
+	sig, err = s.Sign(rand.Reader, append([]byte(DomainGrant), canon...), crypto.Hash(0))
+	return canon, sig, err
+}
+
+// ParseRunGrant checks the signature over canon, then that canon is the
+// canonical encoding of a well-formed run grant. It checks nothing about
+// the machine it runs on (trust exec does).
+func ParseRunGrant(pub ed25519.PublicKey, canon, sig []byte) (RunGrant, error) {
+	var g RunGrant
+	if len(pub) != ed25519.PublicKeySize || !ed25519.Verify(pub, append([]byte(DomainGrant), canon...), sig) {
+		return g, errors.New("the grant's signature is not the trust key's")
+	}
+	dec := json.NewDecoder(bytes.NewReader(canon))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&g); err != nil {
+		return g, fmt.Errorf("the grant: %w", err)
+	}
+	if dec.More() || !bytes.Equal(g.Canonical(), canon) {
+		return g, errors.New("the grant is not in its canonical encoding")
+	}
+	if g.V != 1 || g.Kind != "run" {
+		return g, fmt.Errorf("the grant is v%d %q, not a v1 run grant", g.V, g.Kind)
+	}
+	if !GrantIDRE.MatchString(g.ID) || !sha256HexRE.MatchString(g.ScriptSHA256) || len(g.Nonce) < 32 {
+		return g, errors.New("the grant's id, script_sha256 or nonce is malformed")
+	}
+	if _, err := time.Parse(time.RFC3339, g.NotBefore); err != nil {
+		return g, errors.New("the grant's not_before is malformed")
+	}
+	if _, err := time.Parse(time.RFC3339, g.NotAfter); err != nil {
+		return g, errors.New("the grant's not_after is malformed")
+	}
+	if err := CheckRunFields("x", g.Host, g.RunAs, g.Args, g.Secrets); err != nil {
+		return g, fmt.Errorf("the grant: %w", err)
+	}
+	return g, nil
+}
+
+// ── the trust public key file (trust.pub), trust's format ──
+
+// TrustPubHeader is the first line of a trust.pub file.
+const TrustPubHeader = "# trust public key (Ed25519, base64): pin it on targets as /etc/trust/trust.pub\n"
+
+// LastLine is the last line of s that is not empty or a # comment.
+func LastLine(s string) string {
+	out := ""
+	for _, l := range strings.Split(s, "\n") {
+		if l = strings.TrimSpace(l); l != "" && !strings.HasPrefix(l, "#") {
+			out = l
+		}
+	}
+	return out
+}
+
+// PubText is pub as a trust.pub file.
+func PubText(pub ed25519.PublicKey) string {
+	return TrustPubHeader + base64.StdEncoding.EncodeToString(pub) + "\n"
+}
+
+// ParsePub reads a trust.pub file (PubText) or a base64 line.
+func ParsePub(s string) (ed25519.PublicKey, error) {
+	b, err := base64.StdEncoding.DecodeString(LastLine(s))
+	if err != nil || len(b) != ed25519.PublicKeySize {
+		return nil, errors.New("not an Ed25519 public key (base64, 32 bytes)")
+	}
+	return ed25519.PublicKey(b), nil
+}
