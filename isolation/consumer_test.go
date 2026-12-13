@@ -206,6 +206,11 @@ func TestAForgedDotGitFileGetsNoBinds(t *testing.T) {
 func populatedCgroup(t *testing.T) string {
 	t.Helper()
 	dir := cgroupParent(t)
+	// DelegatedCgroup enabled controllers for its children; a cgroup that
+	// does may hold no process. aw4's session cgroup has none enabled.
+	for _, c := range []string{"cpu", "memory", "pids"} {
+		_ = os.WriteFile(filepath.Join(dir, "cgroup.subtree_control"), []byte("-"+c), 0)
+	}
 	sleeper := exec.Command("sleep", "600")
 	if err := sleeper.Start(); err != nil {
 		t.Fatal(err)

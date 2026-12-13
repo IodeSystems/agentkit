@@ -183,6 +183,12 @@ type hostFacts struct {
 	// hosts is where /etc/hosts really is ("" when the host has none): the
 	// box's own (hostsfile.go) is bound there.
 	hosts string
+	// hostname is the box's UTS name, set by bwrap's --hostname, and the
+	// name its hosts file puts on loopback: one value, read once, so the
+	// two cannot disagree. Left to the namespaces it would not be the
+	// host's: pasta names the netns it spawns "pasta-<host>", and bwrap's
+	// --unshare-uts copies whatever its parent had (hostsfile.go).
+	hostname string
 	// sockets are the host's pathname unix sockets at the box's start,
 	// covered unless a hidden directory holds them (hostsockets.go).
 	sockets []string
@@ -235,6 +241,7 @@ func readHostFacts(net Network) (hostFacts, error) {
 	if p, err := filepath.EvalSymlinks("/etc/hosts"); err == nil {
 		h.hosts = p
 	}
+	h.hostname, _ = os.Hostname()
 	return h, nil
 }
 
@@ -634,8 +641,8 @@ func (d bwrapDriver) prepareWith(spec Spec, ex ExecSpec, agent string, o bwrapNe
 	b := &prepared{scratch: scratch, lock: lock, marks: newBoxMarks()}
 	unlock := func() { lock.Close() }
 	if h.hosts != "" {
-		name, _ := os.Hostname() // bwrap's --unshare-uts keeps it
-		if err := writeBoxHosts(filepath.Join(scratch, "hosts"), name); err != nil {
+		// The name bwrapArgv's --hostname gives the box.
+		if err := writeBoxHosts(filepath.Join(scratch, "hosts"), h.hostname); err != nil {
 			_ = os.RemoveAll(scratch)
 			unlock()
 			return nil, fmt.Errorf("isolation: box hosts file: %w", err)
@@ -1057,7 +1064,16 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 	}
 	a = append(a, h.bwrap,
 		"--json-status-fd", "3",
-		"--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+		"--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts")
+	// The box's UTS name, set rather than inherited: under pasta the
+	// inherited one is pasta's "pasta-<host>", a name the box's hosts file
+	// does not carry, so `hostname -f` and getLocalHost asked DNS for it
+	// (and a domain allowlist denied it). Set here it is the name the
+	// hosts file names on loopback, in every network mode.
+	if h.hostname != "" {
+		a = append(a, "--hostname", h.hostname)
+	}
+	a = append(a,
 		"--uid", strconv.Itoa(h.uid), "--gid", strconv.Itoa(h.gid),
 		"--die-with-parent", "--new-session",
 		"--ro-bind", "/", "/",

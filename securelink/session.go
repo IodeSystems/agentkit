@@ -81,6 +81,16 @@ type Session struct {
 	// Linger is how long a detached session waits for a transport before
 	// it closes; 0 waits until Close.
 	Linger time.Duration
+	// FlushTimeout bounds Stream's Close: it waits for the peer to
+	// acknowledge what was written only while acks keep coming, and gives
+	// up (closing abortively) after FlushTimeout with none. 0 is
+	// defaultFlushTimeout; negative does not wait at all. Unbounded, a
+	// Close hung for good on a peer that would never ack: a transport
+	// dropped with Linger 0 and nothing reattaching, or a peer whose
+	// reader is stuck behind its own full Stream buffer (OnData blocks,
+	// so no ack is sent). Measured in isolation/fleet: a test's deferred
+	// link Close hung the run instead of failing it.
+	FlushTimeout time.Duration
 
 	wmu sync.Mutex // seq order is write order
 	// dmu holds one frame's handling, OnData included: a new transport's
@@ -101,6 +111,7 @@ type Session struct {
 	err          error
 	lingerT      *time.Timer
 	ackT         *time.Timer
+	ackedAt      time.Time // when an ack last dropped unacked frames: Stream's Close's progress
 	done         chan struct{}
 	proven       bool // a frame from the peer has decrypted
 	// unproven: the attached transport came from a resume hello and has
@@ -405,6 +416,7 @@ func (s *Session) dropAckedLocked(ack uint64) {
 	}
 	if i > 0 {
 		s.unacked = append([]pending(nil), s.unacked[i:]...)
+		s.ackedAt = time.Now()
 		s.cond.Broadcast()
 	}
 }
@@ -437,8 +449,23 @@ func (s *Session) handle(t *Transport, gen uint64, b []byte) bool {
 	seq := binary.BigEndian.Uint64(b[1:])
 	ack := binary.BigEndian.Uint64(b[9:])
 	s.mu.Lock()
-	if gen != s.gen || s.closed {
+	if s.closed {
 		s.mu.Unlock()
+		return false
+	}
+	if gen != s.gen {
+		s.mu.Unlock()
+		// A stale transport's frames are ignored, but not the peer's
+		// close: it is the peer's word (under that transport's keys) that
+		// the session is over, whatever this side did to the transport
+		// meanwhile. Racing it was a write that failed as the peer closed
+		// its end after the close frame: the write's detach bumped gen
+		// first, the close was dropped, and the session sat detached
+		// (to its Linger, or for good with Linger 0: a Send waiting on
+		// MaxUnacked never returned).
+		if typ == frameClose {
+			s.Close(PeerClosed{string(b[frameHeader:])})
+		}
 		return false
 	}
 	// A new session's first frame, or a resumed transport's: the peer
@@ -681,16 +708,65 @@ func (st *sessionStream) Write(p []byte) (int, error) {
 	return n, nil
 }
 
+// defaultFlushTimeout is Session.FlushTimeout's 0: long enough for a
+// reconnect or a slow link's next ack, short enough that a peer that is
+// gone does not hold a Close (and the goroutine calling it) for good.
+const defaultFlushTimeout = 30 * time.Second
+
 // Close waits until everything written is acknowledged (across a
 // reconnect, if one comes: bounded by Linger), then closes the session, so
-// the far end reads it all and then io.EOF.
+// the far end reads it all and then io.EOF. The wait ends early when no
+// ack has arrived for FlushTimeout (the peer is not going to take it):
+// Close never hangs, the far end then reads the session's error.
 func (st *sessionStream) Close() error {
 	s := st.s
+	d := s.FlushTimeout
+	if d == 0 {
+		d = defaultFlushTimeout
+	}
 	s.mu.Lock()
-	for !s.closed && len(s.unacked) > 0 {
+	start := time.Now()
+	var wake *time.Timer
+	for d > 0 && !s.closed && len(s.unacked) > 0 {
+		// Progress is the later of this Close's start and the last ack:
+		// a long flush that keeps moving is not cut off.
+		since := start
+		if s.ackedAt.After(since) {
+			since = s.ackedAt
+		}
+		left := d - time.Since(since)
+		if left <= 0 {
+			break
+		}
+		// sync.Cond has no timed wait: a timer broadcasts under s.mu, and
+		// the loop rechecks progress.
+		if wake == nil {
+			wake = time.AfterFunc(left, func() {
+				s.mu.Lock()
+				s.cond.Broadcast()
+				s.mu.Unlock()
+			})
+		} else {
+			wake.Reset(left)
+		}
 		s.cond.Wait()
 	}
+	cut := !s.closed && len(s.unacked) > 0
 	s.mu.Unlock()
+	if wake != nil {
+		wake.Stop()
+	}
+	if cut {
+		// Not ErrClosed: the far end must not read a clean io.EOF after a
+		// stream that lost its tail.
+		s.Close(ErrFlushTimeout)
+		return ErrFlushTimeout
+	}
 	s.Close(nil)
 	return nil
 }
+
+// ErrFlushTimeout is Stream's Close giving up on frames the peer did not
+// acknowledge within Session.FlushTimeout: they are dropped, and the
+// session closes with this error (the far end's reads return it).
+var ErrFlushTimeout = errors.New("securelink: the peer acknowledged nothing within the flush timeout; unacknowledged data was dropped")

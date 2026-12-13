@@ -95,8 +95,8 @@ Live against api.anthropic.com through dun. Gaps, proposals, next steps and bloc
 Everything shipped, slices 1–N and the lifecycle, files, money and OAuth work, the capability record slices, the corrallm v0.24.0 upgrade: `plan/done.md`.
 
 ## Dogfooding findings from boxrun (2026-12-13), to fix after the security merges
-1. `Limits` has no CPU cap (cpu.max). CPUWeight is written on the box's own cgroup, which has no siblings, so it has no effect. Add CPUMax, and apply the weight one level up, or document it.
-2. There is no helper to find or make a delegated `CgroupParent`. The tests, docker.go and boxrun each work it out separately.
-3. KindHost refuses Limits and Cgroup. A host-kind run should be able to take a cgroup with limits.
+1. `Limits` has no CPU cap (cpu.max). CPUWeight is written on the box's own cgroup, which has no siblings, so it has no effect. Add CPUMax, and apply the weight one level up, or document it. DONE: `Limits.CPUMax` (thousandths of a CPU, cpu.max; docker --cpus; a ceiling in the raise/lower labels and MaxLimits); CPUWeight documented as a share among the box cgroup's siblings under its CgroupParent, the session-level weight goes on a DelegatedCgroup parent.
+2. There is no helper to find or make a delegated `CgroupParent`. The tests, docker.go and boxrun each work it out separately. DONE: `isolation.DelegatedCgroup(name)` (beside this process's cgroup, else app.slice; a slice under a slice, so docker takes it); boxrun, the tests and dockerSlice use it.
+3. KindHost refuses Limits and Cgroup. A host-kind run should be able to take a cgroup with limits. DONE: KindHost takes Spec.Cgroup, or CgroupParent + Limits (cloned into its own cgroup, removed at release, in the handover record); limits.cgroup claimed only then. boxrun -host uses it.
 4. A named mount can't share the user's warm build cache. Shared RW is refused, and an owner-scoped mount starts cold. Allow it opt-in, with cache.no-poison dropped (the claim logic already does that).
 5. There is no admission across processes. A LocalHost belongs to one process. A machine-wide slot budget (boxrun's flock slots) may belong in isolation.

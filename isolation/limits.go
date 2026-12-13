@@ -37,8 +37,10 @@ package isolation
 //	limits.<field>.from = the current value ("max": unlimited)
 //	limits.<field>.to   = the asked value
 //
-// with <field> memory_high, memory_max, cpu_weight or pids (Limits.String's
-// names). They are added to the box's own labels, and any box label under
+// with <field> memory_high, memory_max, cpu_weight, pids or cpu_max
+// (Limits.String's names). cpu_max is a ceiling like the memory fields and
+// pids: unset is unlimited ("max"), so setting one where there was none is
+// a lowering, and HostPolicy.MaxLimits.CPUMax refuses a box with none. They are added to the box's own labels, and any box label under
 // "limits." is dropped from that Access first: a box's labels are its
 // acquirer's words, and must not be able to pre-answer the direction.
 //
@@ -82,14 +84,14 @@ type limitChange struct {
 }
 
 // limitFields is Limits by field name, in Limits.String's order.
-func limitFields(l Limits) [4]struct {
+func limitFields(l Limits) [5]struct {
 	name string
 	v    int64
 } {
-	return [4]struct {
+	return [5]struct {
 		name string
 		v    int64
-	}{{"memory_high", l.MemoryHigh}, {"memory_max", l.MemoryMax}, {"cpu_weight", l.CPUWeight}, {"pids", l.Pids}}
+	}{{"memory_high", l.MemoryHigh}, {"memory_max", l.MemoryMax}, {"cpu_weight", l.CPUWeight}, {"pids", l.Pids}, {"cpu_max", l.CPUMax}}
 }
 
 // limitOrder is a field's value as a point on its "how loose" scale: unset
@@ -182,6 +184,9 @@ func mergeLimits(cur, asked Limits) Limits {
 	}
 	if asked.Pids != 0 {
 		cur.Pids = asked.Pids
+	}
+	if asked.CPUMax != 0 {
+		cur.CPUMax = asked.CPUMax
 	}
 	return cur
 }

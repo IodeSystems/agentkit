@@ -62,8 +62,8 @@ type HostPolicy struct {
 	Resources map[string]ResourceRegistration
 	// MaxLimits is the host's ceiling on every box's Limits, per field
 	// (0: none on that field). An Acquire whose Spec (after the Filter)
-	// asks more, or leaves a ceilinged field unset (unlimited memory or
-	// pids; cpu_weight's unset is the kernel's 100), is refused, and so is
+	// asks more, or leaves a ceilinged field unset (unlimited memory, pids
+	// or cpu_max; cpu_weight's unset is the kernel's 100), is refused, and so is
 	// a SetLimits above it, the owner's included: no grant lifts it
 	// (limits.go).
 	MaxLimits Limits

@@ -25,7 +25,13 @@ func stranger(t *testing.T, f *fixture) io.ReadWriteCloser {
 	cl := &securelink.ResumeClient{Prologue: Prologue, Static: kp, PeerStatic: f.key.Public,
 		// Before the session reads, as a member does: the Manager's
 		// isolation.hello comes at once.
-		OnSession: func(s *securelink.Session) { stream = s.Stream() }}
+		OnSession: func(s *securelink.Session) {
+			stream = s.Stream()
+			// A dropped transport ends the session: nothing redials a
+			// stranger, and with Linger 0 its Send waited for one for good
+			// (a 10-minute hang under load, not a failure).
+			s.Linger = 15 * time.Second
+		}}
 	s, _, err := cl.Connect(t.Context(), securelink.FrameConn(c))
 	if err != nil {
 		t.Fatal(err)
@@ -43,14 +49,21 @@ func TestAStrangersEndlessLineBeforeTheHelloIsCutOffNotBuffered(t *testing.T) {
 	st := stranger(t, f)
 	chunk := bytes.Repeat([]byte("a"), 64<<10)
 	sent := 0
+	var werr error
 	for sent < 256<<20 {
-		if _, err := st.Write(chunk); err != nil {
+		if _, werr = st.Write(chunk); werr != nil {
 			break
 		}
 		sent += len(chunk)
 	}
 	if sent >= 256<<20 {
 		t.Fatalf("the Manager took %d MiB of one line before member.hello", sent>>20)
+	}
+	// The Manager ended the session itself, saying why: not a flush of a
+	// link whose acks sat behind its own wedged reader, ended (if at all)
+	// by a write timeout or a clean close that names nothing.
+	if werr == nil || !strings.Contains(werr.Error(), "member.hello") {
+		t.Errorf("the stranger's write ended with %v, not the pre-hello cap", werr)
 	}
 }
 

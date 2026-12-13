@@ -70,10 +70,25 @@ type Overlay struct {
 type Limits struct {
 	MemoryHigh int64 `json:"memory_high,omitempty"`
 	MemoryMax  int64 `json:"memory_max,omitempty"`
-	// CPUWeight is cpu.weight, 1..10000 (100 is the kernel default).
+	// CPUWeight is cpu.weight, 1..10000 (100 is the kernel default): a
+	// SHARE among the box's cgroup's siblings when the CPU is contended,
+	// not a cap. It is written on the box's own cgroup, so the siblings it
+	// competes with are the other boxes made under the same CgroupParent
+	// (with a docker box: the other containers in its slice). A box alone
+	// under its parent gets nothing from it: to weigh a session's boxes
+	// against the rest of the machine, give the session a parent of its own
+	// (DelegatedCgroup) and set cpu.weight on that parent, which competes
+	// with ITS siblings. For a ceiling that holds on an idle machine too,
+	// use CPUMax.
 	CPUWeight int64 `json:"cpu_weight,omitempty"`
 	// Pids is pids.max.
 	Pids int64 `json:"pids,omitempty"`
+	// CPUMax is cpu.max as thousandths of a CPU: 1500 lets the box use one
+	// and a half CPUs' worth of time per period, however idle the machine
+	// (a quota of 150 ms per 100 ms period, spread over any number of
+	// cores). Thousandths keep it an exact integer like every other field;
+	// the least the kernel takes is 10 (a 1 ms quota). docker: --cpus.
+	CPUMax int64 `json:"cpu_max,omitempty"`
 }
 
 // IsZero is true when no limit is set.
@@ -83,10 +98,7 @@ func (l Limits) IsZero() bool { return l == Limits{} }
 // ("memory_max=1073741824 pids=64"); "" when none is.
 func (l Limits) String() string {
 	var parts []string
-	for _, f := range []struct {
-		name string
-		v    int64
-	}{{"memory_high", l.MemoryHigh}, {"memory_max", l.MemoryMax}, {"cpu_weight", l.CPUWeight}, {"pids", l.Pids}} {
+	for _, f := range limitFields(l) {
 		if f.v != 0 {
 			parts = append(parts, f.name+"="+strconv.FormatInt(f.v, 10))
 		}

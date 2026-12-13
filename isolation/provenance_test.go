@@ -136,8 +136,9 @@ func TestTheHostProviderRefusesAWallItLacks(t *testing.T) {
 		"Network":   {Network: NetNone},
 		"Rules":     {Rules: []Rule{{}}},
 		"HostPorts": {HostPorts: []int{5432}},
-		"Limits":    {Limits: Limits{Pids: 10}},
-		"Cgroup":    {Cgroup: "/sys/fs/cgroup/x"},
+		// Limits and Cgroup are taken through a cgroup now (hostdriver.go);
+		// Limits with no cgroup to put them on fail closed
+		// (TestAHostKindRunTakesLimitsThroughADelegatedCgroup).
 	} {
 		spec.Kind = KindHost
 		_, err := Command(t.Context(), spec, ExecSpec{Argv: []string{"true"}})

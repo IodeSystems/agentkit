@@ -558,16 +558,24 @@ func TestABoxResolvesItsOwnHostnameToLoopbackInEveryMode(t *testing.T) {
 		t.Skip("no getent")
 	}
 	name, _ := os.Hostname()
+	// The name the box ITSELF reads (its UTS name), not the host's: pasta
+	// renames the netns it spawns "pasta-<host>", and a box that inherited
+	// that had a hosts file naming "<host>" only, so its own name missed.
 	check := func(t *testing.T, sc *RemoteScope) {
 		var out syncBuf
-		p, err := sc.Exec(t.Context(), ExecSpec{Argv: []string{"getent", "ahosts", name}, Stdout: &out})
+		p, err := sc.Exec(t.Context(), ExecSpec{Argv: []string{"/bin/sh", "-c", `n=$(cat /proc/sys/kernel/hostname); echo "$n"; exec getent ahosts "$n"`}, Stdout: &out})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if st, _ := p.Wait(); st.Code != 0 {
-			t.Fatalf("getent ahosts %s: %+v", name, st)
+		st, _ := p.Wait()
+		own, rest, _ := strings.Cut(out.String(), "\n")
+		if own != name {
+			t.Errorf("the box is named %q, not the host's %q that its hosts file names", own, name)
 		}
-		for _, l := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		if st.Code != 0 {
+			t.Fatalf("getent ahosts %s (the box's own name): %+v", own, st)
+		}
+		for _, l := range strings.Split(strings.TrimSpace(rest), "\n") {
 			if f := strings.Fields(l); len(f) > 0 && f[0] != "127.0.0.1" && f[0] != "::1" {
 				t.Errorf("the box's own name resolved to %s", f[0])
 			}
