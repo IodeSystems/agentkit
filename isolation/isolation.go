@@ -137,6 +137,35 @@ type Spec struct {
 	// docker box without one is unavailable. The image must be the host's
 	// arch: there is no emulation.
 	Image string `json:"image,omitempty"`
+
+	// GPUs are the NVIDIA cards the box gets (gpu.go): empty is none (the
+	// box's /dev has no nvidia node, its argv no GPU bind, its env no CUDA
+	// variable); ["all"] is every card on the host; else GPU UUIDs as
+	// nvidia-smi -L prints them ("GPU-…"). An unknown or repeated UUID,
+	// "all" beside a UUID, or a MIG instance fails Create, naming it: never
+	// another card. bwrap and docker-rootless only (lima has no
+	// passthrough). The box's env gets CUDA_DEVICE_ORDER=PCI_BUS_ID and
+	// CUDA_VISIBLE_DEVICES=its UUIDs unless Env sets them; inside, cards
+	// renumber from 0, so name them by UUID. Not accounted or limited: a
+	// box with a card can use all of its memory. Command refuses it.
+	GPUs []string `json:"gpus,omitempty"`
+	// GPUExclusive refuses (ErrBusy, naming the holder) a card another box
+	// on this host holds, or one a host process holds (nvidia-smi
+	// --query-compute-apps at Acquire), and makes later requests for it
+	// fail: exclusive among boxes and the host processes NVML shows at
+	// Acquire; a process that opens the card later is not prevented.
+	// Without it cards are shared. Only with GPUs.
+	GPUExclusive bool `json:"gpu_exclusive,omitempty"`
+	// GPUProfiling also binds /dev/nvidia-uvm-tools: the driver's
+	// profiling and event interface (performance counters, and the
+	// unified-memory activity of the card's processes, other boxes' and
+	// the host's included). Off, a profiler in the box finds no counters.
+	// Only with GPUs.
+	GPUProfiling bool `json:"gpu_profiling,omitempty"`
+	// gpu is the host's resolved binding (Acquire): the driver binds it,
+	// so the cards started are the ones the ledger holds.
+	gpu *gpuPlan
+
 	// Resources are box-scoped services from providers (a database, a
 	// cache), acquired with the box (a prestart one before it starts, its
 	// mounts the box's) and removed at Release (resource.go,
@@ -291,6 +320,9 @@ type BoxInfo struct {
 	// Machine is the history of the machine the box runs on, as the fleet
 	// knows it (reuse.go); zero on a LocalHost, which keeps none.
 	Machine MachineHistory `json:"machine,omitzero"`
+	// GPUs is the cards the box holds and how (Spec.GPUs resolved: "all"
+	// is every card's UUID).
+	GPUs []GPUHold `json:"gpus,omitempty"`
 }
 
 // Usage is what a box, workspace or run used.
@@ -314,6 +346,11 @@ type Usage struct {
 	// Resources is each box resource's usage by Resource.Name, with each
 	// metric's provenance (resource.go).
 	Resources map[string]ResourceUsage `json:"resources,omitempty"`
+	// GPUs is the box's GPU memory per card it holds (Box.Usage only): its
+	// processes' use, measured by nvidia-smi on the host. When it cannot
+	// be measured NotMeasured says "gpu.memory" and GPUs is empty: never
+	// a 0 for unknown.
+	GPUs []GPUUsage `json:"gpus,omitempty"`
 }
 
 // Capacity is what a host offers. Placement reads it; this package does not
@@ -329,6 +366,9 @@ type Capacity struct {
 	Kinds []Probe `json:"kinds"`
 	// Held is the boxes live now.
 	Held []BoxInfo `json:"held,omitempty"`
+	// GPUs is the host's NVIDIA cards, each with its memory and the boxes
+	// holding it (shared or exclusive): what a placement reads.
+	GPUs []GPUState `json:"gpus,omitempty"`
 }
 
 // Health is a host's load sample.
@@ -343,6 +383,11 @@ type Health struct {
 	// tainted host refuses Acquire, naming them, until a person clears
 	// them. The full Taint, with its report, is through host.taints.
 	Tainted []string `json:"tainted,omitempty"`
+	// GPUs is the cards with their holders, from the driver's /proc list
+	// (no process run); a card the host had and the driver no longer
+	// lists is there with Missing set, and its UUID in GPUsMissing.
+	GPUs        []GPUState `json:"gpus,omitempty"`
+	GPUsMissing []string   `json:"gpus_missing,omitempty"`
 }
 
 // Host is one machine's isolations: capacity, then boxes. A host agent

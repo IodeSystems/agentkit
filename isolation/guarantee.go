@@ -60,6 +60,17 @@ const (
 	GEnvClean Guarantee = "env.clean"
 	// GLinuxSame: the same Linux userland as CI (the host's or an image's).
 	GLinuxSame Guarantee = "linux.same"
+	// GDevGPU: the box can use its GPUs (Spec.GPUs): nvidia-smi -L inside
+	// the box exits 0 and lists every one of them. Claimed per box, only
+	// after that check ran in it (gpu.go): never from the probe alone.
+	GDevGPU Guarantee = "dev.gpu"
+	// GDevGPUScoped: the box sees ONLY its GPUs: no other card's
+	// /dev/nvidia<N> node is present or openable in it, and nvidia-smi -L
+	// lists exactly the requested cards. Measured per box like dev.gpu;
+	// never claimed for "all" (no other card to be scoped from). It is not
+	// exclusivity: other boxes and host processes may share the card
+	// (Spec.GPUExclusive is that).
+	GDevGPUScoped Guarantee = "dev.gpu-scoped"
 )
 
 // Provenance is how a guarantee is known (design §7, dun + aw4): a wall
@@ -100,7 +111,7 @@ func accepts(accept []Provenance, pv Provenance) bool {
 }
 
 // AllGuarantees is the vocabulary, in the model's table order.
-var AllGuarantees = []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GNetTCPPorts, GLimitsCgroup, GEnvClean, GLinuxSame}
+var AllGuarantees = []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GNetTCPPorts, GLimitsCgroup, GEnvClean, GLinuxSame, GDevGPU, GDevGPUScoped}
 
 // Policy is what a project asks of the box its code runs in (dun.json,
 // .dun/isolation.json, aw4's config).
@@ -147,6 +158,10 @@ type Probe struct {
 	StartCost time.Duration `json:"start_cost"`
 	// Detail is the probe's facts (a landlock ABI, a bwrap version).
 	Detail map[string]string `json:"detail,omitempty"`
+	// GPUs is the host's NVIDIA cards as this driver's probe read them
+	// (gpu.go), whatever the box asks for: a caller checks a configured
+	// UUID, or chooses a card, before Acquire.
+	GPUs []GPU `json:"gpus,omitempty"`
 }
 
 // Meets reports whether p delivers g in full, PROBED: a declared or

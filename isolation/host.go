@@ -183,6 +183,9 @@ func unbuiltSpec(spec Spec) error {
 		// A LocalHost has no name of its own to match yet.
 		return fmt.Errorf("isolation: Spec.Target %q: a local host takes only an untargeted box: %w (design §10b)", spec.Target, ErrNotImplemented)
 	}
+	if err := checkGPUSpec(spec); err != nil {
+		return err
+	}
 	return checkReuse(spec)
 }
 
@@ -295,6 +298,11 @@ type LocalHost struct {
 	clk      resClock
 	rqMu     sync.Mutex
 	rq       map[string]*resQueue
+
+	// gpu is where the host's GPU facts are read (gpu.go; a test's fake),
+	// gpus who holds which card.
+	gpu  gpuSource
+	gpus gpuLedger
 }
 
 // NewLocalHost makes a host. With a TaintStore it loads the taints a
@@ -342,7 +350,10 @@ func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
 	root.relay = newMCPRelayHost(cfg.MCPAuth, root.rec)
 	h := &LocalHost{cfg: cfg, root: root, leases: leases, boxes: map[string]*localBox{}, taints: taints,
 		docker:   newDockerDriver(cfg.Docker, cfg.AgentPath),
-		instance: crand.Text()[:16], clk: realClock{}, rq: map[string]*resQueue{}}
+		instance: crand.Text()[:16], clk: realClock{}, rq: map[string]*resQueue{}, gpu: hostGPUs}
+	// The cards the host has now, so a Health can say which went missing
+	// (the driver's /proc list: no process run).
+	h.gpus.known, _ = h.gpu.procGPUs()
 	if cfg.StateDir != "" {
 		if h.state, err = openResState(cfg.StateDir, h.instance); err != nil {
 			return nil, err
@@ -419,6 +430,8 @@ type localBox struct {
 	wsPending map[string]bool
 	// res is the box's resources (resourcehost.go).
 	res *boxResHost
+	// gpus is the cards the box holds (gpu.go).
+	gpus []GPUHold
 }
 
 func (h *LocalHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) {
@@ -436,6 +449,9 @@ func (h *LocalHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) 
 	}
 	_, box, hr, err := h.applyPolicy(ctx, IdentityFrom(ctx), spec, false)
 	if err != nil {
+		return Resolution{}, err
+	}
+	if _, err := h.gpu.plan(ctx, box); err != nil {
 		return Resolution{}, err
 	}
 	res, _, err := pick(box, hr)
@@ -563,6 +579,26 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	h.next++
 	id := "box-" + strconv.Itoa(h.next)
 	h.mu.Unlock()
+	// The box's GPUs (gpu.go): resolved on this host and held before
+	// anything starts, freed if it does not; the driver binds exactly
+	// the cards held.
+	gplan, err := h.gpu.plan(ctx, bound)
+	if err != nil {
+		return nil, Resolution{}, err
+	}
+	var gholds []GPUHold
+	if gplan != nil {
+		if gholds, err = h.gpus.hold(ctx, h.gpu, id, gplan, bound.GPUExclusive); err != nil {
+			return nil, Resolution{}, err
+		}
+		defer func() {
+			if err != nil {
+				h.gpus.free(id)
+			}
+		}()
+		bound.gpu = gplan
+		bound.Env = gpuEnv(bound.Env, gplan, res.Kind)
+	}
 	// The box's own secrets, decided and resolved before anything starts:
 	// box.init carries the values, and a refused ref starts nothing.
 	secEnv, secFiles, err := h.boxSecrets(ctx, id, spec)
@@ -645,6 +681,22 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	// What THIS box gets (forSpec), not the driver's probe-wide claim.
 	pv := provided(fresh)
 	pv.Image = st.Provided.Image // the digest that ran (docker)
+	if gplan != nil {
+		// dev.gpu and dev.gpu-scoped are what the box's own check saw,
+		// never the probe's word; a required one it did not see fails
+		// the box closed.
+		dev, scoped, basis := measureGPUs(ctx, scope, gplan, res.Kind)
+		pv = withGPUMeasure(pv, dev, scoped, basis)
+		for _, g := range requiredGPU(bound, hr.floor) {
+			if !slices.Contains(pv.Guarantees, g) {
+				_ = scope.Close()
+				_ = st.Kill()
+				_ = st.Wait()
+				h.releaseFailed(Taint{Box: id, Owner: who.ID, Labels: spec.Labels}, st)
+				return nil, Resolution{}, fmt.Errorf("isolation: %s is required and the box's own GPU check did not measure it: %s", g, basis)
+			}
+		}
+	}
 	if err := h.initBox(ctx, scope, pv, secEnv, secFiles); err != nil {
 		_ = scope.Close()
 		_ = st.Kill()
@@ -654,7 +706,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	}
 	b := &localBox{h: h, id: id, spec: spec, pv: pv, owner: who.ID, created: time.Now(), hostname: st.Hostname,
 		st: st, scope: scope, pushed: map[TreeRef]bool{}, handles: 1,
-		ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}, res: newBoxResHost()}
+		ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}, res: newBoxResHost(), gpus: gholds}
 	// From here the box's release gives the prestart resources back.
 	h.adoptPrestart(b, pre)
 	adopted = true
@@ -770,7 +822,7 @@ func (b *localBox) info() BoxInfo {
 	u, _ := b.st.Usage()
 	u.WallMS = time.Since(b.created).Milliseconds()
 	return BoxInfo{ID: b.id, Spec: b.spec.Redacted(), Provided: b.pv, Owner: b.owner, Created: b.created, Attached: attached, Usage: u, Workspaces: nws,
-		Reattach: b.spec.Reattach, TreeResolved: b.treeResolved, Hostname: b.hostname}
+		Reattach: b.spec.Reattach, TreeResolved: b.treeResolved, Hostname: b.hostname, GPUs: slices.Clone(b.gpus)}
 }
 
 // Open is a new handle on a live box; it stops the orphan timer.
@@ -928,6 +980,7 @@ func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts 
 		rep.Errors = append(rep.Errors, wsErr.Error())
 	}
 	r.rep, r.err, r.ran = rep, errors.Join(errs...), true
+	h.gpus.free(b.id) // its cards, once nothing of it runs
 	h.forget(b, r)
 	close(r.done)
 	h.event(Event{Kind: "box.release", Access: &Access{Box: b.id, Target: why}, Cleanup: &rep})
@@ -1022,8 +1075,24 @@ func (h *LocalHost) Endpoints(ctx context.Context) ([]EndpointInfo, error) { ret
 
 func (h *LocalHost) Capacity(ctx context.Context) (Capacity, error) {
 	mi := meminfo()
-	return Capacity{Arch: runtime.GOARCH, OS: runtime.GOOS, Distro: hostDistro(), Cores: runtime.NumCPU(),
-		MemTotal: mi["MemTotal"], Kinds: h.probes()}, nil
+	c := Capacity{Arch: runtime.GOARCH, OS: runtime.GOOS, Distro: hostDistro(), Cores: runtime.NumCPU(),
+		MemTotal: mi["MemTotal"], Kinds: h.probes()}
+	// The cards as the probes read them (cached: a Capacity runs no
+	// nvidia-smi), else the driver's /proc list.
+	var gs []GPU
+	for _, p := range c.Kinds {
+		if len(p.GPUs) > 0 {
+			gs = p.GPUs
+			break
+		}
+	}
+	if gs == nil {
+		gs, _ = h.gpu.procGPUs()
+	}
+	if len(gs) > 0 {
+		c.GPUs = h.gpus.states(gs, false)
+	}
+	return c, nil
 }
 
 func (h *LocalHost) Health(ctx context.Context) (Health, error) {
@@ -1037,6 +1106,14 @@ func (h *LocalHost) Health(ctx context.Context) (Health, error) {
 	hl.Boxes = len(h.boxes)
 	h.mu.Unlock()
 	hl.Tainted = h.taintedIDs()
+	if gs, err := h.gpu.procGPUs(); err == nil {
+		hl.GPUs = h.gpus.states(gs, true)
+		for _, g := range hl.GPUs {
+			if g.Missing {
+				hl.GPUsMissing = append(hl.GPUsMissing, g.UUID)
+			}
+		}
+	}
 	return hl, nil
 }
 
@@ -1151,6 +1228,7 @@ func (x *boxHandle) SetLimits(ctx context.Context, l Limits) error { return x.b.
 func (x *boxHandle) Usage(ctx context.Context) (Usage, error) {
 	u := x.b.info().Usage
 	u.Resources = x.b.h.resourceUsage(ctx, x.b)
+	gpuUsage(ctx, x.b.h.gpu, x.b.gpus, x.b.st.Pids, &u)
 	return u, nil
 }
 

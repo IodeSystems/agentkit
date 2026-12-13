@@ -50,6 +50,10 @@ type Started struct {
 	// read the host's own name would wave through a ref the box agent
 	// takes as its loopback, and dial it ungated.
 	Hostname string
+	// Pids, when set, is the box's live processes by host pid: what a
+	// GPU's compute apps are matched against (Usage.GPUs). Nil: not
+	// measured.
+	Pids func() []int
 }
 
 var (

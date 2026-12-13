@@ -13,6 +13,10 @@ import (
 // `<agent> box`, and the tests pass os.Args[0] as the agent, so no binary
 // is built.
 func TestMain(m *testing.M) {
+	if dir := os.Getenv(fakeSMIEnv); dir != "" {
+		// nvidia-smi, faked (gpu_test.go): queries answered from dir.
+		os.Exit(fakeSMI(dir, os.Args[1:]))
+	}
 	if sc := os.Getenv(fakeDockerEnv); sc != "" {
 		// The docker CLI, faked (docker_test.go): a scenario's daemon.
 		os.Exit(fakeDocker(sc, os.Args[1:]))

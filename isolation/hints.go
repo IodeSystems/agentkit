@@ -100,8 +100,8 @@ func runsOn(k Kind, d Distro) bool {
 // hint may promise. A probe says what it delivers HERE.
 var kindCan = map[Kind][]Guarantee{
 	KindLandlock: {GFSWriteScoped, GFSGitRO, GCacheNoPoison, GNetTCPPorts, GLimitsCgroup, GEnvClean, GLinuxSame},
-	KindBwrap:    {GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GLimitsCgroup, GEnvClean, GLinuxSame},
-	KindDocker:   {GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GLimitsCgroup, GEnvClean, GLinuxSame},
+	KindBwrap:    {GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GLimitsCgroup, GEnvClean, GLinuxSame, GDevGPU, GDevGPUScoped},
+	KindDocker:   {GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GLimitsCgroup, GEnvClean, GLinuxSame, GDevGPU, GDevGPUScoped},
 	KindLima:     {GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GLimitsCgroup, GEnvClean, GLinuxSame},
 	KindSeatbelt: {GFSWriteScoped, GFSGitRO, GCacheNoPoison, GEnvClean},
 }
@@ -121,7 +121,10 @@ var kindCan = map[Kind][]Guarantee{
 //	service:<name>         a running service: service:dockerd-rootless
 //	                       service:cgroup-delegation
 //	image:<role>           a pinned image the owner configures: image:nft-helper
-var missingToken = regexp.MustCompile(`^(bin:[A-Za-z0-9._+-]+|dev:/[A-Za-z0-9._/+-]+|sysctl:[a-z0-9_.]+|kernel:[a-z0-9_-]+(>=[0-9]+)?|service:[a-z0-9._-]+|image:[a-z0-9._-]+)$`)
+//	lib:<soname>           a shared library the host lacks (the NVIDIA
+//	                       driver's userspace a docker GPU box binds):
+//	                       lib:libcuda.so.1 lib:libnvidia-ml.so.1
+var missingToken = regexp.MustCompile(`^(bin:[A-Za-z0-9._+-]+|lib:[A-Za-z0-9._+*-]+|dev:/[A-Za-z0-9._/+-]+|sysctl:[a-z0-9_.]+|kernel:[a-z0-9_-]+(>=[0-9]+)?|service:[a-z0-9._-]+|image:[a-z0-9._-]+)$`)
 
 // ValidMissing reports whether tok is a well-formed Missing token.
 func ValidMissing(tok string) bool { return missingToken.MatchString(tok) }
@@ -166,6 +169,13 @@ var InstallSteps = []InstallStep{
 	{Kind: KindDocker, When: "linux", Missing: "image:nft-helper",
 		Notes: []string{"set LocalHostConfig.Docker.NetHelper to a pinned image (name@sha256:<digest>) with nft and sleep: NetEgress and net.policy need it"}},
 	{Kind: KindLima, When: "darwin", Install: []string{"brew install lima"}},
+	// GPUs (gpu.go): the driver is the host's, whichever kind binds it.
+	{Kind: KindBwrap, When: "linux", Missing: "dev:/dev/nvidiactl", Notes: []string{"dev.gpu needs the NVIDIA kernel driver loaded (the distro's nvidia-driver package)"}},
+	{Kind: KindBwrap, When: "linux", Missing: "bin:nvidia-smi", Notes: []string{"dev.gpu needs nvidia-smi (the NVIDIA driver's utilities package): a box's GPU check runs it"}},
+	{Kind: KindBwrap, When: "linux", Missing: "dev:/dev/nvidia-uvm", Notes: []string{"CUDA needs nvidia-uvm loaded and its node made: sudo nvidia-modprobe -u -c=0"}},
+	{Kind: KindDocker, When: "linux", Missing: "dev:/dev/nvidiactl", Notes: []string{"dev.gpu needs the NVIDIA kernel driver loaded (the distro's nvidia-driver package)"}},
+	{Kind: KindDocker, When: "linux", Missing: "bin:nvidia-smi", Notes: []string{"dev.gpu needs nvidia-smi (the NVIDIA driver's utilities package): a box's GPU check runs it"}},
+	{Kind: KindDocker, When: "linux", Missing: "lib:libcuda.so.1", Notes: []string{"a docker GPU box binds the host's libcuda: install the driver's CUDA library package"}},
 }
 
 func (s InstallStep) matches(d Distro) bool {
