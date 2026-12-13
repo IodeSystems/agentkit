@@ -1,0 +1,1096 @@
+# isolation v0.50.0: design for what is not built yet
+
+Carl, 2026-12-13: "All in v0.50.0". This doc is the API diff to send to dun and aw4 before building. Base:
+`isolation` at afd899e, plus `Scope.Lookup` (in flight). Library rule (dun, Carl): every default is the SAFE
+one; a consumer loosens it. Every change ships with tests named for the failure they guard, the guardrail,
+race x3, darwin vet, and the Mac run.
+
+Names in `code` exist today unless marked NEW.
+
+---
+
+## 1. tree.push compression and the stream window (aw4 gap 4)
+
+Measured: 42 MB took 53-71 s to the Mac against 2-3 s for ssh's gzipped tar. Two causes: the tar is
+uncompressed, and `streamWindow` (peer.go) is a fixed 64 KiB of credit.
+
+```go
+// peer.go: features gains "tree.gzip"; Hello gains the receiver's window.
+var features = []string{..., "tree.gzip"}
+type Hello struct {
+	...
+	Window int `json:"window,omitempty"` // NEW: this side's initial receive credit per stream
+}
+
+// NEW: link options, on every constructor that makes a Peer.
+type LinkOptions struct {
+	// Window is this end's maximum receive credit per stream; the stream uses the smaller end's. 0 = 64 KiB,
+	// or 1 MiB with tree.gzip; max 16 MiB.
+	Window       int
+	TreeMaxBytes int64 // decompressed bytes one tree transfer may unpack; 0 = 8 GiB
+	TreeMaxFiles int   // entries one tree transfer may unpack; 0 = 1,000,000
+}
+func ServeHost(rw io.ReadWriteCloser, link Identity, h Host, cfg ServeHostConfig) *Peer // cfg.Link LinkOptions NEW
+type RemoteHostOptions struct{ ...; Link LinkOptions }                                   // NEW field
+```
+
+Wire: `tree.push {dir, stream, encoding}` and `tree.changes {dir, stream, encoding}`, where `encoding` is
+`"gzip"` or `""` (NEW). The client sends gzip only when the far Hello lists `tree.gzip`. Otherwise it sends a
+plain tar, so an old agent still works. It uses `compress/gzip` at BestSpeed, from the stdlib.
+`ProtocolVersion` goes to "1.1" (a minor bump; the feature is negotiated).
+
+- The window is set on BOTH sides (aw4): each Hello carries that end's maximum, and a stream uses the SMALLER
+  of the two. With compression on, the default maximum is 1 MiB (64 KiB without it).
+- Decompression limits, both directions: `LinkOptions.TreeMaxBytes` (decompressed, default 8 GiB) and
+  `TreeMaxFiles` (default 1,000,000). Over either the unpack stops, what it wrote is removed, and the call
+  errors. A limit is never raised by the far end.
+- Default: gzip when both sides offer it (no knob: it is never less safe).
+- Test: TestAPushedTreeIsGzippedWhenBothEndsOfferIt (count the bytes on the wire);
+  TestTheWindowIsTheSmallerOfTheTwoEnds; TestADecompressionBombStopsAtTheLimitAndLeavesNothing; push to an
+  agent without the feature still works.
+
+## 2. The cleanup report (aw4 5e, the fleet's taint)
+
+```go
+// NEW
+type CleanupReport struct {
+	Box            string     `json:"box"`
+	Clean          bool       `json:"clean"` // all below held
+	Killed         int        `json:"killed"`         // processes signalled
+	Reaped         bool       `json:"reaped"`         // the box's pid namespace / process group is empty
+	ScratchRemoved bool       `json:"scratch_removed"`
+	CgroupRemoved  bool       `json:"cgroup_removed"` // only for a cgroup the box OWNS; not part of Clean for a borrowed Spec.Cgroup
+	// NotChecked names checks this report did not run ("reaped", "scratch", "cgroup", "listeners"). Clean is
+	// true only when it is empty and every check held.
+	NotChecked     []string   `json:"not_checked,omitempty"`
+	ProcessesLeft  []LeftProcess `json:"processes_left,omitempty"` // what is still running, to act on
+	PathsLeft      []string      `json:"paths_left,omitempty"`     // scratch or mounts not removed
+	ListenersLeft  []Listener `json:"listeners_left,omitempty"`
+	ResourcesLeft  []string   `json:"resources_left,omitempty"` // sidecars, volumes (§4)
+	Errors         []string   `json:"errors,omitempty"`
+}
+type LeftProcess struct{ PID int; Argv []string; Cgroup string } // NEW
+var ErrDirty = errors.New("isolation: the box did not clean up") // NEW
+type Taint struct{ Box string; At time.Time; Report CleanupReport } // NEW: a taint keeps its report
+
+// CHANGED (pre-release, no shim)
+Host.Release(ctx, id string, opts ReleaseOptions) (CleanupReport, error) // error wraps ErrDirty when a check FAILED
+Started.Release func() (CleanupReport, error)
+OneShot.Release func() (Usage, CleanupReport, error) // was func() (Usage, error)
+```
+
+- Reaped is judged by what the box owns: its pid namespace (bwrap: the namespace's init is gone and
+  `kill(-pgid, 0)` returns ESRCH) or its container (`docker inspect`). Never by a cgroup the box doesn't own:
+  with a borrowed `Spec.Cgroup`, that cgroup still holds the caller's processes, so Clean never depends on it.
+- Wave 1's stub returns the explicit "not checked" report, which I picked over doing the real check: Wave 1
+  stays types-only, and the fleet needs "unknown" anyway (a Lima or remote report may not run every check).
+  It returns `{NotChecked: [all], Clean: false}` and a nil error. A NotChecked report never taints and never
+  returns ErrDirty; under a fleet it also never allows a wipe-reuse (§8). ErrDirty means a check RAN and
+  failed.
+- A dirty report taints the host: `Health.Tainted []string` (NEW: the box IDs whose cleanup failed). A fleet
+  member stops taking work (§10). A tainted LocalHost refuses Acquire, naming the tainting boxes; that is the
+  default, and `LocalHostConfig.AllowWhenTainted` (NEW) opts out. (The field is named as an opt-out, not
+  RefuseWhenTainted, so Go's zero value is the safe default.) `LocalHost.ClearTaint(id)` (NEW) is a person's
+  act. Taints persist across restarts through the optional `LocalHostConfig.Taints TaintStore` (NEW:
+  `Load(ctx) ([]Taint, error)`, `Save(ctx, []Taint) error`, in §10b's Store pattern); nil keeps them in
+  memory.
+- The report is actionable and OWNER ONLY: a non-owner's Release, Event or Health gets the report with
+  ProcessesLeft, PathsLeft and ListenersLeft emptied (Clean and the counts stay).
+- Wire, owner only (the `ownerOnly` set): `host.taints` returns `[]Taint` (what is left, not just ids) and
+  `host.clear-taint {box}`. Client: `RemoteHost.Taints(ctx) ([]Taint, error)` and `RemoteHost.ClearTaint(ctx,
+  box) error`, with `LocalHost.Taints`/`ClearTaint` the same. `Health.Tainted` lists the ids; the full Taint is
+  through `host.taints`. Clearing writes through the TaintStore (which now stores `[]Taint`), and each clear
+  is a `host.taint-cleared {box, who}` event in the root box's record.
+- The "box.release" event carries the report (`Event.Cleanup *CleanupReport`, NEW).
+- The wire: `host.release` returns the report.
+- Default: Release always reports. A dirty Release is an error, never silent.
+- Test: TestAReleaseThatLeavesAProcessIsDirtyAndTaintsTheHost (a child that escapes the process group on a
+  host with no cgroup); TestACleanReleaseSaysSo; TestABorrowedCgroupNeverDecidesClean;
+  TestATaintedHostRefusesAcquireByDefault; TestANotCheckedReportIsNeitherCleanNorDirty.
+
+## 3. Workspaces at Acquire (aw4 gap 6)
+
+`Spec.Workspace`, `Box.Workspace`, `WorkspaceSpec`, `Workspace`, `Lease` and `ResourceProvider` (renamed `LeaseProvider`, §4b) exist. host.go
+returns ErrNotImplemented. To build:
+
+```go
+type LocalHostConfig struct{ ...; Leases []LeaseProvider } // NEW: lease providers, by Name()
+
+type Workspace interface {
+	... // as today, plus:
+	PushTree(ctx context.Context, dir string, tar io.Reader) error              // NEW (dir "" = Dir)
+	Changes(ctx context.Context, dir string, tar io.Writer) ([]string, error) // NEW
+}
+
+// CHANGED: Apply names what it is bringing back (a box can hold several pushed trees).
+type ReleaseOptions struct {
+	Discard bool
+	Apply   func(where TreeRef, tar io.Reader, deleted []string) error `json:"-"`
+}
+type TreeRef struct{ Workspace, Dir string } // NEW; Workspace "" = the box's own
+```
+
+- Leases are granted at the host agent, which runs the providers (aw4's authority is host-side). The box agent
+  gets the rendered grants through a new wire call `ws.start {spec, grants}`: Env, Secrets, Ports, Files. The
+  box agent makes `Dir` and its own tmp, and every exec in the workspace gets the box's env, then the grants',
+  then the exec's.
+- Honest constraint: `Grant.Mounts` cannot be added to a running bwrap or docker box. A grant with Mounts is
+  refused for an existing box. At Acquire, with `Spec.Workspace`, they join the box's binds.
+- Dir defaults to the forked-worktree lease's path, else the box's Tree, else NEW `<box scratch>/ws/<name>`
+  (never /tmp). A relative Dir is resolved against the checkout (the Tree, or the worktree lease's path); an
+  absolute Dir must be inside the box's visible tree, else ErrDenied.
+- All or none at Acquire: if a lease fails, the granted ones are released in reverse and the box too, and
+  Acquire errors.
+- `WorkspaceSpec.Parent` stays ErrNotImplemented (open with Carl since the model).
+- Default: no providers registered, so a Lease names an unknown provider and is refused.
+- Test: TestAnAcquireWithAWorkspaceIsAllOrNone; TestAPushIntoAWorkspaceComesBackThroughApplyNamingIt;
+  TestAGrantWithMountsOnARunningBoxIsRefused.
+
+## 4. Rootless Docker driver, and Resources (aw4's spec)
+
+`KindDocker = "docker-rootless"` exists as a stub. It is driven through the `docker` CLI, so no SDK and no new
+dependency.
+
+```go
+type Spec struct {
+	...
+	// Image is the box's root filesystem, "name@sha256:<digest>" ONLY: a tag is refused, nothing is pulled at
+	// Acquire (aw4 provisions). Docker only; set on bwrap is an error.
+	Image string `json:"image,omitempty"` // NEW
+	// Resources are box-scoped services from providers, removed at Release (§4b).
+	Resources []Resource `json:"resources,omitempty"` // NEW
+}
+type Provided struct{ ...; Image string `json:"image,omitempty"` } // NEW: the digest that ran
+
+type LocalHostConfig struct{ ...; Docker DockerConfig } // NEW
+type DockerConfig struct {
+	// Host is the rootless socket; "" = unix://$XDG_RUNTIME_DIR/docker.sock.
+	Host string
+	// AgentPath is the linux box-agent of the IMAGE's arch, bind-mounted read-only at /.isolation/box-agent
+	// ("" = LocalHostConfig.AgentPath).
+	AgentPath string
+	// NetHelper is an owner-pinned image digest holding nft, run once per box with NET_ADMIN in the BOX's
+	// netns (--network container:<box>) to load the egress table before the agent starts. Empty: net.policy
+	// is not claimed and NetEgress is refused (fail closed); NetNone and NetFull run.
+	NetHelper string
+}
+```
+
+Probe:
+- Available only with a ROOTLESS daemon: `docker info` reports `SecurityOptions` name=rootless, and the socket
+  is the user's own. A rootful socket or docker-group access is refused with `Missing: ["service:dockerd-rootless"]`.
+- `limits.cgroup` needs cgroup v2 delegation of cpu, memory and pids to the user's slice, else `Missing:
+  ["service:cgroup-delegation"]`.
+- `Missing` also names `bin:docker` and `image:nft-helper` (token grammar, §10d).
+
+Start:
+- Start order (aw4), `--pull never` on EVERY image:
+  1. a holder container (the NetHelper image, `sleep`), which owns the box's netns;
+  2. the NetHelper loads the egress table in that netns, then READS IT BACK (`nft list table inet box`) and
+     compares; a mismatch or failure stops the start, nothing runs;
+  3. the box joins it: `docker run -i --rm --init --network container:<holder> --cap-drop ALL
+     --security-opt no-new-privileges --label agentkit.isolation.host=<hostID> --label
+     agentkit.isolation.box=<boxID> --tmpfs /tmp --tmpfs /run/isolation ... <Image> /.isolation/box-agent
+     box`. The link is its stdio. The box is the container's userns root, which is the host user.
+- Network: NetNone gives the holder `--network none`. NetEgress gives it the default bridge (rootlesskit or
+  slirp) plus the table. The table is `egressTable(allow)` from bwrap.go, the same rules, with Rules allows
+  ahead of the reject: the gateway (10.0.2.2), the host's own addresses and RFC 1918/ULA/link-local are refused
+  unless a Rule allows them. Nothing is published (no `-p`).
+- Mounts: The Tree is bind-mounted read-write, Mounts are bind-mounted, named mounts (§6) are docker volumes
+  `agentkit-<scopekey>-<name>`, and no other host path is.
+- Limits: `--memory` (MemoryMax), `--memory-reservation` (MemoryHigh), `--cpu-shares` (CPUWeight scaled),
+  `--pids-limit`. `Spec.Cgroup` is refused; `CgroupParent` maps to `--cgroup-parent` under the user slice.
+- Usage comes from `docker stats --no-stream` (cpu, mem), and memory.peak from the container's cgroup when it
+  can be read, else NotMeasured.
+- The reaper removes containers (and holders and sidecars) only of a host instance that is DEAD by real
+  liveness. Each host instance holds an flock on `<state dir>/instance-<id>.lock` while it lives, and the lock
+  file records pid plus start time. Dead means the lock can be taken, or the pid's start time differs. "Not my
+  instance" is never enough, so two daemons side by side during a handover never kill each other's boxes.
+  Kill is `docker kill` of the box, its holder and its sidecars.
+- Arch: the image's arch must equal the host's (`docker image inspect`). No emulation (linux.same).
+- Provided: Kind docker-rootless, Version = the server version, Image = the digest.
+
+- Test (docker): TestADockerBoxRefusesATagAndARootfulSocket (fakes the docker binary by re-execing the test
+  binary, as scale_test does); TestADockerBoxCannotReachAPrivateAddressOrTheGateway (a REAL refused connect inside a real
+  box, here and on the Surface, not a reading of the table); TestTheReaperSparesALiveHandoverPeer;
+  TestTheReaperRemovesADeadHostsContainers.
+
+### 4b. Resource providers (Carl; REOPENED: the per-kind §4b dun and aw4 approved is replaced)
+
+A box-scoped service (a database, a cache, a queue) is a PROVIDER with lifecycle verbs, not a kind the library
+knows. The library ships the mechanism only; Postgres is an examples catalog (§4c).
+
+Naming: the existing lease interface `ResourceProvider` (workspace.go: `Name`, `Acquire(LeaseRequest)`) is
+renamed `LeaseProvider` (pre-release, no shim), and §3's `LocalHostConfig.Resources` becomes `Leases
+[]LeaseProvider`. `ResourceProvider` is this one.
+
+```go
+type ResourceProvider interface { // NEW (resource.go)
+	Name() string
+	// Acquire is idempotent per (box, name): a second call returns the same facts. The handle is persisted
+	// at the host (<state dir>/resources/<box>.json) BEFORE the facts are returned, so the reaper can Destroy
+	// after a crash.
+	Acquire(ctx context.Context, req ResourceRequest) (ResourceHandle, ResourceFacts, error)
+	Check(ctx context.Context, h ResourceHandle) (ready bool, reason string, err error)
+	Clean(ctx context.Context, h ResourceHandle) error // back to the known state, between uses
+	Release(ctx context.Context, h ResourceHandle) error
+	// Destroy is forced and idempotent: safe on a half-made or already-gone resource.
+	Destroy(ctx context.Context, h ResourceHandle) error
+	// Usage is cheap and idempotent; it must not fail on a half-made resource (report NotMeasured).
+	Usage(ctx context.Context, h ResourceHandle) (ResourceUsage, error)
+}
+type ResourceRequest struct {
+	Box, Name string
+	// Key is derived by the LIBRARY: a stable hash of (owner, box, name). A host-side provider names every
+	// object it creates from Key, never from Params (dun).
+	Key       string
+	Owner     string            // the box's owner (for keying on a shared service)
+	Labels    map[string]string // the box's labels (project, class)
+	Config    map[string]any    // the registration's (owner) config; nil for a box-run manifest
+	Params    map[string]string // the caller's, already checked against AllowParams
+}
+type ResourceHandle json.RawMessage // the provider's own state; opaque to the library
+type ResourceFacts struct {
+	Env   map[string]string `json:"env"`   // merged into every exec's env, after the box's
+	Addrs []string          `json:"addrs"` // host:port the box uses
+	// Secrets (a password, a URL carrying one) are delivered like ExecSpec.Secrets and masked (§9): never
+	// recorded, listed, or visible through Redacted. Env is NOT secret.
+	Secrets map[string]string `json:"-"`
+	AppliesTo string `json:"applies_to"` // "new execs": jobs already running keep their env
+	// Provided states the isolation this resource gives, with its provenance (§7).
+	Provided ResourceProvided `json:"provided"`
+}
+type ResourceProvided struct {
+	Isolation  string     `json:"isolation"` // "process" (own server) | "logical" (own database on a shared one)
+	Provenance Provenance `json:"provenance"`
+	Basis      string     `json:"basis,omitempty"`
+}
+
+// Every metric says how it was obtained; Prov "" is NotMeasured, never a silent 0.
+type Metric struct {
+	Value int64      `json:"value"`
+	Prov  MetricProv `json:"prov,omitempty"`
+}
+type MetricProv string // "measured" | "estimated" | "" (not measured)
+type ResourceUsage struct {
+	CPUMS, ReadBytes, WriteBytes Metric // cumulative, MONOTONIC
+	MemoryCurrent, MemoryPeak    Metric
+	DiskBytes                    Metric
+}
+type Usage struct{ ...; Resources map[string]ResourceUsage `json:"resources,omitempty"` } // NEW
+
+type Resource struct { // Spec.Resources []Resource (NEW)
+	// Name is a registration's name ("aw4-db") when Manifest is nil; else the box's own name for its box-run
+	// manifest. Also the env/usage key.
+	Name     string            `json:"name"`
+	Manifest *Manifest         `json:"manifest,omitempty"` // a BOX-run manifest, defined by the Spec
+	Params   map[string]string `json:"params,omitempty"`   // optional; for a registration, only its AllowParams
+}
+// Name-first (dun; Carl's `resources acquire aw4-db`): a registration is a named, project-tuned provider
+// plus ALL its config. Every caller names it; the common case passes no params.
+type HostPolicy struct{ ...; Resources map[string]ResourceRegistration } // NEW (§6)
+type ResourceRegistration struct {
+	Provider    ResourceProvider
+	Config      map[string]any // template, server, allow-lists, url params, allow_createdb, ...
+	AllowParams []string       // the only params a caller may set; any other is refused, naming it
+}
+type LocalHostConfig struct{ ...; ResourceSample time.Duration }   // NEW: usage sample period; 0 = 60 s
+```
+
+Lifecycle at the host:
+- Acquire: providers run in Spec order after the box starts and before Main. Each Acquire, then Check until
+  ready, bounded by `Manifest.ReadyTimeout` (default 30 s). Never ready fails the Acquire closed, with the
+  last reason, after Destroy of every resource made so far and Release of the box (all or none, as §3).
+- `Box.CleanResource(ctx, name)` (NEW; wire `box.resource-clean {name}`, owner or the box's holder) runs Clean
+  then Check.
+- On a running box (NEW; wire `box.resource-acquire {name, params}`, `box.resource-release {name, force}`,
+  `box.resources`):
+
+```go
+func (b Box) AcquireResource(ctx context.Context, name string, params map[string]string) (ResourceFacts, error)
+func (b Box) ReleaseResource(ctx context.Context, name string, opts ResourceReleaseOptions) error
+type ResourceReleaseOptions struct{ Force bool }
+func (b Box) Resources(ctx context.Context) ([]HeldResource, error)
+type HeldResource struct {
+	Name  string
+	Ready bool
+	Facts ResourceFacts // Secrets always empty here
+	Usage ResourceUsage
+}
+```
+  - Gated as `resource.host` before the provider runs, like the start path. Allowed for the owner or the box's
+    holder; Sideways otherwise, so denied without an Authorizer. On the root box: owner only.
+  - Idempotent per (box, name): a second acquire returns the same facts. The handle is persisted before it
+    returns, as at start. The resource is still released with the box and appears in its report.
+  - The facts' Env and Secrets apply to execs started AFTER the acquire; running jobs do not change.
+    `ResourceFacts.AppliesTo` (NEW, "new execs") says so in the returned facts.
+  - A failed ReleaseResource dirties the box (taint, §2), exactly as at release, and Destroy runs at once.
+  - In use (aw4): the box agent records which execs got the resource's Env and Secrets, meaning those started
+    after the acquire, jobs included. If any is still running, ReleaseResource is refused with the existing
+    `ErrBusy`, naming the exec and job IDs (no new ErrInUse; Release already uses ErrBusy for a pushed tree).
+    With `Force`, those execs are killed and reaped first (process group or pid ns, as Release does), then the
+    provider's Release runs; on failure Destroy runs and the box is dirtied and tainted as usual. An exec
+    started BEFORE the acquire never blocks. Box Release is always Force for every resource.
+- Release: each provider's Release runs before the box's own cleanup, in reverse order. The outcome is in
+  `CleanupReport.Resources []ResourceRelease{Name, OK, Error}` (NEW). A failed Release makes the report dirty
+  (ErrDirty, taint, §2) and Destroy runs at once; what Destroy could not remove is in `ResourcesLeft`.
+- Destroy is also called by the reaper (a dead host instance's persisted handles, §4's liveness rule) and by
+  `ClearTaint` for the taint's leftovers. A clear whose Destroy fails stays tainted.
+- Usage: sampled every `ResourceSample` and ALWAYS once at Release (before it). Each sample is a
+  `resource.usage {box, name, labels, usage}` event in the box's record, so a host can attribute by project or
+  class. `Box.Usage` and the final `Usage` carry `Resources`.
+- `isolation.Command` (OneShot) refuses a Spec with Resources: there is no box agent to run or remove one.
+
+Trust, by where the provider runs:
+- A provider that runs INSIDE the box (a Manifest with `Where: "box"`, run by the box agent in the box's netns,
+  pid ns and cgroup) is box code: any Spec may define it, and it is contained like Main.
+- A provider that runs ON THE HOST (against a shared service, or one that starts containers) is registered by
+  the host owner in `HostPolicy.Resources`. A Spec may only NAME it (`Resource.Name`), never define it: a
+  Spec carrying a Manifest with `Where: "host"` is refused. Each use is gated by the Authorizer as op
+  `resource.host` (NEW `OpHostResource`; Target the provider name, TargetLabels the box's, `Access.Params`
+  NEW the Spec's params; Sideways for a non-owner, so it fails closed without an Authorizer), checked before
+  Acquire runs.
+- Host-side providers never take an object's identity from the Spec (dun, blocking):
+  - Everything they create is named from `ResourceRequest.Key`. Names of things on a shared service (user,
+    database) are DERIVED, not params at all.
+  - Server address and port belong to the owner's registration, never to the Spec.
+  - A param that names a SHARED object (a template) must be on an owner allow-list in the registration; any
+    other value is refused.
+  - Release, Destroy and Clean act only on what the persisted handle names. The host writes the handle from
+    the provider's Acquire output; a handle is never taken from a Spec or a client.
+  - Params are hostile input. Host-side scripts quote identifiers (`format('%I')`) and pass values as bind
+    variables, never by string concatenation.
+  - Box-side manifests may take params freely: they are box code.
+
+The built-in MANIFEST provider: each verb is a command, JSON on stdin, JSON on stdout.
+
+```go
+type Manifest struct { // NEW; NewManifestProvider(name string, m Manifest) ResourceProvider for the host side
+	Where        string              `json:"where"`         // "box" | "host"; REQUIRED
+	Verbs        map[string][]string `json:"verbs"`         // acquire check clean release destroy usage: argv; all six REQUIRED
+	Required     []string            `json:"required"`      // params that must be set; a missing one is an error naming it
+	Ports        []string            `json:"ports"`         // params that are box-loopback ports: refused on a HostPorts clash
+	ReadyTimeout time.Duration       `json:"ready_timeout"` // 0 = 30 s
+	VerbTimeout  time.Duration       `json:"verb_timeout"`  // per verb run; 0 = 60 s
+}
+// stdin:  {"verb", "box", "name", "key", "owner", "labels", "params", "handle"}
+// stdout: acquire {"handle", "env", "secrets", "addrs", "provided"}; check {"ready", "reason"}; usage ResourceUsage;
+//         others {} . A non-zero exit or unparsable stdout is the verb's error (stderr's tail in it).
+```
+No shell: argv runs directly (`runTool`'s rules, files/scale.go). A box manifest's argv resolves inside the box.
+
+Shipped: `isolation/resourcetest.Run(t, p ResourceProvider, params)` (NEW, stdlib `testing`), the conformance
+suite every provider and manifest runs:
+- every verb twice (idempotent);
+- Destroy on a half-made state (Acquire killed midway), and on an already-destroyed one;
+- Check after Clean is ready;
+- usage counters never go backwards across samples;
+- a metric marked measured moves under load (the suite's `Load` hook);
+- Usage on a half-made resource returns, NotMeasured where it must, and does not fail;
+- `Hostile`: every verb runs with hostile params (quotes, `;`, NUL, `..`, values of 1 MiB), and the pass
+  asserts that nothing outside the handle changed (the suite's `Snapshot` hook: the provider's view of its
+  shared service before and after). For (a) it also asserts that box A's role cannot connect to box B's
+  database, including one B created itself, once Check has run.
+
+- No Postgres is shipped as a provider under `isolation/` (Carl, via dun); a mention is fine. The library ships the mechanism: ResourceProvider,
+  the manifest provider, `resourcetest` with the Hostile pass, Key, `ResourceFacts.Secrets`, name-first
+  registration, runtime acquire and release (ErrBusy and Force), usage with provenance, the persisted handle
+  and the reaper. The planned `postgres-server` and `postgres-fork` lease entries in `isolation/resources/doc.go`
+  are removed with it: their cases are catalog entries 2 and 6 below.
+- Relation to leases: a Resource is per box; a lease (§3) is per workspace and may share one across
+  workspaces. Entry 5 is the lease-shaped case.
+- Default: no registrations; a Spec or call naming one is refused with the name.
+- Test: TestAHostManifestInASpecIsRefused; TestAHostProviderIsGatedByTheAuthorizer;
+  TestAFailedReleaseTaintsAndDestroys; TestTheReaperDestroysAPersistedHandle; TestUsageIsSampledAtRelease;
+  TestAMissingRequiredParamIsNamed; TestAPortClashWithHostPortsIsRefused; TestCommandRefusesResources; plus
+  resourcetest.Run over a fake manifest provider in-tree, so the suite itself is tested without a database.
+
+### 4c. The Postgres catalog: `examples/resources/postgres/` (WAITING on aw4's write-up)
+
+Docs plus example manifests, each written as "the optimal way to do X": when to use it, the isolation it
+gives, its cost, its cleanup, and the six verbs as example scripts. Every example passes `resourcetest.Run`,
+Hostile included, in CI wherever a Postgres is available, and skips otherwise. aw4's write-up feeds this
+section; the entries below are the outline until it lands. Common to every host-side entry: names derive from
+Key; server, port, admin credentials (a §9 ref), url query params (`sslmode=disable`; default none) and every
+allow-list are registration config; identifiers are quoted with `format('%I')` and values bound; PGHOST
+PGPORT PGUSER PGDATABASE go in Env, PGPASSWORD and any URL carrying it (`url_env`, e.g. `TEST_DATABASE_URL`)
+in Secrets; minimum server 16 (on 13-15 only with `allow_pre16`, recorded in Basis, since CREATEROLE there can
+alter any non-superuser role).
+
+1. Check out a single database. An exclusive lease of an EXISTING database: Acquire recredentials it for the
+   holder (a fresh role and password, the previous grants saved in the handle), Release restores them. For a
+   database that is expensive to copy. Isolation: exclusive by lease, Declared. Cleanup: restore; Destroy
+   revokes the holder role and restores from the handle.
+2. Check out a fork. The DEFAULT for per-box work. Every rule agreed for the old (a):
+   - Acquire creates role `box_<key>` (LOGIN NOSUPERUSER NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS,
+     random password; NOCREATEDB unless the registration sets `allow_createdb`), then database `box_<key>`
+     OWNED by it, `TEMPLATE` an allow-listed template (default `template0`; a named one is serialized by an
+     advisory lock keyed by name, since a template with connections cannot be copied; Check reports which).
+     On create and on every re-clone: `REVOKE ALL ON DATABASE ... FROM PUBLIC`, then `GRANT CONNECT` to the
+     box's role only. `protect` (registration) is a second guard: the script never touches a listed database.
+     The registering role needs CREATEDB and CREATEROLE, not superuser.
+   - Clean drops and re-clones, which KILLS the box's open connections; Check's reason says so.
+   - Release and Destroy drop every database the role owns (`WITH (FORCE)`), then the role. Check after
+     Release passes only at zero owned databases. The reaper does the same for `box_*` roles under §4's
+     liveness rule; a role with no handle is reaped only when no live instance holds the lock.
+   - With `allow_createdb` (aw4's test runners): every Check and Usage sample revokes PUBLIC from every
+     database the role owns (via the registrar's ADMIN over the role: `GRANT box_<key> TO <registrar> WITH
+     INHERIT FALSE, SET TRUE`, then `SET ROLE`), and Check lists what it fixed. `ALTER DEFAULT PRIVILEGES`
+     doesn't cover databases and event triggers don't fire on `CREATE DATABASE`, so this is a WINDOW, not a
+     wall, and Basis says so. Without it there is no window.
+   - Usage: DiskBytes = SUM of `pg_database_size` over the role's databases (measured); CPU and IO estimated
+     (`pg_stat_database`, `pg_stat_statements`), NotMeasured when the extension is absent; memory NotMeasured.
+   - Provided: Isolation logical, Declared, Basis "role and database per box on <server>". Spec params: only
+     `template` (allow-listed) and `url_env`.
+   - Stronger option, not in v0.50: pg_hba managed through an owner-permitted include file, one line per box
+     role. `sameuser` matches only a database named like the role, so self-made databases need a per-box
+     pattern or a role-based rule.
+3. Shared read-only. One database many boxes read: a per-box role with CONNECT and SELECT only (default
+   privileges for new tables), dropped at Release. Cheapest; isolation is read-only by grant, Declared.
+4. A schema per box. In one database: schema `box_<key>` owned by a per-box role, `search_path` set on the
+   role, PUBLIC's CREATE on `public` revoked. Cheaper than a fork, weaker: the database's shared objects and
+   extensions are common. Destroy drops the schema CASCADE and the role.
+5. A forked parent schema-set across a workspace. A workspace's (§3) sub-boxes share one fork of a set of
+   schemas, leased per workspace (Key from the workspace, not the box), and each box gets its own role on it.
+   Waits on `WorkspaceSpec.Parent` (§12, 8) for the sub-agent case.
+6. Server per box. The costly fallback (the old (b)), Where box: the host's own `initdb`/`postgres` inside the
+   box, data on tmpfs, trust on loopback at `127.0.0.1:<port>`; `user`, `database`, `port` REQUIRED params
+   (its own server, so safe). Missing binaries: Check's reason `bin:postgres-<ver>`, and Acquire fails closed.
+   Fully measured through a sub-cgroup. Its tmpfs data counts against the BOX's memory limit: size MemoryMax
+   for it. Provided: Isolation process, Probed.
+
+The sidecar (the old (c)) is dropped (Carl: not efficient).
+
+## 5. Lima: a driver plus a deployment
+
+Deployment, which agentkit documents and does not drive:
+- The VM is the owner's. Its provisioning (bwrap, passt, nft, AppArmor userns, the guest box-agent of
+  linux/<guest arch>) is a template in `docs/isolation-lima.md` (NEW doc).
+- aw4's long-lived shape is `box-agent serve <sock>` as a guest systemd user unit. A remote daemon reaches it
+  through `ssh mac limactl shell <vm> -- box-agent dial <sock>` and a RemoteHost
+  (`HostAgentServe`/`HostAgentDial` exist).
+
+Driver `KindLima`, on a macOS LocalHost: one box per inner bwrap box, by ADOPTING an existing instance
+read-only.
+
+```go
+type LocalHostConfig struct{ ...; Lima LimaConfig } // NEW
+type LimaConfig struct {
+	Instance  string // the adopted instance; "" = KindLima unavailable
+	AgentPath string // the guest's box-agent path (linux, guest arch)
+	// Manage lets the driver start a stopped instance. Default false: read-only adoption (aw4), never create,
+	// edit, stop or delete.
+	Manage bool
+}
+```
+
+- Probe: `limactl list --json`: status, vmType, arch, mounts. A stopped instance is `Available: false`, with
+  Reason "instance <x> is Stopped" and `Detail["vm.state"]`. Then the guest's `box-agent probe` (NEW mode:
+  the bwrap probe as JSON). Guarantees are the inner bwrap's (dun), with Version "lima <v> / bwrap <v>" and Arch
+  the guest's.
+- Start: `limactl shell <inst> -- <AgentPath> run <spec-json-on-stdin>` (NEW mode). The guest helper runs the
+  bwrap driver's Start in the guest and joins the inner agent's link to its stdio. It exits with the box, so
+  the Driver contract ("ends when the link closes") holds.
+- Mounts: the Tree and every Mount must be under a WRITABLE virtiofs mount of the instance, at the same path.
+  Otherwise the Resolution or UnavailableError reason says "the tree <p> is not under a writable mount of
+  <inst>" (dun).
+- Release: the guest helper's cleanup report is returned through the link.
+- Default: no instance, so unavailable.
+- Test: on the Mac only (an agentkit-test-N instance under the agreed limits); argv tests via the re-exec
+  fake.
+
+## 6. Host-owner policy (aw4 gap 5; Carl's fixed-profile host)
+
+```go
+type LocalHostConfig struct{ ...; Policy HostPolicy } // NEW
+type HostPolicy struct {
+	// Floor is required of EVERY Acquire, Kind specs included: its Require is added to the box's, its Prefer
+	// to Prefer. Unmet fails closed (UnmetError).
+	Floor Policy
+	// Mounts are named mounts a Spec uses by name (Spec.Named), never by path.
+	Mounts map[string]NamedMount
+	// Filter sees each Acquire's Spec BEFORE the Floor is applied, so it cannot loosen the Floor: it may
+	// rewrite the Spec (labels, named mounts) or refuse it. It runs at the host agent.
+	Filter func(ctx context.Context, who Identity, spec *Spec) error
+}
+type NamedMount struct {
+	// Src is a host directory (bwrap, lima) or volume name prefix (docker).
+	Src   string
+	Dst   string // default Src
+	RW    bool
+	Scope MountScope // REQUIRED: no default; an empty Scope is a config error
+	// Overlay mounts a READ-ONLY lower with a per-box upper (Spec.Overlays' mechanism): the box writes, the
+	// shared lower never changes. Required for Scope shared unless RW is false.
+	Overlay bool
+	// Verified is the host's statement of why its content can be trusted ("go.sum + sumdb", "pnpm integrity").
+	// It is recorded as a DECLARED basis, never Probed (§7).
+	Verified string
+}
+type MountScope string // "shared" | "owner" | "label:<key>"
+type Spec struct{ ...; Named []string `json:"named,omitempty"` } // NEW: names from HostPolicy.Mounts
+```
+
+- Keying: owner gives `<Src>/<sha(owner)>`. `label:<key>` gives `<Src>/<sha(owner, label value)>`: a label
+  scope is ALSO split by owner, so a writable cache is never shared across owners (dun). Shared gives `<Src>`.
+- A shared mount is never writable: shared is RO, or RO plus `Overlay` (a per-box upper). A shared RW config
+  is an error.
+- cache.no-poison per box (narrow.go): a shared Overlay mount keeps it as PROBED (the lower is read-only by
+  mechanism). A `Verified` statement adds only a Declared basis, `Provided.Basis[cache.no-poison]`, and never
+  meets a Require without `Accept: [Declared]` (§7). Content verification is not a wall in any case: the box's
+  env can turn it off (`GOSUMDB=off`, `GONOSUMDB`, `GOFLAGS=-mod=mod`, pnpm's `--no-verify-store-integrity`).
+- aw4's split, as config, not code: GOCACHE is `label:project` RW; GOMODCACHE and the pnpm store are shared
+  with Overlay; toolchains are shared RO.
+- Raw `Spec.Mounts` stay allowed. `Access` for OpAcquire gains `Spec *Spec` (NEW, Redacted), so the Authorizer
+  decides raw paths: it is the one decision hook.
+- Test: TestTheFloorBindsAKindSpec; TestASharedRWMountIsAConfigError; TestASharedOverlayCacheKeepsNoPoison;
+  TestVerifiedIsDeclaredNotProbed; TestALabelScopedCacheIsSplitByOwner; TestTheFilterCannotLoosenTheFloor.
+
+## 7. Guarantee provenance (dun + aw4)
+
+```go
+type Provenance string // NEW
+const (
+	Probed   Provenance = "probed"   // measured here, now (every driver today)
+	Declared Provenance = "declared" // stated by config (a raw host in a VM/container)
+	Attested Provenance = "attested" // stated by an Attestor at enrollment (§10)
+)
+type Provided struct {
+	...
+	// Provenance per guarantee: EVERY guarantee in Guarantees has one. A guarantee with no provenance is NOT
+	// MET, never assumed Probed (aw4): a missing entry is a bug, and it fails closed.
+	Provenance map[Guarantee]Provenance `json:"provenance"` // NEW
+	// Basis is who or what stands behind a non-probed claim, or a narrowed one ("declared by
+	// k8s/agents-small", "pnpm integrity").
+	Basis map[Guarantee]string `json:"basis,omitempty"` // NEW
+}
+type Probe struct{ ...; Provenance map[Guarantee]Provenance; Basis map[Guarantee]string } // NEW, same meaning
+type Policy struct {
+	...
+	// Accept is which provenances meet Require. nil = Probed only: a declared or attested guarantee never
+	// meets a Require silently.
+	Accept []Provenance `json:"accept,omitempty"` // NEW
+}
+
+// KindHost stops being a stub: it runs the box agent as a plain child, no walls, and claims exactly
+// LocalHostConfig.Declared.
+type LocalHostConfig struct{ ...; Declared *Declared } // NEW
+type Declared struct {
+	Guarantees []Guarantee
+	By         string // the deployment that stands behind them: Basis
+}
+```
+
+- KindHost is picked only when `Policy.Providers` names it (existing rule). Its BOX is always destroyed at
+  release; under a fleet its After is forced to destroy (§8). A declared guarantee meets Require only when `Accept` includes it; it counts for Prefer, and Missed says
+  so.
+- The Authorizer sees provenance through `Access.TargetProvided *Provided` (NEW).
+- Test: TestADeclaredGuaranteeNeverMeetsRequireUnlessAccepted; TestAKindHostBoxReportsDeclaredWithItsBasis.
+
+## 8. Reuse and the after-policy (dun's defaults; aw4 5b)
+
+```go
+type ReuseScope string // NEW
+const (
+	ReuseFresh ReuseScope = ""      // DEFAULT: a machine with no tenant before (complete history, none)
+	ReuseOwner ReuseScope = "owner" // only this owner's boxes ran here before
+	// ReuseLabel: "label:<key>", only boxes of this owner with the same label value (aw4: label:project).
+	// Always split by owner.
+)
+type AfterPolicy string // NEW
+const (
+	AfterDestroy AfterPolicy = ""     // DEFAULT: a provider machine is terminated after this box
+	AfterWipe    AfterPolicy = "wipe" // a clean CleanupReport returns the slot
+)
+type Spec struct {
+	...
+	Reuse ReuseScope  `json:"reuse,omitempty"` // NEW
+	After AfterPolicy `json:"after,omitempty"`  // NEW
+	// Reattach lets a NEW handle reattach the box's running jobs after its link dropped (dun's pty session),
+	// for as long as the Orphan timer lets the box wait. Default false (aw4 5b): on the last handle's drop,
+	// jobs are killed; the box waits only for Release (Apply or Discard) and Job() returns ErrGone.
+	Reattach bool `json:"reattach,omitempty"` // NEW
+}
+type BoxInfo struct{ ...; Reattach bool; Machine MachineHistory } // NEW: Reattach as asked; the machine's history
+type MachineHistory struct {
+	ID       string    `json:"id"`       // the PROVIDER INSTANCE id (persisted in fleet.Store), not per boot
+	Since    time.Time `json:"since"`
+	Complete bool      `json:"complete"` // false: a static machine (life before the agent is unknown)
+	Uses     int       `json:"uses"`
+	Owners   int       `json:"owners"`   // distinct owners, not who
+}
+```
+
+Rules:
+- Reuse and After are FLEET PLACEMENT concepts: the fleet Manager applies them when it picks a member.
+- A LocalHost applies neither: every box is destroyed at Release (killed, reaped, scratch removed) and the
+  machine is never retired by a box. A Spec's Reuse and After matter only when a fleet places it. KindHost's
+  "always destroy" means the BOX.
+- `Root()` is not an Acquire: no Reuse or After rule applies to the root box.
+- `any` is dropped, deliberately. With "never wipe-reuse across owners" (dun) it equals owner.
+- Fresh needs a member with `Complete` history and zero uses, so only a provider-created machine has it.
+- Destroy terminates a provider machine after the box. A Static member (`fleet.Static`) REFUSES an After
+  destroy placement with a reason ("member <id> is static: it cannot be destroyed"), unless its pool's
+  `recreate` func (§10b) can recreate it. It is never retired.
+- Wipe needs a clean CleanupReport. A dirty one taints the member (§2) until a person clears it
+  (`fleet.Manager.Clear`).
+- Test: TestAStaticMemberRefusesADestroyPlacement; TestWipeNeverReusesAcrossOwners;
+  TestADroppedLinkKillsJobsUnlessReattach; TestAReattachBoxStillEndsOnItsOrphanTimer;
+  TestRootIsNotSubjectToReuse.
+
+## 9. Secrets
+
+Today: `ExecSpec.Secrets` (values, per exec, never stored) and mcpmgr's `SecretResolver`.
+
+```go
+// NEW, in isolation. The same method set as mcpmgr.SecretResolver, so one value satisfies both: no adapter
+// (mcpmgr stays zero-internal-dep).
+type SecretResolver interface {
+	Resolve(ctx context.Context, ref string) (map[string]string, error)
+}
+type SecretRef struct { // NEW
+	Ref  string `json:"ref"`            // "op://Dev/github/token", "env:NAME", "file:/p", "aws-sm://…"
+	Key  string `json:"key,omitempty"`  // which entry of the resolved map; "" = the only one
+	Env  string `json:"env,omitempty"`  // deliver as this variable, or
+	File string `json:"file,omitempty"` // as a 0400 file at this box path (tmpfs only)
+	// Broker is RESERVED: "git-credential", "ssh-agent", "http-header:<host>". v0.50.0 refuses any non-empty
+	// value (ErrNotImplemented).
+	Broker string `json:"broker,omitempty"`
+	// At is where the ref is resolved: "manager" (default) or "member". With member, the member's own
+	// SecretResolver resolves it and the value never crosses the fleet link.
+	At string `json:"at,omitempty"`
+}
+type ExecSpec struct{ ...; SecretRefs []SecretRef } // NEW: this exec only
+type Spec struct{ ...; SecretRefs []SecretRef }     // NEW: box lifetime; never in Redacted
+type LocalHostConfig struct{ ...; Secrets SecretResolver } // NEW
+const OpSecretUse = "secret.use" // NEW Access op, Target = the Ref
+```
+
+- Where values are resolved: at the first host agent toward the client whose config has `Secrets`. That is the
+  LocalHost that owns the box, or the fleet Manager (§10), which sends values to the member over its
+  securelink link (`At: "manager"`, the default). With `At: "member"`, the member's own resolver resolves it,
+  and a member without one refuses the ref. The client of a RemoteHost sends only refs, so the process that drives the model never sees
+  a value.
+- Each ref is authorized (`OpSecretUse`: TargetLabels, Who, Link), recorded as `secret.use` by ref only, and
+  delivered as Env (like `ExecSpec.Secrets`) or a File on tmpfs under `/run/isolation/secrets/`, removed at
+  exec end or Release.
+- Masking, on by default: the box agent replaces every delivered value (and its base64 and URL-escaped forms,
+  for values of 8 bytes or more) with `***` in every stream flowing back: exec Stdout and Stderr, the job
+  ring and Job replay, and the record. `ResourceFacts.Secrets` (§4b) are masked exactly like
+  `ExecSpec.Secrets`. A value split across writes is caught by a carry-over buffer the length of the longest
+  secret's longest form. Limit (aw4): the whole value's base64 and URL-escaped forms are caught, but any
+  other encoding is not, and neither is base64 of a larger blob that contains the value (its alignment
+  differs). `ExecSpec.NoMask` (NEW) turns it off per exec. Masking is a backstop to egress rules, not a wall.
+- Backends: an in-tree `isolation/secretstore` (NEW, stdlib) with `Env()`, `File(dir)` and
+  `OnePassword(account)`, the last via the `op read` CLI (no shell, timeout). AWS Secrets Manager goes in
+  isolation-provider-aws. Vault and 1Password Connect over HTTP come later.
+- v0.50.0 ships all of the above and RESERVES Broker (use without the value entering the box). Default: no
+  resolver, so any SecretRef is refused.
+- Test: TestASecretRefNeverReachesTheClient (a RemoteHost; the client's wire bytes never hold the value, through
+  exec output, tree.changes and fs reads of the secret file's path);
+  TestASecretIsMaskedAcrossAWriteBoundary; TestAResourceURLPrintedByTheBoxIsMaskedEverywhere (the caller's
+  stdout, a job's replay and the record); TestSecretUseIsAuthorizedAndRecordedByRefOnly;
+  TestASecretFileIsGoneAfterTheExec.
+
+## 10. Fleet
+
+### 10a. Agent end (root module, cmd/box-agent)
+
+```
+box-agent connect --manager host:port --manager-key <b64> --key <path>
+                  --pool <name> --slots N [--declare declared.json]
+                  [--evidence-cmd "<cmd>"]
+```
+
+- It dials out over TCP with `securelink.ResumeClient` (pinned manager key). Its first call is `member.hello`
+  (NEW):
+
+```go
+type MemberHello struct { // NEW, isolation
+	Pool     string    `json:"pool"`
+	Slots    int       `json:"slots"`
+	Capacity Capacity  `json:"capacity"`
+	Declared *Declared `json:"declared,omitempty"`
+	Evidence []byte    `json:"evidence,omitempty"` // --evidence-cmd's stdout (AWS: the IMDSv2 identity doc + signature)
+}
+```
+
+- `Declared` is refused unless the pool's recorded config (`Pool.Declared`, §10b) lists that exact
+  declaration. A member never self-labels its guarantees.
+- The manager passes the ORIGINAL Who and Link of each call through to the member (a `host.*`/`box.call`
+  envelope field set only by the manager's link). The member uses them for OpSecretUse and owner-scoped cache
+  keys (§6), never the manager's own identity.
+- Then it serves `ServeHost` over the session, with the manager's link as Owner. `--evidence-cmd` keeps AWS
+  code out of the root module: isolation-provider-aws ships `cmd/aws-evidence`.
+- Drain: `host.drain` (NEW wire) makes Acquire return `ErrDraining` (NEW). Boxes run on, and `host.drained` is
+  sent when the last one is released.
+- Preempt: the member's evidence command can also watch for interruption (`--preempt-cmd`, NEW: its output is
+  a deadline). It sends `host.preempt {deadline}`, and every holder gets `box.preempted` (NEW Event kind, with
+  `Event.Deadline time.Time` NEW).
+- Resume: the control link resumes through securelink. A box's jobs follow `Spec.Reattach` (§8).
+
+### 10b. isolation/fleet (root module, stdlib)
+
+```go
+package fleet
+
+type Config struct {
+	Listen     net.Listener       // members dial in here
+	Key        securelink.Keypair // the manager's static key (members pin it)
+	Pools      []Pool             // the person's recorded act of trust (aw4 5a)
+	Authorizer isolation.Authorizer; Decisions *isolation.Decisions
+	Secrets    isolation.SecretResolver
+	Place      func(ctx context.Context, spec isolation.Spec, ms []MemberInfo) (string, error) // nil = first fit, then lowest cost
+	// ScaleUp is asked before the manager raises a pool's desired count for a waiting Acquire: the caller's
+	// veto (aw4's budgets). nil = allowed up to the recorded Max. Max itself is never raised.
+	ScaleUp func(ctx context.Context, pool string, n int) bool
+	Store   Store // REQUIRED: machine history and taints survive restarts and daemon handovers
+	Events  func(Event)
+}
+// Store is the host's persistence, in agent.Store's pattern: the library calls it, the host implements it.
+type Store interface {
+	LoadMachines(ctx context.Context) ([]MachineRecord, error)
+	SaveMachine(ctx context.Context, m MachineRecord) error // after every placement, release, taint, clear
+}
+type MachineRecord struct { // keyed on the PROVIDER INSTANCE id (i-0abc, a static pairing's name), not per boot
+	Instance, Pool string
+	History        isolation.MachineHistory
+	Tainted        []string // box ids whose cleanup failed
+}
+type Pool struct {
+	Name      string
+	Provider  Provider      // Static(recreate) for machines that only dial in
+	Attestor  Attestor      // required: no TOFU
+	Slots     int           // per member
+	Min, Max  int           // a person's; the scaler never raises Max (aw4 5d)
+	Idle      time.Duration // scale down after
+	MaxUses   int           // recycle after N boxes (0 = no limit)
+	MaxAge    time.Duration
+	Ephemeral bool          // forces After destroy: one job per machine
+	Declared  []isolation.Declared // the only declarations a member of this pool may present (§10a)
+}
+type Provider interface {
+	SetDesired(ctx context.Context, n int) error // ASG desired capacity; Static: error unless n == current
+	Terminate(ctx context.Context, instance string) error
+	Instances(ctx context.Context) ([]Instance, error)
+	Info() ProviderInfo
+}
+type Instance struct{ ID, State string; Launched time.Time }
+type ProviderInfo struct {
+	CostPerHour float64; Currency string
+	ColdStart   time.Duration; Arch string
+}
+type Attestor interface { // proves a member on static key `key` belongs to this pool
+	Verify(ctx context.Context, key []byte, hello isolation.MemberHello) (Attested, error)
+}
+type Attested struct {
+	Machine    string
+	Guarantees map[isolation.Guarantee]string // guarantee → basis ("AWS Nitro, i-0abc")
+}
+func Static(recreate func(ctx context.Context, member string) error) Provider // never launched or destroyed (dun); recreate, when
+                                                                            // non-nil (a compose container restart), satisfies After destroy
+func Paired(lookup func(key []byte) (machine string, ok bool)) Attestor // dun: a LIVE lookup of person-approved pairings; a new pairing enrolls without a manager restart
+func New(ctx context.Context, cfg Config) (*Manager, error)
+
+type Manager struct{ /* … */ } // implements isolation.Host
+func (m *Manager) Members(ctx context.Context) ([]MemberInfo, error)
+func (m *Manager) Pools(ctx context.Context) ([]PoolInfo, error)
+func (m *Manager) Drain(ctx context.Context, member string) error
+func (m *Manager) Clear(ctx context.Context, member string) error // a person's: untaint
+type MemberInfo struct {
+	ID, Pool, Arch, State string // ready, busy, draining, tainted
+	Slots, Free           int
+	Provided              isolation.Provided // guarantees WITH provenance
+	History               isolation.MachineHistory
+	ColdStart             time.Duration; CostPerHour float64
+}
+type PoolInfo struct {
+	Name                        string
+	Min, Max, Desired, Up, Free int // Free: free slots across ready members
+	Arch                        string
+	ColdStart                   time.Duration
+	Provided                    isolation.Provided // what a member of this pool delivers, WITH provenance
+	CostPerHour                 float64
+}
+type Event struct { // member.enroll|refuse|drain|taint|preempt|terminate, pool.scale, box.place
+	Kind, Pool, Member, Box, Reason string; Desired int; Time time.Time
+}
+```
+
+- Targeted Acquire (aw4: scheduling stays above Host): `Spec.Target string` (NEW): `"pool:<name>"` or
+  `"member:<id>"`. Place is bypassed, and a target that cannot take the box is an error, never a silent
+  re-place. A LocalHost accepts only "" or its own name. A targeted pool at zero (or full) WAITS, bounded by
+  the Acquire's ctx, asking `ScaleUp` for one more machine; a veto, or Max reached, fails at once with the
+  reason.
+- Contradictions refuse, naming BOTH rules:
+  - KindHost (declared) needs After destroy, and a Static member can only meet it through `recreate`. Without
+    one: "declared guarantees need destroy; member <id> is static and cannot be destroyed".
+  - The default fresh+destroy on an all-static fleet: "fresh needs a new machine; every member of <pool> is
+    static".
+- Enrollment: A member is accepted only if its hello names a Pool in Config AND that pool's Attestor verifies
+  it; otherwise `member.refuse`. An unrecorded pool is refused, and there is no trust-on-first-use. Each
+  accepted machine produces `member.enroll` under its pool.
+- Scaling: desired = clamp(Min, busy + waiting, Max); down to Min (0) after Idle; Drain before Terminate; a
+  member with a box still holding an unreturned pushed tree is never terminated until it is Released; the
+  scaler never changes Max.
+- Placement honours `Spec.Reuse`/`After` against `MemberInfo.History`, and Pool limits win when stricter
+  (MaxUses, MaxAge, Ephemeral).
+- Inventory: the Manager's `Host.Capacity` is the sum. `Members`/`Pools` are the detail aw4 needs to schedule
+  above it.
+- Test (all with fakes: a fake Provider, members in process over net.Pipe+securelink):
+  TestAMemberOfAnUnrecordedPoolIsRefused; TestTheScalerNeverRaisesMax; TestScaleToZeroDrainsFirst;
+  TestATargetedAcquireBypassesPlace; TestATaintedMemberTakesNoBox;
+  TestAPreemptReachesTheHolderWithItsDeadline.
+
+### 10c. isolation-provider-aws (nested module, opt-in; Carl OK'd the SDK)
+
+- `github.com/iodesystems/agentkit/isolation-provider-aws`, its own `go.mod` (aws-sdk-go-v2: autoscaling, ec2,
+  and a pricing or static price table).
+- Tags: `isolation-provider-aws/vX.Y.Z`. The root module never imports it. CLAUDE.md invariant 0 gets the
+  nested-module sentence when it lands.
+- `awsprov.ASG(cfg aws.Config, name string) fleet.Provider`: SetDesired is `SetDesiredCapacity` (never
+  `UpdateAutoScalingGroup` Max); Terminate is `TerminateInstanceInAutoScalingGroup` with decrement. Spending
+  is controlled by the person's Max and `Config.ScaleUp`, not by a flag.
+- `awsprov.InstanceIdentity(InstanceIdentityOptions{Account, Region, ASG, Role}) fleet.Attestor`. It verifies
+  the IMDSv2 identity document's signature against AWS's published regional certificate (crypto/x509, no API
+  call), then checks that account, region and instance are in the ASG (one DescribeAutoScalingInstances call).
+- `cmd/aws-evidence`: prints the document, its signature and the spot instance-action deadline.
+- Tests use fakes only: SDK interfaces stubbed, and a test document signed by a test CA. No AWS call runs in
+  any test. A live smoke test needs Carl's OK, an account, and a spend cap.
+
+## 10d. Host agent and probe fixes (dun, after afd899e)
+
+(1) A host agent as a value, not a blocking call. hostagent.go today has
+`HostAgentServe(path, cfg) error`: it removes any socket at path (even a live one), it can't be stopped, and
+its LocalHost is hidden.
+
+```go
+// REPLACES HostAgentServe (pre-release, no shim)
+type HostAgent struct{ /* … */ }
+func NewHostAgent(cfg HostAgentConfig) (*HostAgent, error)      // makes the LocalHost (AgentPath "" = this executable)
+func (a *HostAgent) Host() *LocalHost                           // dun-agent's own calls, in process
+func (a *HostAgent) Serve(ctx context.Context, path string) error // until ctx ends or the listener fails
+func (a *HostAgent) Close() error                               // stops Serve, closes the links, releases every box (Discard)
+```
+
+- At path, Serve DIALS an existing socket first: if it answers, Serve returns `ErrBusy` ("another host agent
+  serves <path>") and removes nothing; only a socket that refuses (stale) is removed; anything that is not a
+  socket is an error.
+- The parent directory is created 0700 if missing. An existing parent that is group- or world-writable is
+  refused. The socket is 0600.
+- cmd/box-agent `serve` calls Close on SIGTERM or SIGINT, so boxes are released, not orphaned to their timers.
+- Test: TestServeRefusesALiveSocketAndReplacesAStaleOne; TestCloseReleasesEveryBox;
+  TestTheSocketDirIsMade0700.
+
+(2) Telling links apart without string matching. **Pick: `Identity.Kind`.**
+
+```go
+type IdentityKind string // NEW
+const (
+	InProcess  IdentityKind = ""           // no transport: a direct call on a LocalHost
+	UnixPeer   IdentityKind = "unix"       // UnixPeerIdentity
+	SecureKey  IdentityKind = "securelink" // SecureIdentity
+	SessionOf  IdentityKind = "session"    // an owner link acting as a session (WithSession)
+)
+type Identity struct{ ID string; Owner bool; Kind IdentityKind `json:"kind,omitempty"` } // NEW field
+```
+
+- Why Kind rather than only zeroing Link: dun's real problem is string-matching `"unix:"`, and a zero Link
+  fixes that only for in-process calls; Kind is typed for every transport, and a host's own transport sets its
+  own value; It makes in-process explicit too: there an in-process call has no transport, so `Access.Link` is
+  the ZERO Identity (Kind InProcess), no longer a copy of Who. `linkFrom` stops falling back to IdentityFrom.
+- IDs keep their prefixes (`unix:1000`, `session:x`) as stable display and ledger keys. Kind is what code
+  branches on.
+- Test: TestAnInProcessCallHasAZeroLink; TestEachTransportSetsItsKind.
+
+(3) `Probe.Missing` as stable tokens, mapped to words by the host.
+
+```text
+bin:<name>              bin:bwrap  bin:pasta  bin:nft  bin:limactl  bin:docker  bin:postgres-17
+dev:<path>              dev:/dev/net/tun
+sysctl:<key>            sysctl:kernel.apparmor_restrict_unprivileged_userns
+kernel:<feature>[>=N]   kernel:userns  kernel:cgroup2  kernel:landlock  kernel:landlock-abi>=4
+service:<name>          service:dockerd-rootless  service:cgroup-delegation
+image:<role>            image:nft-helper
+```
+
+```go
+type InstallStep struct{ Kind; When; Missing string `json:"missing,omitempty"`; Install; Notes; Check } // Missing NEW: the token this row fixes; "" = whenever Kind is hinted (today's rows)
+```
+
+- `hintsFor` attaches a row when its Kind and When match AND either its Missing is "" or it is one of the
+  probe's tokens. A host maps tokens to its own words by replacing the table (`ResolveWith`).
+- The tokens are a compatibility surface: they are documented in hints.go, and adding one is additive while
+  renaming one is breaking.
+- Every driver's Missing (bwrap.go, landlock.go, and §4 and §5) uses only these forms.
+- Test: TestEveryMissingTokenIsWellFormed (checks the grammar for every driver's probe, including faked
+  environments); TestAnInstallRowKeyedOnATokenAttachesOnlyWhenItIsMissing.
+
+(4) Reprobe over the wire, for `dun isolate doctor` on a remote host.
+
+```go
+// wire: host.reprobe → []Probe, OWNER only (any other link: ErrDenied; it re-runs probes, which start
+// throwaway processes).
+func (rh *RemoteHost) Reprobe(ctx context.Context) ([]Probe, error) // NEW
+```
+
+- `LocalHost.Reprobe()` exists. The wire method calls it on a LocalHost, and any other Host returns
+  ErrNotImplemented. It is recorded as an event (`host.reprobe`, by Who).
+- Test: TestReprobeOverTheWireIsTheOwnersOnly.
+
+## 11. Sequencing
+
+- Wave 0 (in flight): Scope.Lookup.
+- Wave 1, ONE agent: types only. Every NEW field and type above, with docs. Setting an unbuilt one returns
+  ErrNotImplemented. This includes the `Release` signature change and `ReleaseOptions.Apply(TreeRef, …)`. Both
+  consumers adapt once, early.
+- Wave 2, in parallel worktrees: file overlap is small once wave 1 owns isolation.go.
+  - A: §1 compression and window: peer.go, client.go, serve.go (tree.*).
+  - B: §2 cleanup report: driver.go, host.go (release), bwrap.go, cgroup.go, hostwire.go (host.release).
+  - E: §3 workspaces, AHEAD of C (aw4): workspace impl (new file), serve.go `ws.*`, host.go (Acquire's
+    workspace step). It needs only wave 1's types.
+  - C: split. C1: §7 provenance plus §6 host policy (command.go, narrow.go, guarantee.go, host.go `pick`). C2:
+    §8 reuse, with fleet placement only, which moves into H. C and B both touch host.go: B owns `release`, C
+    owns `pick`. Merge B first.
+  - D: §9 secrets: localexec.go (masking), serve.go (exec.start refs: merge after A), the new secretstore/.
+  - J: §10d host agent and probe fixes: hostagent.go, cmd/box-agent, access.go and host.go (Identity.Kind,
+    linkFrom), hints.go, the probes in bwrap.go and landlock.go, hostwire.go (host.reprobe). It overlaps B in
+    hostwire.go (different methods) and C in host.go (linkFrom only): merge it after B. It is small, and dun's
+    sign-off waits on it, so it goes FIRST in wave 2. dun re-runs its cases after J; dun's API sign-off covers
+    Lookup (with ::1) plus J.
+  - K: §13 host-side MCP over HTTP: mcpmgr/http.go and auth.go (header hook, relay, 403 challenge),
+    isolation/mcp.go, local.go (`LocalScope.MCP`), serve.go (`mcp.open`: merge after A and D), hostwire.go
+    (`RemoteHostOptions.Name`, HostUnavailable: merge after J). It needs only wave 1's types, so it runs in
+    wave 2.
+- Wave 3:
+  - F1: §4 docker; needs B (report), C1 (named mounts, provenance), E (workspaces). New docker.go.
+  - F2: §4b the provider mechanism (REOPENED: the per-kind §4b dun and aw4 approved is replaced, so both
+    review it again); needs B (report, taint) and C1 (HostPolicy, provenance, the new op). New resource.go,
+    the manifest provider, resourcetest/ (Hostile pass included), the `ResourceProvider` → `LeaseProvider`
+    rename, and removing the planned Postgres providers from isolation/resources/doc.go. Independent of F1.
+  - F3: §4c the Postgres examples catalog, examples/resources/postgres/; after F2 AND aw4's write-up.
+  - G: §5 lima; needs B. Mac-only tests.
+  - H: §10a/b fleet, including §8's reuse; needs B and C1. Inventory, targeted Acquire, Store and ScaleUp do
+    NOT depend on D; only the manager-side secret resolution waits for D. New isolation/fleet, cmd/box-agent
+    connect.
+- Wave 4: I, §10c isolation-provider-aws (needs H's interfaces). Then the RC. dun and aw4 each run their
+  cases, including a fleet member against a manager (Static plus Paired at least), then final approval, then
+  Carl.
+
+## 12. Decided and open
+
+Decided (dun's review, 2026-12-13):
+- (1, 2) Reuse and After are fleet placement only (§8). A LocalHost destroys every box at release and never
+  retires its machine; a Static member refuses an After destroy placement.
+- (3) Docker egress uses the owner-pinned nft helper image (`DockerConfig.NetHelper`); `net.policy` is claimed
+  only when it is configured AND the probe has actually tried a destination the table refuses (a private
+  address) and seen it refused, as aw4's sandbox tests do; configured alone claims nothing (aw4).
+- (4) (now catalog entry 6, §4c) Resources on bwrap use the host's own postgres binaries, missing as `bin:postgres-<ver>`. Missing binaries
+  are a probe/hint token and the Acquire fails closed: NEVER a silent fallback to a shared instance (aw4). aw4's
+  shared test postgres via HostPorts stays as it is; a per-box Resource is wanted, not urgent.
+- (7) Secrets resolve at the manager by default, plus per-ref `At: "member"` (§9).
+
+- (5) Rootless docker is installed here (/run/user/1000/docker.sock) and on the Surface (/run/user/1001/docker.sock,
+  cgroup v2, systemd driver; seccomp, rootless, cgroupns). The driver is tested for real on both.
+
+Open:
+6. A live AWS smoke test: which account and region, which spend cap, and Carl's go.
+8. `WorkspaceSpec.Parent` (sub-agents sharing a parent's workspace) is still open from the model and stays
+   ErrNotImplemented.
+
+## 13. MCP reached and authenticated on the host that owns it (dun; Carl's case)
+
+The case: a corporate laptop holds the passkeys and the VPN, and the compute is elsewhere. The MCP server is
+reachable, and can be authenticated, only from the laptop's host agent.
+
+Today (mcp.go, serve.go): an `MCPServer` with `URL` gives `MCPConn.Dial`, a raw TCP proxy from where the scope
+runs (`mcp.dial`). The CLIENT speaks HTTP through it, so the client needs the token. mcpmgr already has the
+Streamable HTTP client (http.go) with per-request `Authorization` and `OnUnauthorized` and one retry after a
+401 (auth.go), and mcpauth parses WWW-Authenticate and RFC 9728 resource metadata.
+
+The import: isolation may import mcpmgr. CLAUDE.md invariant 1 forbids `llm` and `mcpmgr` importing internal
+packages, and invariant 2 constrains `agent`; nothing restricts isolation's imports beyond the no-third-party
+rule. mcpmgr stays stdlib-only, and `go list -deps ./llm ./mcpmgr` still shows no agentkit package.
+
+```go
+// isolation/mcp.go
+type MCPServer struct {
+	...
+	// Transport: "stdio" (Command), "dial" (today's URL behaviour: a TCP proxy, the client speaks HTTP), or
+	// "http": the HOST AGENT is the MCP HTTP client (its network, its VPN, its credentials) and relays
+	// JSON-RPC messages. "" infers stdio from Command and dial from URL, as today.
+	Transport string `json:"transport,omitempty"` // NEW
+}
+// For "http", MCP(name) returns MCPConn{Stdio: …}: the SAME shape as a stdio server, newline-framed JSON-RPC,
+// server→client notifications and requests included. The engine side never sees HTTP, headers or tokens.
+
+type LocalHostConfig struct{ ...; MCPAuth MCPAuth } // NEW
+type MCPAuth interface {
+	// Headers is called before every HTTP request to server (cache, return fast).
+	Headers(ctx context.Context, server string) (http.Header, error)
+	// Reauth obtains new credentials after a challenge (may be interactive: a passkey). Bounded by ctx; the
+	// library never opens a browser.
+	Reauth(ctx context.Context, server string, ch Challenge) error
+}
+type Challenge struct {
+	Status           int    // 401 or 403
+	WWWAuthenticate  string // as sent
+	ResourceMetadata string // RFC 9728 URL from the challenge (mcpauth.BearerChallenge), "" if none
+}
+
+var ErrHostUnavailable = errors.New("isolation: host unavailable") // NEW
+type HostUnavailableError struct{ Host string; Err error }       // NEW; Is(ErrHostUnavailable)
+type RemoteHostOptions struct{ ...; Name string }                 // NEW: the Host in HostUnavailableError
+
+// Event gains the notice (written into the ROOT box's record, Scope.Events):
+type Event struct{ ...; MCPAuth *MCPAuthNotice `json:"mcp_auth,omitempty"` } // NEW
+type MCPAuthNotice struct{ Server, URL, Host string }                    // Kind "mcp.auth-needed" | "mcp.auth-done"
+```
+
+```go
+// mcpmgr additions (stdlib only)
+type HTTPRelayConfig struct {
+	URL     string
+	Headers func(ctx context.Context) (http.Header, error) // per request; generalizes Authorization
+	// OnChallenge runs on a 401, or a 403 carrying a WWW-Authenticate challenge (MCP's insufficient_scope);
+	// nil = no refresh.
+	OnChallenge func(ctx context.Context, status int, wwwAuthenticate string) error
+}
+// HTTPRelay is a Streamable HTTP session as a message stream: Write one JSON-RPC message per line, Read
+// responses, notifications and server requests (from POST SSE streams and the GET stream), one per line.
+func NewHTTPRelay(ctx context.Context, cfg HTTPRelayConfig) (io.ReadWriteCloser, error) // NEW
+```
+
+Order, explicit (aw4): **the gate runs before any connection or auth hook.** `mcp.open` is authorized first;
+only an allowed open makes the relay, and only the relay calls Headers, dials the URL, or runs Reauth. A
+refused open therefore dials nothing and never runs Reauth.
+
+Rules:
+- Gating keeps the existing `mcp.open` op, not a new one: Target is the server name, TargetLabels the box's,
+  Sideways for a non-owner (it fails closed without an Authorizer). A project server stays `OpProjectMCP`.
+  `mcp.set` stays owner-only.
+- Retry: on a 401, or on a 403 with a challenge, Reauth runs ONCE (concurrent challenges share one Reauth,
+  mcpmgr's gate), and the request is retried ONCE with fresh Headers. A retry happens only for these auth
+  rejections, which the server sends before processing the request. A request that got any other response
+  (any 2xx, any other 4xx or 5xx, an SSE stream that broke) or a transport error is NEVER resent: a
+  `tools/call` runs at most once.
+- The 403-with-challenge retry lives ONLY in the new relay path (`HTTPRelayConfig.OnChallenge`). mcpmgr's
+  existing HTTP client (`MCPConfig.OnUnauthorized`) keeps refreshing on 401 only, unchanged: the shared path
+  dun uses is untouched.
+- Tokens never cross the link. Headers and Reauth run at the host agent; the engine sees MCP messages only.
+- While Reauth waits, the host writes `mcp.auth-needed {server, url, host}` into the root box's record, so a
+  remote client following `Events` sees it, then `mcp.auth-done` (with the outcome) when Reauth returns. Both
+  go ONLY into the root box's record of the host that owns the server, never into the requesting box's.
+- Unreachable host: `MCP(name)` and every in-flight relayed call return `*HostUnavailableError{Host}`
+  (`RemoteHostOptions.Name`). There is no fallback, and never a direct connection from the engine side.
+- Default: no MCPAuth means no Headers and no Reauth; a challenge then returns mcpmgr's `*UnauthorizedError`.
+- Test, against a fake HTTP MCP server reachable only from the host side (it counts dials and Reauth calls):
+  - TestAnHTTPServerIsReachedOnlyThroughTheHostAgent;
+  - TestTheHeadersHookIsAppliedToEveryRequest;
+  - TestA401RunsReauthOnceThenRetriesOnce;
+  - TestANonAuthErrorIsNeverRetried;
+  - TestAToolsCallIsNeverResent (the fake drops the connection after reading it);
+  - TestAuthNeededIsSeenByARemoteClient;
+  - TestAnUnreachableHostIsHostUnavailable;
+  - TestMcpOpenIsDeniedToANonGrantedSession;
+  - TestARefusedOpenNeverDialsOrReauths (the fake's dial count and Reauth count both stay 0).
+
