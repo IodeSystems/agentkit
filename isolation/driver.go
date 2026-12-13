@@ -90,6 +90,5 @@ func (s stub) Start(context.Context, Spec, string) (*Started, error) {
 }
 
 func init() {
-	Register(stub{KindLima, "lima is not built yet (model order step 4)"})
 	Register(stub{KindSeatbelt, "seatbelt is not built yet"})
 }

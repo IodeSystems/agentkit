@@ -326,7 +326,9 @@ func TestTheImageDigestPinIsEnforced(t *testing.T) {
 	// the host's root filesystem.
 	_, err := Command(t.Context(), Spec{Kind: KindBwrap, Image: testDockerBase}, ExecSpec{Argv: []string{"true"}})
 	var ue *UnavailableError
-	if !errors.As(err, &ue) || !strings.Contains(ue.Reason, "Spec.Image is docker's") {
+	// Off Linux bwrap is unavailable before the Image is looked at: still
+	// refused, for the earlier reason.
+	if !errors.As(err, &ue) || (runtime.GOOS == "linux" && !strings.Contains(ue.Reason, "Spec.Image is docker's")) {
 		t.Errorf("bwrap with an Image: %v", err)
 	}
 	if err := checkDockerConfig(DockerConfig{NetHelper: "nft:latest"}); err == nil {

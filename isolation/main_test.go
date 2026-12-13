@@ -17,6 +17,25 @@ func TestMain(m *testing.M) {
 		// The docker CLI, faked (docker_test.go): a scenario's daemon.
 		os.Exit(fakeDocker(sc, os.Args[1:]))
 	}
+	if sc := os.Getenv(fakeLimaEnv); sc != "" {
+		// limactl, faked (lima_test.go): a scenario's instance.
+		os.Exit(fakeLima(sc, os.Args[1:]))
+	}
+	if len(os.Args) == 2 && (os.Args[1] == "probe" || os.Args[1] == "run") {
+		// The guest's box-agent modes (lima_test.go: the fake's shell runs
+		// them here).
+		var err error
+		if os.Args[1] == "probe" {
+			err = LimaGuestProbe(os.Stdout)
+		} else {
+			err = limaGuestTestMode()
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "box-agent:", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if len(os.Args) == 2 && os.Args[1] == "listen" {
 		// A leftover for the cleanup tests: listen on loopback, say the
 		// port, live until stdin closes (the test, or the test binary,

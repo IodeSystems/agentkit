@@ -676,14 +676,15 @@ type LimaConfig struct {
 }
 ```
 
-- Probe: `limactl list --json`: status, vmType, arch, mounts. A stopped instance is `Available: false`, with
-  Reason "instance <x> is Stopped" and `Detail["vm.state"]`. Then the guest's `box-agent probe` (NEW mode:
-  the bwrap probe as JSON). Guarantees are the inner bwrap's (dun), with Version "lima <v> / bwrap <v>" and Arch
+- Probe: `limactl --tty=false list --json <inst>` (the one instance): status, vmType, arch, mounts. A stopped
+  instance is `Available: false`, with Reason "instance <x> is Stopped" and `Detail["vm.state"]`. Then the
+  guest's `box-agent probe` (NEW mode: the bwrap probe as JSON, `{"probe", "arch", "os"}`). Guarantees are the inner bwrap's (dun), with Version "lima <v> / bwrap <v>" and Arch
   the guest's.
-- Start: `limactl shell <inst> -- <AgentPath> run <spec-json-on-stdin>` (NEW mode). The guest helper runs the
+- Start: `limactl --tty=false shell --workdir / <inst> -- <AgentPath> run`, the spec JSON on stdin (NEW mode). The guest helper runs the
   bwrap driver's Start in the guest and joins the inner agent's link to its stdio. It exits with the box, so
   the Driver contract ("ends when the link closes") holds.
-- Mounts: the Tree and every Mount must be under a WRITABLE virtiofs mount of the instance, at the same path.
+- Mounts: the Tree and every Mount (and Overlay lower) must be under a WRITABLE virtiofs mount of the instance,
+  at the same path.
   Otherwise the Resolution or UnavailableError reason says "the tree <p> is not under a writable mount of
   <inst>" (dun).
 - Release: the guest helper's cleanup report is returned through the link.

@@ -9,6 +9,14 @@
 //	                        releases every box before it exits.
 //	box-agent dial <sock>   joins stdin/stdout to that socket: the far end
 //	                        of `ssh host limactl shell vm -- box-agent dial`
+//	box-agent probe         in a lima guest: the guest's bwrap probe, as
+//	                        JSON on stdout (the lima driver's probe runs it
+//	                        through limactl shell). Harmless by hand.
+//	box-agent run           in a lima guest: one box's helper. Reads the
+//	                        box's Spec from stdin, runs it as a bwrap box,
+//	                        joins its link to stdin/stdout, and reports its
+//	                        release when stdin closes (the lima driver's
+//	                        Start runs it). Not by hand.
 //	box-agent connect --manager host:port --manager-key <b64> --key <path>
 //	                  --pool <name> [--slots N] [--declare declared.json]
 //	                  [--evidence-cmd "<cmd>"] [--preempt-cmd "<cmd>"]
@@ -38,10 +46,14 @@ func main() {
 		err = serve(os.Args[2])
 	case len(os.Args) == 3 && os.Args[1] == "dial":
 		err = isolation.HostAgentDial(os.Args[2], 10*time.Second)
+	case len(os.Args) == 2 && os.Args[1] == "probe":
+		err = isolation.LimaGuestProbe(os.Stdout)
+	case len(os.Args) == 2 && os.Args[1] == "run":
+		err = isolation.LimaGuestRun(os.Stdin, os.Stdout)
 	case len(os.Args) >= 2 && os.Args[1] == "connect":
 		err = connect(os.Args[2:])
 	default:
-		fmt.Fprintln(os.Stderr, "usage: box-agent box | serve <socket> | dial <socket> | connect --manager host:port --manager-key <b64> --key <path> --pool <name> [--slots N] [--declare file] [--evidence-cmd cmd] [--preempt-cmd cmd]")
+		fmt.Fprintln(os.Stderr, "usage: box-agent box | serve <socket> | dial <socket> | probe | run | connect --manager host:port --manager-key <b64> --key <path> --pool <name> [--slots N] [--declare file] [--evidence-cmd cmd] [--preempt-cmd cmd]")
 		os.Exit(2)
 	}
 	if err != nil {

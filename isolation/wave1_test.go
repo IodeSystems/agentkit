@@ -118,17 +118,6 @@ func TestARedactedReportKeepsCountsAndDropsWhatIsLeft(t *testing.T) {
 	}
 }
 
-func TestEveryUnbuiltHostSettingIsRefused(t *testing.T) {
-	for field, cfg := range map[string]LocalHostConfig{
-		"Lima": {Lima: LimaConfig{Instance: "default"}},
-	} {
-		_, err := NewLocalHost(cfg)
-		if !errors.Is(err, ErrNotImplemented) || !strings.Contains(err.Error(), field) {
-			t.Errorf("%s: got %v, want ErrNotImplemented naming it", field, err)
-		}
-	}
-}
-
 func TestEveryUnbuiltSpecFieldIsRefusedBeforeAProbe(t *testing.T) {
 	h, err := NewLocalHost(LocalHostConfig{})
 	if err != nil {
