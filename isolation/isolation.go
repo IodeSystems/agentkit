@@ -38,6 +38,17 @@ const (
 
 // Mount is one path the box sees from the host. Src and Dst are absolute;
 // Dst defaults to Src. A missing Src is an error at Create, not a skip.
+//
+// A Mount under a hidden directory is the way to hand a box ONE thing
+// from it, and only that (bwrap; tested by
+// TestAMountUnderTheHiddenHomeShowsOnlyItself): a toolchain at
+// ~/.local/go is visible at its path, read-only unless RW, while its
+// siblings (~/.local/share, ~/.ssh) and the rest of $HOME stay empty. The
+// hidden directory is a tmpfs mounted FIRST and the Mount is bound over it
+// after (bwrapArgv: hiding, then orderedBinds), so the bind is the only
+// host content on that tmpfs; the parents bwrap creates to reach it
+// (~/.local) are empty directories of the box's own tmpfs, writable by
+// the box and gone with it.
 type Mount struct {
 	Src string `json:"src"`
 	Dst string `json:"dst,omitempty"`
@@ -137,6 +148,35 @@ type Spec struct {
 	// docker box without one is unavailable. The image must be the host's
 	// arch: there is no emulation.
 	Image string `json:"image,omitempty"`
+
+	// GPUs are the NVIDIA cards the box gets (gpu.go): empty is none (the
+	// box's /dev has no nvidia node, its argv no GPU bind, its env no CUDA
+	// variable); ["all"] is every card on the host; else GPU UUIDs as
+	// nvidia-smi -L prints them ("GPU-…"). An unknown or repeated UUID,
+	// "all" beside a UUID, or a MIG instance fails Create, naming it: never
+	// another card. bwrap and docker-rootless only (lima has no
+	// passthrough). The box's env gets CUDA_DEVICE_ORDER=PCI_BUS_ID and
+	// CUDA_VISIBLE_DEVICES=its UUIDs unless Env sets them; inside, cards
+	// renumber from 0, so name them by UUID. Not accounted or limited: a
+	// box with a card can use all of its memory. Command refuses it.
+	GPUs []string `json:"gpus,omitempty"`
+	// GPUExclusive refuses (ErrBusy, naming the holder) a card another box
+	// on this host holds, or one a host process holds (nvidia-smi
+	// --query-compute-apps at Acquire), and makes later requests for it
+	// fail: exclusive among boxes and the host processes NVML shows at
+	// Acquire; a process that opens the card later is not prevented.
+	// Without it cards are shared. Only with GPUs.
+	GPUExclusive bool `json:"gpu_exclusive,omitempty"`
+	// GPUProfiling also binds /dev/nvidia-uvm-tools: the driver's
+	// profiling and event interface (performance counters, and the
+	// unified-memory activity of the card's processes, other boxes' and
+	// the host's included). Off, a profiler in the box finds no counters.
+	// Only with GPUs.
+	GPUProfiling bool `json:"gpu_profiling,omitempty"`
+	// gpu is the host's resolved binding (Acquire): the driver binds it,
+	// so the cards started are the ones the ledger holds.
+	gpu *gpuPlan
+
 	// Resources are box-scoped services from providers (a database, a
 	// cache), acquired with the box (a prestart one before it starts, its
 	// mounts the box's) and removed at Release (resource.go,
@@ -304,6 +344,9 @@ type BoxInfo struct {
 	// Machine is the history of the machine the box runs on, as the fleet
 	// knows it (reuse.go); zero on a LocalHost, which keeps none.
 	Machine MachineHistory `json:"machine,omitzero"`
+	// GPUs is the cards the box holds and how (Spec.GPUs resolved: "all"
+	// is every card's UUID).
+	GPUs []GPUHold `json:"gpus,omitempty"`
 }
 
 // Usage is what a box, workspace or run used.
@@ -327,6 +370,11 @@ type Usage struct {
 	// Resources is each box resource's usage by Resource.Name, with each
 	// metric's provenance (resource.go).
 	Resources map[string]ResourceUsage `json:"resources,omitempty"`
+	// GPUs is the box's GPU memory per card it holds (Box.Usage only): its
+	// processes' use, measured by nvidia-smi on the host. When it cannot
+	// be measured NotMeasured says "gpu.memory" and GPUs is empty: never
+	// a 0 for unknown.
+	GPUs []GPUUsage `json:"gpus,omitempty"`
 }
 
 // Capacity is what a host offers. Placement reads it; this package does not
@@ -342,6 +390,9 @@ type Capacity struct {
 	Kinds []Probe `json:"kinds"`
 	// Held is the boxes live now.
 	Held []BoxInfo `json:"held,omitempty"`
+	// GPUs is the host's NVIDIA cards, each with its memory and the boxes
+	// holding it (shared or exclusive): what a placement reads.
+	GPUs []GPUState `json:"gpus,omitempty"`
 }
 
 // Health is a host's load sample.
@@ -356,6 +407,11 @@ type Health struct {
 	// tainted host refuses Acquire, naming them, until a person clears
 	// them. The full Taint, with its report, is through host.taints.
 	Tainted []string `json:"tainted,omitempty"`
+	// GPUs is the cards with their holders, from the driver's /proc list
+	// (no process run); a card the host had and the driver no longer
+	// lists is there with Missing set, and its UUID in GPUsMissing.
+	GPUs        []GPUState `json:"gpus,omitempty"`
+	GPUsMissing []string   `json:"gpus_missing,omitempty"`
 }
 
 // Host is one machine's isolations: capacity, then boxes. A host agent
@@ -601,6 +657,15 @@ type UnavailableError struct {
 func (e *UnavailableError) Error() string {
 	return fmt.Sprintf("isolation: %s cannot run here: %s", e.Kind, e.Reason)
 }
+
+// Is makes errors.Is(err, ErrUnavailable) match: one test for "no box
+// could be had here" whatever the detail type.
+func (e *UnavailableError) Is(target error) bool { return target == ErrUnavailable }
+
+// ErrUnavailable matches an *UnavailableError (a provider that cannot run
+// here) and an *UnmetError (no provider here meets the policy): both an
+// environment gap, the command never ran. errors.As gets the details.
+var ErrUnavailable = errors.New("isolation: no box is available here")
 
 // BootstrapError is a box that failed to start its command: an environment
 // gap (the provider could not set the box up), never the command's own

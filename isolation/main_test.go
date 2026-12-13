@@ -13,6 +13,10 @@ import (
 // `<agent> box`, and the tests pass os.Args[0] as the agent, so no binary
 // is built.
 func TestMain(m *testing.M) {
+	if dir := os.Getenv(fakeSMIEnv); dir != "" {
+		// nvidia-smi, faked (gpu_test.go): queries answered from dir.
+		os.Exit(fakeSMI(dir, os.Args[1:]))
+	}
 	if sc := os.Getenv(fakeDockerEnv); sc != "" {
 		// The docker CLI, faked (docker_test.go): a scenario's daemon.
 		os.Exit(fakeDocker(sc, os.Args[1:]))
@@ -49,7 +53,16 @@ func TestMain(m *testing.M) {
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		os.Exit(0)
 	}
-	if len(os.Args) == 2 && os.Args[1] == "box" {
+	if len(os.Args) >= 2 && os.Args[1] == "dns" {
+		DNSGuardMain(os.Args[2:]) // the box resolver (dnsguard.go)
+	}
+	if os.Getenv(maybeServeEnv) != "" {
+		// The exported entry point itself (boxagent.go): serve and exit,
+		// or return, which exits 3.
+		MaybeServeBoxAgent()
+		os.Exit(3)
+	}
+	if IsBoxAgent() {
 		var err error
 		if sc := os.Getenv(testScratchEnv); sc != "" {
 			// A test-proc box (workspaces_test.go): the agent's private

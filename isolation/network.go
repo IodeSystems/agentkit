@@ -10,9 +10,11 @@ package isolation
 // Host to box (Scope.Dial) is ingress; box to host (Scope.Expose) is
 // egress: the access surface goes through the same rules.
 //
-// Domain rules (a filtering resolver the agent runs, pinning resolved IPs
-// into the set) are in the type and refused by every provider until built:
-// a rule a provider cannot enforce fails Create, never runs unenforced.
+// Domain rules ("github.com", "*.golang.org") are kept by a filtering
+// resolver of the box's own and an nft set per rule (dnsrules.go has the
+// semantics and the limits; dnsguard.go the resolver): bwrap and docker
+// (with a NetHelper), measured as net.domains. A provider that cannot
+// enforce a rule fails Create, never runs it unenforced.
 
 // Network is a box's preset.
 type Network string
@@ -40,6 +42,11 @@ type Rule struct {
 	To    string      `json:"to"`
 	Ports []PortRange `json:"ports,omitempty"`
 	Proto string      `json:"proto,omitempty"` // "tcp" | "udp" | "" (both)
+	// QTypes are the DNS query types an allow DOMAIN rule answers beyond
+	// the default set: only "TXT" (refused by default: it carries data,
+	// not addresses). ANY, AXFR and IXFR are never answered. Any other
+	// rule with QTypes is refused.
+	QTypes []string `json:"qtypes,omitempty"`
 }
 
 // PortRange is ports From..To inclusive; To 0 is From alone.

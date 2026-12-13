@@ -653,6 +653,119 @@ nothing sweeps; `ensuredb.InstanceSQL` lacks the CREATEROLE start.sh grants; eve
 every database on 5433 with aw4's own credentials (the largest gap, which entry 2 closes for boxes once the
 owner revokes PUBLIC CONNECT).
 
+### 4d. Domain egress rules (Carl: in v0.50.0; as built)
+
+`Rule.To` has always taken a domain ("github.com", "*.golang.org"); every provider refused one. Now bwrap and
+docker (with a NetHelper) keep them; lima inherits bwrap's. A provider that cannot keep a rule still fails Create.
+
+```go
+type Rule struct{ ...; QTypes []string `json:"qtypes,omitempty"` } // NEW: "TXT" only, on an allow domain rule
+const GNetDomains Guarantee = "net.domains"                         // NEW
+type DNSDenial struct{ Name, QType, Reason string; Suppressed int } // NEW: Event "net.dns-deny", Event.DNS
+type Started struct{ ...; OnNetEvent func(sink func(Event)) }      // NEW: the driver's events to its host
+type Resolution struct{ ...; Warnings []string }                    // NEW: RuleWarnings(spec.Rules)
+func RuleWarnings(rules []Rule) []string                            // NEW
+// box-agent dns <config> [-- cmd...]: the resolver (cmd/box-agent; isolation.DNSGuardMain)
+```
+
+Semantics (agreed with dun and aw4, plus the third consumer's two):
+- NetNone + egress allow domain rules (+ Ports, Proto) is a hostname allowlist. Under NetEgress domain rules add
+  names and change one other thing: DNS goes through the box's resolver and every other resolver is refused.
+  NetFull refuses domain rules (no firewall). IP rules beside domain rules work under NetNone too.
+- Deny domain rule: NXDOMAIN for the name, first match wins (allow rules before it keep it allowed). A name block,
+  not an address block. Ports, Proto or QTypes on a deny domain rule are refused.
+- Matching: exact, or "*." for SUBDOMAINS on a label boundary: `*.example.com` is not `example.com` (the apex
+  needs its own rule) and not `badexample.com`. Case-insensitive, trailing dot ignored.
+- Every allow rule matching a name (before a matching deny) learns its addresses into ITS sets, `d4_<n>` and
+  `d6_<n>` (ipv4_addr / ipv6_addr, flags timeout, size 16384), and its chain line carries the rule's ports and
+  proto: a name allowed on :443 opens its address on :443 only.
+- CNAMEs: when the queried name is allowed, the end of its CNAME chain (16 links at most, in the answer) is
+  learned whatever its names are (the CDN case). A query naming a CNAME target directly needs a rule of its own.
+- A and AAAA alike. A box with no global v6 address gets an empty AAAA answer; NetNone's final reject drops v6.
+- Rebinding guard: an answer address in loopback, link-local, RFC 1918, CGNAT, ULA, 0/8, 240/4, multicast or the
+  box's own networks never enters a set; it is stripped from the answer unless an IP rule covers it (then kept,
+  not learned). The private-range reject sits BEFORE the sets in the chain.
+- Query types: ANY, AXFR, IXFR are REFUSED always; TXT is REFUSED unless the matching allow rule lists it in
+  QTypes; every other type for an allowed name passes through as it came, learning nothing.
+- Lifetime: element timeout = the record's TTL floored at 60 s and capped at 1 h; the box's answer TTL is capped
+  at 1 h too, so the box never caches an address longer than the set holds it. An element is rewritten
+  (`destroy` + `add` in one transaction: nft 1.0.8 / Linux 6.3, checked at the resolver's start) only when it
+  would expire before the new answer's TTL.
+- Established flows survive expiry: `ct state established,related accept` is the chain's second line, so only a
+  NEW connect needs a live element; a new connect to a private range never reaches the sets.
+- The answer is sent only AFTER the set update succeeded; a failed update is SERVFAIL. Fail closed everywhere: a
+  resolver that cannot start (or cannot update its sets) fails Create.
+- Denials are Event `net.dns-deny` (`Event.DNS`: name, qtype, reason not-allowed / denied / qtype), one per name
+  per 30 s with a Suppressed count, Access.Box set by the host.
+
+The chain (domain mode; a box WITHOUT domain rules is byte-identical to before: same egress.nft, same
+resolv.conf `nameserver 169.254.53.53`, same argv, pinned by TestABoxWithoutDomainRulesIsByteIdentical):
+
+```
+oif "lo" accept
+ct state established,related accept
+meta mark 0x00001d53 ip daddr <upstream> meta l4proto { tcp, udp } th dport <53> accept
+meta l4proto { tcp, udp } th dport { 53, 853 } reject
+<IP rules>
+ip daddr { 10/8, 172.16/12, 192.168/16, 100.64/10, 169.254/16 } reject
+ip6 daddr { fc00::/7, fe80::/10 } reject
+ip daddr @d4_<n> <ports> counter accept      (per allow domain rule)
+ip6 daddr @d6_<n> <ports> counter accept
+reject                                       (NetNone only)
+```
+
+The resolver (dnsguard.go) is the box agent binary's `dns` mode, on `127.0.53.53:53` UDP and TCP in the box's
+netns; the box's resolv.conf names it alone. Its upstream sockets carry SO_MARK 0x1d53, the only way past the
+port-53 reject; setting a mark takes CAP_NET_ADMIN over the netns, which no box process has.
+- bwrap: the pasta shell loads the table, then execs `<agent> dns <scratch>/dns.json -- bwrap ...`: the resolver
+  runs as root of pasta's user namespace (it writes the sets), starts bwrap as its child once it serves and exits
+  with its status (125 before bwrap if it cannot serve: a bootstrap failure). The box's user namespace is a child
+  of pasta's (no capability over the netns), its pid namespace its own (it cannot name the resolver), the resolver
+  undumpable, its config in the scratch under the hidden $HOME. Upstream: pasta's DNS forward (169.254.53.53:53).
+  Events: a FIFO in the scratch the host holds open read-write. Domain rules need the box agent, so the one-shot
+  Command path refuses them; NetNone with domain rules runs pasta (no `--unshare-net`).
+- docker: the holder (now also for NetNone with domain rules), the table loaded and read back (sets included,
+  counters normalized), then a sidecar `docker run -i --rm` of the NetHelper image in the holder's netns with
+  `--cap-drop ALL --cap-add NET_ADMIN --cap-add NET_BIND_SERVICE`, the agent bound in as entrypoint, its config
+  on argv; its stdout is "ready" then the events. Then the box, with a shared read-only
+  `<state dir>/resolv-dns.conf` bound over /etc/resolv.conf. Upstream: the container's resolvers (10.0.2.3:53).
+  The sidecar is one of the box's containers: killed and removed at release, and checked by it.
+- Bounds: 64 UDP queries and 16 TCP connections in flight (more dropped), 4 KiB queries, 10 s TCP read deadline,
+  64 queries per TCP connection; the learned map capped at 4x the set size; the event limiter at 4096 names. The
+  wire parser (dnswire.go) refuses forward or self compression pointers, names over 255 bytes, more than 512
+  records; FuzzDNSParse holds it to no panic and no hang.
+
+net.domains is claimed only where MEASURED, on a real box with the real resolver and chain (dnsprobe.go), against
+an in-process upstream (no internet): a disallowed name is NXDOMAIN, the probe address is refused before its name
+resolved, the allowed name resolves to it, and then the connect passes. bwrap measures it per LocalHost
+(`bwrapHost`, with the host's agent; pasta maps TEST-NET-1 192.0.2.1 to the host's loopback in that box only),
+lazily, the first time a Spec has domain rules or a Policy names net.domains, so a host that never asks starts no
+measuring box. docker measures it in its probe after the egress measurement; 192.0.2.1 is not reachable from a
+container, so it reads the allow set back and the set rule's packet counter instead. A Spec with domain rules on
+a provider that did not measure net.domains is unavailable for it, naming why. net.policy is unchanged.
+
+Limits (documented in dnsrules.go, not fixed):
+- A name filter, not TLS inspection: an address shared by many names (a CDN's) admits all of them once one allowed
+  name resolved to it.
+- A wildcard forwards any label under its zone upstream: the query name is a channel to that zone's authoritative
+  servers (exfiltration by lookup).
+- A wildcard over a zone where anyone can make a name (*.github.io, *.s3.amazonaws.com, *.workers.dev, *.pages.dev,
+  *.herokuapp.com, ...: a built-in list) lets anyone point a name at their own address: RuleWarnings flags it (and
+  a wildcard over a whole TLD), Resolution.Warnings carries it; it is not refused.
+- An address in an MX's or SRV's glue, or an HTTPS record's hints, is not learned: the client falls back to A/AAAA.
+
+Ambiguities, read the safe way: deny domain rules are name blocks only (an address block would also block every
+other name on a shared address); TXT is opt-in per rule (QTypes), ANY/AXFR/IXFR never; an unmatched name under
+NetEgress is forwarded but learns nothing; private answers are stripped, not returned unconnectable; domain rules
+under NetEgress also refuse 53/853 elsewhere (otherwise a deny rule is walked around); the one-shot Command path
+refuses domain rules (no agent to be the resolver).
+
+Tests: dns_test.go (matching, policy, chain golden, byte-identical golden, CNAME, rebinding, TTL, refresh, the
+answer waiting for the set, SERVFAIL, events, wire, FuzzDNSParse), dns_bwrap_test.go (real boxes: allowlist and
+ports, wildcard apex, private answers refused, no other resolver, established flow outlives expiry, the box cannot
+rewrite its resolver, Command refused, LocalHost measurement and events), dns_docker_test.go (real rootless boxes:
+the same through the set counter, no other resolver, the docker probe's measurement and events).
+
 ## 5. Lima: a driver plus a deployment
 
 Deployment, which agentkit documents and does not drive:
@@ -1255,6 +1368,8 @@ Decided (dun's review, 2026-12-13):
   are a probe/hint token and the Acquire fails closed: NEVER a silent fallback to a shared instance (aw4). aw4's
   shared test postgres via HostPorts stays as it is; a per-box Resource is wanted, not urgent.
 - (7) Secrets resolve at the manager by default, plus per-ref `At: "member"` (§9).
+- Domain egress rules are in v0.50.0 (Carl), as built in §4d: a filtering resolver per box and an nft set per
+  rule, bwrap and docker, claimed as net.domains only where measured.
 
 - (5) Rootless docker is installed here (/run/user/1000/docker.sock) and on the Surface (/run/user/1001/docker.sock,
   cgroup v2, systemd driver; seccomp, rootless, cgroupns). The driver is tested for real on both.
@@ -1385,3 +1500,101 @@ type MCPEntry struct{ Name string; Transport MCPTransport; Askable bool }
 - (a) A drop ends an open conn: reads and writes return `*HostUnavailableError` (also ErrGone under
   NoRedial), never a hang. A redial does not revive it.
 - (b) LocalHost.Close (so HostAgent.Close) closes every conn MCP handed out, without waiting for them.
+
+
+## 14. GPU exposure (Carl: v0.50.0, query AND compute level; aw4 + dun + the coordinator's review), AS BUILT
+
+isolation/gpu.go (+ gpu_test.go); hooks: Spec/BoxInfo/Usage/Capacity/Health fields (isolation.go),
+`Started.Pids` (driver.go), two guarantees + `Probe.GPUs` (guarantee.go), `lib:` Missing token + hint rows
+(hints.go), `gpuRule` in forBox and Command's refusal (command.go), the plan/hold/measure in
+LocalHost.Acquire, Capacity, Health, Usage, release (host.go), argv in bwrap.go and docker.go. No NVML
+binding: /proc and /dev, and the nvidia-smi CLI for queries.
+
+API:
+
+```go
+Spec.GPUs         []string // json "gpus": empty = none; ["all"]; else "GPU-…" UUIDs (nvidia-smi -L)
+Spec.GPUExclusive bool     // json "gpu_exclusive": only with GPUs
+Spec.GPUProfiling bool     // json "gpu_profiling": binds /dev/nvidia-uvm-tools; only with GPUs
+const GPUAll = "all"
+GDevGPU       = "dev.gpu"        // nvidia-smi -L in the box exits 0 and lists every requested card
+GDevGPUScoped = "dev.gpu-scoped" // no other card's /dev/nvidia<N> is present or openable in the box,
+                                 // and nvidia-smi -L lists exactly the requested cards
+type GPU struct{ UUID, Name, ComputeCap string; Minor int; PCI string; MemoryTotal int64; Index int }
+type GPUState struct{ GPU; Holders []GPUHolder; Missing bool }   // Capacity.GPUs, Health.GPUs
+type GPUHolder struct{ Box string; Exclusive bool }
+type GPUHold struct{ UUID string; Exclusive bool }               // BoxInfo.GPUs
+type GPUUsage struct{ UUID string; Memory Metric; Pids []int }   // Usage.GPUs (Box.Usage)
+type GPUBusyError struct{ UUID string; Holders []GPUHolder; Pids []int } // errors.Is(ErrBusy)
+Probe.GPUs []GPU; Health.GPUsMissing []string; Started.Pids func() []int
+```
+
+- **Default unchanged.** GPUs empty: the bwrap and docker argv are byte-identical to before (golden test,
+  checked against 3b6e859): no nvidia node, no driver bind, no /proc bind, no CUDA env.
+- **Validation.** `checkGPUSpec` (in unbuiltSpec, so Resolve, Acquire and a Filter's rewrite): "all" beside a
+  UUID, a UUID twice, a non-`GPU-` value, a `MIG-` UUID, GPUExclusive or GPUProfiling without GPUs: refused.
+  The plan (Resolve and Acquire) refuses a UUID not on this host, naming the host's; never another card.
+  Command refuses Spec.GPUs (no box agent to check in, no host to hold the card).
+- **Inventory.** `/proc/driver/nvidia/gpus/<pci>/information` ("GPU UUID", "Device Minor", "Bus Location",
+  "Model"), cross-checked with `nvidia-smi --query-gpu=uuid,pci.bus_id,name,compute_cap,memory.total,index`:
+  a UUID nvidia-smi puts at another PCI address (or one /proc lacks) fails the inventory, closed.
+- **Nodes bound** (bwrap `--dev-bind`; docker `--device src:dst:rw`): /dev/nvidiactl and /dev/nvidia-uvm
+  (required: a missing one fails Create, naming it), /dev/nvidia-modeset if present, /dev/nvidia-uvm-tools only
+  with GPUProfiling (profiling counters and the card's processes' unified-memory events, other boxes' and
+  the host's included), and only the chosen cards' /dev/nvidia<minor>. /dev/nvidia-caps is never bound (MIG
+  is out of scope; this host has nvidia-cap1/2 with MIG off) and the scoped check counts card nodes only.
+- **/proc.** bwrap: `--tmpfs /proc/driver/nvidia/gpus` then `--ro-bind` of each chosen card's entry back.
+  Docker cannot (runc refuses any mount inside /proc; no CAP_SYS_ADMIN in a rootless container): the other
+  cards' entries stay readable there, and dev.gpu-scoped rests on the measured listing (on driver 620.73.04
+  nvidia-smi lists only cards whose node it can open, measured in both).
+- **Docker userspace.** `nvidia-container-cli list --libraries` when installed (not on this host), else
+  `ldconfig -p` (this arch only), else the distros' lib dirs. Required: libcuda.so.1, libnvidia-ml.so.1,
+  nvidia-smi; optional: libnvidia-ptxjitcompiler.so.1, libnvidia-nvvm.so.4, libnvidia-gpucomp.so.<ver>,
+  libnvidia-tileiras.so.1 (what libcuda dlopens). Bound read-only at /usr/local/nvidia/lib64/<soname> and
+  /usr/local/nvidia/bin/nvidia-smi, LD_LIBRARY_PATH set unless the Spec sets it. Missing required pieces: the
+  docker probe does not claim dev.gpu (Missing `lib:…`/`bin:nvidia-smi`), the pick refuses, Start refuses.
+  The libraries' deps are glibc's, from the image: a musl image's check fails (no dev.gpu).
+- **Env.** CUDA_DEVICE_ORDER=PCI_BUS_ID and CUDA_VISIBLE_DEVICES=<UUIDs> unless Spec.Env sets them (the
+  caller wins). Indices renumber inside (the only card is device 0); host indices break; use UUIDs. A
+  convenience, not the wall: the wall is the nodes and the hidden /proc entries.
+- **Guarantees, per box, measured.** The bwrap and docker probes claim both when the driver is whole (the
+  host's word); `gpuRule` drops both for a box with no GPUs, drops dev.gpu-scoped for "all" (vacuous: no
+  other card; the safe reading is no claim) and for a Mount/Overlay/Tree that is or holds /dev (a docker bind
+  is not nodev), and makes lima, landlock, seatbelt and host unavailable for GPUs. After the box is up,
+  Acquire runs `nvidia-smi -L` IN the box and Stats every other card's node: Provided keeps only what that
+  saw, Probed, its Basis what nvidia-smi listed. A Require (or the Floor's) of a GPU guarantee the check did
+  not see fails Acquire, the box torn down and the hold freed. A Floor can require dev.gpu-scoped.
+- **Scoping.** Under cgroup v2 there is no devices file (an eBPF device program needs privileges a rootless
+  user lacks): bwrap's private /dev is what scopes. mknod of a char device needs CAP_MKNOD in the initial
+  user namespace: measured EPERM in a bwrap box and in a rootless docker container (which holds CAP_MKNOD in
+  its own namespace). bwrap's --bind/--ro-bind are nodev; both drivers set no_new_privs (nvidia-modprobe,
+  setuid, gains nothing).
+- **Contention.** Shared by default (two boxes on one UUID share it). GPUExclusive refuses (GPUBusyError,
+  ErrBusy) a card any box holds, and a shared request refuses a card held exclusively, naming the box; it
+  also runs `nvidia-smi --query-compute-apps=pid,used_memory,gpu_uuid` and refuses a card any host process
+  holds, naming the pid(s); a query that cannot run refuses the exclusive request (never assumed free).
+  Exclusive among boxes and host processes visible to NVML at Acquire; a process that opens the card later
+  is not prevented. dev.gpu-scoped is not exclusivity.
+- **Capacity / Health / List / Usage.** Capacity.GPUs: every card (the probes' cached facts, memory total)
+  with its holders. Health.GPUs from /proc only (no process run), a card the host had and lost `Missing`
+  and in GPUsMissing. BoxInfo.GPUs: the box's holds. Box.Usage: per card, the memory of compute apps whose
+  host pid is the box's (`Started.Pids`: boxMarks.members), Metric measured; when nvidia-smi or the pids
+  cannot be read, NotMeasured "gpu.memory" and no entry (never a 0). No utilization (NVML has none per
+  process without a sampling window).
+- **Boundaries, documented.** nvidiactl and nvidia-uvm are shared across every GPU box: a weaker boundary
+  than the CPU sandbox. GPU memory is not accounted or limited (no MIG, no cgroup GPU accounting): a box with
+  a card can use all of its memory. It is not promised to be scrubbed between processes.
+
+Ambiguities, safe reading taken: "all" never claims dev.gpu-scoped; a missing /dev/nvidia-uvm fails Create
+(CUDA needs it, the box cannot make it); a box whose check fails still runs without the claims unless they
+are required; Command refuses GPUs; MIG UUIDs are refused; docker's other-card /proc entries are visible
+(facts, not access) since runc forbids hiding them; uvm-tools only with GPUProfiling; libcudadebugger is not
+bound.
+
+Tests (real on this host, skip elsewhere): TestABoxWithNoGPUsSeesNoNvidiaNode,
+TestABoxWithOneCardSeesExactlyThatCard (the 5090: nvidia-smi -L exits 0 listing one, the 3080's node absent
+and unopenable, /proc lists one, env, Provided, Capacity holders, Health, Usage, freed at release),
+TestAllSeesEveryCardAndClaimsNoScope, TestAnUnknownGPUFailsCreate, TestAGPUBoxCannotMknodACardItWasNotGiven,
+TestExclusiveRefusesACardAHostProcessHoldsHere (ErrBusy naming the serving pid; query only),
+TestAGPUBoxWhoseCheckCannotRunClaimsNoGPU, TestADockerBoxWithOneCardSeesThatCard (a local ubuntu digest,
+never pulled), TestANoGPUBoxArgvIsByteIdentical; plus fake-driver/fake-nvidia-smi unit tests.

@@ -50,6 +50,14 @@ type Started struct {
 	// read the host's own name would wave through a ref the box agent
 	// takes as its loopback, and dial it ungated.
 	Hostname string
+	// OnNetEvent, when set (a box with domain rules), hands the box
+	// resolver's events (net.dns-deny) to sink from now on; the host sets
+	// one per box, and fills in Access.Box.
+	OnNetEvent func(sink func(Event))
+	// Pids, when set, is the box's live processes by host pid: what a
+	// GPU's compute apps are matched against (Usage.GPUs). Nil: not
+	// measured.
+	Pids func() []int
 }
 
 var (

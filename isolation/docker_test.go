@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -169,6 +170,7 @@ func commitNftHelper(cli dockerCLI, dir string) (ref, why string) {
 	if _, err := cli.run(ctx, nil, "cp", wrapper, id+":/usr/sbin/nft"); err != nil {
 		return "", err.Error()
 	}
+	sweepDeadHelperImages(ctx, cli)
 	tag := "agentkit-isolation-test-nft:" + strconv.Itoa(os.Getpid())
 	img, err := cli.run(ctx, nil, "commit", id, tag)
 	if err != nil {
@@ -180,6 +182,29 @@ func commitNftHelper(cli dockerCLI, dir string) (ref, why string) {
 		return "", "the committed helper has no digest ref: " + err.Error()
 	}
 	return ref, ""
+}
+
+// sweepDeadHelperImages removes the nft helper images of test binaries that
+// are gone. The helper is tagged with its binary's pid and removed by
+// dockerCleanups when that binary exits normally, so a binary that was
+// killed (a timeout, a stopped run) leaves its image behind; the tag prefix
+// is this test's alone, and only a pid that is no longer alive is swept. A
+// pid reused by an unrelated process only delays the sweep. rmi without -f:
+// an image something still uses stays.
+func sweepDeadHelperImages(ctx context.Context, cli dockerCLI) {
+	out, err := cli.run(ctx, nil, "images", "--format", "{{.Repository}}:{{.Tag}}", "agentkit-isolation-test-nft")
+	if err != nil {
+		return
+	}
+	for _, ref := range strings.Fields(string(out)) {
+		pid, err := strconv.Atoi(strings.TrimPrefix(ref, "agentkit-isolation-test-nft:"))
+		if err != nil || pid <= 0 || pid == os.Getpid() {
+			continue
+		}
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			_, _ = cli.run(ctx, nil, "rmi", ref)
+		}
+	}
 }
 
 // dockerHost is a LocalHost whose docker boxes use env's agent (and its

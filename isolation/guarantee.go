@@ -51,6 +51,15 @@ const (
 	// GNetPolicy: network rules are enforced for every protocol (Spec.Network,
 	// Spec.Rules).
 	GNetPolicy Guarantee = "net.policy"
+	// GNetDomains: domain Rules ("github.com", "*.golang.org") are enforced:
+	// the box resolves through a filtering resolver of its own and reaches
+	// no other; a NEW connect goes only to an address an allowed name
+	// resolved to (on the rule's ports, for the record's TTL, floored and
+	// capped), never to a private range through one. Probed only where a
+	// real box measured it (dnsprobe.go). A name filter, not TLS
+	// inspection: an address shared by many names (a CDN's) admits them
+	// all (dnsrules.go has the limits).
+	GNetDomains Guarantee = "net.domains"
 	// GNetTCPPorts: TCP connect and bind are confined to the ports the rules
 	// name (landlock ABI 4+). Not net.policy: no address rules, no UDP.
 	GNetTCPPorts Guarantee = "net.tcp-ports"
@@ -60,6 +69,17 @@ const (
 	GEnvClean Guarantee = "env.clean"
 	// GLinuxSame: the same Linux userland as CI (the host's or an image's).
 	GLinuxSame Guarantee = "linux.same"
+	// GDevGPU: the box can use its GPUs (Spec.GPUs): nvidia-smi -L inside
+	// the box exits 0 and lists every one of them. Claimed per box, only
+	// after that check ran in it (gpu.go): never from the probe alone.
+	GDevGPU Guarantee = "dev.gpu"
+	// GDevGPUScoped: the box sees ONLY its GPUs: no other card's
+	// /dev/nvidia<N> node is present or openable in it, and nvidia-smi -L
+	// lists exactly the requested cards. Measured per box like dev.gpu;
+	// never claimed for "all" (no other card to be scoped from). It is not
+	// exclusivity: other boxes and host processes may share the card
+	// (Spec.GPUExclusive is that).
+	GDevGPUScoped Guarantee = "dev.gpu-scoped"
 )
 
 // Provenance is how a guarantee is known (design §7, dun + aw4): a wall
@@ -100,7 +120,7 @@ func accepts(accept []Provenance, pv Provenance) bool {
 }
 
 // AllGuarantees is the vocabulary, in the model's table order.
-var AllGuarantees = []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GNetTCPPorts, GLimitsCgroup, GEnvClean, GLinuxSame}
+var AllGuarantees = []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GNetDomains, GNetTCPPorts, GLimitsCgroup, GEnvClean, GLinuxSame, GDevGPU, GDevGPUScoped}
 
 // Policy is what a project asks of the box its code runs in (dun.json,
 // .dun/isolation.json, aw4's config).
@@ -147,6 +167,10 @@ type Probe struct {
 	StartCost time.Duration `json:"start_cost"`
 	// Detail is the probe's facts (a landlock ABI, a bwrap version).
 	Detail map[string]string `json:"detail,omitempty"`
+	// GPUs is the host's NVIDIA cards as this driver's probe read them
+	// (gpu.go), whatever the box asks for: a caller checks a configured
+	// UUID, or chooses a card, before Acquire.
+	GPUs []GPU `json:"gpus,omitempty"`
 }
 
 // Meets reports whether p delivers g in full, PROBED: a declared or
@@ -176,6 +200,9 @@ type Resolution struct {
 	// Hints say which other provider would meet some of Missed, and how to
 	// get it. Empty when none would.
 	Hints []Hint `json:"hints,omitempty"`
+	// Warnings are the Spec's legal-but-likely-unmeant rules (RuleWarnings:
+	// a wildcard over a zone where anyone can make a name). Never a refusal.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // UnmetError is Resolve's error when no available provider meets Require.
@@ -197,6 +224,10 @@ type UnmetError struct {
 	Unaccepted map[Guarantee]Provenance `json:",omitempty"`
 	Hints      []Hint
 }
+
+// Is matches ErrUnavailable: no box could be had, which a one-shot's
+// caller tests the same as a provider that cannot run.
+func (e *UnmetError) Is(target error) bool { return target == ErrUnavailable }
 
 func (e *UnmetError) Error() string {
 	var b strings.Builder
@@ -450,6 +481,7 @@ func clearProbes() {
 	probeMu.Lock()
 	probed = map[Kind]*kindProbe{}
 	probeMu.Unlock()
+	clearReused()
 }
 
 // Probes is every registered driver's probe on this machine, each run once
