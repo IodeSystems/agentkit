@@ -3,6 +3,7 @@ package isolation
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os/exec"
 	"runtime"
 	"slices"
@@ -33,8 +34,10 @@ type OneShot struct {
 	// defer it right after Command returns. It owns the cgroup directory's
 	// FD, open from Command until Release, so it must not run before
 	// Cmd.Start. A started Cmd that never ran in the cgroup is
-	// ErrCgroupUnused.
-	Release func() (Usage, error)
+	// ErrCgroupUnused. The CleanupReport says what the cleanup checked
+	// (cleanup.go); its error wraps ErrDirty only when a check ran and
+	// failed. Until the checks are built every report is NotChecked.
+	Release func() (Usage, CleanupReport, error)
 	// Kill ends the box now: its process group, then its cgroup (cgroup.kill,
 	// which reaches a process that left the group with setsid). It is what
 	// Cmd.Cancel is set to; a caller that installs its own Cancel (aw4's
@@ -66,6 +69,20 @@ type OneShot struct {
 // Command does not look argv[0] up on the host (aw4's adapter does, to keep
 // its *exec.Error shape).
 func Command(ctx context.Context, spec Spec, ex ExecSpec) (*OneShot, error) {
+	if len(spec.Resources) > 0 {
+		// For good, not only until §4b: there is no box agent to run or
+		// remove one.
+		return nil, errors.New("isolation: Command refuses Spec.Resources: a one-shot has no box agent to run or remove a resource (Host.Acquire them)")
+	}
+	if spec.Workspace != nil {
+		return nil, fmt.Errorf("isolation: Command: workspaces: %w", ErrNotImplemented)
+	}
+	if err := unbuiltSpec(spec); err != nil {
+		return nil, err
+	}
+	if err := unbuiltExec(ex); err != nil {
+		return nil, err
+	}
 	res, fresh, err := pick(spec)
 	if err != nil {
 		return nil, err
@@ -166,7 +183,7 @@ func pickOnce(spec Spec) (Resolution, Probe, error) {
 	}
 	var missing []Guarantee
 	for _, g := range pol.Require {
-		if !fresh.Meets(g) {
+		if !fresh.MeetsAccepting(g, pol.Accept) {
 			missing = append(missing, g)
 		}
 	}
@@ -179,8 +196,27 @@ func pickOnce(spec Spec) (Resolution, Probe, error) {
 
 var hostDistro = sync.OnceValue(HostDistro)
 
+// provided is what a box with probe p is delivered: each guarantee with
+// its provenance, and only those that have one (a claim without a
+// provenance is not made).
 func provided(p Probe) Provided {
-	return Provided{Kind: p.Kind, Version: p.Version, Arch: runtime.GOARCH, Guarantees: slices.Clone(p.Guarantees)}
+	pv := Provided{Kind: p.Kind, Version: p.Version, Arch: runtime.GOARCH}
+	for _, g := range p.Guarantees {
+		if prov := p.Provenance[g]; prov != "" {
+			pv.Guarantees = append(pv.Guarantees, g)
+			if pv.Provenance == nil {
+				pv.Provenance = map[Guarantee]Provenance{}
+			}
+			pv.Provenance[g] = prov
+			if b := p.Basis[g]; b != "" {
+				if pv.Basis == nil {
+					pv.Basis = map[Guarantee]string{}
+				}
+				pv.Basis[g] = b
+			}
+		}
+	}
+	return pv
 }
 
 // probeOf is kind's cached probe.

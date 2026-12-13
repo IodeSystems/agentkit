@@ -125,6 +125,49 @@ type Spec struct {
 	// by Acquire, its leases all or none.
 	Workspace *WorkspaceSpec `json:"workspace,omitempty"`
 
+	// Image is the box's root filesystem, "name@sha256:<digest>" ONLY: a
+	// tag names whatever the registry says today, so it is refused, and
+	// nothing is pulled at Acquire (the host's owner provisions images).
+	// Docker only; set on any other kind it is an error. Not built yet
+	// (design §4): any value is ErrNotImplemented.
+	Image string `json:"image,omitempty"`
+	// Resources are box-scoped services from providers (a database, a
+	// cache), acquired after the box starts and removed at Release
+	// (resource.go). Not built yet (design §4b): a Spec with any is
+	// ErrNotImplemented, and Command refuses them for good (a one-shot has
+	// no box agent to run or remove one).
+	Resources []Resource `json:"resources,omitempty"`
+	// Named are mounts by NAME from the host owner's HostPolicy.Mounts,
+	// never by path: the owner decides what a name reaches and how it is
+	// keyed (shared, per owner, per label). Not built yet (design §6): any
+	// is ErrNotImplemented.
+	Named []string `json:"named,omitempty"`
+	// SecretRefs are secrets for the box's lifetime, by reference: resolved
+	// at the first host agent toward the client that has a SecretResolver,
+	// so the engine never holds a value (secret.go). Never in Redacted.
+	// Not built yet (design §9): any is refused.
+	SecretRefs []SecretRef `json:"secret_refs,omitempty"`
+
+	// Reuse and After are FLEET PLACEMENT rules (reuse.go): which machine
+	// may take the box, and what happens to it after. A LocalHost applies
+	// neither (every box is destroyed at Release, the machine is never
+	// retired by a box), so they matter only when a fleet places the Spec.
+	// The zero values are the safe ones: a fresh machine, destroyed after.
+	Reuse ReuseScope  `json:"reuse,omitempty"`
+	After AfterPolicy `json:"after,omitempty"`
+	// Reattach lets a NEW handle reattach the box's running jobs after its
+	// link dropped (dun's pty session), for as long as the Orphan timer
+	// lets the box wait. Default false (aw4): on the last handle's drop the
+	// jobs are killed and the box waits only for Release. Not built yet
+	// (design §8): true is ErrNotImplemented, since claiming it would
+	// promise a session survives what wave 2 may decide it does not.
+	Reattach bool `json:"reattach,omitempty"`
+	// Target places the box explicitly: "pool:<name>" or "member:<id>"
+	// under a fleet (placement is bypassed, and a target that cannot take
+	// the box is an error, never a silent re-place). A LocalHost has no
+	// name of its own yet, so it accepts only "".
+	Target string `json:"target,omitempty"`
+
 	// Orphan is how long the box outlives the link that acquired it, should
 	// that link drop and no one reattach (Host.Open). 0: the host's default;
 	// negative: until Host.Release (a dund session box idle for days). The
@@ -135,10 +178,11 @@ type Spec struct {
 	Labels map[string]string `json:"labels,omitempty"`
 }
 
-// Redacted is s without what a listing must not show: Env, and each MCP
-// server's env values.
+// Redacted is s without what a listing must not show: Env, SecretRefs
+// (a ref names where a secret lives), and each MCP server's env values.
 func (s Spec) Redacted() Spec {
 	s.Env = nil
+	s.SecretRefs = nil
 	if s.MCP != nil {
 		m := make([]MCPServer, len(s.MCP))
 		for i, v := range s.MCP {
@@ -176,6 +220,17 @@ type Provided struct {
 	// Arch is the box's machine arch (GOARCH names). Never emulated.
 	Arch       string      `json:"arch"`
 	Guarantees []Guarantee `json:"guarantees"`
+	// Provenance says how each guarantee is known: EVERY guarantee in
+	// Guarantees has one. A guarantee with no provenance is NOT MET, never
+	// assumed Probed (aw4): a missing entry is a bug, and it fails closed
+	// (Meets, narrowing and the resolver all read it).
+	Provenance map[Guarantee]Provenance `json:"provenance"`
+	// Basis is who or what stands behind a non-probed claim, or a narrowed
+	// one ("declared by k8s/agents-small", "pnpm integrity").
+	Basis map[Guarantee]string `json:"basis,omitempty"`
+	// Image is the digest that ran (docker), so a box's root filesystem is
+	// on its record.
+	Image string `json:"image,omitempty"`
 }
 
 // BoxInfo is what a host says about one of its boxes. Spec is
@@ -197,6 +252,11 @@ type BoxInfo struct {
 	// boxes are nodes, uses (leases on endpoints) are edges.
 	Uses      []UseInfo `json:"uses,omitempty"`
 	Published []string  `json:"published,omitempty"`
+	// Reattach is Spec.Reattach as asked.
+	Reattach bool `json:"reattach,omitempty"`
+	// Machine is the history of the machine the box runs on, as the fleet
+	// knows it (reuse.go); zero on a LocalHost, which keeps none.
+	Machine MachineHistory `json:"machine,omitzero"`
 }
 
 // Usage is what a box, workspace or run used.
@@ -217,6 +277,9 @@ type Usage struct {
 	// cgroup has no memory controller, so no memory.peak), so a 0 above is
 	// never mistaken for none used.
 	NotMeasured []string `json:"not_measured,omitempty"`
+	// Resources is each box resource's usage by Resource.Name, with each
+	// metric's provenance (resource.go).
+	Resources map[string]ResourceUsage `json:"resources,omitempty"`
 }
 
 // Capacity is what a host offers. Placement reads it; this package does not
@@ -242,6 +305,10 @@ type Health struct {
 	MemPressure float64 `json:"mem_pressure"`
 	CPUPressure float64 `json:"cpu_pressure"`
 	Boxes       int     `json:"boxes"`
+	// Tainted is the box IDs whose cleanup FAILED here (cleanup.go): a
+	// tainted host refuses Acquire, naming them, until a person clears
+	// them. The full Taint, with its report, is through host.taints.
+	Tainted []string `json:"tainted,omitempty"`
 }
 
 // Host is one machine's isolations: capacity, then boxes. A host agent
@@ -277,8 +344,12 @@ type Host interface {
 	// releases its leases in reverse, and removes it: nothing a box ran
 	// survives it. For a box whose tree is not the engine's own (remote,
 	// pushed), it first brings the changes back through opts.Apply, unless
-	// opts.Discard. A box that is gone is not an error.
-	Release(ctx context.Context, id string, opts ReleaseOptions) error
+	// opts.Discard. A box that is gone is not an error (and its report is
+	// zero). The CleanupReport says what the cleanup checked and found
+	// (cleanup.go); the error wraps ErrDirty when a check RAN and failed.
+	// A report whose checks did not run (NotChecked) is neither clean nor
+	// dirty, and is not an error.
+	Release(ctx context.Context, id string, opts ReleaseOptions) (CleanupReport, error)
 
 	// Root is the host itself as a box, "<host>/root" (model §6b: one
 	// model, not two): kind host, no guarantees, living as long as the
@@ -300,10 +371,18 @@ type ReleaseOptions struct {
 	Discard bool `json:"discard,omitempty"`
 	// Apply receives them otherwise (Box.Changes' tar and deletions), to
 	// write into the session's worktree (ApplyChanges does that for a
-	// local directory). Unset with Discard unset on a pushed tree: Release
-	// refuses, so work is never lost by omission. Not on the wire: the
-	// client side runs it.
-	Apply func(tar io.Reader, deleted []string) error `json:"-"`
+	// local directory), once per pushed tree: where names which, since a
+	// box can hold several (one per directory, or a workspace's). Unset
+	// with Discard unset on a pushed tree: Release refuses, so work is
+	// never lost by omission. Not on the wire: the client side runs it.
+	Apply func(where TreeRef, tar io.Reader, deleted []string) error `json:"-"`
+}
+
+// TreeRef names one pushed tree of a box: the directory it was pushed to,
+// and the workspace it was pushed into ("" = the box's own, Box.PushTree).
+type TreeRef struct {
+	Workspace string `json:"workspace,omitempty"`
+	Dir       string `json:"dir"`
 }
 
 // Box is one isolation (OS + network). It is itself a Scope (the box's
@@ -331,6 +410,23 @@ type Box interface {
 
 	SetLimits(ctx context.Context, l Limits) error
 	Usage(ctx context.Context) (Usage, error)
+
+	// AcquireResource acquires a host-registered resource (HostPolicy.
+	// Resources, by name) on the running box, idempotent per name: a
+	// second call returns the same facts. Its Env and Secrets reach execs
+	// started AFTER it (ResourceFacts.AppliesTo). Gated as OpHostResource.
+	// Not built yet (design §4b): ErrNotImplemented.
+	AcquireResource(ctx context.Context, name string, params map[string]string) (ResourceFacts, error)
+	// ReleaseResource gives one back before the box ends. An exec that got
+	// its Env or Secrets and still runs makes it ErrBusy, naming the exec,
+	// unless opts.Force (those execs are killed and reaped first). A
+	// failed release taints the box, as at Release.
+	ReleaseResource(ctx context.Context, name string, opts ResourceReleaseOptions) error
+	// CleanResource runs the resource's Clean then Check: back to its known
+	// state between uses (a database re-cloned).
+	CleanResource(ctx context.Context, name string) error
+	// Resources is what the box holds now, Secrets always empty.
+	Resources(ctx context.Context) ([]HeldResource, error)
 
 	// Close drops this handle; the box keeps running (subject to its
 	// orphan timer). Host.Release ends it.
@@ -396,8 +492,13 @@ var (
 	// ErrDenied: the policy or the caller's identity refuses it (a path
 	// outside the scope, an owner-only call from another link).
 	ErrDenied = errors.New("isolation: denied")
-	// ErrBusy: an exclusive lease is held and the wait ran out.
+	// ErrBusy: an exclusive lease is held and the wait ran out; a box with
+	// a pushed tree released with neither Apply nor Discard; a resource
+	// released while an exec that got its config still runs.
 	ErrBusy = errors.New("isolation: busy")
+	// ErrDraining: the host (a fleet member) is draining: it takes no new
+	// box, and the ones it has run on until released.
+	ErrDraining = errors.New("isolation: the host is draining")
 	// ErrCgroupUnused: a started command never ran in the box's cgroup
 	// (its SysProcAttr was replaced, so no limit applied).
 	ErrCgroupUnused = errors.New("isolation: the box's cgroup never held a process (was cmd.SysProcAttr replaced? its CgroupFD must be kept)")

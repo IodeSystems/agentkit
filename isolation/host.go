@@ -21,6 +21,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,6 +57,121 @@ type LocalHostConfig struct {
 	// OnEvent, when set, sees host events: box.acquire, box.release,
 	// box.orphan, job.main-exit.
 	OnEvent func(Event)
+
+	// The fields below are design v0.50's and are NOT BUILT yet: setting
+	// any of them makes NewLocalHost fail with ErrNotImplemented, naming
+	// it, so a setting is never accepted and silently ignored (a Floor
+	// that did not bind, a Declared that was never checked).
+
+	// Leases are the workspace lease providers, by Name() (design §3).
+	Leases []LeaseProvider
+	// AllowWhenTainted lets a host whose cleanup failed keep taking boxes.
+	// The default (false) refuses Acquire, naming the tainting boxes: named
+	// as an opt-out so Go's zero value is the safe one (design §2).
+	AllowWhenTainted bool
+	// Taints persists taints across restarts; nil keeps them in memory.
+	Taints TaintStore
+	// Docker configures KindDocker (design §4).
+	Docker DockerConfig
+	// ResourceSample is the box resources' usage sample period; 0 = 60 s
+	// (design §4b).
+	ResourceSample time.Duration
+	// Lima configures KindLima (design §5).
+	Lima LimaConfig
+	// Policy is the host owner's rules for every Acquire (design §6).
+	Policy HostPolicy
+	// Declared is what KindHost claims, and who stands behind it (design
+	// §7). nil: KindHost claims nothing.
+	Declared *Declaration
+	// Secrets resolves SecretRefs (design §9). nil: any ref is refused.
+	Secrets SecretResolver
+	// MCPAuth supplies headers and re-authentication for "http" MCP
+	// servers this host reaches for its clients (design §13).
+	MCPAuth MCPAuth
+}
+
+// DockerConfig configures the rootless docker driver (design §4). The
+// driver speaks the `docker` CLI: no SDK, no dependency.
+type DockerConfig struct {
+	// Host is the rootless socket; "" = unix://$XDG_RUNTIME_DIR/docker.sock.
+	// A rootful socket is refused.
+	Host string
+	// AgentPath is the linux box-agent of the IMAGE's arch, bind-mounted
+	// read-only at /.isolation/box-agent ("" = LocalHostConfig.AgentPath).
+	AgentPath string
+	// NetHelper is an owner-pinned image digest holding nft, run once per
+	// box with NET_ADMIN in the box's netns to load the egress table before
+	// the agent starts. Empty: net.policy is not claimed and NetEgress is
+	// refused (fail closed); NetNone and NetFull run.
+	NetHelper string
+}
+
+// LimaConfig configures the lima driver (design §5): one box per inner
+// bwrap box, in an ADOPTED instance.
+type LimaConfig struct {
+	// Instance is the adopted instance; "" = KindLima unavailable.
+	Instance string
+	// AgentPath is the guest's box-agent path (linux, guest arch).
+	AgentPath string
+	// Manage lets the driver start a stopped instance. Default false:
+	// read-only adoption (aw4), never create, edit, stop or delete.
+	Manage bool
+}
+
+// unbuiltConfig is the first v0.50 field cfg sets that is not built yet.
+func unbuiltConfig(cfg LocalHostConfig) error {
+	set := func(field, section string) error {
+		return fmt.Errorf("isolation: LocalHostConfig.%s: %w (design %s)", field, ErrNotImplemented, section)
+	}
+	switch {
+	case len(cfg.Leases) > 0:
+		return set("Leases", "§3")
+	case cfg.AllowWhenTainted:
+		return set("AllowWhenTainted", "§2")
+	case cfg.Taints != nil:
+		return set("Taints", "§2")
+	case cfg.Docker != DockerConfig{}:
+		return set("Docker", "§4")
+	case cfg.ResourceSample != 0:
+		return set("ResourceSample", "§4b")
+	case cfg.Lima != LimaConfig{}:
+		return set("Lima", "§5")
+	case !cfg.Policy.IsZero():
+		return set("Policy", "§6")
+	case cfg.Declared != nil:
+		return set("Declared", "§7")
+	case cfg.Secrets != nil:
+		return set("Secrets", "§9")
+	case cfg.MCPAuth != nil:
+		return set("MCPAuth", "§13")
+	}
+	return nil
+}
+
+// unbuiltSpec is the first v0.50 Spec field spec sets that is not built
+// yet, or a Reuse/After value that is not one. Reuse and After themselves
+// are fleet placement only (a LocalHost destroys every box), so their
+// valid values pass.
+func unbuiltSpec(spec Spec) error {
+	set := func(field, section string) error {
+		return fmt.Errorf("isolation: Spec.%s: %w (design %s)", field, ErrNotImplemented, section)
+	}
+	switch {
+	case spec.Image != "":
+		return set("Image", "§4")
+	case len(spec.Resources) > 0:
+		return set("Resources", "§4b")
+	case len(spec.Named) > 0:
+		return set("Named", "§6")
+	case len(spec.SecretRefs) > 0:
+		return set("SecretRefs", "§9")
+	case spec.Reattach:
+		return set("Reattach", "§8")
+	case spec.Target != "":
+		// A LocalHost has no name of its own to match yet.
+		return fmt.Errorf("isolation: Spec.Target %q: a local host takes only an untargeted box: %w (design §10b)", spec.Target, ErrNotImplemented)
+	}
+	return checkReuse(spec)
 }
 
 // WithIdentity is ctx carrying who is calling the Host, for ownership: a
@@ -112,6 +228,9 @@ type LocalHost struct {
 
 // NewLocalHost makes a host.
 func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
+	if err := unbuiltConfig(cfg); err != nil {
+		return nil, err
+	}
 	cfg.Root.Provided = rootProvided()
 	return &LocalHost{cfg: cfg, root: NewLocalScope(cfg.Root), boxes: map[string]*localBox{}}, nil
 }
@@ -156,6 +275,9 @@ type localBox struct {
 }
 
 func (h *LocalHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) {
+	if err := unbuiltSpec(spec); err != nil {
+		return Resolution{}, err
+	}
 	if spec.CgroupParent == "" && spec.Cgroup == "" {
 		spec.CgroupParent = h.cfg.CgroupParent
 	}
@@ -167,6 +289,9 @@ func (h *LocalHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) 
 func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (Box, Resolution, error) {
 	if spec.Workspace != nil {
 		return nil, Resolution{}, fmt.Errorf("isolation: workspaces at acquire: %w (model step 2, next)", ErrNotImplemented)
+	}
+	if err := unbuiltSpec(spec); err != nil {
+		return nil, Resolution{}, err
 	}
 	if h.cfg.AgentPath == "" {
 		return nil, Resolution{}, errors.New("isolation: LocalHostConfig.AgentPath is not set")
@@ -206,7 +331,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (Box, Resolution, er
 				berr = b
 			}
 		}
-		_ = st.Release()
+		_, _ = st.Release()
 		return nil, Resolution{}, fmt.Errorf("isolation: the box agent did not answer: %w; stderr: %s", berr, stderrOf(st))
 	}
 	// What THIS box gets (forSpec), not the driver's probe-wide claim.
@@ -215,7 +340,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (Box, Resolution, er
 		_ = scope.Close()
 		_ = st.Kill()
 		_ = st.Wait()
-		_ = st.Release()
+		_, _ = st.Release()
 		return nil, Resolution{}, fmt.Errorf("isolation: box.init: %w", err)
 	}
 	b := &localBox{h: h, id: id, spec: spec, pv: pv, owner: who.ID, created: time.Now(),
@@ -227,12 +352,12 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (Box, Resolution, er
 		// A box that ends on its own (the agent crashed, the main process
 		// of a kind that has one) is released, not left in the list.
 		_ = st.Wait()
-		_ = h.release(b, ReleaseOptions{Discard: true}, "ended")
+		_, _ = h.release(b, ReleaseOptions{Discard: true}, "ended")
 	}()
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
-		_ = h.release(b, ReleaseOptions{Discard: true}, "host closed")
+		_, _ = h.release(b, ReleaseOptions{Discard: true}, "host closed")
 		return nil, Resolution{}, ErrClosed
 	}
 	h.boxes[id] = b
@@ -261,7 +386,7 @@ func (b *localBox) watch(ctx context.Context) {
 		if pending {
 			return // a pushed tree waits for the engine's Release(Apply)
 		}
-		go func() { _ = b.h.release(b, ReleaseOptions{Discard: true}, "main exited") }()
+		go func() { _, _ = b.h.release(b, ReleaseOptions{Discard: true}, "main exited") }()
 	})
 }
 
@@ -311,7 +436,8 @@ func (b *localBox) info() BoxInfo {
 	b.mu.Unlock()
 	u, _ := b.st.Usage()
 	u.WallMS = time.Since(b.created).Milliseconds()
-	return BoxInfo{ID: b.id, Spec: b.spec.Redacted(), Provided: b.pv, Owner: b.owner, Created: b.created, Attached: attached, Usage: u}
+	return BoxInfo{ID: b.id, Spec: b.spec.Redacted(), Provided: b.pv, Owner: b.owner, Created: b.created, Attached: attached, Usage: u,
+		Reattach: b.spec.Reattach}
 }
 
 // Open is a new handle on a live box; it stops the orphan timer.
@@ -355,29 +481,31 @@ func (b *localBox) detach() {
 	b.orphan = time.AfterFunc(d, func() {
 		// Nobody came back: an orphaned box's changes are dropped. An
 		// engine that must keep them sets Orphan < 0 and Releases itself.
-		_ = b.h.release(b, ReleaseOptions{Discard: true}, "orphaned")
+		_, _ = b.h.release(b, ReleaseOptions{Discard: true}, "orphaned")
 	})
 }
 
-func (h *LocalHost) Release(ctx context.Context, id string, opts ReleaseOptions) error {
+func (h *LocalHost) Release(ctx context.Context, id string, opts ReleaseOptions) (CleanupReport, error) {
 	b := h.box(id)
 	if b == nil {
-		return nil // gone is not an error
+		return CleanupReport{}, nil // gone is not an error
 	}
 	if err := h.owns(ctx, b, "release"); err != nil {
-		return err
+		return CleanupReport{}, err
 	}
 	return h.release(b, opts, "released")
 }
 
 // release ends b: its pushed trees' changes to opts.Apply (or refused, or
 // dropped with Discard), then everything in it killed, reaped and removed.
-func (h *LocalHost) release(b *localBox, opts ReleaseOptions, why string) error {
+// A second release waits for the first and reports nothing of its own: the
+// report went to the first.
+func (h *LocalHost) release(b *localBox, opts ReleaseOptions, why string) (CleanupReport, error) {
 	b.mu.Lock()
 	if b.released {
 		b.mu.Unlock()
 		<-b.gone
-		return nil
+		return CleanupReport{Box: b.id, NotChecked: slices.Clone(AllChecks)}, nil
 	}
 	var dirs []string
 	for d := range b.pushed {
@@ -385,7 +513,7 @@ func (h *LocalHost) release(b *localBox, opts ReleaseOptions, why string) error 
 	}
 	if len(dirs) > 0 && !opts.Discard && opts.Apply == nil {
 		b.mu.Unlock()
-		return fmt.Errorf("isolation: box %s has a pushed tree (%s): release with Apply to keep its changes or Discard to drop them: %w", b.id, strings.Join(dirs, ", "), ErrBusy)
+		return CleanupReport{}, fmt.Errorf("isolation: box %s has a pushed tree (%s): release with Apply to keep its changes or Discard to drop them: %w", b.id, strings.Join(dirs, ", "), ErrBusy)
 	}
 	b.released = true
 	if b.orphan != nil {
@@ -396,7 +524,7 @@ func (h *LocalHost) release(b *localBox, opts ReleaseOptions, why string) error 
 	var errs []error
 	if !opts.Discard && opts.Apply != nil {
 		for _, d := range dirs {
-			if err := applyChanges(b.scope, d, opts.Apply); err != nil {
+			if err := applyChanges(b.scope, TreeRef{Dir: d}, opts.Apply); err != nil {
 				errs = append(errs, fmt.Errorf("isolation: box %s: bring back %s: %w", b.id, d, err))
 			}
 		}
@@ -406,42 +534,45 @@ func (h *LocalHost) release(b *localBox, opts ReleaseOptions, why string) error 
 			b.mu.Lock()
 			b.released = false
 			b.mu.Unlock()
-			return errors.Join(errs...)
+			return CleanupReport{}, errors.Join(errs...)
 		}
 	}
 	b.stop()
 	_ = b.scope.Close()
 	_ = b.st.Kill()
 	_ = b.st.Wait()
-	if err := b.st.Release(); err != nil && !errors.Is(err, ErrCgroupUnused) {
+	rep, err := b.st.Release()
+	if err != nil && !errors.Is(err, ErrCgroupUnused) {
 		errs = append(errs, err)
+		rep.Errors = append(rep.Errors, err.Error())
 	}
+	rep.Box = b.id
 	h.mu.Lock()
 	delete(h.boxes, b.id)
 	h.mu.Unlock()
 	close(b.gone)
-	h.event(Event{Kind: "box.release", Access: &Access{Box: b.id, Target: why}})
-	return errors.Join(errs...)
+	h.event(Event{Kind: "box.release", Access: &Access{Box: b.id, Target: why}, Cleanup: &rep})
+	return rep, errors.Join(errs...)
 }
 
 // applyChanges spools dir's changes (a tar, then the deletions: they are
 // known only once the tar is written) to a temp file and hands both to
 // apply in one call.
-func applyChanges(sc *RemoteScope, dir string, apply func(io.Reader, []string) error) error {
+func applyChanges(sc *RemoteScope, where TreeRef, apply func(TreeRef, io.Reader, []string) error) error {
 	f, err := os.CreateTemp("", "isolation-changes-*.tar")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
 	defer f.Close()
-	deleted, err := sc.Changes(context.Background(), dir, f)
+	deleted, err := sc.Changes(context.Background(), where.Dir, f)
 	if err != nil {
 		return err
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	return apply(f, deleted)
+	return apply(where, f, deleted)
 }
 
 // Root is the host itself as a box: unconfined, so the owner's only
@@ -527,7 +658,7 @@ func (h *LocalHost) Close() error {
 	h.mu.Unlock()
 	var errs []error
 	for _, b := range bs {
-		if err := h.release(b, ReleaseOptions{Discard: true}, "host closed"); err != nil {
+		if _, err := h.release(b, ReleaseOptions{Discard: true}, "host closed"); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -580,6 +711,19 @@ func (x *boxHandle) SetLimits(ctx context.Context, l Limits) error { return x.b.
 
 func (x *boxHandle) Usage(ctx context.Context) (Usage, error) { return x.b.info().Usage, nil }
 
+func (x *boxHandle) AcquireResource(ctx context.Context, name string, params map[string]string) (ResourceFacts, error) {
+	return ResourceFacts{}, errResources("acquire " + name)
+}
+func (x *boxHandle) ReleaseResource(ctx context.Context, name string, opts ResourceReleaseOptions) error {
+	return errResources("release " + name)
+}
+func (x *boxHandle) CleanResource(ctx context.Context, name string) error {
+	return errResources("clean " + name)
+}
+
+// Resources is none: a Spec with Resources is refused, so no box holds one.
+func (x *boxHandle) Resources(ctx context.Context) ([]HeldResource, error) { return nil, nil }
+
 // Close detaches this handle; the box lives on (its orphan timer starts
 // when it was the last).
 func (x *boxHandle) Close() error {
@@ -611,8 +755,29 @@ func (r *rootBox) SetLimits(ctx context.Context, l Limits) error {
 	return &UnavailableError{Kind: KindHost, Reason: "the root box is the host: no limits"}
 }
 func (r *rootBox) Usage(ctx context.Context) (Usage, error) { return Usage{}, nil }
+func (r *rootBox) AcquireResource(ctx context.Context, name string, params map[string]string) (ResourceFacts, error) {
+	return ResourceFacts{}, errResources("acquire " + name)
+}
+func (r *rootBox) ReleaseResource(ctx context.Context, name string, opts ResourceReleaseOptions) error {
+	return errResources("release " + name)
+}
+func (r *rootBox) CleanResource(ctx context.Context, name string) error {
+	return errResources("clean " + name)
+}
+func (r *rootBox) Resources(ctx context.Context) ([]HeldResource, error) { return nil, nil }
 
 // Close of a root handle is nothing: the root box lives with the host.
 func (r *rootBox) Close() error { return nil }
 
 var _ Box = (*rootBox)(nil)
+
+// Taints is the boxes whose cleanup failed here, with their reports
+// (cleanup.go). Until the cleanup checks are built (design §2, wave 2)
+// every report is NotChecked, which never taints: the list is empty.
+func (h *LocalHost) Taints(ctx context.Context) ([]Taint, error) { return nil, nil }
+
+// ClearTaint is a person's act: box's taint is cleared, and the host takes
+// boxes again once none is left. A box that is not tainted is ErrNotFound.
+func (h *LocalHost) ClearTaint(ctx context.Context, box string) error {
+	return fmt.Errorf("isolation: taint %s: %w", box, ErrNotFound)
+}

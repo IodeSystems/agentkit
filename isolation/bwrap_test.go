@@ -53,7 +53,7 @@ func box(t *testing.T, spec Spec, script string, env ...string) (string, string,
 		}
 		code = ee.ExitCode()
 	}
-	if _, err := release(); err != nil {
+	if _, _, err := release(); err != nil {
 		t.Errorf("release: %v", err)
 	}
 	return out.String(), errb.String(), code
@@ -501,7 +501,7 @@ func TestABoxRunsInItsOwnCgroupUnderTheParentAndReleaseRemovesIt(t *testing.T) {
 	if got := strings.TrimSpace(string(must(os.ReadFile(filepath.Join(child, "memory.max"))))); got != strconv.Itoa(512<<20) {
 		t.Errorf("memory.max = %s", got)
 	}
-	u, err := release()
+	u, _, err := release()
 	if err != nil {
 		t.Fatalf("release: %v", err)
 	}
@@ -511,7 +511,7 @@ func TestABoxRunsInItsOwnCgroupUnderTheParentAndReleaseRemovesIt(t *testing.T) {
 	if _, err := os.Stat(child); err == nil {
 		t.Error("release left the box's cgroup")
 	}
-	if _, err := release(); err != nil {
+	if _, _, err := release(); err != nil {
 		t.Errorf("a second release: %v", err)
 	}
 }
@@ -534,7 +534,7 @@ func TestAReplacedSysProcAttrIsReportedNotReadAsZeroUsage(t *testing.T) {
 	if err := cmd.Run(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := release(); !errors.Is(err, ErrCgroupUnused) {
+	if _, _, err := release(); !errors.Is(err, ErrCgroupUnused) {
 		t.Errorf("got %v, want ErrCgroupUnused", err)
 	}
 }
@@ -550,7 +550,7 @@ func TestReleaseIsSafeWhenTheCommandNeverStarted(t *testing.T) {
 		}
 		t.Fatal(err)
 	}
-	if _, err := one.Release(); err != nil {
+	if _, _, err := one.Release(); err != nil {
 		t.Errorf("release: %v", err)
 	}
 	entries, _ := os.ReadDir(parent)

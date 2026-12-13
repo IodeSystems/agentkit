@@ -120,6 +120,8 @@ func (bwrapDriver) probe(userns bool) Probe {
 	} else {
 		p.Missing = append(p.Missing, "kernel:cgroup2")
 	}
+	// Every claim above is measured here, now.
+	p.Provenance = probedAll(p.Guarantees)
 	return p
 }
 
@@ -319,11 +321,12 @@ func (d bwrapDriver) Command(ctx context.Context, spec Spec, ex ExecSpec) (*OneS
 		bootOnce.Do(func() { bootErr = bootstrapOf(cmd.ProcessState, b.status()) })
 		return bootErr
 	}
-	one.Release = func() (Usage, error) {
+	one.Release = func() (Usage, CleanupReport, error) {
 		if cmd.ProcessState != nil {
 			_ = one.Bootstrap() // read the status before the scratch goes
 		}
-		return b.release(cmd.Process != nil)
+		u, err := b.release(cmd.Process != nil)
+		return u, notChecked(""), err
 	}
 	return one, nil
 }
@@ -509,9 +512,9 @@ func (d bwrapDriver) Start(ctx context.Context, spec Spec, agentPath string) (*S
 			}
 			return b.cg.set(l)
 		},
-		Release: func() error {
+		Release: func() (CleanupReport, error) {
 			_, err := b.release(true)
-			return err
+			return notChecked(""), err
 		},
 	}
 	st.Stderr = stderr.String

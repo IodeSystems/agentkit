@@ -145,6 +145,9 @@ func (s *LocalScope) SetMCPServers(ctx context.Context, servers []MCPServer) err
 		if m.Name == "" || (len(m.Command) == 0) == (m.URL == "") {
 			return fmt.Errorf("isolation: MCP server %q needs a name and exactly one of command or url", m.Name)
 		}
+		if err := m.checkTransport(); err != nil {
+			return err
+		}
 	}
 	s.mu.Lock()
 	s.mcp = append([]MCPServer(nil), servers...)
@@ -170,6 +173,11 @@ func (s *LocalScope) MCP(ctx context.Context, name string) (MCPConn, error) {
 	m, err := s.mcpServer(name)
 	if err != nil {
 		return MCPConn{}, err
+	}
+	if m.Transport == MCPHTTP {
+		// The host agent as the HTTP client, relaying messages: not built.
+		// Never fall back to dial, which would hand the client the server.
+		return MCPConn{}, fmt.Errorf("isolation: MCP server %q: transport http: %w (design §13)", name, ErrNotImplemented)
 	}
 	if m.URL != "" {
 		u, err := url.Parse(m.URL)

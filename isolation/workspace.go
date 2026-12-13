@@ -19,6 +19,7 @@ package isolation
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"io/fs"
 	"strings"
 	"time"
@@ -43,8 +44,8 @@ type Lease struct {
 	// Name is how the workspace refers to it ("web", "db"): the key for
 	// Workspace.Port and the default env prefix.
 	Name string `json:"name"`
-	// Provider names the ResourceProvider ("worktree", "ports", "lock",
-	// "postgres-server", "postgres-fork", or a host's own).
+	// Provider names the LeaseProvider ("worktree", "ports", "lock", or a
+	// host's own).
 	Provider string    `json:"provider"`
 	Mode     LeaseMode `json:"mode"`
 	// Params are the provider's own (a ref, a port count, fork_of and
@@ -105,8 +106,9 @@ type LeaseRequest struct {
 	Owner     string
 }
 
-// ResourceProvider turns lease requests into grants.
-type ResourceProvider interface {
+// LeaseProvider turns lease requests into grants. (It was ResourceProvider;
+// that name is now the box resource's, resource.go.)
+type LeaseProvider interface {
 	Name() string
 	Acquire(ctx context.Context, req LeaseRequest) (*Grant, error)
 }
@@ -163,6 +165,11 @@ type Workspace interface {
 	// Port is the box-side address of a leased port by name ("web"), for
 	// Dial: forwarding by name, not by number.
 	Port(ctx context.Context, name string) (string, error)
+	// PushTree and Changes are Box's, inside the workspace (dir "" = its
+	// Dir): a pushed tree comes back through ReleaseOptions.Apply, its
+	// TreeRef naming the workspace.
+	PushTree(ctx context.Context, dir string, tar io.Reader) error
+	Changes(ctx context.Context, dir string, tar io.Writer) ([]string, error)
 	// Close ends the workspace: its jobs killed, its leases released in
 	// reverse, its tmp removed.
 	Close(ctx context.Context) error

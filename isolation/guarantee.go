@@ -62,6 +62,43 @@ const (
 	GLinuxSame Guarantee = "linux.same"
 )
 
+// Provenance is how a guarantee is known (design §7, dun + aw4): a wall
+// measured on this machine now is not the same claim as a deployment's
+// statement, and a Require is met only by the provenances its policy
+// accepts.
+type Provenance string
+
+const (
+	// Probed: measured here, now (every driver today).
+	Probed Provenance = "probed"
+	// Declared: stated by config (a raw host in a VM or container:
+	// LocalHostConfig.Declared, a pool's recorded declaration).
+	Declared Provenance = "declared"
+	// Attested: stated by an Attestor at fleet enrollment.
+	Attested Provenance = "attested"
+)
+
+// probedAll is gs, each Probed: what a driver that measured them says.
+func probedAll(gs []Guarantee) map[Guarantee]Provenance {
+	m := make(map[Guarantee]Provenance, len(gs))
+	for _, g := range gs {
+		m[g] = Probed
+	}
+	return m
+}
+
+// accepts reports whether a guarantee of provenance pv meets a Require
+// under accept: nil is Probed only, and no provenance ("") never does.
+func accepts(accept []Provenance, pv Provenance) bool {
+	if pv == "" {
+		return false
+	}
+	if accept == nil {
+		return pv == Probed
+	}
+	return slices.Contains(accept, pv)
+}
+
 // AllGuarantees is the vocabulary, in the model's table order.
 var AllGuarantees = []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GNetTCPPorts, GLimitsCgroup, GEnvClean, GLinuxSame}
 
@@ -75,6 +112,10 @@ type Policy struct {
 	// picked when it is named here: no isolation is the owner's explicit
 	// choice, never a ranking's.
 	Providers []Kind `json:"providers,omitempty"`
+	// Accept is which provenances meet Require (and count for Prefer). nil
+	// = Probed only: a declared or attested guarantee never meets a
+	// Require silently.
+	Accept []Provenance `json:"accept,omitempty"`
 }
 
 // Probe is what a driver found it can do on this machine. There is no
@@ -97,14 +138,26 @@ type Probe struct {
 	Missing    []string    `json:"missing,omitempty"`
 	Version    string      `json:"version,omitempty"`
 	Guarantees []Guarantee `json:"guarantees,omitempty"`
+	// Provenance and Basis are Provided's, the same meaning: every
+	// guarantee in Guarantees has a provenance, and one without is NOT MET
+	// (a driver that forgets to say fails closed).
+	Provenance map[Guarantee]Provenance `json:"provenance,omitempty"`
+	Basis      map[Guarantee]string     `json:"basis,omitempty"`
 	// StartCost is the typical time to a running command.
 	StartCost time.Duration `json:"start_cost"`
 	// Detail is the probe's facts (a landlock ABI, a bwrap version).
 	Detail map[string]string `json:"detail,omitempty"`
 }
 
-// Meets reports whether p delivers g in full.
-func (p Probe) Meets(g Guarantee) bool { return p.Available && slices.Contains(p.Guarantees, g) }
+// Meets reports whether p delivers g in full, PROBED: a declared or
+// attested g, or one with no provenance, does not meet it (MeetsAccepting
+// for a policy that accepts more).
+func (p Probe) Meets(g Guarantee) bool { return p.MeetsAccepting(g, nil) }
+
+// MeetsAccepting is Meets under a Policy.Accept.
+func (p Probe) MeetsAccepting(g Guarantee, accept []Provenance) bool {
+	return p.Available && slices.Contains(p.Guarantees, g) && accepts(accept, p.Provenance[g])
+}
 
 // Resolution is the provider Resolve picked.
 type Resolution struct {
@@ -173,6 +226,12 @@ func ResolveWith(pol Policy, probes []Probe, distro Distro, steps []InstallStep)
 			return Resolution{}, fmt.Errorf("isolation: %q is not a guarantee (%s)", g, joinG(AllGuarantees))
 		}
 	}
+	for _, pv := range pol.Accept {
+		if pv != Probed && pv != Declared && pv != Attested {
+			return Resolution{}, fmt.Errorf("isolation: %q is not a provenance (probed, declared, attested)", pv)
+		}
+	}
+	acc := pol.Accept
 	byKind := map[Kind]Probe{}
 	for _, p := range probes {
 		byKind[p.Kind] = p
@@ -193,7 +252,7 @@ func ResolveWith(pol Policy, probes []Probe, distro Distro, steps []InstallStep)
 		// Ranked: Prefer met, then start cost; stable, so probe order breaks
 		// the remaining ties.
 		sort.SliceStable(cands, func(i, j int) bool {
-			ni, nj := countMet(cands[i], pol.Prefer), countMet(cands[j], pol.Prefer)
+			ni, nj := countMet(cands[i], pol.Prefer, acc), countMet(cands[j], pol.Prefer, acc)
 			if ni != nj {
 				return ni > nj
 			}
@@ -201,17 +260,17 @@ func ResolveWith(pol Policy, probes []Probe, distro Distro, steps []InstallStep)
 		})
 	}
 	for _, p := range cands {
-		if !p.Available || countMet(p, pol.Require) < len(pol.Require) {
+		if !p.Available || countMet(p, pol.Require, acc) < len(pol.Require) {
 			continue
 		}
 		r := Resolution{Kind: p.Kind, Delivered: slices.Clone(p.Guarantees)}
 		for _, g := range append(slices.Clone(pol.Require), pol.Prefer...) {
-			if p.Meets(g) && !slices.Contains(r.Guarantees, g) {
+			if p.MeetsAccepting(g, acc) && !slices.Contains(r.Guarantees, g) {
 				r.Guarantees = append(r.Guarantees, g)
 			}
 		}
 		for _, g := range pol.Prefer {
-			if !p.Meets(g) {
+			if !p.MeetsAccepting(g, acc) {
 				r.Missed = append(r.Missed, g)
 			}
 		}
@@ -221,11 +280,11 @@ func ResolveWith(pol Policy, probes []Probe, distro Distro, steps []InstallStep)
 	e := &UnmetError{Require: slices.Clone(pol.Require)}
 	best := -1
 	for _, p := range cands {
-		if n := countMet(p, pol.Require); p.Available && n > best {
+		if n := countMet(p, pol.Require, acc); p.Available && n > best {
 			best, e.Closest = n, p.Kind
 			e.Missing = nil
 			for _, g := range pol.Require {
-				if !p.Meets(g) {
+				if !p.MeetsAccepting(g, acc) {
 					e.Missing = append(e.Missing, g)
 				}
 			}
@@ -239,10 +298,10 @@ func ResolveWith(pol Policy, probes []Probe, distro Distro, steps []InstallStep)
 	return Resolution{}, e
 }
 
-func countMet(p Probe, gs []Guarantee) int {
+func countMet(p Probe, gs []Guarantee, accept []Provenance) int {
 	n := 0
 	for _, g := range gs {
-		if p.Meets(g) {
+		if p.MeetsAccepting(g, accept) {
 			n++
 		}
 	}

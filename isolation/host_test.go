@@ -151,7 +151,7 @@ func TestReleaseReapsARunningJobAndASetsidEscapee(t *testing.T) {
 			t.Fatal("the escapee never showed up on the host")
 		}
 	}
-	if err := h.Release(WithIdentity(t.Context(), me), b.ID(), ReleaseOptions{}); err != nil {
+	if _, err := h.Release(WithIdentity(t.Context(), me), b.ID(), ReleaseOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if hostHasProcess(m) {
@@ -298,7 +298,7 @@ func TestAnotherSessionCannotOpenOrReleaseTheBox(t *testing.T) {
 	if _, err := h.Open(other, b.ID()); !errors.Is(err, ErrDenied) {
 		t.Errorf("open: %v", err)
 	}
-	if err := h.Release(other, b.ID(), ReleaseOptions{Discard: true}); !errors.Is(err, ErrDenied) {
+	if _, err := h.Release(other, b.ID(), ReleaseOptions{Discard: true}); !errors.Is(err, ErrDenied) {
 		t.Errorf("release: %v", err)
 	}
 	// The person who owns the host may.
@@ -322,12 +322,12 @@ func TestReleaseOfAPushedTreeWantsApplyOrDiscard(t *testing.T) {
 	}
 	runIn(t, b, "echo changed > "+dir+"/a; rm "+dir+"/b")
 	ctx := WithIdentity(t.Context(), me)
-	if err := h.Release(ctx, b.ID(), ReleaseOptions{}); !errors.Is(err, ErrBusy) {
+	if _, err := h.Release(ctx, b.ID(), ReleaseOptions{}); !errors.Is(err, ErrBusy) {
 		t.Fatalf("want a refusal: %v", err)
 	}
 	var gotTar int64
 	var gotDeleted []string
-	err := h.Release(ctx, b.ID(), ReleaseOptions{Apply: func(tar io.Reader, deleted []string) error {
+	_, err := h.Release(ctx, b.ID(), ReleaseOptions{Apply: func(_ TreeRef, tar io.Reader, deleted []string) error {
 		gotTar, _ = io.Copy(io.Discard, tar)
 		gotDeleted = deleted
 		return nil

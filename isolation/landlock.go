@@ -54,6 +54,7 @@ func (landlockDriver) Probe() Probe {
 		p.Missing = []string{"kernel:landlock-abi>=4"} // net.tcp-ports
 	}
 	p.Guarantees = landlockGuarantees(abi)
+	p.Provenance = probedAll(p.Guarantees)
 	p.Reason = "the landlock exec helper is not built yet (kernel ABI " + strconv.Itoa(abi) + " is present)"
 	return p
 }

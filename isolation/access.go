@@ -81,6 +81,14 @@ type Access struct {
 	// Policy is set for an acquire, so a looser one than the project's can
 	// be asked about.
 	Policy *Policy `json:"policy,omitempty"`
+	// Spec is the acquire's Spec, Redacted: raw mount paths are the
+	// Authorizer's to decide (design §6).
+	Spec *Spec `json:"spec,omitempty"`
+	// TargetProvided is the target box's Provided, WITH provenance: a grant
+	// can tell a probed wall from a declared one (design §7).
+	TargetProvided *Provided `json:"target_provided,omitempty"`
+	// Params are an OpHostResource's caller params (design §4b).
+	Params map[string]string `json:"params,omitempty"`
 }
 
 // Ops the Authorizer is asked about beyond the wire methods: every
@@ -93,6 +101,13 @@ const (
 	OpAcquire       = "box.acquire"    // every acquire (the implementor compares Policy)
 	OpProjectMCP    = "mcp.start-project"
 	OpSideways      = "box.sideways" // exec/fs/dir in a box not the caller's own
+	// OpHostResource: a use of a host-registered resource provider (Target
+	// its name, TargetLabels the box's, Params the caller's), checked
+	// before the provider runs. Sideways for a non-owner, so it fails
+	// closed without an Authorizer.
+	OpHostResource = "resource.host"
+	// OpSecretUse: a SecretRef's resolution (Target the Ref).
+	OpSecretUse = "secret.use"
 )
 
 // Verdict is an Authorizer's answer.
@@ -207,7 +222,10 @@ type Event struct {
 	// "lease.acquire", "lease.release", "edit", "workspace.start",
 	// "workspace.end", "endpoint.publish", "endpoint.unpublish",
 	// "endpoint.gone", "endpoint.ferry" (who, which box, which endpoint,
-	// bytes in and out; on both host agents).
+	// bytes in and out; on both host agents), "box.release" (with
+	// Cleanup), and, as v0.50 builds them, "box.preempted" (Deadline),
+	// "host.taint-cleared", "resource.usage", "secret.use",
+	// "mcp.auth-needed" and "mcp.auth-done" (MCPAuth).
 	Kind   string  `json:"kind"`
 	Access *Access `json:"access,omitempty"`
 	Denied string  `json:"denied,omitempty"`
@@ -221,6 +239,12 @@ type Event struct {
 	// BytesIn and BytesOut are a ferry's, at its end.
 	BytesIn  int64 `json:"bytes_in,omitempty"`
 	BytesOut int64 `json:"bytes_out,omitempty"`
+	// Cleanup is a box.release's report (cleanup.go).
+	Cleanup *CleanupReport `json:"cleanup,omitempty"`
+	// Deadline is a box.preempted's: when the member's machine goes away.
+	Deadline time.Time `json:"deadline,omitzero"`
+	// MCPAuth is an mcp.auth-needed or mcp.auth-done's subject.
+	MCPAuth *MCPAuthNotice `json:"mcp_auth,omitempty"`
 }
 
 // Conn is a proxied connection: a net.Conn whose addresses are the box

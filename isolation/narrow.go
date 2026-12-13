@@ -36,6 +36,7 @@ package isolation
 // built).
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -113,6 +114,15 @@ func forSpec(p Probe, spec Spec) Probe {
 		return p
 	}
 	p.Guarantees = slices.DeleteFunc(slices.Clone(p.Guarantees), func(g Guarantee) bool { return drop[g] })
+	// A dropped guarantee loses its provenance too: narrowing never leaves
+	// a provenance standing for a claim the box does not make, and never
+	// adds one.
+	p.Provenance = maps.Clone(p.Provenance)
+	p.Basis = maps.Clone(p.Basis)
+	for g := range drop {
+		delete(p.Provenance, g)
+		delete(p.Basis, g)
+	}
 	return p
 }
 

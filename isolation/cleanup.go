@@ -1,0 +1,126 @@
+package isolation
+
+// The cleanup report (design §2; aw4 5e, and the fleet's taint). Release
+// used to say only "error or not", so a box whose child escaped its process
+// group, or whose scratch could not be removed, looked like any other: the
+// next box on that machine inherited what was left. Release now says what
+// it checked and what it found. A FAILED check taints the host: it refuses
+// new boxes (a fleet member stops taking work) until a person clears it.
+//
+// "Not checked" is a third state, neither clean nor dirty: a driver (or a
+// remote, a Lima guest) that cannot run a check says so instead of
+// guessing. It never taints and never returns ErrDirty, and under a fleet it
+// never allows a wipe-reuse (only a Clean report does). Wave 1 returns it
+// from every Release: the checks themselves are wave 2's.
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"time"
+)
+
+// ErrDirty is a Release whose cleanup check RAN and failed: something the
+// box ran or made is still there. A report with checks NotChecked is never
+// ErrDirty.
+var ErrDirty = errors.New("isolation: the box did not clean up")
+
+// The checks a CleanupReport runs, as NotChecked names them.
+const (
+	CheckReaped    = "reaped"
+	CheckScratch   = "scratch"
+	CheckCgroup    = "cgroup"
+	CheckListeners = "listeners"
+)
+
+// AllChecks is every check, in report order.
+var AllChecks = []string{CheckReaped, CheckScratch, CheckCgroup, CheckListeners}
+
+// CleanupReport is what Release checked and found.
+type CleanupReport struct {
+	Box string `json:"box"`
+	// Clean is true only when NotChecked is empty and every check held.
+	Clean  bool `json:"clean"`
+	Killed int  `json:"killed"` // processes signalled
+	// Reaped: the box's pid namespace (or process group, or container) is
+	// empty. Judged by what the box OWNS, never by a borrowed Spec.Cgroup,
+	// which still holds the caller's own processes.
+	Reaped         bool `json:"reaped"`
+	ScratchRemoved bool `json:"scratch_removed"`
+	// CgroupRemoved is only for a cgroup the box owns; it is not part of
+	// Clean for a borrowed Spec.Cgroup.
+	CgroupRemoved bool `json:"cgroup_removed"`
+	// NotChecked names checks this report did not run (AllChecks' names).
+	NotChecked []string `json:"not_checked,omitempty"`
+	// ProcessesLeft, PathsLeft and ListenersLeft are what is still there,
+	// to act on. They are the OWNER's: a non-owner gets the report
+	// Redacted (Clean and the counts stay).
+	ProcessesLeft []LeftProcess `json:"processes_left,omitempty"`
+	PathsLeft     []string      `json:"paths_left,omitempty"` // scratch or mounts not removed
+	ListenersLeft []Listener    `json:"listeners_left,omitempty"`
+	// Resources is each box resource's release (resource.go), and
+	// ResourcesLeft what Destroy could not remove (sidecars, volumes).
+	Resources     []ResourceRelease `json:"resources,omitempty"`
+	ResourcesLeft []string          `json:"resources_left,omitempty"`
+	Errors        []string          `json:"errors,omitempty"`
+}
+
+// LeftProcess is a process still running after Release.
+type LeftProcess struct {
+	PID    int      `json:"pid"`
+	Argv   []string `json:"argv,omitempty"`
+	Cgroup string   `json:"cgroup,omitempty"`
+}
+
+// ResourceRelease is one box resource's outcome at Release.
+type ResourceRelease struct {
+	Name  string `json:"name"`
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
+}
+
+// Dirty reports whether a check that RAN failed: what taints a host. A
+// NotChecked report is not dirty, whatever its booleans say.
+func (r CleanupReport) Dirty() bool {
+	if len(r.ProcessesLeft) > 0 || len(r.PathsLeft) > 0 || len(r.ListenersLeft) > 0 || len(r.ResourcesLeft) > 0 {
+		return true
+	}
+	for _, rr := range r.Resources {
+		if !rr.OK {
+			return true
+		}
+	}
+	ran := func(c string) bool { return !slices.Contains(r.NotChecked, c) }
+	return (ran(CheckReaped) && !r.Reaped) || (ran(CheckScratch) && !r.ScratchRemoved)
+}
+
+// Redacted is r as a non-owner sees it: what is left emptied, so the
+// owner's paths, argv and addresses do not reach another session. Clean,
+// the counts and the errors stay.
+func (r CleanupReport) Redacted() CleanupReport {
+	r.ProcessesLeft, r.PathsLeft, r.ListenersLeft, r.ResourcesLeft = nil, nil, nil, nil
+	return r
+}
+
+// notChecked is the report of a release that ran no check: neither clean
+// nor dirty (wave 1, and a driver that cannot check).
+func notChecked(box string) CleanupReport {
+	return CleanupReport{Box: box, NotChecked: slices.Clone(AllChecks)}
+}
+
+// Taint is a box whose cleanup failed, kept with its report until a
+// person clears it.
+type Taint struct {
+	Box    string        `json:"box"`
+	At     time.Time     `json:"at"`
+	Report CleanupReport `json:"report"`
+}
+
+// TaintStore persists a host's taints across restarts, in agent.Store's
+// pattern: the library calls it, the host implements it. nil keeps them in
+// memory (a restart forgets them).
+type TaintStore interface {
+	Load(ctx context.Context) ([]Taint, error)
+	// Save writes the whole set: after every taint and every clear.
+	Save(ctx context.Context, taints []Taint) error
+}

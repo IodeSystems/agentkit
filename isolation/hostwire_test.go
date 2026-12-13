@@ -158,7 +158,7 @@ func TestTheHostWorksOverALink(t *testing.T) {
 	if ls, _ := rh.List(ctx, ListOptions{}); len(ls) != 1 || ls[0].ID != b.ID() {
 		t.Errorf("list %+v", ls)
 	}
-	if err := rh.Release(ctx, b.ID(), ReleaseOptions{}); err != nil {
+	if _, err := rh.Release(ctx, b.ID(), ReleaseOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if ls, _ := rh.List(ctx, ListOptions{}); len(ls) != 0 {
@@ -289,7 +289,7 @@ func TestSessionsOnOneOwnerLinkCannotReachEachOthersBoxes(t *testing.T) {
 	if _, err := rh.Open(bctx, box.ID()); !errors.Is(err, ErrDenied) {
 		t.Errorf("b opened a's box: %v", err)
 	}
-	if err := rh.Release(bctx, box.ID(), ReleaseOptions{Discard: true}); !errors.Is(err, ErrDenied) {
+	if _, err := rh.Release(bctx, box.ID(), ReleaseOptions{Discard: true}); !errors.Is(err, ErrDenied) {
 		t.Errorf("b released a's box: %v", err)
 	}
 	if ls, _ := rh.List(bctx, ListOptions{}); len(ls) != 0 {
@@ -342,7 +342,7 @@ func TestReleaseOverTheLinkAppliesOnTheClientAndKeepsTheBoxOnFailure(t *testing.
 		t.Fatal(err)
 	}
 	runIn(t, b, "echo changed > "+dir+"/a; rm "+dir+"/b")
-	err = rh.Release(t.Context(), b.ID(), ReleaseOptions{Apply: func(io.Reader, []string) error {
+	_, err = rh.Release(t.Context(), b.ID(), ReleaseOptions{Apply: func(TreeRef, io.Reader, []string) error {
 		return errors.New("the worktree is locked")
 	}})
 	if err == nil {
@@ -353,7 +353,7 @@ func TestReleaseOverTheLinkAppliesOnTheClientAndKeepsTheBoxOnFailure(t *testing.
 	}
 	var n int64
 	var deleted []string
-	err = rh.Release(t.Context(), b.ID(), ReleaseOptions{Apply: func(tar io.Reader, del []string) error {
+	_, err = rh.Release(t.Context(), b.ID(), ReleaseOptions{Apply: func(_ TreeRef, tar io.Reader, del []string) error {
 		n, _ = io.Copy(io.Discard, tar)
 		deleted = del
 		return nil

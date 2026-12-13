@@ -228,7 +228,7 @@ func TestACgroupParentThatHoldsProcessesWorksWithNoLimits(t *testing.T) {
 	if err := one.Cmd.Run(); err != nil {
 		t.Fatal(err)
 	}
-	u, err := one.Release()
+	u, _, err := one.Release()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +254,7 @@ func TestABoxPlacedInTheCallersCgroupRunsThereAndItIsKept(t *testing.T) {
 	if !strings.HasSuffix(strings.TrimSpace(string(out)), filepath.Base(cg)) {
 		t.Errorf("the box ran in %s, not %s", out, cg)
 	}
-	if _, err := one.Release(); err != nil {
+	if _, _, err := one.Release(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(cg); err != nil {

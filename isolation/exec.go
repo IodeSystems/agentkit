@@ -46,6 +46,14 @@ type ExecSpec struct {
 	// Secrets are KEY=VALUE pairs for this exec only. They are never stored
 	// on the box, never logged by the agent, never in a JobInfo.
 	Secrets []string `json:"secrets,omitempty"`
+	// SecretRefs are secrets for this exec only, by reference (secret.go):
+	// resolved at the host agent, so the caller never holds the value. Not
+	// built yet (design §9): any is refused.
+	SecretRefs []SecretRef `json:"secret_refs,omitempty"`
+	// NoMask turns off the masking of delivered secret values in this
+	// exec's output streams. Masking is not built yet (design §9), and
+	// turning off a protection before it exists is refused.
+	NoMask bool `json:"no_mask,omitempty"`
 
 	// Stdin, when set, is copied to the command's stdin, then closed. Nil is
 	// /dev/null.

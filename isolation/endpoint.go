@@ -15,7 +15,7 @@ package isolation
 // FERRY (Expose dialing through the reaching host agent over the caller's
 // links: never a raw port on the LAN), or through MCP on the reaching host
 // (whose credentials never leave). Endpoints are resources (the "endpoint"
-// ResourceProvider: shared, exclusive, fork) and rules may name
+// LeaseProvider: shared, exclusive, fork) and rules may name
 // "endpoint:<name>". Ferry and SecretShip are the owner's DECLARATIONS;
 // whether a given use, fork or ferry is allowed is the implementor's
 // Authorizer's decision (access.go), asked at the host agent that owns the

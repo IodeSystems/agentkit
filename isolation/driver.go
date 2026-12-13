@@ -34,8 +34,10 @@ type Started struct {
 	Kill      func() error
 	Usage     func() (Usage, error)
 	SetLimits func(Limits) error
-	// Release removes the box's cgroup and scratch, after Wait.
-	Release func() error
+	// Release removes the box's cgroup and scratch, after Wait, and says
+	// what it checked (cleanup.go). Its error wraps ErrDirty only when a
+	// check ran and failed.
+	Release func() (CleanupReport, error)
 	// Stderr is the tail of the box's own stderr (pasta, bwrap, the agent's
 	// log), for an error; Bootstrap, after Wait, says whether the box ever
 	// ran its agent (a *BootstrapError when it did not).

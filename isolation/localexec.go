@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -237,6 +238,9 @@ func (a *attachment) run() {
 func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 	if len(spec.Argv) == 0 || spec.Argv[0] == "" {
 		return nil, errors.New("isolation: no command")
+	}
+	if err := unbuiltExec(spec); err != nil {
+		return nil, err
 	}
 	e.mu.Lock()
 	if spec.Main && e.main != nil && e.main.status == nil {
@@ -509,6 +513,8 @@ func (p *localProc) finish(st ExitStatus) {
 		st.Provided = p.e.provided
 		p.e.mu.Unlock()
 		st.Provided.Guarantees = slices.Clone(st.Provided.Guarantees)
+		st.Provided.Provenance = maps.Clone(st.Provided.Provenance)
+		st.Provided.Basis = maps.Clone(st.Provided.Basis)
 	}
 	p.status = &st
 	bg := p.background

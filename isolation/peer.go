@@ -73,6 +73,10 @@ type Hello struct {
 	Version  string   `json:"version"`
 	Role     string   `json:"role"` // "client", "host", "box"
 	Features []string `json:"features,omitempty"`
+	// Window is this side's initial receive credit per stream (LinkOptions.
+	// Window); a stream will use the smaller end's. 0: the fixed
+	// streamWindow, which is all this version sends (design §1, wave 2).
+	Window int `json:"window,omitempty"`
 }
 
 type frame struct {

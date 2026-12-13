@@ -9,10 +9,10 @@ import (
 )
 
 var (
-	bwrapHere    = Probe{Kind: KindBwrap, Available: true, Implemented: true, StartCost: 100e6, Guarantees: kindCan[KindBwrap]}
-	landlockHere = Probe{Kind: KindLandlock, Available: true, Implemented: true, StartCost: 1e6, Guarantees: landlockGuarantees(4)}
+	bwrapHere    = Probe{Kind: KindBwrap, Available: true, Implemented: true, StartCost: 100e6, Guarantees: kindCan[KindBwrap], Provenance: probedAll(kindCan[KindBwrap])}
+	landlockHere = Probe{Kind: KindLandlock, Available: true, Implemented: true, StartCost: 1e6, Guarantees: landlockGuarantees(4), Provenance: probedAll(landlockGuarantees(4))}
 	bwrapMissing = Probe{Kind: KindBwrap, Implemented: true, Reason: "bwrap (bubblewrap) is not installed", Missing: []string{"bin:bwrap"}}
-	hostHere     = Probe{Kind: KindHost, Available: true, Implemented: true, Guarantees: []Guarantee{GEnvClean, GLinuxSame}}
+	hostHere     = Probe{Kind: KindHost, Available: true, Implemented: true, Guarantees: []Guarantee{GEnvClean, GLinuxSame}, Provenance: probedAll([]Guarantee{GEnvClean, GLinuxSame})}
 	ubuntu2404   = Distro{ID: "ubuntu", Like: []string{"debian"}, Version: "24.04"}
 )
 

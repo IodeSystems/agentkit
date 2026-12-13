@@ -78,6 +78,9 @@ type ServeHostConfig struct {
 	// Events is the record the served scopes' access events are kept in
 	// (ServeConfig.Events; nil: none kept).
 	Events func(Event) Event
+	// Link is this end's link limits (link.go). Not built yet (design §1):
+	// a non-zero value makes every call on the link ErrNotImplemented.
+	Link LinkOptions
 }
 
 // authorizerOf is the Authorizer a Host decides with, when it has one.
@@ -92,7 +95,15 @@ func ServeHost(rw io.ReadWriteCloser, link Identity, h Host, cfg ServeHostConfig
 	if a, ok := h.(authorizerOf); ok {
 		s.az, s.ds = a.authorizer()
 	}
-	p := Accept(rw, "host", link, s.handle)
+	handler := s.handle
+	if !cfg.Link.IsZero() {
+		// ServeHost cannot fail, so an unbuilt option fails every call
+		// instead of serving with limits it does not apply.
+		handler = func(context.Context, *Peer, string, json.RawMessage) (any, error) {
+			return nil, fmt.Errorf("isolation: ServeHostConfig.Link: %w (design §1)", ErrNotImplemented)
+		}
+	}
+	p := Accept(rw, "host", link, handler)
 	go func() {
 		<-p.Done()
 		s.mu.Lock()
@@ -157,7 +168,14 @@ type openResult struct {
 type applyParams struct {
 	Token   string   `json:"token"`
 	Stream  uint64   `json:"stream"`
+	Where   TreeRef  `json:"where"`
 	Deleted []string `json:"deleted,omitempty"`
+}
+
+// releaseResult is host.release's answer. A failed release carries its
+// error, not its report: the wire's error frame has no result.
+type releaseResult struct {
+	Report CleanupReport `json:"report"`
 }
 
 func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw json.RawMessage) (any, error) {
@@ -199,6 +217,23 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 			lh.event(Event{Kind: "host.reprobe", Access: &Access{Who: who, Link: s.link, Op: "host.reprobe"}})
 		}
 		return ps, nil
+	case "host.taints", "host.clear-taint":
+		// The owner's only: a taint's report names what was left on the
+		// machine (processes, paths, listeners).
+		if !who.Owner {
+			return nil, fmt.Errorf("%w: %s is the owner's", ErrDenied, method)
+		}
+		th, ok := s.h.(interface {
+			Taints(context.Context) ([]Taint, error)
+			ClearTaint(context.Context, string) error
+		})
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", ErrNotImplemented, method)
+		}
+		if method == "host.taints" {
+			return th.Taints(hctx)
+		}
+		return nil, th.ClearTaint(hctx, in.ID)
 	case "host.capacity":
 		return s.h.Capacity(hctx)
 	case "host.health":
@@ -256,7 +291,7 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 		opts := ReleaseOptions{Discard: in.Discard}
 		if in.Apply != "" {
 			token := in.Apply
-			opts.Apply = func(tar io.Reader, deleted []string) error {
+			opts.Apply = func(where TreeRef, tar io.Reader, deleted []string) error {
 				st := p.OpenStream(false)
 				go func() {
 					if _, err := io.Copy(st, tar); err != nil {
@@ -265,12 +300,17 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 					}
 					_ = st.CloseWrite()
 				}()
-				err := p.Call(ctx, "host.apply", applyParams{Token: token, Stream: st.ID(), Deleted: deleted}, nil)
+				err := p.Call(ctx, "host.apply", applyParams{Token: token, Stream: st.ID(), Where: where, Deleted: deleted}, nil)
 				st.Close()
 				return err
 			}
 		}
-		return nil, s.h.Release(hctx, in.ID, opts)
+		rep, err := s.h.Release(hctx, in.ID, opts)
+		if !who.Owner {
+			// What was left on the machine is the owner's to see.
+			rep = rep.Redacted()
+		}
+		return releaseResult{Report: rep}, err
 	case "box.info", "box.close", "box.setlimits", "box.usage":
 		hh := s.handleOf(in.Handle)
 		if hh == nil {
@@ -336,6 +376,11 @@ type RemoteHostOptions struct {
 	// error. The boxes themselves live on at the host, per their orphan
 	// timers, for a NEW RemoteHost to Open.
 	NoRedial bool
+	// Link is this end's link limits (link.go). Not built yet (design §1):
+	// a non-zero value is ErrNotImplemented at NewRemoteHost.
+	Link LinkOptions
+	// Name is the host as errors name it (HostUnavailableError.Host).
+	Name string
 }
 
 // RemoteHost is a Host over a link it redials.
@@ -350,15 +395,18 @@ type RemoteHost struct {
 	p       *Peer
 	up      chan struct{} // closed while connected
 	boxes   map[*remoteBox]bool
-	applies map[string]func(io.Reader, []string) error
+	applies map[string]func(TreeRef, io.Reader, []string) error
 	closed  bool
 }
 
 // NewRemoteHost dials and handshakes; later drops are redialed.
 func NewRemoteHost(ctx context.Context, dial func(context.Context) (io.ReadWriteCloser, error), opts RemoteHostOptions) (*RemoteHost, error) {
+	if !opts.Link.IsZero() {
+		return nil, fmt.Errorf("isolation: RemoteHostOptions.Link: %w (design §1)", ErrNotImplemented)
+	}
 	hctx, stop := context.WithCancel(context.Background())
 	rh := &RemoteHost{dial: dial, opts: opts, ctx: hctx, stop: stop, mux: newClientMux(),
-		boxes: map[*remoteBox]bool{}, applies: map[string]func(io.Reader, []string) error{}}
+		boxes: map[*remoteBox]bool{}, applies: map[string]func(TreeRef, io.Reader, []string) error{}}
 	p, err := rh.connect(ctx)
 	if err != nil {
 		stop()
@@ -394,7 +442,7 @@ func (rh *RemoteHost) handle(ctx context.Context, p *Peer, method string, raw js
 	if fn == nil {
 		return nil, fmt.Errorf("isolation: apply %s: %w", in.Token, ErrNotFound)
 	}
-	return nil, fn(st, in.Deleted)
+	return nil, fn(in.Where, st, in.Deleted)
 }
 
 // watch redials when p drops, with jittered backoff, then reopens every box.
@@ -533,7 +581,7 @@ func (rh *RemoteHost) List(ctx context.Context, opts ListOptions) ([]BoxInfo, er
 
 // Release runs opts.Apply HERE: the host calls back with each pushed
 // tree's changes, and an Apply error keeps the box.
-func (rh *RemoteHost) Release(ctx context.Context, id string, opts ReleaseOptions) error {
+func (rh *RemoteHost) Release(ctx context.Context, id string, opts ReleaseOptions) (CleanupReport, error) {
 	in := hostParams{As: rh.as(ctx), ID: id, Discard: opts.Discard}
 	if opts.Apply != nil && !opts.Discard {
 		in.Apply = crand.Text()
@@ -542,7 +590,22 @@ func (rh *RemoteHost) Release(ctx context.Context, id string, opts ReleaseOption
 		rh.mu.Unlock()
 		defer func() { rh.mu.Lock(); delete(rh.applies, in.Apply); rh.mu.Unlock() }()
 	}
-	return rh.peer().Call(ctx, "host.release", in, nil)
+	var out releaseResult
+	err := rh.peer().Call(ctx, "host.release", in, &out)
+	return out.Report, err
+}
+
+// Taints is the host's tainted boxes with their reports (the owner's link
+// only: ErrDenied otherwise).
+func (rh *RemoteHost) Taints(ctx context.Context) ([]Taint, error) {
+	var out []Taint
+	return out, rh.peer().Call(ctx, "host.taints", hostParams{As: rh.as(ctx)}, &out)
+}
+
+// ClearTaint clears box's taint at the host: a person's act (the owner's
+// link only).
+func (rh *RemoteHost) ClearTaint(ctx context.Context, box string) error {
+	return rh.peer().Call(ctx, "host.clear-taint", hostParams{As: rh.as(ctx), ID: box}, nil)
 }
 
 // Close ends the link and stops redialing. The boxes are not released:
@@ -627,6 +690,17 @@ func (b *remoteBox) Usage(ctx context.Context) (Usage, error) {
 func (b *remoteBox) SetLimits(ctx context.Context, l Limits) error {
 	return b.hostCall(ctx, "box.setlimits", hostParams{Limits: l}, nil)
 }
+
+func (b *remoteBox) AcquireResource(ctx context.Context, name string, params map[string]string) (ResourceFacts, error) {
+	return ResourceFacts{}, errResources("acquire " + name)
+}
+func (b *remoteBox) ReleaseResource(ctx context.Context, name string, opts ResourceReleaseOptions) error {
+	return errResources("release " + name)
+}
+func (b *remoteBox) CleanResource(ctx context.Context, name string) error {
+	return errResources("clean " + name)
+}
+func (b *remoteBox) Resources(ctx context.Context) ([]HeldResource, error) { return nil, nil }
 
 func (b *remoteBox) Workspace(ctx context.Context, spec WorkspaceSpec) (Workspace, error) {
 	return nil, fmt.Errorf("isolation: workspaces: %w (model step 2, next)", ErrNotImplemented)

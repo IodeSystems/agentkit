@@ -83,7 +83,7 @@ func TestEveryExitStatusSaysWhatTheRunWasIsolatedBy(t *testing.T) {
 // #2: bwrap claimed limits.cgroup on a box with no cgroup, where no limit
 // could apply: a silent downgrade.
 func TestABoxWithNoCgroupDoesNotClaimLimits(t *testing.T) {
-	p := Probe{Kind: KindBwrap, Available: true, Implemented: true, Guarantees: kindCan[KindBwrap]}
+	p := Probe{Kind: KindBwrap, Available: true, Implemented: true, Guarantees: kindCan[KindBwrap], Provenance: probedAll(kindCan[KindBwrap])}
 	if slices.Contains(forSpec(p, Spec{}).Guarantees, GLimitsCgroup) {
 		t.Error("no cgroup, yet limits.cgroup is claimed")
 	}
@@ -137,7 +137,7 @@ func TestABoxClaimsOnlyWhatItsSpecLeavesOfEachGuarantee(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	p := Probe{Kind: KindBwrap, Available: true, Implemented: true, Guarantees: kindCan[KindBwrap]}
+	p := Probe{Kind: KindBwrap, Available: true, Implemented: true, Guarantees: kindCan[KindBwrap], Provenance: probedAll(kindCan[KindBwrap])}
 	cases := []struct {
 		name string
 		spec Spec
@@ -223,7 +223,7 @@ func TestTheAuthorizerIsAskedAboutTheOwnersOwnCallsWithSidewaysFalse(t *testing.
 		t.Fatal(err)
 	}
 	runIn(t, b, "true")
-	if err := rh.Release(t.Context(), b.ID(), ReleaseOptions{Discard: true}); err != nil {
+	if _, err := rh.Release(t.Context(), b.ID(), ReleaseOptions{Discard: true}); err != nil {
 		t.Fatal(err)
 	}
 	for _, op := range []string{"exec.start", "box.release"} {
@@ -297,7 +297,7 @@ type flipDriver struct {
 
 func (d flipDriver) Kind() Kind { return d.kind }
 func (d flipDriver) Probe() Probe {
-	return Probe{Kind: d.kind, Implemented: true, Available: d.on.Load(), Guarantees: []Guarantee{GEnvClean}, Reason: "off"}
+	return Probe{Kind: d.kind, Implemented: true, Available: d.on.Load(), Guarantees: []Guarantee{GEnvClean}, Provenance: probedAll([]Guarantee{GEnvClean}), Reason: "off"}
 }
 func (d flipDriver) Command(context.Context, Spec, ExecSpec) (*OneShot, error) {
 	return nil, ErrNotImplemented
