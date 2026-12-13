@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -140,10 +141,10 @@ func enrollCmd() *command {
 			var names listFlag
 			var wait, replace bool
 			o.flags(fs)
+			o.envFlag(fs)
 			fs.StringVar(&product, "product", "", "signing products are reserved: refused when set")
 			fs.StringVar(&name, "name", "", "the host name to enroll as (default this machine's)")
 			fs.Var(&names, "also", "another name it answers to (repeat)")
-			fs.StringVar(&o.url, "url", "", "trust's link address (default TRUST_URL, else the local agent)")
 			fs.BoolVar(&wait, "wait", false, "wait until the enrollment is decided")
 			fs.BoolVar(&replace, "replace", false, "replace an enrolled name's key or names (shown as a REPLACEMENT)")
 			return func(pos []string) error {
@@ -193,6 +194,7 @@ func signCmd() *command {
 			var product, comment, out, name string
 			var timeout time.Duration
 			o.flags(fs)
+			o.envFlag(fs)
 			fs.StringVar(&product, "product", "", "the product to sign for")
 			fs.StringVar(&comment, "comment", "", "the trusted comment")
 			fs.StringVar(&out, "o", "", "the signature file (default FILE.minisig; - is stdout)")
@@ -235,10 +237,13 @@ func pubkeyCmd() *command {
 		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
 			var o linkOpts
 			var vault string
+			var ignoredEnv string
 			fs.StringVar(&vault, "config", "", "the vault file: read its key (asks for the passphrase)")
-			fs.StringVar(&o.url, "url", "", "trust's link address (default TRUST_URL, else the local agent)")
-			fs.StringVar(&o.env, "env", ".env.local", "the env file with TRUST_URL")
-			fs.StringVar(&o.socket, "socket", "", "the local agent's socket")
+			o.flags(fs)
+			// iodesystems/trust read WEBSIGN_URL from it; a key printed
+			// here is pinned on targets, so where it comes from is never
+			// a file in the current directory (link.go).
+			fs.StringVar(&ignoredEnv, "env", "", "accepted for iodesystems/trust's CLI and NOT read: the link comes from flags or ~/.config/trust only")
 			return func(pos []string) error {
 				if err := nArgs(pos, 0, "no arguments"); err != nil {
 					return err
@@ -299,7 +304,6 @@ func identityCmd() *command {
 			var o linkOpts
 			var vault string
 			o.flags(fs)
-			fs.StringVar(&o.url, "url", "", "trust's link address")
 			fs.StringVar(&vault, "vault", "", "read the vault itself (asks for the passphrase)")
 			return func(pos []string) error {
 				if err := nArgs(pos, 0, "no arguments"); err != nil {
@@ -448,22 +452,45 @@ func secretCmds() []*command {
 	}
 }
 
+// errCodeInArgv refuses a TOTP code given as a flag. A code in argv is in
+// /proc/PID/cmdline for every local user to read, and in shell history:
+// one read is a fresh approval, or the current seed's proof for a
+// re-enrollment, for whoever reads it first (the code is good for its
+// step, and the replay check only stops the SECOND use). So it is read
+// from the terminal (echo off) or stdin, as unlock reads it.
+func errCodeInArgv(flagName string) error {
+	return fmt.Errorf("--%s: a TOTP code is never taken from the command line (other users can read it in the process list); type it when asked, or pipe it on stdin", flagName)
+}
+
 func totpEnrollCmd() *command {
-	return &command{name: "enroll", short: "enroll a TOTP seed: shows an otpauth:// URI, then asks for a code",
+	return &command{name: "enroll", short: "enroll a TOTP seed: asks for a current code (to replace one), shows an otpauth:// URI, then asks for a code",
 		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
 			var o linkOpts
 			var account, code string
 			o.flags(fs)
 			fs.StringVar(&account, "account", "", "the account name the authenticator shows")
-			fs.StringVar(&code, "code", "", "a code from the CURRENT seed (to replace one)")
+			fs.StringVar(&code, "code", "", "refused: a code is read from the terminal or stdin, never argv")
 			return func(pos []string) error {
+				if code != "" {
+					return errCodeInArgv("code")
+				}
 				c, err := a.link(o)
 				if err != nil {
 					return err
 				}
 				defer c.Close()
+				var st trust.AgentStatus
+				if err := c.Call(a.ctx, trust.MAgentStatus, struct{}{}, &st); err != nil {
+					return err
+				}
+				var cur string
+				if st.TOTP {
+					if cur, err = a.readLine("a code from the CURRENT seed: ", true); err != nil {
+						return err
+					}
+				}
 				var res trust.TOTPEnrollResult
-				if err := c.Call(a.ctx, trust.MTOTPEnroll, trust.TOTPEnrollParams{Account: account, Code: code}, &res); err != nil {
+				if err := c.Call(a.ctx, trust.MTOTPEnroll, trust.TOTPEnrollParams{Account: account, Code: cur}, &res); err != nil {
 					return err
 				}
 				fmt.Fprintln(a.stdout, res.URI)
@@ -499,7 +526,21 @@ func verifyCmd() *command {
 				var out any
 				switch {
 				case permit != "":
-					out, err = trust.VerifyPermit(pub, permit, aud, method, path, time.Now(), nil)
+					// Offline, there is no record of which nonces a service
+					// has seen: a fresh set, so the check runs, and a line
+					// saying what it cannot check. (With nil, VerifyPermit
+					// refused every permit as "used already".)
+					seen := map[string]bool{}
+					out, err = trust.VerifyPermit(pub, permit, aud, method, path, time.Now(), func(n string, _ time.Time) bool {
+						if seen[n] {
+							return false
+						}
+						seen[n] = true
+						return true
+					})
+					if err == nil {
+						fmt.Fprintln(a.stderr, "trust verify: signature, aud, method, path and time check out; single use cannot be checked offline (only the service's nonce record can)")
+					}
 				case grant != "":
 					canon, e1 := base64.StdEncoding.DecodeString(grant)
 					s, e2 := base64.StdEncoding.DecodeString(sig)
@@ -525,16 +566,21 @@ func decideCmd() *command {
 		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
 			var o linkOpts
 			var reason, code string
+			var fresh bool
 			var narrow listFlag
 			o.flags(fs)
 			fs.StringVar(&reason, "reason", "", "why (needed for resubmit: what to change)")
-			fs.StringVar(&code, "code", "", "a TOTP code: makes the decision fresh (policy may need it)")
+			fs.StringVar(&code, "code", "", "refused: use --fresh, which reads the code from the terminal or stdin")
+			fs.BoolVar(&fresh, "fresh", false, "ask for a TOTP code (terminal or stdin): makes the decision fresh (policy may need it)")
 			fs.Var(&narrow, "narrow", "DIMENSION=VALUE: approve less than asked (repeat)")
 			return func(pos []string) error {
 				if err := nArgs(pos, 2, "ID and approve|deny|resubmit"); err != nil {
 					return err
 				}
-				p := trust.DecideParams{ID: pos[0], Reason: reason, Code: code}
+				if code != "" {
+					return errCodeInArgv("code")
+				}
+				p := trust.DecideParams{ID: pos[0], Reason: reason}
 				switch pos[1] {
 				case "approve":
 					p.Verdict = trust.Approve
@@ -546,17 +592,45 @@ func decideCmd() *command {
 					return usage("%q: approve, deny or resubmit", pos[1])
 				}
 				for _, n := range narrow {
-					dim, val, ok := strings.Cut(n, "=")
-					if !ok {
+					if _, _, ok := strings.Cut(n, "="); !ok {
 						return usage("--narrow %q: DIMENSION=VALUE", n)
 					}
-					p.Narrowed = append(p.Narrowed, trust.Change{Dimension: dim, Approved: val})
 				}
 				c, err := a.link(o)
 				if err != nil {
 					return err
 				}
 				defer c.Close()
+				if len(narrow) > 0 {
+					// A narrowing restates the ask (its Kind and Ask) beside
+					// what is approved: the authority refuses one that does
+					// not, so a narrowing can never be read against a
+					// different ask than the person saw. They come from the
+					// request itself (View.Asked).
+					v, err := c.Status(a.ctx, p.ID)
+					if err != nil {
+						return err
+					}
+					for _, n := range narrow {
+						dim, val, _ := strings.Cut(n, "=")
+						i := slices.IndexFunc(v.Asked, func(c trust.Change) bool { return c.Dimension == dim })
+						if i < 0 {
+							var dims []string
+							for _, c := range v.Asked {
+								dims = append(dims, c.Dimension)
+							}
+							return usage("--narrow %s: request %s has no dimension %s (it has: %s)", n, p.ID, dim, strings.Join(dims, ", "))
+						}
+						ch := v.Asked[i]
+						ch.Approved = val
+						p.Narrowed = append(p.Narrowed, ch)
+					}
+				}
+				if fresh {
+					if p.Code, err = a.readLine("TOTP code: ", true); err != nil {
+						return err
+					}
+				}
 				var v trust.View
 				if err := c.Call(a.ctx, trust.MAgentDecide, p, &v); err != nil {
 					return err

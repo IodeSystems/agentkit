@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -86,6 +87,16 @@ func (m *MemStore) Update(_ context.Context, id string, f func(*Request) error) 
 	return nil
 }
 
+func (m *MemStore) Delete(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.rs[id]; !ok {
+		return ErrNotFound
+	}
+	delete(m.rs, id)
+	return nil
+}
+
 func (m *MemStore) List(_ context.Context, f Filter) ([]Request, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -141,9 +152,18 @@ func (m *MemHosts) LookupName(_ context.Context, name string) (HostRecord, error
 	return HostRecord{}, ErrUnknown
 }
 
+// Put is a compare-and-swap (PutConflict under the lock).
 func (m *MemHosts) Put(_ context.Context, h HostRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := PutConflict(m.all(), h); err != nil {
+		return err
+	}
+	for name := range m.hs {
+		if name != h.Name && strings.EqualFold(name, h.Name) {
+			delete(m.hs, name) // the replaced record, under its old spelling
+		}
+	}
 	prev, had := m.hs[h.Name]
 	m.hs[h.Name] = h
 	if m.OnPut != nil {

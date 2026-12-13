@@ -179,7 +179,7 @@ func TestAStaleEnrollmentOrReplacementIsRefusedAtApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.note(t)
-	w.hosts.Put(t.Context(), n2) // hz's key changed meanwhile
+	putOver(t, w.hosts, n2) // hz's key changed meanwhile
 	if err := w.a.Decide(t.Context(), r1.ID, Decision{Verdict: Approve}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("a replacement whose Previous is no longer hz's key: %v", err)
 	}
@@ -308,7 +308,7 @@ func TestThePerRequesterLimitHoldsUnderConcurrentAsks(t *testing.T) {
 // #11: requesters are who asked; a token is never a host.
 func TestATokenRequesterIsShownAsAProposerKeyedApartAndCannotClaimARun(t *testing.T) {
 	w := newWorld(t)
-	tok := TokenRequester("t1", "hz-session")
+	tok := TokenRequester("", "t1", "hz-session")
 	go func() {
 		r := <-w.notes
 		w.a.Decide(context.Background(), r.ID, Decision{Verdict: Approve})
@@ -321,7 +321,7 @@ func TestATokenRequesterIsShownAsAProposerKeyedApartAndCannotClaimARun(t *testin
 		t.Fatalf("the audit must name the proposer: %+v", w.audit.es[0].Requester)
 	}
 	// A token named like a host is not that host: hz cannot see it.
-	_, p, _ := w.a.AskSecret(t.Context(), TokenRequester("t2", "hz"), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
+	_, p, _ := w.a.AskSecret(t.Context(), TokenRequester("", "t2", "hz"), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
 	<-w.notes
 	r := mustGet(t, w, p.ID)
 	if v := w.a.View(r); v.From != "proposer: hz" {
@@ -332,7 +332,7 @@ func TestATokenRequesterIsShownAsAProposerKeyedApartAndCannotClaimARun(t *testin
 	}
 	// The limit is per requester ID: the token's 8 do not use up hz's.
 	for i := range MaxWaitingPerHost - 1 {
-		if _, _, err := w.a.AskSecret(t.Context(), TokenRequester("t2", "hz"), SecretAsk{Ref: "GITHUB/" + strings.Repeat("x", i+1), Ctx: ctxBox}, ""); err != nil {
+		if _, _, err := w.a.AskSecret(t.Context(), TokenRequester("", "t2", "hz"), SecretAsk{Ref: "GITHUB/" + strings.Repeat("x", i+1), Ctx: ctxBox}, ""); err != nil {
 			t.Fatal(err)
 		}
 		<-w.notes
@@ -386,5 +386,103 @@ func TestAClaimCarriesTheRunsSecretValuesWhichNeverReachTheStoreOrAudit(t *testi
 	}
 	if got := mustGet(t, w, r2.ID); got.State != StateApproved {
 		t.Fatalf("a failed claim used the grant: %s", got.State)
+	}
+}
+
+// putOver stores rec as an operator would, replacing the record of its
+// name: Put is a compare-and-swap, so it names the key it replaces.
+func putOver(t *testing.T, hs Hosts, rec HostRecord) {
+	t.Helper()
+	if cur, err := hs.LookupName(t.Context(), rec.Name); err == nil {
+		rec.Previous = cur.Fingerprint()
+	}
+	if err := hs.Put(t.Context(), rec); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// barrierHosts holds every Put until n of them arrived: both approvals
+// passed the approval-time check before either stored.
+type barrierHosts struct {
+	Hosts
+	wg *sync.WaitGroup
+}
+
+func (b barrierHosts) Put(ctx context.Context, h HostRecord) error {
+	b.wg.Done()
+	b.wg.Wait()
+	return b.Hosts.Put(ctx, h)
+}
+
+// Two enrollments sharing an alias (by case, too), approved at once: the
+// Put is the compare-and-swap, so one host holds the alias and the other
+// request ends refused, not "claimed" (secreview-3 low).
+func TestTwoApprovalsRacingForOneAliasEnrollOneHost(t *testing.T) {
+	w := newWorld(t)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	h := w.a.Hooks()
+	h.Hosts = barrierHosts{w.hosts, &wg}
+	a, err := NewAuthority(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, y := hostRec(t, "build1"), hostRec(t, "build2")
+	rx, err := a.Enroll(t.Context(), x.Pub, x.Name, []string{"ci"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ry, err := a.Enroll(t.Context(), y.Pub, y.Name, []string{"CI"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.note(t)
+	w.note(t)
+	errs := make(chan error, 2)
+	for _, id := range []string{rx.ID, ry.ID} {
+		go func() { errs <- a.Decide(t.Context(), id, Decision{Verdict: Approve}) }()
+	}
+	var failed int
+	for range 2 {
+		if err := <-errs; err != nil {
+			if !errors.Is(err, ErrConflict) {
+				t.Fatal(err)
+			}
+			failed++
+		}
+	}
+	held := 0
+	for _, r := range w.hosts.All() {
+		if r.answersTo("ci") {
+			held++
+		}
+	}
+	if held != 1 || failed != 1 {
+		t.Fatalf("%d hosts answer to ci, %d approvals refused", held, failed)
+	}
+	for _, id := range []string{rx.ID, ry.ID} {
+		r, _ := w.store.Get(t.Context(), id)
+		if r.State != StateClaimed && r.State != StateError {
+			t.Fatalf("%s: %s", id, r.State)
+		}
+	}
+}
+
+func TestHostNamesCompareCaseInsensitivelyInEveryHostsCheck(t *testing.T) {
+	hs := NewMemHosts()
+	a := hostRec(t, "hz")
+	a.Names = []string{"Prod"}
+	if err := hs.Put(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range []HostRecord{hostRec(t, "HZ"), {Name: "other", Names: []string{"prod"}, Pub: hostRec(t, "x").Pub}} {
+		if err := hs.Put(t.Context(), rec); !errors.Is(err, ErrConflict) {
+			t.Fatalf("%+v: %v", rec, err)
+		}
+	}
+	for _, n := range []string{"PROD", "HZ", "Hz"} {
+		if got, err := hs.LookupName(t.Context(), n); err != nil || got.Name != "hz" {
+			t.Fatal(n, got, err)
+		}
 	}
 }

@@ -36,8 +36,8 @@ func newLinked(t *testing.T, allowEnroll bool) *linked {
 	l.h2, _ = securelink.GenerateKeypair()
 	w.h = HostRecord{Name: "hz", Pub: l.hk.PublicKey()}
 	w.h2 = HostRecord{Name: "box7", Pub: l.h2.PublicKey()}
-	w.hosts.Put(t.Context(), w.h)
-	w.hosts.Put(t.Context(), w.h2)
+	putOver(t, w.hosts, w.h)
+	putOver(t, w.hosts, w.h2)
 	l.srv = &Server{Static: w.keys.X25519(), Authority: func() (*Authority, error) { return w.a, nil }, AllowEnroll: allowEnroll}
 	l.sock = filepath.Join(t.TempDir(), "trust.sock")
 	ln, err := net.Listen("unix", l.sock)

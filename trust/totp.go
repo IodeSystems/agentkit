@@ -94,15 +94,26 @@ func VerifyTOTP(st *TOTPState, code string, now time.Time) error {
 }
 
 // Limiter counts failures in a window and locks out further attempts.
+//
+// An attempt RESERVES its slot before the check it guards (the KDF, the
+// code comparison) and counts as a failure until it is settled: Allow
+// refuses while failures plus attempts in flight reach Max. Checking the
+// lockout in Allow and counting the failure in Fail, with nothing in
+// between, let N concurrent guesses all pass Allow before the first Fail
+// landed: 200 concurrent unlocks were 200 passphrase guesses against a
+// limit of 5. A reservation closes that: at most Max attempts are ever in
+// the check at once or failed in the window, so at most Max guesses reach
+// it per lockout.
 type Limiter struct {
 	Max     int           // failures allowed in Window (0: 5)
 	Window  time.Duration // 0: 5m
 	Lockout time.Duration // 0: 15m
 	Now     func() time.Time
 
-	mu    sync.Mutex
-	fails []time.Time
-	until time.Time
+	mu       sync.Mutex
+	fails    []time.Time
+	until    time.Time
+	inflight int
 }
 
 // ErrLockedOut is too many failed attempts.
@@ -115,21 +126,8 @@ func (l *Limiter) now() time.Time {
 	return time.Now()
 }
 
-// Allow refuses while locked out.
-func (l *Limiter) Allow() error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.now().Before(l.until) {
-		return fmt.Errorf("%w (until %s)", ErrLockedOut, l.until.UTC().Format(time.RFC3339))
-	}
-	return nil
-}
-
-// Fail records a failure; enough of them in the window lock out.
-func (l *Limiter) Fail() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	max, win, lock := l.Max, l.Window, l.Lockout
+func (l *Limiter) params() (max int, win, lock time.Duration) {
+	max, win, lock = l.Max, l.Window, l.Lockout
 	if max <= 0 {
 		max = 5
 	}
@@ -139,22 +137,83 @@ func (l *Limiter) Fail() {
 	if lock <= 0 {
 		lock = 15 * time.Minute
 	}
-	now := l.now()
+	return max, win, lock
+}
+
+// prune drops failures out of the window (l.mu held).
+func (l *Limiter) prune(now time.Time, win time.Duration) {
 	keep := l.fails[:0]
 	for _, t := range l.fails {
 		if now.Sub(t) < win {
 			keep = append(keep, t)
 		}
 	}
-	l.fails = append(keep, now)
-	if len(l.fails) >= max {
-		l.until, l.fails = now.Add(lock), nil
-	}
+	l.fails = keep
 }
 
-// Success clears the failures.
-func (l *Limiter) Success() {
+// Attempt is one reserved try: settle it exactly once, with Fail (a
+// wrong guess), Success (a right one: the failures are cleared) or
+// Release (no guess was checked, or a right guess that should not clear
+// the count). The first settle wins and the rest do nothing, so a caller
+// defers Release right after Allow and settles on the paths that checked
+// a guess. An attempt never settled stays in flight: fail closed.
+type Attempt struct {
+	l    *Limiter
+	once sync.Once
+}
+
+// Allow reserves an attempt, or refuses while locked out or while the
+// failures in the window plus the attempts in flight reach Max.
+func (l *Limiter) Allow() (*Attempt, error) {
 	l.mu.Lock()
-	l.fails = nil
-	l.mu.Unlock()
+	defer l.mu.Unlock()
+	now := l.now()
+	if now.Before(l.until) {
+		return nil, fmt.Errorf("%w (until %s)", ErrLockedOut, l.until.UTC().Format(time.RFC3339))
+	}
+	max, win, _ := l.params()
+	l.prune(now, win)
+	if len(l.fails)+l.inflight >= max {
+		return nil, fmt.Errorf("%w (%d attempts in flight or failed: try again shortly)", ErrLockedOut, len(l.fails)+l.inflight)
+	}
+	l.inflight++
+	return &Attempt{l: l}, nil
+}
+
+// Fail settles the attempt as a failure; enough of them in the window
+// lock out.
+func (a *Attempt) Fail() {
+	a.once.Do(func() {
+		l := a.l
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.inflight--
+		max, win, lock := l.params()
+		now := l.now()
+		l.prune(now, win)
+		l.fails = append(l.fails, now)
+		if len(l.fails) >= max {
+			l.until, l.fails = now.Add(lock), nil
+		}
+	})
+}
+
+// Success settles the attempt as a success and clears the failures.
+func (a *Attempt) Success() {
+	a.once.Do(func() {
+		a.l.mu.Lock()
+		a.l.inflight--
+		a.l.fails = nil
+		a.l.mu.Unlock()
+	})
+}
+
+// Release settles the attempt as neither: its slot is freed and nothing
+// is counted.
+func (a *Attempt) Release() {
+	a.once.Do(func() {
+		a.l.mu.Lock()
+		a.l.inflight--
+		a.l.mu.Unlock()
+	})
 }

@@ -42,6 +42,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -171,26 +172,29 @@ func (ag *Agent) CheckIdle() bool {
 
 // Unlock opens the vault with passphrase and, when a TOTP seed is
 // enrolled, code; owner (the caller's link key) becomes the owner for
-// this unlock. Failures count toward a lockout.
+// this unlock. Each call reserves a Limiter attempt BEFORE the KDF, so
+// concurrent guesses cannot outrun the lockout (totp.go).
 func (ag *Agent) Unlock(passphrase []byte, code string, owner [32]byte) error {
 	if err := ag.init(); err != nil {
 		return err
 	}
-	if err := ag.Limiter.Allow(); err != nil {
+	att, err := ag.Limiter.Allow()
+	if err != nil {
 		return err
 	}
+	defer att.Release()
 	if !ag.Locked() {
 		return fmt.Errorf("%w: unlocked already", ErrConflict)
 	}
 	v, err := OpenVault(ag.VaultPath, passphrase)
 	if err != nil {
 		if errors.Is(err, ErrBadPassphrase) {
-			ag.Limiter.Fail()
+			att.Fail()
 		}
 		return err
 	}
 	if st := v.Data().TOTP; st != nil {
-		if err := ag.spendCode(v, code); err != nil {
+		if err := ag.spendCode(v, code, att); err != nil {
 			v.Close()
 			return err
 		}
@@ -200,7 +204,7 @@ func (ag *Agent) Unlock(passphrase []byte, code string, owner [32]byte) error {
 		v.Close()
 		return err
 	}
-	ag.Limiter.Success()
+	att.Success()
 	ag.mu.Lock()
 	defer ag.mu.Unlock()
 	if ag.vault != nil {
@@ -212,35 +216,38 @@ func (ag *Agent) Unlock(passphrase []byte, code string, owner [32]byte) error {
 }
 
 // spendCode checks code against v's TOTP and persists its step, so it is
-// not good again (here, or after a restart). A bad code counts a failure.
-func (ag *Agent) spendCode(v *Vault, code string) error {
+// not good again (here, or after a restart). A bad or replayed code
+// settles att as a failure; the caller reserved att before the check.
+func (ag *Agent) spendCode(v *Vault, code string, att *Attempt) error {
 	return v.Update(func(d *VaultData) error {
 		if d.TOTP == nil {
 			return fmt.Errorf("%w: no TOTP enrolled", ErrInvalid)
 		}
 		if err := VerifyTOTP(d.TOTP, code, ag.now()); err != nil {
-			ag.Limiter.Fail()
+			att.Fail()
 			return err
 		}
 		return nil
 	})
 }
 
-// fresh checks a code for an approval: the limiter first, then the code.
+// fresh checks a code for an approval: a reserved attempt, then the code.
 func (ag *Agent) fresh(code string) (bool, error) {
 	if code == "" {
 		return false, nil
 	}
-	if err := ag.Limiter.Allow(); err != nil {
+	att, err := ag.Limiter.Allow()
+	if err != nil {
 		return false, err
 	}
+	defer att.Release()
 	ag.mu.Lock()
 	v := ag.vault
 	ag.mu.Unlock()
 	if v == nil {
 		return false, ErrLocked
 	}
-	if err := ag.spendCode(v, code); err != nil {
+	if err := ag.spendCode(v, code, att); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -330,10 +337,15 @@ func (h *vaultHosts) LookupName(_ context.Context, name string) (HostRecord, err
 	return HostRecord{}, ErrUnknown
 }
 
+// Put is a compare-and-swap: PutConflict and the write are one vault
+// Update, under the vault's lock.
 func (h *vaultHosts) Put(_ context.Context, rec HostRecord) error {
 	rec.Owner = false
 	return h.v.Update(func(d *VaultData) error {
-		d.Hosts = slices.DeleteFunc(d.Hosts, func(r HostRecord) bool { return r.Name == rec.Name || r.Pub == rec.Pub })
+		if err := PutConflict(d.Hosts, rec); err != nil {
+			return err
+		}
+		d.Hosts = slices.DeleteFunc(d.Hosts, func(r HostRecord) bool { return strings.EqualFold(r.Name, rec.Name) })
 		d.Hosts = append(d.Hosts, rec)
 		sort.Slice(d.Hosts, func(i, j int) bool { return d.Hosts[i].Name < d.Hosts[j].Name })
 		return nil
@@ -395,15 +407,16 @@ func (a *fileAudit) Record(_ context.Context, e Event) error {
 
 // ── serving the socket ──
 
-// Listen makes the agent's socket at path: its directory 0700, the
-// socket 0600, a stale socket replaced, and the agent's link key written
-// to path+".pub".
+// Listen makes the agent's socket at path: its directory this user's
+// own, 0700, not a symlink (MakePrivateDir: one found that is not is
+// refused, never used), the socket 0600, a stale socket replaced, and the
+// agent's link key written to path+".pub".
 func (ag *Agent) Listen(path string) (net.Listener, error) {
 	pub, err := ag.LinkKey()
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := MakePrivateDir(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
 	if fi, err := os.Lstat(path); err == nil {
@@ -467,7 +480,7 @@ func (ag *Agent) Serve(ctx context.Context, ln net.Listener, interval time.Durat
 			case <-t.C:
 				if !ag.CheckIdle() {
 					if a, err := ag.authority(); err == nil {
-						_ = a.Sweep(ctx)
+						_ = a.Sweep(ctx, DefaultRetention)
 					}
 				}
 			}

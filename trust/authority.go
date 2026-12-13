@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -56,7 +57,7 @@ type Authority struct {
 	now func() time.Time
 
 	mu      sync.Mutex
-	changed map[string]chan struct{}
+	changed map[string]*watchEntry
 }
 
 // NewAuthority refuses a Hooks with any interface nil: "all of the trust
@@ -76,7 +77,7 @@ func NewAuthority(h Hooks) (*Authority, error) {
 	if err := checkKey("NewAuthority", h.SigningPub, h.Keys.Signer()); err != nil {
 		return nil, err
 	}
-	a := &Authority{h: h, now: h.Clock, changed: map[string]chan struct{}{}}
+	a := &Authority{h: h, now: h.Clock, changed: map[string]*watchEntry{}}
 	if a.now == nil {
 		a.now = time.Now
 	}
@@ -109,26 +110,94 @@ func (a *Authority) url(id string) string {
 	return "trust:request/" + id
 }
 
+func (a *Authority) pendingTTL() time.Duration {
+	if a.h.PendingTTL > 0 {
+		return a.h.PendingTTL
+	}
+	return PendingTTL
+}
+
+func (a *Authority) grantTTL() time.Duration {
+	if a.h.GrantTTL > 0 {
+		return a.h.GrantTTL
+	}
+	return GrantTTL
+}
+
+func (a *Authority) maxWait() time.Duration {
+	if a.h.MaxWait > 0 {
+		return a.h.MaxWait
+	}
+	return MaxWait
+}
+
+// maxWaiting is who's limit on waiting requests: the Policy's, when it
+// is a WaitingLimiter and answers one, else MaxWaitingPerHost.
+func (a *Authority) maxWaiting(ctx context.Context, who Requester) int {
+	if wl, ok := a.h.Policy.(WaitingLimiter); ok {
+		if n := wl.MaxWaiting(ctx, who); n > 0 {
+			return n
+		}
+	}
+	return MaxWaitingPerHost
+}
+
 // ── waking waiters ──
 
-func (a *Authority) watch(id string) <-chan struct{} {
+// MaxWatched bounds the requests with a waiter at once. Each Wait holds
+// an entry only while it waits, and only for a request that exists (it
+// reads the request before it watches): before, a Wait on any made-up id
+// left a channel in the map for good, so a requester could grow it
+// without bound.
+const MaxWatched = 4096
+
+type watchEntry struct {
+	ch chan struct{}
+	n  int // waiters holding it
+}
+
+// watch is a channel closed at id's next change, and the release every
+// caller defers: the entry goes when its last waiter does.
+func (a *Authority) watch(id string) (<-chan struct{}, func(), error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	c, ok := a.changed[id]
+	e, ok := a.changed[id]
 	if !ok {
-		c = make(chan struct{})
-		a.changed[id] = c
+		if len(a.changed) >= MaxWatched {
+			return nil, nil, fmt.Errorf("%w: %d requests are being waited on", ErrTooMany, len(a.changed))
+		}
+		e = &watchEntry{ch: make(chan struct{})}
+		a.changed[id] = e
 	}
-	return c
+	e.n++
+	ch := e.ch
+	var once sync.Once
+	return ch, func() {
+		once.Do(func() {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			e.n--
+			if cur, ok := a.changed[id]; ok && cur == e && e.n <= 0 {
+				delete(a.changed, id)
+			}
+		})
+	}, nil
 }
 
 func (a *Authority) signal(id string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if c, ok := a.changed[id]; ok {
-		close(c)
+	if e, ok := a.changed[id]; ok {
+		close(e.ch)
 		delete(a.changed, id)
 	}
+}
+
+// watched is how many requests have a waiter (tests).
+func (a *Authority) watched() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.changed)
 }
 
 func (a *Authority) audit(ctx context.Context, r Request, action string, d *Decision) {
@@ -198,9 +267,18 @@ func (a *Authority) get(ctx context.Context, id string) (Request, error) {
 	return r, nil
 }
 
-// Sweep settles every waiting request's deadline: the local agent runs it
-// on a timer, so an expiry reaches the audit without anyone asking.
-func (a *Authority) Sweep(ctx context.Context) error {
+// DefaultRetention is how long the local agent keeps a final request.
+const DefaultRetention = 24 * time.Hour
+
+// Sweep settles every waiting request's deadline (the local agent runs it
+// on a timer, so an expiry reaches the audit without anyone asking) and,
+// with keep > 0, deletes every FINAL request that ended more than keep
+// ago (Store.Delete), so a Store does not grow forever. It never deletes
+// what a flow still refers to: a request that is not final, nor one a
+// waiting request names as its resubmit_of (the person compares the two:
+// deleting the original would make the refinement unreviewable, and
+// resubmit_of unresolvable). keep 0 deletes nothing.
+func (a *Authority) Sweep(ctx context.Context, keep time.Duration) error {
 	for _, st := range []State{StatePending, StateApproved, StateRunning} {
 		rs, err := a.h.Store.List(ctx, Filter{State: st})
 		if err != nil {
@@ -211,6 +289,33 @@ func (a *Authority) Sweep(ctx context.Context) error {
 				return err
 			}
 		}
+	}
+	if keep <= 0 {
+		return nil
+	}
+	all, err := a.h.Store.List(ctx, Filter{})
+	if err != nil {
+		return err
+	}
+	held := map[string]bool{}
+	for _, r := range all {
+		if !r.State.Final() && r.ResubmitOf != "" {
+			held[r.ResubmitOf] = true
+		}
+	}
+	cut := a.now().Add(-keep)
+	for _, r := range all {
+		end := r.Ended
+		if end.IsZero() {
+			end = r.Decided
+		}
+		if !r.State.Final() || held[r.ID] || end.IsZero() || !end.Before(cut) {
+			continue
+		}
+		if err := a.h.Store.Delete(ctx, r.ID); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		a.audit(ctx, r, "deleted", nil)
 	}
 	return nil
 }
@@ -257,33 +362,42 @@ func (e errMerge) Error() string { return "trust: merge into " + e.id }
 // merged into an identical waiting one, or created and shown to a person.
 // The returned request is pending, or already decided.
 func (a *Authority) open(ctx context.Context, who Requester, r Request) (Request, error) {
+	out, _, err := a.openMerged(ctx, who, r)
+	return out, err
+}
+
+// openMerged is open, and whether r was merged into a waiting request.
+func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (Request, bool, error) {
 	if who.ID == "" || (who.Kind != RequesterHost && who.Kind != RequesterToken) {
-		return r, fmt.Errorf("%w: no requester", ErrInvalid)
+		return r, false, fmt.Errorf("%w: no requester", ErrInvalid)
 	}
 	if r.Kind == KindSign {
-		return r, fmt.Errorf("%w: signing requests are reserved, not served by this package yet", ErrInvalid)
+		return r, false, fmt.Errorf("%w: signing requests are reserved, not served by this package yet", ErrInvalid)
 	}
 	now := a.now()
-	r.ID, r.State, r.Requester, r.Created, r.Expires = randomHex(16), StatePending, who, now, now.Add(PendingTTL)
+	r.ID, r.State, r.Requester, r.Created, r.Expires = randomHex(16), StatePending, who, now, now.Add(a.pendingTTL())
 	var err error
 	if r.Ctx, err = checkContext(r.Ctx); err != nil {
-		return r, err
+		return r, false, err
 	}
 	if r.Reason, err = CheckReason(r.Reason); err != nil {
-		return r, err
+		return r, false, err
 	}
 	r.Askers = []Asker{{Requester: who, Ctx: r.Ctx}}
+	// resubmit_of names a request denied for REFINING (Resubmit, state
+	// resubmit), never one plainly denied (Deny, state rejected): a no is
+	// final, and naming it does not reopen it.
 	if r.ResubmitOf != "" {
 		prev, err := a.get(ctx, r.ResubmitOf)
 		// The SAME requester (not a merged asker of a shared run): one
 		// requester cannot refine, and so reopen, another's denied request.
 		if err != nil || prev.State != StateResubmit || prev.Kind != r.Kind || prev.Requester.ID != who.ID {
-			return r, fmt.Errorf("%w: resubmit_of %s: not a request of yours denied for refining", ErrInvalid, r.ResubmitOf)
+			return r, false, fmt.Errorf("%w: resubmit_of %s: not a request of yours denied for refining", ErrInvalid, r.ResubmitOf)
 		}
 	}
 	if err := a.h.Policy.Askable(ctx, r); err != nil {
 		a.audit(ctx, r, "refused", &Decision{Verdict: Deny, Reason: err.Error(), By: "policy"})
-		return r, &Denied{Reason: err.Error()}
+		return r, false, &Denied{Reason: err.Error()}
 	}
 	// A standing policy never enrolls: a new key, or new names, always
 	// reach a person, whatever the embedder's Policy says.
@@ -293,15 +407,17 @@ func (a *Authority) open(ctx context.Context, who Requester, r Request) (Request
 				d.By = "policy"
 			}
 			if err := a.h.Store.CreateIf(ctx, r, nil); err != nil {
-				return r, err
+				return r, false, err
 			}
 			a.audit(ctx, r, "asked", nil)
 			if err := a.decide(ctx, r.ID, d, "standing"); err != nil {
-				return r, err
+				return r, false, err
 			}
-			return a.get(ctx, r.ID)
+			got, err := a.get(ctx, r.ID)
+			return got, false, err
 		}
 	}
+	limit := a.maxWaiting(ctx, who)
 	for attempt := 0; ; attempt++ {
 		err := a.h.Store.CreateIf(ctx, r, func(pending []Request) error {
 			mine, enrolls := 0, 0
@@ -323,7 +439,7 @@ func (a *Authority) open(ctx context.Context, who Requester, r Request) (Request
 					mine++
 				}
 			}
-			if mine >= MaxWaitingPerHost {
+			if mine >= limit {
 				return fmt.Errorf("%w: %d waiting from %s", ErrTooMany, mine, who.Label())
 			}
 			if r.Enroll != nil && enrolls >= MaxPendingEnrolls {
@@ -337,10 +453,10 @@ func (a *Authority) open(ctx context.Context, who Requester, r Request) (Request
 			if errors.Is(err, ErrConflict) && attempt < 3 {
 				continue // decided meanwhile: ask afresh
 			}
-			return merged, err
+			return merged, err == nil, err
 		}
 		if err != nil {
-			return r, err
+			return r, false, err
 		}
 		break
 	}
@@ -356,9 +472,10 @@ func (a *Authority) open(ctx context.Context, who Requester, r Request) (Request
 		})
 		a.signal(r.ID)
 		a.audit(ctx, r, "unnotified", &Decision{Reason: err.Error()})
-		return r, fmt.Errorf("trust: the approver could not be told: %w", err)
+		return r, false, fmt.Errorf("trust: the approver could not be told: %w", err)
 	}
-	return a.get(ctx, r.ID)
+	got, err := a.get(ctx, r.ID)
+	return got, false, err
 }
 
 // merge adds who to waiting request id's askers.
@@ -422,75 +539,135 @@ func (a *Authority) Decide(ctx context.Context, id string, d Decision) error {
 	return a.decide(ctx, id, d, "decided")
 }
 
+// MaxDecidedBy caps Decision.By: a label in the Store and every Audit
+// event, shown on a page.
+const MaxDecidedBy = 200
+
+// errStale is decide's "the request changed between the read and the
+// write": read again and redo the checks.
+var errStale = errors.New("trust: the request changed meanwhile")
+
 func (a *Authority) decide(ctx context.Context, id string, d Decision, action string) error {
 	switch d.Verdict {
 	case Approve, Deny:
 	case Resubmit:
-		if d.Reason == "" {
+		if strings.TrimSpace(d.Reason) == "" {
 			return ErrNeedReason
 		}
 	default:
 		return fmt.Errorf("%w: verdict %q", ErrInvalid, d.Verdict)
 	}
+	// The reason and the approver's name are shown to the requester and
+	// on pages, as the context is: the same shape checks (length, no
+	// control or bidi characters).
+	var err error
+	if d.Reason, err = CheckReason(d.Reason); err != nil {
+		return err
+	}
+	if d.By, err = checkLine("decided by", d.By, MaxDecidedBy); err != nil {
+		return err
+	}
 	if d.Verdict != Approve && len(d.Narrowed) > 0 {
 		return fmt.Errorf("%w: only an approval narrows", ErrInvalid)
 	}
+	// Every hook a decision needs (Policy.NeedsFresh, the Signer, Hosts
+	// for an enrollment) runs HERE, outside Store.Update, on a read of
+	// the request; the Update then applies the result only if the request
+	// is still that version (else read and check again). A hook called
+	// inside an Update's callback runs under the Store's lock: an
+	// embedder whose Hosts or Policy reads the Store (one database, one
+	// lock) deadlocked on its own decision.
 	var out Request
-	err := a.h.Store.Update(ctx, id, func(r *Request) error {
-		now := a.now()
-		if settle(r, now) {
-			out = *r
-			return nil // persist the expiry; reported below
-		}
-		if r.State != StatePending {
-			return fmt.Errorf("%w: %s is %s: a request is decided once", ErrConflict, id, r.State)
-		}
-		if err := checkNarrowing(r.asked(), d.Narrowed); err != nil {
+	var uerr error
+	settledHere := false
+	for attempt := 0; ; attempt++ {
+		pre, err := a.get(ctx, id)
+		if err != nil {
 			return err
 		}
-		if d.Verdict == Approve && action != "standing" && !d.Fresh && a.h.Policy.NeedsFresh(ctx, *r) {
-			return fmt.Errorf("%w: %s", ErrNeedFresh, id)
-		}
-		r.Decision, r.Decided = &d, now
-		switch d.Verdict {
-		case Deny:
-			r.State, r.Ended = StateRejected, now
-		case Resubmit:
-			r.State, r.Ended = StateResubmit, now
-		case Approve:
-			r.State = StateApproved
-			// What was approved, beside what was asked: the ask fields
-			// never change, so a follow-up claim is matched against the
-			// ask as made, and fulfilment reads Granted.
-			r.Granted = applyNarrowing(r.asked(), d.Narrowed)
-			switch r.Kind {
-			case KindRun:
-				g := RunGrant{V: 1, Kind: "run", ID: r.ID, ScriptSHA256: r.Run.ScriptSHA256, Host: r.Run.Host, RunAs: r.Run.RunAs,
-					Args: r.Run.Args, Secrets: r.Run.Secrets, NotBefore: now.UTC().Format(time.RFC3339),
-					NotAfter: now.Add(GrantTTL).UTC().Format(time.RFC3339), Nonce: randomHex(16)}
-				canon, sig, err := a.signGrant(g)
-				if err != nil {
-					return fmt.Errorf("trust: signing the grant: %w", err)
+		now := a.now()
+		var g *RunGrant
+		var canon, sig []byte
+		if pre.State == StatePending {
+			if err := checkNarrowing(pre.asked(), d.Narrowed); err != nil {
+				return err
+			}
+			if d.Verdict == Approve && action != "standing" && !d.Fresh && a.h.Policy.NeedsFresh(ctx, pre) {
+				return fmt.Errorf("%w: %s", ErrNeedFresh, id)
+			}
+			if d.Verdict == Approve {
+				switch pre.Kind {
+				case KindRun:
+					g = &RunGrant{V: 1, Kind: "run", ID: pre.ID, ScriptSHA256: pre.Run.ScriptSHA256, Host: pre.Run.Host, RunAs: pre.Run.RunAs,
+						Args: pre.Run.Args, Secrets: pre.Run.Secrets, NotBefore: now.UTC().Format(time.RFC3339),
+						NotAfter: now.Add(a.grantTTL()).UTC().Format(time.RFC3339), Nonce: randomHex(16)}
+					if canon, sig, err = a.signGrant(*g); err != nil {
+						return fmt.Errorf("trust: signing the grant: %w", err)
+					}
+				case KindEnroll, KindReplace:
+					// Re-checked NOW: a stale request must not enroll a name or
+					// key taken since, nor replace a key that changed since.
+					// Hosts.Put checks it again, atomically (PutConflict).
+					if err := a.checkEnroll(ctx, *pre.Enroll, pre.Kind == KindReplace); err != nil {
+						return err
+					}
 				}
-				r.GrantCanon, r.GrantSig, r.GrantExpires = canon, sig, now.Add(GrantTTL)
-			case KindEnroll, KindReplace:
-				// Re-checked NOW: a stale request must not enroll a name or
-				// key taken since, nor replace a key that changed since.
-				if err := a.checkEnroll(ctx, *r.Enroll, r.Kind == KindReplace); err != nil {
-					return err
-				}
-				r.State, r.Ended = StateClaimed, now // the Put below is the whole effect
 			}
 		}
-		out = *r
-		return nil
-	})
-	if err != nil {
-		return err
+		uerr = a.h.Store.Update(ctx, id, func(r *Request) error {
+			if r.Version != pre.Version {
+				return errStale
+			}
+			if settle(r, now) {
+				settledHere = true
+				out = *r
+				return nil
+			}
+			if r.State == StateExpired && r.Decision == nil {
+				out = *r
+				return nil // persist the expiry (or it expired undecided): reported below
+			}
+			if r.State != StatePending {
+				return fmt.Errorf("%w: %s is %s: a request is decided once", ErrConflict, id, r.State)
+			}
+			r.Decision, r.Decided = &d, now
+			switch d.Verdict {
+			case Deny:
+				r.State, r.Ended = StateRejected, now
+			case Resubmit:
+				r.State, r.Ended = StateResubmit, now
+			case Approve:
+				r.State = StateApproved
+				// What was approved, beside what was asked: the ask fields
+				// never change, so a follow-up claim is matched against the
+				// ask as made, and fulfilment reads Granted.
+				r.Granted = applyNarrowing(r.asked(), d.Narrowed)
+				switch r.Kind {
+				case KindRun:
+					r.GrantCanon, r.GrantSig, r.GrantExpires = canon, sig, now.Add(a.grantTTL())
+				case KindEnroll, KindReplace:
+					r.State, r.Ended = StateClaimed, now // the Put below is the whole effect
+				}
+			}
+			out = *r
+			return nil
+		})
+		if errors.Is(uerr, errStale) && attempt < 5 {
+			continue
+		}
+		if errors.Is(uerr, errStale) {
+			return fmt.Errorf("%w: %s kept changing while it was decided", ErrConflict, id)
+		}
+		break
+	}
+	if uerr != nil {
+		return uerr
 	}
 	a.signal(id)
 	if out.State == StateExpired {
-		a.audit(ctx, out, "expired", nil)
+		if settledHere {
+			a.audit(ctx, out, "expired", nil) // a.get audits the expiries it settles
+		}
 		return fmt.Errorf("%w: %s was not decided in time", ErrExpired, id)
 	}
 	a.audit(ctx, out, action, &d)
@@ -499,7 +676,18 @@ func (a *Authority) decide(ctx context.Context, id string, d Decision, action st
 		case KindEnroll, KindReplace:
 			rec := *out.Enroll
 			rec.Enrolled, rec.Owner = a.now(), false
+			// Put is the compare-and-swap (PutConflict under the Hosts'
+			// lock): a racing approval that took a name, an alias or the
+			// key since checkEnroll is refused here, and the request then
+			// says so rather than "claimed" (enrolled).
 			if err := a.h.Hosts.Put(ctx, rec); err != nil {
+				_ = a.h.Store.Update(ctx, id, func(r *Request) error {
+					r.State, r.Ended = StateError, a.now()
+					r.Result = &LiftResult{ExitCode: -1, Error: "not enrolled: " + err.Error()}
+					return nil
+				})
+				a.signal(id)
+				a.audit(ctx, out, "enroll_refused", &Decision{Reason: err.Error()})
 				return fmt.Errorf("trust: storing the host: %w", err)
 			}
 			a.audit(ctx, out, "enrolled", nil)
@@ -688,6 +876,15 @@ func (a *Authority) AskGrant(ctx context.Context, who Requester, q GrantAsk, req
 // identical waiting one, whoever asked: every asker is listed). It
 // returns at once; Wait follows it.
 func (a *Authority) RequestRun(ctx context.Context, who Requester, q LiftAsk) (Request, error) {
+	r, _, err := a.RequestRunMerged(ctx, who, q)
+	return r, err
+}
+
+// RequestRunMerged is RequestRun, and whether the ask was merged into an
+// identical waiting run (another asker's, or who's own earlier one): the
+// returned request is then that one, with who among its Askers, each
+// asker's own context kept (View.AskerContexts).
+func (a *Authority) RequestRunMerged(ctx context.Context, who Requester, q LiftAsk) (Request, bool, error) {
 	if q.Args == nil {
 		q.Args = []string{}
 	}
@@ -695,11 +892,17 @@ func (a *Authority) RequestRun(ctx context.Context, who Requester, q LiftAsk) (R
 		q.Secrets = []string{}
 	}
 	if err := CheckRunFields(q.Script, q.Host, q.RunAs, q.Args, q.Secrets); err != nil {
-		return Request{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+		return Request{}, false, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
-	return a.open(ctx, who, Request{Kind: KindRun, Reason: q.Reason, ResubmitOf: q.ResubmitOf, Ctx: q.Ctx,
+	return a.openMerged(ctx, who, Request{Kind: KindRun, Reason: q.Reason, ResubmitOf: q.ResubmitOf, Ctx: q.Ctx,
 		Run: &RunSpec{Host: q.Host, RunAs: q.RunAs, Script: q.Script, ScriptSHA256: ScriptSHA256(q.Script), Args: q.Args, Secrets: q.Secrets}})
 }
+
+// Get is request id with its deadlines settled, for an APPROVER: the
+// approval page, `trust pending`. It checks no requester: the embedder
+// authenticated the person (an owner, a passkey) before it calls this.
+// Never serve it to a requester; Status is theirs.
+func (a *Authority) Get(ctx context.Context, id string) (Request, error) { return a.get(ctx, id) }
 
 // Status is request id as who may see it.
 func (a *Authority) Status(ctx context.Context, who Requester, id string) (Request, error) {
@@ -716,15 +919,24 @@ func (a *Authority) Status(ctx context.Context, who Requester, id string) (Reque
 // Wait blocks until request id is no longer in state from, or max passes
 // (at most MaxWait; 0 is MaxWait), or ctx ends, and returns it as it is.
 func (a *Authority) Wait(ctx context.Context, who Requester, id string, from State, within time.Duration) (Request, error) {
-	if within <= 0 || within > MaxWait {
-		within = MaxWait
+	if mw := a.maxWait(); within <= 0 || within > mw {
+		within = mw
 	}
 	t := time.NewTimer(within)
 	defer t.Stop()
+	// The request is read before anything is watched: an id that is not
+	// there (or not who's) costs no entry.
+	if r, err := a.Status(ctx, who, id); err != nil || r.State != from {
+		return r, err
+	}
 	for {
-		ch := a.watch(id)
+		ch, release, err := a.watch(id)
+		if err != nil {
+			return Request{}, err
+		}
 		r, err := a.Status(ctx, who, id)
 		if err != nil || r.State != from {
+			release()
 			return r, err
 		}
 		// Wake at the request's own deadline too, so an expiry is seen.
@@ -748,6 +960,7 @@ func (a *Authority) Wait(ctx context.Context, who Requester, id string, from Sta
 		if dt != nil {
 			dt.Stop()
 		}
+		release()
 		if done || err != nil {
 			return r, err
 		}
@@ -787,6 +1000,11 @@ type RunClaim struct {
 	// reads its own secrets_dir and matches the names against the signed
 	// grant itself. An empty Secrets with this unset means the run has none.
 	SecretsOutOfBand bool `json:"secrets_out_of_band,omitempty"`
+	// OutOfBand names the run's secrets the embedder chose to send no
+	// value for (Hooks.RunSecretsOutOfBand): the target reads each itself
+	// (trust exec: its secrets_dir). Secrets holds the rest; together they
+	// are the grant's names exactly, which exec checks.
+	OutOfBand []string `json:"out_of_band,omitempty"`
 }
 
 // ClaimRun is the target's claim of run id: h must answer to the run's
@@ -797,9 +1015,15 @@ func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string) (RunC
 	who := HostRequester(h)
 	// The values first, so a claim that cannot have them claims nothing;
 	// they are held only here and in the reply.
+	var oob []string
 	fetch := func(pre Request) (map[string]string, error) {
 		secrets := map[string]string{}
+		oob = nil
 		for _, name := range pre.Run.Secrets {
+			if a.h.RunSecretsOutOfBand != nil && a.h.RunSecretsOutOfBand(ctx, pre, name) {
+				oob = append(oob, name) // the target has it: no value is fetched or sent
+				continue
+			}
 			vals, _, err := a.h.Secrets.Get(ctx, name, who, "")
 			if err != nil {
 				return nil, fmt.Errorf("trust: run %s: secret %s: %w", id, name, err)
@@ -817,7 +1041,30 @@ func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string) (RunC
 		}
 		return secrets, nil
 	}
-	return a.claimRun(ctx, h.Name, h.answersTo, "", fetch, id)
+	c, err := a.claimRun(ctx, h.Name, h.answersTo, "", fetch, id)
+	if err != nil {
+		return c, err
+	}
+	c.OutOfBand = oob
+	c.SecretsOutOfBand = len(oob) > 0 && len(c.Secrets) == 0
+	return c, nil
+}
+
+// claimStateErr is why run id in state st cannot be claimed, as one of
+// three answers a target acts on differently: ErrNotYet (pending: wait
+// and claim again), ErrClaimed (running, or claimed: it is someone's,
+// never run it), ErrGone (finished, denied or expired: drop it; an
+// expired grant is also ErrExpired). ErrConflict is no longer all three.
+func claimStateErr(id string, st State) error {
+	switch st {
+	case StatePending:
+		return fmt.Errorf("%w: run %s is pending: not approved yet", ErrNotYet, id)
+	case StateRunning, StateClaimed:
+		return fmt.Errorf("%w: run %s is %s: a grant is claimed once", ErrClaimed, id, st)
+	case StateExpired:
+		return fmt.Errorf("%w: %w: run %s's grant expired before it was claimed", ErrGone, ErrExpired, id)
+	}
+	return fmt.Errorf("%w: run %s is %s: nothing to claim", ErrGone, id, st)
 }
 
 // MaxVouchHow caps ClaimRunVouched's how: it is a label in the Store and
@@ -896,10 +1143,7 @@ func (a *Authority) claimRun(ctx context.Context, claimer string, answers func(s
 		return RunClaim{}, fmt.Errorf("%w: run %s is for host %s; %s does not answer to it", ErrForbidden, id, pre.Run.Host, claimer)
 	}
 	if pre.State != StateApproved {
-		if pre.State == StateExpired {
-			return RunClaim{}, fmt.Errorf("%w: run %s's grant expired before it was claimed", ErrExpired, id)
-		}
-		return RunClaim{}, fmt.Errorf("%w: run %s is %s: a grant is claimed once, once approved", ErrConflict, id, pre.State)
+		return RunClaim{}, claimStateErr(id, pre.State)
 	}
 	var secrets map[string]string
 	if fetch != nil {
@@ -919,7 +1163,7 @@ func (a *Authority) claimRun(ctx context.Context, claimer string, answers func(s
 			return nil
 		}
 		if r.State != StateApproved {
-			return fmt.Errorf("%w: run %s is %s: a grant is claimed once, once approved", ErrConflict, id, r.State)
+			return claimStateErr(id, r.State)
 		}
 		r.State, r.Claimed, r.ClaimedBy, r.TokenHash = StateRunning, a.now(), claimer, hex.EncodeToString(th[:])
 		r.Vouched = vouched
@@ -932,7 +1176,7 @@ func (a *Authority) claimRun(ctx context.Context, claimer string, answers func(s
 	a.signal(id)
 	if out.State == StateExpired {
 		a.audit(ctx, out, "expired", nil)
-		return RunClaim{}, fmt.Errorf("%w: run %s's grant expired before it was claimed", ErrExpired, id)
+		return RunClaim{}, claimStateErr(id, StateExpired)
 	}
 	a.audit(ctx, out, "claimed", nil)
 	c := RunClaim{Grant: base64.StdEncoding.EncodeToString(out.GrantCanon), Signature: base64.StdEncoding.EncodeToString(out.GrantSig),
@@ -991,6 +1235,11 @@ func (a *Authority) Finished(ctx context.Context, id string, res LiftResult) err
 // MaxOutput is the most of each stream a result keeps (trust's 64 KiB).
 const MaxOutput = 64 << 10
 
+// MaxResultError caps a result's Error, as the streams are capped: a
+// target's report is stored and shown, and an uncapped field is a way
+// to put megabytes into the Store.
+const MaxResultError = 4 << 10
+
 func (a *Authority) finish(ctx context.Context, id string, res LiftResult, check func(*Request) error) error {
 	var out Request
 	err := a.h.Store.Update(ctx, id, func(r *Request) error {
@@ -1010,6 +1259,9 @@ func (a *Authority) finish(ctx context.Context, id string, res LiftResult, check
 		}
 		if len(res.Stderr) > MaxOutput {
 			res.Stderr, res.Truncated = res.Stderr[len(res.Stderr)-MaxOutput:], true
+		}
+		if len(res.Error) > MaxResultError {
+			res.Error = strings.ToValidUTF8(res.Error[:MaxResultError], "") + " (cut)"
 		}
 		r.Result, r.Ended = &res, a.now()
 		switch {
@@ -1048,7 +1300,7 @@ func (a *Authority) Enroll(ctx context.Context, linkPub [32]byte, name string, n
 		return Request{}, fmt.Errorf("%w: at most %d more names", ErrInvalid, MaxCtxHosts)
 	}
 	for _, n := range names {
-		if !ValidHostName(n) || !HostNameRE.MatchString(n) || n == name {
+		if !ValidHostName(n) || !HostNameRE.MatchString(n) || strings.EqualFold(n, name) {
 			return Request{}, fmt.Errorf("%w: host name %q", ErrInvalid, n)
 		}
 	}

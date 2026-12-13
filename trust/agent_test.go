@@ -339,3 +339,62 @@ func seedOf(t *testing.T, uri string) []byte {
 	}
 	return b
 }
+
+// A socket directory someone else could have made or can write (the
+// /tmp/trust-UID fallback, pre-created 0777) is refused, not adopted
+// (secreview-3 M2): its .pub is the pin the CLI trusts.
+func TestListenRefusesASocketDirOthersCanWriteOrThatIsASymlink(t *testing.T) {
+	base := t.TempDir()
+	open := filepath.Join(base, "trust-open")
+	os.Mkdir(open, 0o777)
+	os.Chmod(open, 0o777)
+	ag := &Agent{VaultPath: filepath.Join(base, "vault")}
+	if ln, err := ag.Listen(filepath.Join(open, "agent.sock")); !errors.Is(err, ErrUnsafeDir) {
+		if ln != nil {
+			ln.Close()
+		}
+		t.Fatalf("a 0777 socket dir: %v", err)
+	}
+	group := filepath.Join(base, "trust-group")
+	os.Mkdir(group, 0o750)
+	os.Chmod(group, 0o750)
+	if _, err := ag.Listen(filepath.Join(group, "agent.sock")); !errors.Is(err, ErrUnsafeDir) {
+		t.Fatalf("a 0750 socket dir: %v", err)
+	}
+	real := filepath.Join(base, "real")
+	os.Mkdir(real, 0o700)
+	link := filepath.Join(base, "trust-link")
+	os.Symlink(real, link)
+	if _, err := ag.Listen(filepath.Join(link, "agent.sock")); !errors.Is(err, ErrUnsafeDir) {
+		t.Fatalf("a symlinked socket dir: %v", err)
+	}
+	if _, err := ag.Listen(filepath.Join(base, "missing", "deeper", "agent.sock")); err == nil {
+		t.Fatal("Listen invented a missing parent")
+	}
+	ln, err := ag.Listen(filepath.Join(base, "trust-new", "agent.sock"))
+	if err != nil {
+		t.Fatal("a fresh dir:", err)
+	}
+	ln.Close()
+	if fi, _ := os.Stat(filepath.Join(base, "trust-new")); fi.Mode().Perm() != 0o700 {
+		t.Fatal(fi.Mode())
+	}
+}
+
+// The client checks who serves the socket: a server of another uid is
+// refused before the handshake (here: an expected uid that is not ours).
+func TestTheClientRefusesASocketServedByAnotherUID(t *testing.T) {
+	aw := newAgentWorld(t, nil)
+	me, _ := securelink.GenerateKeypair()
+	pub, _ := aw.ag.LinkKey()
+	other := os.Getuid() + 1
+	if _, err := Dial(t.Context(), "unix://"+aw.sock, me, TrustKeys{X25519: pub}, DialOptions{PeerUID: &other}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("another uid's server: %v", err)
+	}
+	mine := os.Getuid()
+	c, err := Dial(t.Context(), "unix://"+aw.sock, me, TrustKeys{X25519: pub}, DialOptions{PeerUID: &mine})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+}

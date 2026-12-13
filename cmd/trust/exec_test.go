@@ -392,3 +392,107 @@ func tdir(t *testing.T) string {
 	os.Chmod(d, 0o755)
 	return d
 }
+
+// A secret named like one of exec's own variables, or a loader's, never
+// reaches the environment, and the fixed values win whichever way the map
+// iterates (secreview-3: BASH_ENV ran a file before the approved script;
+// PATH shadowed the clean one).
+func TestASecretCannotShadowTheCleanEnvOrSetALoaderVariable(t *testing.T) {
+	me, _ := user.Current()
+	for range 20 { // map order varies: every order must hold
+		env := cleanEnv(me, "g1", map[string]string{"BASH_ENV": "/tmp/hook.sh", "PATH": "/evil", "LD_PRELOAD": "/x.so",
+			"HOME": "/evil", "TRUST_GRANT": "forged", "TOKEN": "ok"})
+		seen := map[string]string{}
+		for _, kv := range env {
+			k, v, _ := strings.Cut(kv, "=")
+			if _, dup := seen[k]; dup {
+				t.Fatalf("%s set twice: %q", k, env)
+			}
+			seen[k] = v
+		}
+		if seen["PATH"] == "/evil" || seen["HOME"] == "/evil" || seen["TRUST_GRANT"] != "g1" {
+			t.Fatalf("a secret shadowed a fixed variable: %q", env)
+		}
+		if _, ok := seen["BASH_ENV"]; ok {
+			t.Fatalf("BASH_ENV reached the env: %q", env)
+		}
+		if _, ok := seen["LD_PRELOAD"]; ok {
+			t.Fatalf("LD_PRELOAD reached the env: %q", env)
+		}
+		if seen["TOKEN"] != "ok" {
+			t.Fatalf("an ordinary secret was dropped: %q", env)
+		}
+	}
+	if err := secretNamesOK(map[string]string{"TOKEN": "x", "BASH_ENV": "y"}); err == nil {
+		t.Fatal("exec's own check took BASH_ENV")
+	}
+	if err := secretNamesOK(map[string]string{"TOKEN": "x"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// End to end: a run whose secret is named BASH_ENV runs no file before the
+// approved script.
+func TestBashEnvAsASecretRunsNothingBeforeTheScript(t *testing.T) {
+	if _, err := os.Stat("/bin/bash"); err != nil {
+		t.Skip("no /bin/bash")
+	}
+	dir := t.TempDir()
+	hook := filepath.Join(dir, "hook.sh")
+	os.WriteFile(hook, []byte("echo HOOK-RAN\n"), 0o644)
+	me, _ := user.Current()
+	res := runScript(runSpec{g: trust.RunGrant{ID: "0123456789abcdef"}, script: "echo \"approved PATH=$PATH\"", u: me,
+		secrets: map[string]string{"BASH_ENV": hook, "PATH": "/tmp/attacker-bin"}, timeout: 10 * time.Second, keep: 65536})
+	if strings.Contains(res.Stdout, "HOOK-RAN") || strings.Contains(res.Stdout, "attacker") || !strings.Contains(res.Stdout, "approved PATH=/usr/local/sbin") {
+		t.Fatalf("%q", res.Stdout)
+	}
+}
+
+// The files exec trusts are checked with every directory above them: a
+// root 0600 host key in a directory others can write (or one under such
+// a directory) is theirs to swap.
+func TestExecRefusesItsFilesUnderADirectoryOthersCanWrite(t *testing.T) {
+	tg := newTarget(t)
+	id := tg.approved(t)
+	base := filepath.Dir(tg.cfg.HostKey)
+	open := filepath.Join(base, "open")
+	os.Mkdir(open, 0o777)
+	os.Chmod(open, 0o777)
+	inner := filepath.Join(open, "etc")
+	os.Mkdir(inner, 0o755)
+	key, _ := os.ReadFile(tg.cfg.HostKey)
+	for name, p := range map[string]string{"the key's own dir": filepath.Join(open, "host.key"), "a dir above it": filepath.Join(inner, "host.key")} {
+		os.WriteFile(p, key, 0o600)
+		cfg := tg.cfg
+		cfg.HostKey = p
+		if o := execGrant(cfg, id, tg.deps()); o.State != "error" || !strings.Contains(o.Error, "writable by others") {
+			t.Errorf("%s writable by others: %+v", name, o)
+		}
+	}
+	if err := ownedPath(tg.cfg.HostKey, true); err != nil {
+		t.Fatal("the target's own key:", err)
+	}
+}
+
+// A name trust sends out of band is read from secrets_dir; a server
+// cannot use OutOfBand to add a name, or send one both ways.
+func TestAnOutOfBandSecretIsReadFromSecretsDirAndOnlyForTheGrantsNames(t *testing.T) {
+	g := trust.RunGrant{Secrets: []string{"TOKEN", "NPM"}}
+	dir := tdir(t)
+	os.WriteFile(filepath.Join(dir, "NPM"), []byte("npm-from-dir\n"), 0o600)
+	got, err := claimSecrets(g, trust.RunClaim{Secrets: map[string]string{"TOKEN": "t"}, OutOfBand: []string{"NPM"}}, dir)
+	if err != nil || got["TOKEN"] != "t" || got["NPM"] != "npm-from-dir" {
+		t.Fatal(got, err)
+	}
+	for name, c := range map[string]trust.RunClaim{
+		"an added name": {Secrets: map[string]string{"TOKEN": "t"}, OutOfBand: []string{"NPM", "OTHER"}},
+		"both ways":     {Secrets: map[string]string{"TOKEN": "t", "NPM": "x"}, OutOfBand: []string{"NPM"}},
+	} {
+		if _, err := claimSecrets(g, c, dir); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	if _, err := claimSecrets(g, trust.RunClaim{Secrets: map[string]string{"TOKEN": "t"}, OutOfBand: []string{"NPM"}}, ""); err == nil {
+		t.Fatal("out of band with no secrets_dir")
+	}
+}

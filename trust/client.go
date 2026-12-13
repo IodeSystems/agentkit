@@ -39,6 +39,13 @@ type DialOptions struct {
 	WS securelink.WSOptions
 	// Timeout bounds connecting and the handshake (0: 30s).
 	Timeout time.Duration
+	// PeerUID, set, is the uid a unix:// server must run as (SO_PEERCRED;
+	// LOCAL_PEERCRED on macOS), checked on the connection before the
+	// handshake: the CLI talking to the user's OWN agent sets its uid, so
+	// a socket another user put in its place is refused even if its pin
+	// file was swapped too. Nil: not checked (trust exec, as root,
+	// reaching a user's agent).
+	PeerUID *int
 }
 
 // Client is a Trust over a link, plus the requester and target calls the
@@ -87,6 +94,16 @@ func (c *Client) conn(ctx context.Context) (securelink.Conn, error) {
 		nc, err := d.DialContext(ctx, "unix", p)
 		if err != nil {
 			return nil, fmt.Errorf("trust is not reachable at %s: %w", p, err)
+		}
+		if want := c.opts.PeerUID; want != nil {
+			uid, err := peerUID(nc)
+			if err != nil || uid != *want {
+				nc.Close()
+				if err != nil {
+					return nil, fmt.Errorf("%w: %s: the server's uid: %v", ErrForbidden, p, err)
+				}
+				return nil, fmt.Errorf("%w: %s is served by uid %d, not %d", ErrForbidden, p, uid, *want)
+			}
 		}
 		return securelink.FrameConn(nc), nil
 	case "wss", "https":

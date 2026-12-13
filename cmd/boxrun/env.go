@@ -9,7 +9,7 @@ package main
 // boxrun does not hand the caller's whole environment back: an agent
 // session's environment holds API keys, and the commands boxrun is for
 // (tests, builds) need none of them. It passes a short allowlist (passEnv,
-// the GO*/CGO_* families) plus whatever -env names.
+// the Go toolchain's own variables by name) plus whatever -env names.
 //
 // GOMAXPROCS is set to -cpus: Go sizes its scheduler from the CPUs it can
 // see (affinity), not from cpu.max, so a box capped at 4 CPUs on a 24-core
@@ -31,8 +31,19 @@ import (
 // passEnv are the variables a command gets from the caller unchanged.
 var passEnv = []string{"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "CC", "CXX", "PKG_CONFIG_PATH"}
 
-// passPrefix are the variable families passed whole.
-var passPrefix = []string{"GO", "CGO_"}
+// passGo are the Go toolchain's and runtime's own variables (`go help
+// environment`, the runtime's GOGC/GOMEMLIMIT/GODEBUG family), by exact
+// name. Not the "GO" prefix: that passed GOOGLE_API_KEY,
+// GOOGLE_APPLICATION_CREDENTIALS and GODADDY_API_SECRET into every box
+// (secreview-3), which is what the allowlist exists to keep out. GOAUTH
+// is left out on purpose: it is how the go command finds credentials.
+var passGo = []string{
+	"GO111MODULE", "GOARCH", "GOBIN", "GOCACHE", "GOCACHEPROG", "GODEBUG", "GOENV", "GOEXPERIMENT", "GOFIPS140", "GOFLAGS",
+	"GOINSECURE", "GOMODCACHE", "GONOPROXY", "GONOSUMDB", "GOOS", "GOPATH", "GOPRIVATE", "GOPROXY", "GOROOT", "GOSUMDB",
+	"GOTMPDIR", "GOTOOLCHAIN", "GOVCS", "GOWORK", "GOMAXPROCS", "GOGC", "GOMEMLIMIT", "GOTRACEBACK", "GORACE", "GOCOVERDIR",
+	"GOAMD64", "GOARM", "GOARM64", "GO386", "GOMIPS", "GOMIPS64", "GOPPC64", "GORISCV64", "GOWASM", "GCCGO",
+	"CGO_ENABLED", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_FFLAGS", "CGO_LDFLAGS",
+}
 
 // boxEnv is the command's environment: the allowlist, -env's names, then
 // GOMAXPROCS (unless the caller set it) and, with no network, GOPROXY=off
@@ -47,10 +58,7 @@ func boxEnv(environ []string, extra []string, cpus int, netNone bool) []string {
 		if !ok || k == "" || seen[k] {
 			continue
 		}
-		pass := slices.Contains(passEnv, k) || slices.Contains(extra, k)
-		for _, p := range passPrefix {
-			pass = pass || strings.HasPrefix(k, p)
-		}
+		pass := slices.Contains(passEnv, k) || slices.Contains(passGo, k) || slices.Contains(extra, k)
 		if pass {
 			seen[k] = true
 			out = append(out, kv)

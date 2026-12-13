@@ -211,10 +211,12 @@ func (ag *Agent) methods() map[string]Method {
 			// Replacing a seed needs the current one: an unlocked socket
 			// must not be enough to move the second factor.
 			if v.Data().TOTP != nil {
-				if err := ag.Limiter.Allow(); err != nil {
+				att, err := ag.Limiter.Allow()
+				if err != nil {
 					return nil, err
 				}
-				if err := ag.spendCode(v, q.Code); err != nil {
+				defer att.Release()
+				if err := ag.spendCode(v, q.Code, att); err != nil {
 					return nil, fmt.Errorf("re-enrolling needs a current code: %w", err)
 				}
 			}
@@ -237,9 +239,11 @@ func (ag *Agent) methods() map[string]Method {
 			if err != nil {
 				return nil, err
 			}
-			if err := ag.Limiter.Allow(); err != nil {
+			att, err := ag.Limiter.Allow()
+			if err != nil {
 				return nil, err
 			}
+			defer att.Release()
 			ag.mu.Lock()
 			st := ag.pending
 			ag.mu.Unlock()
@@ -248,7 +252,7 @@ func (ag *Agent) methods() map[string]Method {
 			}
 			next := *st
 			if err := VerifyTOTP(&next, q.Code, ag.now()); err != nil {
-				ag.Limiter.Fail()
+				att.Fail()
 				return nil, err
 			}
 			if err := v.Update(func(d *VaultData) error { d.TOTP = &next; return nil }); err != nil {

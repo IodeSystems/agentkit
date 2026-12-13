@@ -31,6 +31,14 @@ type Resolver struct {
 	Trust Trust
 	// Ctx is the context every ask carries (which box, for whom).
 	Ctx Context
+	// BoxOf, when set, names the box each Resolve asks for, from its ctx
+	// (isolation.BoxIDFrom: isolation sets it where it resolves a box's
+	// refs; this package does not import isolation). It overrides
+	// Ctx.Box when it returns one. One Resolver serves every box of a
+	// host, and asks merge when they match, box included: without the
+	// box from the ctx, box A's approved ask for GITHUB/token would be
+	// box B's too.
+	BoxOf func(context.Context) string
 	// OnPending is told each ask that waits for a person.
 	OnPending OnPending
 	// Fallback resolves every other ref (nil: they are refused).
@@ -50,7 +58,13 @@ func (r *Resolver) Resolve(ctx context.Context, ref string) (map[string]string, 
 	if !SecretNameRE.MatchString(name) || (sub && (key == "" || strings.Contains(key, "/"))) {
 		return nil, fmt.Errorf("%w: %q: want %sNAME or %sNAME/KEY", ErrInvalid, ref, ResolverScheme, ResolverScheme)
 	}
-	s, err := r.Trust.Secret(ctx, SecretAsk{Ref: rest, Ctx: r.Ctx, OnPending: r.OnPending})
+	c := r.Ctx
+	if r.BoxOf != nil {
+		if box := r.BoxOf(ctx); box != "" {
+			c.Box = box
+		}
+	}
+	s, err := r.Trust.Secret(ctx, SecretAsk{Ref: rest, Ctx: c, OnPending: r.OnPending})
 	if err != nil {
 		return nil, err
 	}
