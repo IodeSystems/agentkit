@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 )
@@ -54,6 +55,12 @@ type ServeConfig struct {
 	Events func(Event) Event
 	// Init, for a box agent, takes the host agent's box.init.
 	Init func(ctx context.Context, params json.RawMessage) error
+
+	// ws serves ws.* (workspaces.go): a box agent's own workspaces, or a
+	// host's Box's. nil: ws.* is not implemented here.
+	ws workspaceSource
+	// wsName is set on a workspace's own server (ws.call): Access names it.
+	wsName string
 }
 
 // ServeScope answers a link's calls from cfg.Scope. It returns at once; the
@@ -67,7 +74,8 @@ func ServeScope(rw io.ReadWriteCloser, role string, id Identity, cfg ServeConfig
 // are decided as (a Host handle's opener, on a link several share);
 // otherwise the link's.
 func newServer(cfg ServeConfig, who *Identity) *server {
-	return &server{cfg: cfg, who: who, procs: map[string]*servedProc{}, exposes: map[string]io.Closer{}}
+	return &server{cfg: cfg, who: who, procs: map[string]*servedProc{}, exposes: map[string]io.Closer{},
+		wss: map[string]*server{}}
 }
 
 type server struct {
@@ -77,6 +85,9 @@ type server struct {
 	procs   map[string]*servedProc
 	exposes map[string]io.Closer
 	nextX   int
+	// wss is each workspace's own server on this link (ws.call): its
+	// procs and exposures are the link's in that workspace.
+	wss map[string]*server
 }
 
 // recorded ops: what the record keeps an access event for (not every
@@ -85,6 +96,7 @@ var recordedOps = map[string]bool{
 	"exec.start": true, "exec.job": true, "fs.write": true, "fs.remove": true, "fs.put": true,
 	"fs.get": true, "fs.edit": true, "tree.push": true, "tree.changes": true,
 	"net.dial": true, "net.expose": true, "mcp.open": true, "mcp.set": true,
+	"workspace.start": true, "workspace.end": true,
 }
 
 // ownerOnly ops change configuration.
@@ -109,7 +121,7 @@ func (s *server) gate(ctx context.Context, p *Peer, op, target string, extra fun
 		id = *s.who
 	}
 	a := Access{Who: id, Link: p.Identity, TargetLabels: s.cfg.Labels, Op: op, Box: s.cfg.Box, Target: target,
-		Owner: s.cfg.Owner, TargetGuarantees: s.cfg.Guarantees}
+		Owner: s.cfg.Owner, TargetGuarantees: s.cfg.Guarantees, Workspace: s.cfg.wsName}
 	a.Sideways = !s.owns(id)
 	unconfined := false
 	if s.cfg.Root && isRootOp(op) {
@@ -520,6 +532,9 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 		go pipe(c, p.AcceptStream(in.Stream, false))
 		return nil, nil
 
+	case "ws.start", "ws.list", "ws.info", "ws.leases", "ws.port", "ws.close", "ws.call":
+		return s.handleWS(ctx, p, method, raw)
+
 	case "box.events":
 		var in struct {
 			From   int64  `json:"from"`
@@ -537,6 +552,111 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 		return nil, s.cfg.Scope.Events(ctx, in.From, func(e Event) { _ = enc.Encode(e) })
 	}
 	return nil, fmt.Errorf("%w: %s", ErrNotImplemented, method)
+}
+
+// handleWS serves the ws.* methods (workspaces.go). ws.call carries a
+// Scope or tree method into the workspace, served by the workspace's own
+// server: the same gate, with Access.Workspace set.
+func (s *server) handleWS(ctx context.Context, p *Peer, method string, raw json.RawMessage) (any, error) {
+	if s.cfg.ws == nil {
+		return nil, fmt.Errorf("%w: %s", ErrNotImplemented, method)
+	}
+	switch method {
+	case "ws.start":
+		var in wsStartParams
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		if err := s.gate(ctx, p, "workspace.start", in.Spec.Name, func(a *Access) { a.Workspace = in.Spec.Name }); err != nil {
+			return nil, err
+		}
+		return s.cfg.ws.wsStart(ctx, in)
+	case "ws.list":
+		if err := s.gate(ctx, p, method, "", nil); err != nil {
+			return nil, err
+		}
+		return s.cfg.ws.wsList(ctx)
+	case "ws.call":
+		var in wsCall
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		switch {
+		case strings.HasPrefix(in.Method, "ws."), strings.HasPrefix(in.Method, "box."), strings.HasPrefix(in.Method, "host."):
+			// A workspace holds no workspaces, and box.init and box.events
+			// are the box's.
+			return nil, fmt.Errorf("%w: %s in a workspace", ErrNotImplemented, in.Method)
+		}
+		if linkOwned[in.Method] {
+			// A proc or exposure this link made in the workspace: its own
+			// handle, answerable after the workspace closed (a wait on a
+			// job its Close killed says how it ended).
+			s.mu.Lock()
+			sub := s.wss[in.WS]
+			s.mu.Unlock()
+			if sub == nil {
+				return nil, fmt.Errorf("isolation: workspace %s: %w", in.WS, ErrNotFound)
+			}
+			return sub.handle(ctx, p, in.Method, in.Params)
+		}
+		sub, err := s.wsServer(ctx, in.WS)
+		if err != nil {
+			return nil, err
+		}
+		return sub.handle(ctx, p, in.Method, in.Params)
+	}
+	var in wsParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, err
+	}
+	op := method
+	if method == "ws.close" {
+		op = "workspace.end"
+	}
+	if err := s.gate(ctx, p, op, in.WS, func(a *Access) { a.Workspace = in.WS }); err != nil {
+		return nil, err
+	}
+	w, err := s.cfg.ws.wsGet(ctx, in.WS)
+	if err != nil {
+		return nil, err
+	}
+	switch method {
+	case "ws.info":
+		return w.Info(ctx)
+	case "ws.leases":
+		return w.Leases(ctx)
+	case "ws.port":
+		addr, err := w.Port(ctx, in.Name)
+		return map[string]string{"addr": addr}, err
+	default: // ws.close; its server stays, for the link's own handles
+		return nil, w.Close(ctx)
+	}
+}
+
+// linkOwned are the methods on a link's own handles (procs, exposures):
+// no gate (see gate), and no workspace lookup either.
+var linkOwned = map[string]bool{
+	"exec.wait": true, "exec.signal": true, "exec.resize": true, "exec.background": true,
+	"exec.detach": true, "net.unexpose": true,
+}
+
+// wsServer is name's workspace served on this link, made on its first
+// call and made again when the workspace it served was replaced.
+func (s *server) wsServer(ctx context.Context, name string) (*server, error) {
+	w, err := s.cfg.ws.wsGet(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sub := s.wss[name]; sub != nil && sub.cfg.Scope == Scope(w) {
+		return sub, nil
+	}
+	cfg := s.cfg
+	cfg.Scope, cfg.Tree, cfg.ws, cfg.Init, cfg.wsName = w, w, nil, nil, name
+	sub := newServer(cfg, s.who)
+	s.wss[name] = sub
+	return sub, nil
 }
 
 type servedProc struct {

@@ -113,7 +113,6 @@ func TestARedactedReportKeepsCountsAndDropsWhatIsLeft(t *testing.T) {
 
 func TestEveryUnbuiltHostSettingIsRefused(t *testing.T) {
 	for field, cfg := range map[string]LocalHostConfig{
-		"Leases":         {Leases: []LeaseProvider{nil}},
 		"Docker":         {Docker: DockerConfig{NetHelper: "x@sha256:0"}},
 		"ResourceSample": {ResourceSample: time.Second},
 		"Lima":           {Lima: LimaConfig{Instance: "default"}},

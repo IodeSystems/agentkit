@@ -363,7 +363,7 @@ func (s *hostServer) keep(ctx context.Context, b Box, who Identity, root bool, r
 	}
 	cfg := ServeConfig{Scope: b, Tree: b, Box: info.ID, Owner: info.Owner, Root: root,
 		Labels: info.Spec.Labels, Guarantees: info.Provided.Guarantees,
-		Authorizer: s.az, Decisions: s.ds, Events: s.cfg.Events}
+		Authorizer: s.az, Decisions: s.ds, Events: s.cfg.Events, ws: boxWorkspaces{b}}
 	w := who
 	s.mu.Lock()
 	s.next++
@@ -656,6 +656,9 @@ type remoteBox struct {
 	id   string
 	as   string
 	root bool
+
+	wsMu sync.Mutex
+	wss  map[string]*remoteWorkspace // one value per name (workspaces.go)
 }
 
 // reopen takes a new handle on p after a redial, or marks the box gone.
@@ -719,10 +722,6 @@ func (b *remoteBox) CleanResource(ctx context.Context, name string) error {
 }
 func (b *remoteBox) Resources(ctx context.Context) ([]HeldResource, error) { return nil, nil }
 
-func (b *remoteBox) Workspace(ctx context.Context, spec WorkspaceSpec) (Workspace, error) {
-	return nil, fmt.Errorf("isolation: workspaces: %w (model step 2, next)", ErrNotImplemented)
-}
-func (b *remoteBox) Workspaces(ctx context.Context) ([]WorkspaceInfo, error) { return nil, nil }
 func (b *remoteBox) Publish(ctx context.Context, p Publish) (Endpoint, error) {
 	return Endpoint{}, fmt.Errorf("isolation: publish: %w", ErrNotImplemented)
 }

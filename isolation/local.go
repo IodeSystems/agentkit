@@ -40,6 +40,9 @@ type LocalConfig struct {
 	// (filepath.EvalSymlinks). On macOS /var and /tmp are links to
 	// /private/..., so an unresolved root there denies everything under it.
 	Allow func(path string, write bool) error
+	// Scratch is a box agent's private scratch (BoxAgentConfig.Scratch):
+	// a box main that knows its own sets it here.
+	Scratch string
 }
 
 // LocalScope implements Scope on local processes and files, plus the
