@@ -198,6 +198,42 @@ exec's. A target moves when its exec.json gains `url` (the link),
 grant used under one exec is used under the other. `secrets_dir` stays
 configured until trust sends secrets with the claim, then goes.
 
+### The vouched claim (cut-over only)
+
+hz's live exec is still iodesystems/trust's, which proves itself with an
+Ed25519 host key, not a securelink key, so it has no `HostRecord` to claim
+with. For it, the embedder (iodesystems/trust) checks that proof itself and
+calls
+
+```go
+func (a *Authority) ClaimRunVouched(ctx context.Context, name string, names []string, how string, id string) (RunClaim, error)
+func (a *Authority) ReportRunVouched(ctx context.Context, name, how, id, token string, res LiftResult) error
+```
+
+- **The embedder's word, said as such.** `how` (1..200 bytes, no control
+  characters, e.g. `"ed25519 host key (cut-over)"`) says how it
+  authenticated `name`. The run records `ClaimedBy = name` and `Vouched =
+  "vouched: <how>"`, which every later Audit event and the View
+  (`claim_vouched`) carry. No `HostRecord` and no key is taken, so no
+  made-up key is ever stored or audited as if it were a pinned identity.
+- **The same checks as ClaimRun, by the same code** (`claimRun`): the run's
+  host must be `name` or one of `names`, the run approved and its grant
+  unexpired, and the claim one `Store.Update`, once, whichever path claims
+  second.
+- **No secret values.** The claim carries none and says so
+  (`RunClaim.SecretsOutOfBand`); the SecretStore is never asked. The old
+  exec reads its own `secrets_dir` and matches the names against the
+  signed grant itself, so ClaimRun's refusal of a run whose secrets the
+  SecretStore cannot supply does not apply here.
+- **The report** keys on the claimer's name and the claim's token, as for
+  any claim: `ReportRun` with a record of that name takes it, and
+  `ReportRunVouched` (for an embedder with no record) also requires the
+  claim's own `how`, so it never reports a securelink claim.
+
+TODO(cut-over): delete `ClaimRunVouched`, `ReportRunVouched`,
+`RunClaim.SecretsOutOfBand` and `Request.Vouched` once hz runs agentkit's
+`cmd/trust` (its exec.json has `url`, `trust_link` and a link `host_key`).
+
 ## isolation
 
 `trust.Resolver` has `isolation.SecretResolver`'s method set (no import):

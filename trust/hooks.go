@@ -178,5 +178,8 @@ type Event struct {
 	Reason    string    `json:"reason,omitempty"`
 	Narrowed  []Change  `json:"narrowed,omitempty"`
 	By        string    `json:"by,omitempty"` // the embedder vouches for it; recorded, not verified
-	Time      time.Time `json:"time"`
+	// Vouched is the run's "vouched: <how>" marker once a vouched claim
+	// (ClaimRunVouched) took it: whose word the claimer rests on.
+	Vouched string    `json:"vouched,omitempty"`
+	Time    time.Time `json:"time"`
 }

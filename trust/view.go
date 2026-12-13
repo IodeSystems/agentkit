@@ -27,7 +27,8 @@ type View struct {
 	GrantExpires string      `json:"grant_expires,omitempty"`
 	ApprovedBy   string      `json:"approved_by,omitempty"`
 	ClaimedFrom  string      `json:"claimed_from,omitempty"`
-	HostKeyed    bool        `json:"host_keyed"` // only the host's own key can claim it: always, over securelink
+	ClaimVouched string      `json:"claim_vouched,omitempty"` // "vouched: <how>": the claim rests on the embedder's word (cut-over)
+	HostKeyed    bool        `json:"host_keyed"`              // only the host's own key can claim it: always, over securelink
 	Result       *LiftResult `json:"result,omitempty"`
 
 	Decision       string `json:"decision,omitempty"` // approved | denied | resubmit
@@ -83,7 +84,7 @@ func rfc(t time.Time) string {
 func ViewOf(r Request, url string) View {
 	v := View{ID: r.ID, URL: url, State: r.State, Kind: r.Kind, From: r.Requester.Label(), Reason: r.Reason,
 		Args: []string{}, Secrets: []string{}, Created: rfc(r.Created), Expires: rfc(r.Expires),
-		GrantExpires: rfc(r.GrantExpires), ClaimedFrom: r.ClaimedBy, HostKeyed: true, Result: r.Result,
+		GrantExpires: rfc(r.GrantExpires), ClaimedFrom: r.ClaimedBy, ClaimVouched: r.Vouched, HostKeyed: true, Result: r.Result,
 		ResubmitOf: r.ResubmitOf, Ref: r.Ref, Aud: r.Aud, Method: r.Method, Path: r.Path, Box: r.Ctx.Box, For: r.Ctx.For, Diff: r.Diff}
 	if r.Run != nil {
 		v.Host, v.RunAs, v.Script, v.ScriptSHA256 = r.Run.Host, r.Run.RunAs, r.Run.Script, r.Run.ScriptSHA256
