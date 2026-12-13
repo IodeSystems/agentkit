@@ -104,6 +104,11 @@ func watchNative(ctx context.Context, path string, fn func(FileEvent)) error {
 	return fmt.Errorf("isolation: watch on macOS: %w", ErrNotImplemented)
 }
 
+// fionread is FIONREAD (sys/filio.h, _IOR('f', 127, int)): the bytes a
+// pipe holds unread, for a KeepBackground exec's hand-over (localexec.go,
+// pipeHandover). The stdlib's syscall does not define it on darwin.
+const fionread = 0x4004667f
+
 // The process table, for the stray code (stray.go): sysctl(3), as
 // golang.org/x/sys does it, with the stdlib only. kern.proc.pid.<pid> is
 // one struct kinfo_proc, kern.proc.all every one; kern.procargs2.<pid> is

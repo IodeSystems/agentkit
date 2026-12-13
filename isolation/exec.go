@@ -110,7 +110,13 @@ type ExecSpec struct {
 	// leftovers hold), and each leftover process group becomes a job of
 	// the box's, Kind "stray", whose output keeps being read into its
 	// ring. Its members are signalled one pid at a time, never by group,
-	// and the box's release ends them (stray.go has the rules). False is
+	// and the box's release ends them (stray.go has the rules). The cut
+	// between Stdout/Stderr and that ring is the exit: every byte the exec
+	// wrote before it is in Stdout/Stderr when Wait returns, none in the
+	// ring (what the pipes hold once the exit is reaped is read into
+	// Stdout/Stderr before the switch, pipehandover.go; a stray's bytes
+	// from that moment may land there too, a pipe does not say who wrote,
+	// and a tail that may begin a masked secret is the ring's). False is
 	// the group kill above. ErrNotImplemented where the process table
 	// gives no start times, and with Pty (the terminal's hangup at the
 	// session leader's exit would end them anyway).
