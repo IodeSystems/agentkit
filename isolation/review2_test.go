@@ -144,7 +144,7 @@ func TestABoxClaimsOnlyWhatItsSpecLeavesOfEachGuarantee(t *testing.T) {
 		lost []Guarantee
 	}{
 		{"nothing given away", Spec{Tree: tree, CgroupParent: "/x"}, nil},
-		{"full network", Spec{Network: NetFull, CgroupParent: "/x"}, []Guarantee{GNetPolicy}},
+		{"full network", Spec{Network: NetFull, CgroupParent: "/x"}, []Guarantee{GFSHideHostData, GNetPolicy}},
 		{"no network", Spec{Network: NetNone, CgroupParent: "/x"}, nil},
 		{"a read-write cache", Spec{Mounts: []Mount{{Src: modcache, RW: true}}, CgroupParent: "/x"}, []Guarantee{GCacheNoPoison}},
 		{"a read-write mount holding a cache", Spec{Mounts: []Mount{{Src: filepath.Join(home, "go"), Dst: "/go", RW: true}}, CgroupParent: "/x"}, []Guarantee{GCacheNoPoison}},

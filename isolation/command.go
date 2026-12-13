@@ -417,8 +417,8 @@ type Reprober interface {
 }
 
 // hostRules is what a host owner adds to a pick (design §6, §7): the
-// Floor, what KindHost may claim, and the Verified statements of the
-// Spec's named mounts (by Mounts index: narrow). nil, for Command: no host,
+// Floor, what KindHost may claim, and the Spec's read-write named mounts
+// with their Verified statements (by Mounts index: narrow). nil, for Command: no host,
 // no rules, and KindHost claims only what it measures.
 type hostRules struct {
 	floor    Policy

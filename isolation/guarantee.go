@@ -89,7 +89,12 @@ const (
 type Provenance string
 
 const (
-	// Probed: measured here, now (every driver today).
+	// Probed: checked here, now, by the provider itself: a measurement
+	// (docker's net.policy refusal, net.domains, dev.gpu, the user
+	// namespace), or the presence of the mechanism each box's start relies
+	// on and fails closed without (bwrap's net.policy: pasta and nft; a
+	// cgroup's limits). Where it is the second, the guarantee's Basis says
+	// so: a caller that wants only measured claims reads it.
 	Probed Provenance = "probed"
 	// Declared: stated by config (a raw host in a VM or container:
 	// LocalHostConfig.Declared, a pool's recorded declaration).
