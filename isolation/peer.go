@@ -419,6 +419,10 @@ var errKinds = []struct {
 	kind string
 	err  error
 }{
+	// gone before not_found: an ErrGone is also ErrNotFound, and the
+	// narrower name is the one that says what happened (decodeErr gives
+	// it back matching both).
+	{"gone", ErrGone},
 	{"not_found", ErrNotFound}, {"not_implemented", ErrNotImplemented}, {"closed", ErrClosed},
 	{"denied", ErrDenied}, {"busy", ErrBusy}, {"cgroup_unused", ErrCgroupUnused},
 	{"dirty", ErrDirty},
@@ -484,6 +488,9 @@ func decodeErr(e *rpcError) error {
 			if json.Unmarshal(e.Data.Fields, &v) == nil {
 				return &v
 			}
+		}
+		if e.Data.Kind == "gone" {
+			return &remoteErr{msg: e.Message, sentinel: goneError{}}
 		}
 		for _, k := range errKinds {
 			if e.Data.Kind == k.kind {

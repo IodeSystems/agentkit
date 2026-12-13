@@ -240,6 +240,13 @@ type LocalHost struct {
 	// mcpConns are the MCP conns MCP handed out and not yet closed: Close
 	// ends them (hostmcp.go).
 	mcpConns map[io.Closer]bool
+	// released is the boxes whose release ran, kept for a late Release
+	// (release.go), releasedOrder oldest first.
+	released      map[string]*localBox
+	releasedOrder []string
+	// releaseHook, when set (tests only), is called as a release starts
+	// (first) and as a caller begins to wait on one in flight (!first).
+	releaseHook func(box, why string, first bool)
 
 	// tmu guards taints and orders their saves: a save is the whole set,
 	// so two out of order would lose one.
@@ -331,7 +338,9 @@ type localBox struct {
 	// for Release's Apply.
 	pushed   map[TreeRef]bool
 	released bool
-	gone     chan struct{}
+	// run is the box's release once one has started (release.go): every
+	// caller after it waits for it and gets its report.
+	run *releaseRun
 	// ws is the box's workspaces by name, wsOrder as started (released
 	// newest first); wsPending holds a name while it starts.
 	ws        map[string]*hostWorkspace
@@ -529,7 +538,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 		return nil, Resolution{}, fmt.Errorf("isolation: box.init: %w", err)
 	}
 	b := &localBox{h: h, id: id, spec: spec, pv: pv, owner: who.ID, created: time.Now(),
-		st: st, scope: scope, pushed: map[TreeRef]bool{}, gone: make(chan struct{}), handles: 1,
+		st: st, scope: scope, pushed: map[TreeRef]bool{}, handles: 1,
 		ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}}
 	if spec.Tree != "" {
 		// Resolved by the box agent, in the box's namespace, once.
@@ -544,12 +553,12 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 		// A box that ends on its own (the agent crashed, the main process
 		// of a kind that has one) is released, not left in the list.
 		_ = st.Wait()
-		_, _ = h.release(b, ReleaseOptions{Discard: true}, "ended")
+		_, _ = h.release(context.Background(), b, ReleaseOptions{Discard: true}, "ended")
 	}()
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
-		_, _ = h.release(b, ReleaseOptions{Discard: true}, "host closed")
+		_, _ = h.release(context.Background(), b, ReleaseOptions{Discard: true}, "host closed")
 		return nil, Resolution{}, ErrClosed
 	}
 	h.boxes[id] = b
@@ -558,7 +567,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	if held != nil {
 		if _, err := b.startWorkspace(ctx, *spec.Workspace, held); err != nil {
 			// All or none: the box goes too (its grants, by the defer).
-			_, _ = h.release(b, ReleaseOptions{Discard: true}, "workspace failed")
+			_, _ = h.release(context.Background(), b, ReleaseOptions{Discard: true}, "workspace failed")
 			return nil, Resolution{}, err
 		}
 	}
@@ -585,7 +594,7 @@ func (b *localBox) watch(ctx context.Context) {
 		if pending {
 			return // a pushed tree waits for the engine's Release(Apply)
 		}
-		go func() { _, _ = b.h.release(b, ReleaseOptions{Discard: true}, "main exited") }()
+		go func() { _, _ = b.h.release(context.Background(), b, ReleaseOptions{Discard: true}, "main exited") }()
 	})
 }
 
@@ -681,61 +690,82 @@ func (b *localBox) detach() {
 	b.orphan = time.AfterFunc(d, func() {
 		// Nobody came back: an orphaned box's changes are dropped. An
 		// engine that must keep them sets Orphan < 0 and Releases itself.
-		_, _ = b.h.release(b, ReleaseOptions{Discard: true}, "orphaned")
+		_, _ = b.h.release(context.Background(), b, ReleaseOptions{Discard: true}, "orphaned")
 	})
 }
 
 func (h *LocalHost) Release(ctx context.Context, id string, opts ReleaseOptions) (CleanupReport, error) {
 	b := h.box(id)
 	if b == nil {
-		return CleanupReport{}, nil // gone is not an error
+		b = h.releasedBox(id)
+	}
+	if b == nil {
+		return CleanupReport{}, fmt.Errorf("isolation: box %s: %w", id, ErrNotFound)
 	}
 	if err := h.owns(ctx, b, "release"); err != nil {
 		return CleanupReport{}, err
 	}
-	return h.release(b, opts, "released")
+	return h.release(ctx, b, opts, "released")
 }
 
 // release ends b: its pushed trees' changes to opts.Apply (or refused, or
 // dropped with Discard), then everything in it killed, reaped and removed.
-// A second release waits for the first and reports nothing of its own: the
-// report went to the first.
-func (h *LocalHost) release(b *localBox, opts ReleaseOptions, why string) (CleanupReport, error) {
-	b.mu.Lock()
-	if b.released {
+// It runs once (release.go): a caller that finds it started waits for it,
+// up to its ctx, and gets the same report with a releasedError.
+func (h *LocalHost) release(ctx context.Context, b *localBox, opts ReleaseOptions, why string) (CleanupReport, error) {
+	for {
+		b.mu.Lock()
+		if r := b.run; r != nil {
+			b.mu.Unlock()
+			rep, err, again := h.waitRelease(ctx, b, r, why)
+			if again {
+				continue
+			}
+			return rep, err
+		}
+		var dirs []string
+		refs := make([]TreeRef, 0, len(b.pushed))
+		for r := range b.pushed {
+			refs = append(refs, r)
+			dirs = append(dirs, r.Dir)
+		}
+		if len(dirs) > 0 && !opts.Discard && opts.Apply == nil {
+			b.mu.Unlock()
+			return CleanupReport{}, fmt.Errorf("isolation: box %s has a pushed tree (%s): release with Apply to keep its changes or Discard to drop them: %w", b.id, strings.Join(dirs, ", "), ErrBusy)
+		}
+		r := &releaseRun{done: make(chan struct{})}
+		b.run = r
+		b.released = true
+		if b.orphan != nil {
+			b.orphan.Stop()
+		}
 		b.mu.Unlock()
-		<-b.gone
-		return CleanupReport{Box: b.id, NotChecked: slices.Clone(AllChecks)}, nil
+		if h.releaseHook != nil {
+			h.releaseHook(b.id, why, true)
+		}
+		return h.runRelease(b, r, refs, opts, why)
 	}
-	var dirs []string
-	refs := make([]TreeRef, 0, len(b.pushed))
-	for r := range b.pushed {
-		refs = append(refs, r)
-		dirs = append(dirs, r.Dir)
-	}
-	if len(dirs) > 0 && !opts.Discard && opts.Apply == nil {
-		b.mu.Unlock()
-		return CleanupReport{}, fmt.Errorf("isolation: box %s has a pushed tree (%s): release with Apply to keep its changes or Discard to drop them: %w", b.id, strings.Join(dirs, ", "), ErrBusy)
-	}
-	b.released = true
-	if b.orphan != nil {
-		b.orphan.Stop()
-	}
-	b.mu.Unlock()
+}
 
+// runRelease is r, the one run of b's release that release started.
+func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts ReleaseOptions, why string) (CleanupReport, error) {
 	var errs []error
 	if !opts.Discard && opts.Apply != nil {
-		for _, r := range refs {
-			if err := applyChanges(b.scope, r, opts.Apply); err != nil {
-				errs = append(errs, fmt.Errorf("isolation: box %s: bring back %s: %w", b.id, r.Dir, err))
+		for _, ref := range refs {
+			if err := applyChanges(b.scope, ref, opts.Apply); err != nil {
+				errs = append(errs, fmt.Errorf("isolation: box %s: bring back %s: %w", b.id, ref.Dir, err))
 			}
 		}
 		if len(errs) > 0 {
 			// The changes did not come back: keep the box so nothing is
-			// lost; the engine retries the Release or Discards.
+			// lost; the engine retries the Release or Discards. The box
+			// was not released, so whoever waited on this run tries its
+			// own.
 			b.mu.Lock()
 			b.released = false
+			b.run = nil
 			b.mu.Unlock()
+			close(r.done)
 			return CleanupReport{}, errors.Join(errs...)
 		}
 	}
@@ -757,12 +787,11 @@ func (h *LocalHost) release(b *localBox, opts ReleaseOptions, why string) (Clean
 		errs = append(errs, wsErr)
 		rep.Errors = append(rep.Errors, wsErr.Error())
 	}
-	h.mu.Lock()
-	delete(h.boxes, b.id)
-	h.mu.Unlock()
-	close(b.gone)
+	r.rep, r.err, r.ran = rep, errors.Join(errs...), true
+	h.forget(b, r)
+	close(r.done)
 	h.event(Event{Kind: "box.release", Access: &Access{Box: b.id, Target: why}, Cleanup: &rep})
-	return rep, errors.Join(errs...)
+	return rep, r.err
 }
 
 // checked is st's Release with the host's part: the report named for box,
@@ -912,7 +941,9 @@ func (h *LocalHost) Close() error {
 	closeMCPConns(conns)
 	var errs []error
 	for _, b := range bs {
-		if _, err := h.release(b, ReleaseOptions{Discard: true}, "host closed"); err != nil {
+		// Another caller's release (the main job's exit, say) is not
+		// Close's to report: that caller got it.
+		if _, err := h.release(context.Background(), b, ReleaseOptions{Discard: true}, "host closed"); err != nil && !errors.Is(err, ErrGone) {
 			errs = append(errs, err)
 		}
 	}

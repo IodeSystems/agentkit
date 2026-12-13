@@ -33,9 +33,11 @@ import (
 	"time"
 )
 
-// ErrGone is a box that ended while its client could not reach the host
-// (its orphan timer fired, its main job exited): a reconnect found it
-// released. It is also ErrNotFound.
+// ErrGone is a box that ended without this caller: while its client could
+// not reach the host (its orphan timer fired, its main job exited) a
+// reconnect found it released, or a Release found its release run by
+// another caller (release.go: the report is that release's). It is also
+// ErrNotFound.
 var ErrGone = errors.New("isolation: the box ended while its host was unreachable")
 
 type goneError struct{ id string }
