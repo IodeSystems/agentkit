@@ -165,3 +165,14 @@ Carl: "io listen events that have stt stream input audio that feeds a model", "C
 - **status:** Carl approved (2026-11-27). dun-2a then said hold: its pilot (exec moved into eval) showed no gain on Qwen.
 - **resume condition:** dun-2a (or Carl) says the exec-in-eval line continues. Capacity: a decision (Carl, via dun).
 - **evidence:** dun-2a message 2026-11-27; outbound ids already tracked for cancel in `mcpmgr/jsonrpc.go` `call()` and `mcpmgr/http.go` (6f52d0d).
+
+### ⏸ isolation: per-box GPU memory and compute caps on a shared card (2026-12-13)
+- **what:** limit a box's GPU memory and compute share on a card it shares with other boxes (NVIDIA MPS:
+  `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT`, `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`, an MPS control daemon per card).
+  v0.50 ships `Spec.GPUs` (device-node scoping, `dev.gpu-scoped`), `GPUExclusive` (refuses a card a box or a
+  host process holds), per-box GPU memory in Usage, and NO limits.
+- **status:** Carl: "interesting, but for later" (relayed by corrallm, 2026-12-13; corrallm's plan/icebox.md
+  has the same entry).
+- **resume condition:** Carl asks for it, or a consumer needs two tenants on one card with a memory bound.
+- **notes:** MPS changes the failure model (a fault in one client can take the card's other clients with it)
+  and needs a per-card daemon the host owns; MIG is the hardware alternative, also out of scope.
