@@ -31,6 +31,22 @@ func undumpable() error {
 // intoCgroup clones the process straight into the cgroup open at fd.
 func intoCgroup(a *syscall.SysProcAttr, fd int) { a.UseCgroupFD, a.CgroupFD = true, fd }
 
+// waitExited blocks until pid, a child of this process, has exited, and
+// leaves it a zombie: waitid(P_PID, WEXITED|WNOWAIT). The zombie still
+// holds its pid and its group's id, so a group signal sent before the reap
+// cannot reach a stranger (group.go). False: it could not be waited for.
+func waitExited(pid int) bool {
+	const pPID, wExited, wNowait = 1, 4, 0x1000000
+	var info [128]byte // siginfo_t, unread
+	for {
+		_, _, e := syscall.Syscall6(syscall.SYS_WAITID, pPID, uintptr(pid),
+			uintptr(unsafe.Pointer(&info[0])), wExited|wNowait, 0, 0)
+		if e != syscall.EINTR {
+			return e == 0
+		}
+	}
+}
+
 // peerUID is a unix socket peer's uid (SO_PEERCRED).
 func peerUID(fd int) (int, error) {
 	cred, err := syscall.GetsockoptUcred(fd, syscall.SOL_SOCKET, syscall.SO_PEERCRED)

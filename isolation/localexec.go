@@ -78,7 +78,7 @@ type localProc struct {
 	id   string
 	spec ExecSpec
 	cmd  *exec.Cmd
-	pgid int
+	lead *leader  // the exec's process group; nil before it started
 	pty  *os.File // the master, for a pty exec
 
 	start time.Time
@@ -446,7 +446,7 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 	for _, f := range parentEnds {
 		f.Close()
 	}
-	p.pgid = cmd.Process.Pid
+	p.lead = ownedLeader(cmd.Process.Pid)
 	e.register(p)
 
 	stop := make(chan struct{})
@@ -469,18 +469,24 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 		}()
 	}
 	go func() {
-		err := cmd.Wait()
+		// Nothing a foreground exec started outlives it: its group is
+		// killed at the exit, while the unreaped leader still holds the
+		// group's id. Killed after the reap, the id may be another's
+		// (group.go); a kill, Signal or killAll after it sends nothing.
+		err := p.lead.reap(func() syscall.Signal {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if p.background {
+				return 0
+			}
+			return syscall.SIGKILL
+		}, cmd.Wait)
 		close(stop)
 		st := statusOf(cmd.ProcessState, err)
 		st.Usage.WallMS = time.Since(p.start).Milliseconds()
 		p.mu.Lock()
 		st.TimedOut = p.killed
-		bg := p.background
 		p.mu.Unlock()
-		if !bg {
-			// Nothing a foreground exec started outlives it.
-			_ = syscall.Kill(-p.pgid, syscall.SIGKILL)
-		}
 		grace := spec.OutputGrace
 		if grace == 0 {
 			grace = DefaultOutputGrace
@@ -622,24 +628,27 @@ func (p *localProc) finish(st ExitStatus) {
 }
 
 // kill is the ladder: SIGTERM to the group then SIGKILL after KillGrace,
-// or SIGKILL at once.
+// or SIGKILL at once. Each step is sent only while the leader is unreaped
+// (signalGroup): status is set well after the reap (the output grace), and
+// a SIGKILL a KillGrace after the SIGTERM could otherwise reach whatever
+// took the id in between.
 func (p *localProc) kill(timeout bool) {
 	p.mu.Lock()
-	if p.status != nil || p.pgid == 0 {
+	if p.status != nil || p.lead == nil {
 		p.mu.Unlock()
 		return
 	}
 	p.killed = p.killed || timeout
 	p.mu.Unlock()
 	if g := p.spec.KillGrace; g > 0 {
-		_ = syscall.Kill(-p.pgid, syscall.SIGTERM)
+		_, _ = p.lead.signalGroup(syscall.SIGTERM)
 		select {
 		case <-p.done:
 			return
 		case <-time.After(g):
 		}
 	}
-	_ = syscall.Kill(-p.pgid, syscall.SIGKILL)
+	_, _ = p.lead.signalGroup(syscall.SIGKILL)
 }
 
 func (p *localProc) ID() string { return p.id }
@@ -651,13 +660,18 @@ func (p *localProc) Wait() (ExitStatus, error) {
 	return *p.status, nil
 }
 
+// Signal sends sig to the exec's group while its leader is unreaped.
+// p.mu is not held across the send: the reap's at-exit kill takes the
+// leader's lock, then p.mu.
 func (p *localProc) Signal(sig syscall.Signal) error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.status != nil || p.pgid == 0 {
+	done := p.status != nil || p.lead == nil
+	p.mu.Unlock()
+	if done {
 		return nil
 	}
-	return syscall.Kill(-p.pgid, sig)
+	_, err := p.lead.signalGroup(sig)
+	return err
 }
 
 func (p *localProc) Resize(size PtySize) error {
@@ -786,8 +800,10 @@ func (e *execEngine) killAll() {
 	}
 	e.mu.Unlock()
 	for _, p := range ps {
-		if p.pgid != 0 {
-			_ = syscall.Kill(-p.pgid, syscall.SIGKILL)
+		// A job that ended long ago is still listed: its id is not
+		// signalled (signalGroup), it may be another group's by now.
+		if p.lead != nil {
+			_, _ = p.lead.signalGroup(syscall.SIGKILL)
 		}
 	}
 	for _, p := range ps {

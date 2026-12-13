@@ -19,6 +19,36 @@ func undumpable() error { return nil }
 // intoCgroup: macOS has no cgroups (bwrap never probes available here).
 func intoCgroup(*syscall.SysProcAttr, int) {}
 
+// waitExited blocks until pid, a child of this process, has exited, and
+// leaves it a zombie (group.go says why): kqueue's NOTE_EXIT, since
+// Darwin's waitid is not reliable (the Go runtime stopped using it).
+// ESRCH is a pid already exited: this process owns the reap, so it is a
+// zombie still. False: it could not be waited for.
+func waitExited(pid int) bool {
+	kq, err := syscall.Kqueue()
+	if err != nil {
+		return false
+	}
+	defer syscall.Close(kq)
+	var ch, ev [1]syscall.Kevent_t
+	syscall.SetKevent(&ch[0], pid, syscall.EVFILT_PROC, syscall.EV_ADD|syscall.EV_ONESHOT)
+	ch[0].Fflags = syscall.NOTE_EXIT
+	for {
+		n, err := syscall.Kevent(kq, ch[:], ev[:], nil)
+		switch {
+		case err == syscall.EINTR:
+			continue
+		case err == syscall.ESRCH:
+			return true
+		case err != nil || n != 1:
+			return false
+		case ev[0].Flags&syscall.EV_ERROR != 0:
+			return syscall.Errno(ev[0].Data) == syscall.ESRCH
+		}
+		return ev[0].Fflags&syscall.NOTE_EXIT != 0
+	}
+}
+
 // peerUID is a unix socket peer's uid: getsockopt(SOL_LOCAL,
 // LOCAL_PEERCRED) fills a struct xucred {u_int cr_version; uid_t cr_uid;
 // short cr_ngroups; gid_t cr_groups[16]}.
