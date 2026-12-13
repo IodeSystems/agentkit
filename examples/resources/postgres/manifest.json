@@ -1,0 +1,40 @@
+{
+  "description": "THE DEFAULT. A PostgreSQL server per box, its data on the box's disk scratch.",
+  "durability": "DURABLE: stock PostgreSQL settings (fsync on) on a disk data dir; disk-only, a caller cannot move it to memory.",
+  "where": "box",
+  "verbs": {
+    "acquire": [
+      "postgres-resource",
+      "durable"
+    ],
+    "check": [
+      "postgres-resource",
+      "durable"
+    ],
+    "clean": [
+      "postgres-resource",
+      "durable"
+    ],
+    "release": [
+      "postgres-resource",
+      "durable"
+    ],
+    "destroy": [
+      "postgres-resource",
+      "durable"
+    ],
+    "usage": [
+      "postgres-resource",
+      "durable"
+    ]
+  },
+  "required": [
+    "port"
+  ],
+  "ports": [
+    "port"
+  ],
+  "ready_timeout": 30000000000,
+  "data_dir": true,
+  "data_disk_only": true
+}

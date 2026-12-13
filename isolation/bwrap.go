@@ -119,12 +119,16 @@ func (bwrapDriver) probe(userns bool) Probe {
 	// Claimed per box, only where a cgroup is placed (forSpec).
 	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err == nil {
 		p.Guarantees = append(p.Guarantees, GLimitsCgroup)
+		p.Basis = map[Guarantee]string{GLimitsCgroup: memoryLimitBasis}
 	} else {
 		p.Missing = append(p.Missing, "kernel:cgroup2")
 	}
 	// The host's GPUs (gpu.go): facts always, dev.gpu claims when the
 	// driver is whole; a box claims them only after its own check.
 	hostGPUs.probeGPUs(&p, false)
+	// The runtime dir a memory named mount lives in: its size and linger
+	// (medium.go).
+	memoryProbeFacts(&p)
 	// Every claim above is measured here, now.
 	p.Provenance = probedAll(p.Guarantees)
 	return p
@@ -158,6 +162,9 @@ type hostFacts struct {
 	// tmpfsSize is each tmpfs's --size (0: unsized: no --size here, or
 	// TmpfsMax negative).
 	tmpfsSize int64
+	// scratchMem, when positive, makes /tmp a tmpfs of that hard size
+	// (Spec.ScratchMedium memory, medium.go) instead of the disk scratch.
+	scratchMem int64
 	// dnsConf, when set, makes a box with domain rules: pasta whatever the
 	// preset, and the box resolver (the agent's dns mode, with this config
 	// file) between the table's load and bwrap (dnsguard.go).
@@ -556,6 +563,9 @@ func (d bwrapDriver) prepareWith(spec Spec, ex ExecSpec, agent string, o bwrapNe
 	}
 	if (len(allow) > 0 || dp != nil) && h.nft == "" {
 		return nil, no("network rules need nft to enforce them, and nft is not installed")
+	}
+	if h.scratchMem, err = bwrapScratchMem(spec); err != nil {
+		return nil, err
 	}
 	h.agent = agent
 	h.mapLoopback = o.mapLoopback
@@ -983,7 +993,11 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 	case spec.Network == NetFull:
 		a = append(a, "--ro-bind", h.resolv, h.resolv)
 	}
-	a = append(a, "--bind", filepath.Join(scratch, "tmp"), "/tmp")
+	if h.scratchMem > 0 {
+		a = append(a, "--size", strconv.FormatInt(h.scratchMem, 10), "--tmpfs", "/tmp")
+	} else {
+		a = append(a, "--bind", filepath.Join(scratch, "tmp"), "/tmp")
+	}
 	if h.agent != "" {
 		a = append(a, "--ro-bind", h.agent, agentInBox)
 	}

@@ -96,6 +96,9 @@ func checkWorkspaceSpec(spec WorkspaceSpec) error {
 	if err := checkEnv("WorkspaceSpec.Env", spec.Env); err != nil {
 		return err
 	}
+	if err := checkMedium("WorkspaceSpec.Medium", spec.Medium); err != nil {
+		return err
+	}
 	seen := map[string]bool{}
 	for _, l := range spec.Leases {
 		if err := checkName("lease", l.Name); err != nil {
@@ -275,7 +278,70 @@ type agentWorkspaces struct {
 
 	mu      sync.Mutex
 	scratch string // the box's private scratch, in the box's namespace
-	ws      map[string]*agentWorkspace
+	// scratchMed is scratch's medium; mem the box's memory dir (medium.go).
+	scratchMed Medium
+	mem        *BoxMemory
+	ws         map[string]*agentWorkspace
+}
+
+func (a *agentWorkspaces) setMemory(scratch Medium, mem *BoxMemory) {
+	a.mu.Lock()
+	if scratch != "" {
+		a.scratchMed = scratch
+	}
+	if mem != nil {
+		a.mem = mem
+	}
+	a.mu.Unlock()
+}
+
+// workspaceBase is where a workspace of medium m puts its tmp and default
+// Dir: the box's scratch for "" (its own medium), the scratch only if it
+// is disk for disk, the box's memory dir, checked to be a tmpfs no bigger
+// than the host said, for memory. Never a quiet substitute.
+func (a *agentWorkspaces) workspaceBase(spec WorkspaceSpec, dir string, scratch string, scratchMed Medium, mem *BoxMemory) (string, error) {
+	kind := a.box.exec.provided.Kind
+	switch mediumOf(spec.Medium) {
+	case MediumDisk:
+		if spec.Medium == "" || mediumOf(scratchMed) == MediumDisk {
+			return scratch, nil
+		}
+		return "", &UnavailableError{Kind: kind, Reason: "workspace " + spec.Name + ": medium disk: the box's scratch is memory (Spec.ScratchMedium) and it has no disk of its own"}
+	}
+	if dir != "" {
+		return "", memoryUnavailable(kind, "workspace "+spec.Name, "its Dir "+dir+" is the tree's, on the tree's medium: a memory workspace has its Dir in the box's memory dir")
+	}
+	if mem == nil || mem.Dir == "" {
+		why := "the host named no memory dir for this box"
+		if mem != nil && mem.Refused != "" {
+			why = mem.Refused
+		}
+		return "", memoryUnavailable(kind, "workspace "+spec.Name, why)
+	}
+	if err := os.MkdirAll(mem.Dir, 0o700); err != nil {
+		return "", memoryUnavailable(kind, "workspace "+spec.Name, err.Error())
+	}
+	if err := checkMemDir(mem.Dir, mem.Size); err != nil {
+		return "", memoryUnavailable(kind, "workspace "+spec.Name, err.Error())
+	}
+	return mem.Dir, nil
+}
+
+// checkMemDir is the box agent's own check of a memory dir: a tmpfs, and
+// no bigger than size (rounded up to a page): an unsized tmpfs is half the
+// RAM, so a driver that forgot --size is caught here.
+func checkMemDir(dir string, size int64) error {
+	if !isTmpfs(dir) {
+		return fmt.Errorf("%s is not a tmpfs", dir)
+	}
+	_, total, _, err := statfsOf(dir)
+	if err != nil {
+		return err
+	}
+	if size <= 0 || total <= 0 || total > size+int64(os.Getpagesize()) {
+		return fmt.Errorf("the tmpfs at %s is %s, not the hard size %s the host set: unsized or not the box's", dir, humanBytes(total), humanBytes(size))
+	}
+	return nil
 }
 
 func newAgentWorkspaces(box *LocalScope, scratch string) *agentWorkspaces {
@@ -322,7 +388,7 @@ func (a *agentWorkspaces) wsStart(ctx context.Context, in wsStartParams) (info W
 		grants[i] = &g
 	}
 	a.mu.Lock()
-	scratch := a.scratch
+	scratch, scratchMed, mem := a.scratch, a.scratchMed, a.mem
 	if a.ws[spec.Name] != nil {
 		a.mu.Unlock()
 		return WorkspaceInfo{}, fmt.Errorf("isolation: workspace %s exists in this box: %w", spec.Name, ErrBusy)
@@ -339,9 +405,12 @@ func (a *agentWorkspaces) wsStart(ctx context.Context, in wsStartParams) (info W
 	// A workspace's tmp (and its default Dir) is the box's OWN scratch.
 	// With none named, there is nowhere private to put it: a shared /tmp
 	// would let another box (or the host) see it, so it is refused.
-	if scratch == "" {
+	if scratch == "" && mediumOf(spec.Medium) != MediumMemory {
 		return WorkspaceInfo{}, &UnavailableError{Kind: a.box.exec.provided.Kind,
 			Reason: "the box names no private scratch (BoxAgentConfig.Scratch) for a workspace's tmp"}
+	}
+	if scratch, err = a.workspaceBase(spec, in.Dir, scratch, scratchMed, mem); err != nil {
+		return WorkspaceInfo{}, err
 	}
 	var undo []func()
 	defer func() {

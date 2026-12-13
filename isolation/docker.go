@@ -461,6 +461,7 @@ func (d *dockerDriver) probe(measure bool) Probe {
 	p.Guarantees = []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GEnvClean, GLinuxSame}
 	if info.CgroupVersion == "2" && info.MemoryLimit && info.PidsLimit && info.CPUShares {
 		p.Guarantees = append(p.Guarantees, GLimitsCgroup)
+		p.Basis = map[Guarantee]string{GLimitsCgroup: memoryLimitBasis}
 	} else {
 		p.Missing = append(p.Missing, "service:cgroup-delegation")
 		p.Detail["limits.cgroup"] = "the daemon reports no cgroup v2 memory, pids and cpu controllers (cpu, memory and pids must be delegated to the user)"
@@ -984,8 +985,13 @@ func dockerCreateArgs(spec Spec, name, holder, agent string, labels []string) ([
 	}
 	a = append(a, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--log-driver", "none", "--user", "0:0")
 	a = append(a, labels...)
-	a = append(a, "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777"+tmpfsOpt(dockerScratchSize(spec)),
-		"--tmpfs", "/run/isolation:rw,nosuid,nodev,mode=0755"+tmpfsOpt(tmpfsSize(spec)))
+	if spec.hostTmp != "" {
+		// A disk scratch (medium.go): the host's <ScratchDir>/box-*/tmp.
+		a = append(a, "--mount", "type=bind,src="+spec.hostTmp+",dst=/tmp")
+	} else {
+		a = append(a, "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777"+tmpfsOpt(dockerScratchSize(spec)))
+	}
+	a = append(a, "--tmpfs", "/run/isolation:rw,nosuid,nodev,mode=0755"+tmpfsOpt(tmpfsSize(spec)))
 	a = append(a, dockerLimitArgs(spec.Limits)...)
 	if spec.CgroupParent != "" {
 		slice, err := dockerSlice(spec.CgroupParent)
@@ -1197,6 +1203,10 @@ type dockerBox struct {
 	running bool   // the container ran (its pid was learned)
 	cgroup  string // its cgroup directory, once learned
 	volumes []string
+	// scratch is the box's disk scratch on the host ("" for a memory
+	// one), its lock held until release removes it (scratch.go).
+	scratch     string
+	scratchLock *os.File
 
 	killOnce sync.Once
 	killed   int
@@ -1872,9 +1882,21 @@ func (b *dockerBox) release() (CleanupReport, error) {
 		r.ListenersLeft = b.marks.listenersLeft(left)
 		b.marks.close()
 		r.Reaped = len(left) == 0 && gone
-		// The box's scratch is its container's: the writable layer and its
-		// tmpfs, gone with it.
+		// The box's scratch is its container's (the writable layer, its
+		// tmpfs), gone with it, and a disk scratch's host dir, removed
+		// once the container is.
 		r.ScratchRemoved = gone
+		if b.scratch != "" && gone {
+			r.ScratchBytes = dirBytes(b.scratch)
+			if err := removeScratch(b.scratch); err != nil {
+				errs = append(errs, err)
+			}
+			if _, err := os.Lstat(b.scratch); !errors.Is(err, os.ErrNotExist) {
+				r.ScratchRemoved = false
+				r.PathsLeft = append(r.PathsLeft, b.scratch)
+			}
+			b.scratchLock.Close()
+		}
 		owned := running
 		if running {
 			if cg == "" {
@@ -1989,12 +2011,28 @@ func (d *dockerDriver) Start(ctx context.Context, spec Spec, agentPath string) (
 		}
 		spec.gpu = &gp
 	}
+	// The box's scratch (medium.go): memory is its container's sized
+	// tmpfs; disk (the default) a host scratch dir bound at /tmp, like
+	// bwrap's: on disk, measured against ScratchMax, reaped by its lock.
+	var scratch string
+	var lock *os.File
+	if mediumOf(spec.ScratchMedium) == MediumDisk {
+		if scratch, lock, err = dockerScratch(spec); err != nil {
+			return nil, err
+		}
+		spec.hostTmp = filepath.Join(scratch, "tmp")
+	}
 	// A holder and its table: egress, or any preset with domain rules.
 	fenced := spec.Network == NetEgress || hasDomainRules(spec)
 	b, err := d.startBox(ctx, cli, inst, spec, agent, "box", fenced, fenced)
 	if err != nil {
+		if scratch != "" {
+			_ = removeScratch(scratch)
+			lock.Close()
+		}
 		return nil, err
 	}
+	b.scratch, b.scratchLock = scratch, lock
 	// The host stamps the pick's own (provided(fresh)); this is the same
 	// narrowing, for a caller of the driver alone.
 	pv := provided(forBox(d, d.cachedProbe(), spec, &hostRules{}))
@@ -2011,6 +2049,7 @@ func (d *dockerDriver) Start(ctx context.Context, spec Spec, agentPath string) (
 		Release:    b.release,
 		Stderr:     b.stderr.String,
 		Hostname:   b.name,
+		scratchDir: scratch,
 		OnNetEvent: b.onNetEvent(),
 		Pids:       b.marks.members,
 		Bootstrap: func() error {
