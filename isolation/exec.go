@@ -1,0 +1,117 @@
+package isolation
+
+import (
+	"io"
+	"syscall"
+	"time"
+)
+
+// The exec contract, the same for every kind and over the wire:
+//
+//   - argv only: no shell string. A caller that wants a shell says bash -c.
+//   - the environment starts EMPTY: the box's Spec.Env, then ExecSpec.Env,
+//     then ExecSpec.Secrets. Nothing of the agent's own environment.
+//   - stdout and stderr stream separately, in order within each.
+//   - an exit code, and ExitBootstrap (125) with Bootstrap set when the
+//     command never ran (no such binary, no such cwd, the box not ready):
+//     an environment gap, which an engine must not read as the command
+//     failing (aw4 maps it to ErrCommandNotFound / ErrCouldNotRun, hostrun's
+//     "unit not ready" is the same code).
+//   - every exec is its own session and process group (setsid). When the
+//     command exits, or its time bound ends, or its ctx is done, the whole
+//     group is killed: nothing a foreground exec started outlives it
+//     (Background is the explicit exception).
+//   - KillGrace 0 is SIGKILL at once (aw4's behaviour); above 0, SIGTERM to
+//     the group, then SIGKILL after the grace.
+//   - OutputGrace bounds how long Wait waits for stdout/stderr to close after
+//     the group is killed (os/exec's WaitDelay): a child that escaped the
+//     group and holds a pipe once blocked an aw4 call for 47 minutes.
+
+// ExitBootstrap is the exit code of an exec that never ran.
+const ExitBootstrap = 125
+
+// Default bounds for an ExecSpec that leaves them zero.
+const (
+	DefaultOutputGrace = 2 * time.Second
+)
+
+// ExecSpec is one command in a box.
+type ExecSpec struct {
+	Argv []string `json:"argv"`
+	// Dir is the working directory; empty is the box's Tree, else /.
+	Dir string `json:"dir,omitempty"`
+	// Env is KEY=VALUE pairs on top of the box's Spec.Env.
+	Env []string `json:"env,omitempty"`
+	// Secrets are KEY=VALUE pairs for this exec only. They are never stored
+	// on the box, never logged by the agent, never in a JobInfo.
+	Secrets []string `json:"secrets,omitempty"`
+
+	// Stdin, when set, is copied to the command's stdin, then closed. Nil is
+	// /dev/null.
+	Stdin io.Reader `json:"-"`
+	// Stdout and Stderr receive the streams; nil discards.
+	Stdout io.Writer `json:"-"`
+	Stderr io.Writer `json:"-"`
+
+	// Timeout bounds the run; 0 is none (the ctx still bounds it).
+	Timeout time.Duration `json:"timeout,omitempty"`
+	// KillGrace: see the contract above. 0 is SIGKILL at once.
+	KillGrace time.Duration `json:"kill_grace,omitempty"`
+	// OutputGrace: 0 is DefaultOutputGrace; negative waits forever.
+	OutputGrace time.Duration `json:"output_grace,omitempty"`
+
+	// Pty runs the command on a pseudo-terminal: stdout carries the
+	// terminal's output, Stderr is unused, Process.Resize works.
+	Pty *PtySize `json:"pty,omitempty"`
+	// Background makes a job: Exec returns at once, the command survives
+	// ctx and the caller's link, its output is kept in a bounded ring for
+	// Box.Job to replay, and Host.Destroy (or the job's own Timeout) ends
+	// it. Name is how Jobs lists it.
+	Background bool   `json:"background,omitempty"`
+	Name       string `json:"name,omitempty"`
+}
+
+// PtySize is a terminal's size.
+type PtySize struct {
+	Rows uint16 `json:"rows"`
+	Cols uint16 `json:"cols"`
+}
+
+// Process is one running exec.
+type Process interface {
+	ID() string
+	// Wait blocks until the command has exited and its streams are drained
+	// (or OutputGrace ran out), and returns its status. Errors are the
+	// link's, not the command's: a command that failed is a nonzero Code.
+	Wait() (ExitStatus, error)
+	Signal(sig syscall.Signal) error
+	// Resize is for a Pty exec; ErrNotImplemented otherwise.
+	Resize(size PtySize) error
+	// Detach stops streaming to this handle without stopping a background
+	// job. For a foreground exec it is Signal(SIGKILL).
+	Detach() error
+}
+
+// ExitStatus is how an exec ended.
+type ExitStatus struct {
+	Code int `json:"code"`
+	// Signal names the signal that killed it, "" when it exited.
+	Signal string `json:"signal,omitempty"`
+	// Bootstrap is set with Code == ExitBootstrap when the command never ran;
+	// Reason says why. A command that itself exits 125 has Bootstrap false.
+	Bootstrap bool   `json:"bootstrap,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	// TimedOut is set when Timeout (not ctx) ended it.
+	TimedOut bool  `json:"timed_out,omitempty"`
+	Usage    Usage `json:"usage"`
+}
+
+// JobInfo is one background job.
+type JobInfo struct {
+	ID      string    `json:"id"`
+	Name    string    `json:"name,omitempty"`
+	Argv    []string  `json:"argv"`
+	Started time.Time `json:"started"`
+	// Exit is nil while it runs.
+	Exit *ExitStatus `json:"exit,omitempty"`
+}
