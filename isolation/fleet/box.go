@@ -98,7 +98,7 @@ func (m *Manager) execSecrets(ctx context.Context, pb *placed, ws string, ex iso
 	}
 	if !isolation.SecretRefsAuthorized(ctx) {
 		who := isolation.IdentityFrom(ctx)
-		sideways := !(who.Owner || pb.owner == "" || who.ID == pb.owner)
+		sideways := sidewaysFor(who, pb)
 		for _, r := range ex.SecretRefs {
 			if err := authorize(ctx, m.cfg.Authorizer, m.cfg.Decisions, isolation.Access{Who: who, Link: isolation.LinkFrom(ctx),
 				Op: isolation.OpSecretUse, Box: pb.id, Workspace: ws, Target: r.Ref, Owner: pb.owner, Sideways: sideways,

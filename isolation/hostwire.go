@@ -535,8 +535,17 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 			return nil, fmt.Errorf("isolation: handle %s: %w", in.Handle, ErrNotFound)
 		}
 		// Decided as the handle's opener, as its scope's calls are; the
-		// host gates each (OpHostResource).
-		rctx := withLink(WithIdentity(ctx, hh.who), s.link)
+		// host gates each (OpHostResource). Its link is the opener's too:
+		// the forwarded caller's on a fleet manager's link (keep recorded
+		// it), with the manager's as Via, not the manager's own link.
+		link := s.link
+		if hh.srv.cfg.link != nil {
+			link = *hh.srv.cfg.link
+		}
+		rctx := withLink(WithIdentity(ctx, hh.who), link)
+		if hh.srv.cfg.via != nil {
+			rctx = withVia(rctx, *hh.srv.cfg.via)
+		}
 		switch method {
 		case "box.resource-acquire":
 			return hh.box.AcquireResource(rctx, in.Name, ResourceAcquireOptions{Params: in.Params, TTL: in.TTL, NoWait: in.NoWait, Medium: in.Medium})
@@ -560,12 +569,22 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 			}
 			return nil, fmt.Errorf("isolation: handle %s: %w", in.Handle, ErrNotFound)
 		}
+		// box.info and box.usage are not gated: they read the box the
+		// handle's opener was let open, and open's answer is its BoxInfo
+		// already (info is that again, current; usage is its counters).
+		// box.setlimits CHANGES the box: a Sideways opener (granted open
+		// on another's box) could shrink its memory to an OOM, so it is
+		// its own op, decided as the box's other calls are (the owner's
+		// is not Sideways; anyone else's goes to the Authorizer).
 		switch method {
 		case "box.info":
 			return hh.box.Info(hctx)
 		case "box.usage":
 			return hh.box.Usage(hctx)
 		case "box.setlimits":
+			if err := hh.srv.gate(hctx, p, OpSetLimits, in.Limits.String(), nil); err != nil {
+				return nil, err
+			}
 			return nil, hh.box.SetLimits(hctx, in.Limits)
 		default:
 			s.mu.Lock()

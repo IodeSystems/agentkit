@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -78,5 +79,58 @@ func TestAStrangersFramesBeforeTheHelloAreBoundedInAll(t *testing.T) {
 	case <-p.Done():
 	case <-time.After(20 * time.Second):
 		t.Fatal("the Manager read 16 MiB from a link with no member.hello and kept it open")
+	}
+}
+
+// capture is a securelink.Conn that keeps the first message written on it
+// and fails the write: a handshake's first message, never sent.
+type capture struct{ msg []byte }
+
+func (c *capture) WriteMessage(b []byte) error {
+	c.msg = append([]byte(nil), b...)
+	return errors.New("captured")
+}
+func (c *capture) ReadMessage() ([]byte, error) { return nil, io.EOF }
+func (c *capture) Close() error                 { return nil }
+
+// A resumed transport gave its admission slot back the moment its
+// handshake ended, though a recorded resume hello replays (IK's first
+// message has no freshness from the responder): a replayer held
+// connections past MaxPending (and, on a detached session, kept it from
+// its Linger). The slot is now held until a frame proves the transport,
+// and one that sends none in HandshakeTimeout is closed.
+func TestAReplayedResumeHelloIsClosedAtTheHandshakeTimeout(t *testing.T) {
+	f, att := staticFixture(t, func(c *Config) { c.HandshakeTimeout = time.Second })
+	tm := f.enroll(att, "s-1", memberOpt{pool: "s"})
+	tm.mem.mu.Lock()
+	sid := tm.mem.sessions[0].s.ID
+	tm.mem.mu.Unlock()
+	// The member's resume hello for its live session: the bytes a
+	// recording of its next reconnect would hold.
+	cl := &securelink.ResumeClient{Prologue: Prologue, Static: tm.key, PeerStatic: f.key.Public}
+	cl.SetSession(securelink.NewSession(sid, f.key.Public))
+	var cp capture
+	if _, _, err := cl.Connect(t.Context(), &cp); err == nil || cp.msg == nil {
+		t.Fatalf("no hello captured: %v", err)
+	}
+	rc, err := f.ln.dial(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	frame := append([]byte{byte(len(cp.msg) >> 8), byte(len(cp.msg))}, cp.msg...)
+	if _, err := rc.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan struct{})
+	go func() { _, _ = io.Copy(io.Discard, rc); close(ended) }() // reads, never writes a frame
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a replayed resume hello's connection is still open after 10 s (HandshakeTimeout 1 s)")
+	}
+	// The member's own session is untouched.
+	if _, err := f.m.memberFor(t, "s-1").rh.List(own(t.Context()), isolation.ListOptions{}); err != nil {
+		t.Errorf("the member's link after the replay: %v", err)
 	}
 }

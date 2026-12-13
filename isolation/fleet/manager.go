@@ -201,14 +201,19 @@ type member struct {
 }
 
 type placed struct {
-	id     string // the Manager's: "<member>/<box>"
-	m      *member
-	gres   *gpuRes // its GPUs on m (nil: none)
-	inner  string
-	owner  string
-	labels map[string]string
-	after  isolation.AfterPolicy // effective: Ephemeral and KindHost force destroy
-	ended  bool
+	id    string // the Manager's: "<member>/<box>"
+	m     *member
+	gres  *gpuRes // its GPUs on m (nil: none)
+	inner string
+	owner string
+	// unverified: an adopted box whose owner the member named but this
+	// Manager's Store never recorded placing (no Tenant with that owner
+	// and those labels): owner is "" and the box is Sideways for every
+	// caller but the fleet's owner (sidewaysFor), never ownerless-open.
+	unverified bool
+	labels     map[string]string
+	after      isolation.AfterPolicy // effective: Ephemeral and KindHost force destroy
+	ended      bool
 	// releasing: a Release through the Manager is in flight; a
 	// member.box-ended meanwhile is kept in endRep and applied by it, so
 	// the after-policy never closes the link under the Release's reply.
@@ -322,15 +327,22 @@ func (m *Manager) mayBeMember(key []byte) bool {
 
 // accept takes members' connections. Each holds an admission slot from
 // its accept until its hello is decided (a resumed transport, until its
-// handshake), and the handshake must finish within Config.HandshakeTimeout
-// (5 s): a connection that never speaks holds its slot that long, not the
-// 30 s it did (then HelloTimeout more). Over Config.MaxPending, or
-// MaxPendingPerSource from one address, a connection is closed at once;
-// a quarter of MaxPending is held back for sources a member has enrolled
-// from (strangers get the rest), and a key that enrolled before gives its
-// slot back as soon as its handshake proves it (it waits for its hello on
-// HelloTimeout alone). So a few addresses that open connections and say
-// nothing fill the strangers' slots, never the known members'.
+// first frame proves it), and the handshake must finish within
+// Config.HandshakeTimeout (5 s): a connection that never speaks holds its
+// slot that long, not the 30 s it did (then HelloTimeout more). Over
+// Config.MaxPending, or MaxPendingPerSource from one address, a connection
+// is closed at once; a quarter of MaxPending is held back for sources a
+// member has enrolled from (strangers get the rest), and a key that
+// enrolled before gives its slot back once its first frame proves it holds
+// the key (it waits for its hello on HelloTimeout alone). So a few
+// addresses that open connections and say nothing fill the strangers'
+// slots, never the known members'.
+//
+// The handshake alone proves nothing: a Noise IK first message has no
+// freshness from this side, so anyone who recorded a member's replays it,
+// and it decrypts, names the member's key and passes the Verifier. Only a
+// frame under the new keys (securelink.ResumeServer.ServeProof) does. A resumed
+// transport that sends none within HandshakeTimeout is closed.
 func (m *Manager) accept() {
 	defer m.wg.Done()
 	for {
@@ -353,10 +365,23 @@ func (m *Manager) accept() {
 			// The slot is given back before the connection closes, whoever
 			// closes it: one who sees it closed finds the slot free.
 			c = &releasing{Conn: c, release: release}
-			s, resumed, err := m.srv.Serve(ctx, securelink.FrameConn(c))
+			s, resumed, proved, err := m.srv.ServeProof(ctx, securelink.FrameConn(c))
 			cancel()
-			if err != nil || resumed || s == nil {
+			if err != nil || s == nil {
 				if err != nil {
+					_ = c.Close()
+				}
+				return
+			}
+			if resumed {
+				// The slot is held until the transport proves itself: a
+				// replayed hello resumes too, and freed at once it let a
+				// replayer past MaxPending.
+				t := time.NewTimer(m.handshakeTimeout())
+				defer t.Stop()
+				select {
+				case <-proved:
+				case <-t.C:
 					_ = c.Close()
 				}
 				return
@@ -366,7 +391,14 @@ func (m *Manager) accept() {
 			known := m.knownKeys[securelink.KeyID(s.Peer)]
 			m.mu.Unlock()
 			if known {
-				release() // proved: a member's own key, not a stranger's
+				// A member's own key, not a stranger's, once a frame
+				// proves it (a replayed hello names the key too).
+				go func() {
+					<-proved // closed at the session's end too
+					if s.Proven() {
+						release()
+					}
+				}()
 			}
 			if decided == nil {
 				return
@@ -758,9 +790,20 @@ func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHell
 			return memberWelcome{}, fmt.Errorf("fleet: machine %s is not one of pool %s's instances (terminated, or never made by its provider): %w", mb.id, h.Pool, isolation.ErrDenied)
 		}
 	}
+	// The machine's recorded pool first: a hello that the record refuses
+	// (below, under the lock) must not have replaced the live member's
+	// session on the way there. A machine is in one pool; a hello naming
+	// another is refused with the old session left as it was.
 	m.mu.Lock()
 	old := m.members[mb.id]
+	var recPool string
+	if rec := m.records[mb.id]; rec != nil {
+		recPool = rec.Pool
+	}
 	m.mu.Unlock()
+	if recPool != "" && recPool != mb.pool {
+		return memberWelcome{}, fmt.Errorf("fleet: machine %s is recorded in pool %s, not %s: %w", mb.id, recPool, mb.pool, isolation.ErrDenied)
+	}
 	replaced := false
 	if old != nil && old != mb && !old.gone {
 		if m.ping(ctx, old) == nil {
@@ -871,12 +914,21 @@ func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHell
 			after = isolation.AfterDestroy
 		}
 		// A box this Manager acquired for no caller is the link's at the
-		// member, and nobody's (owner "") here, as Acquire placed it.
+		// member, and nobody's (owner "") here, as Acquire placed it. The
+		// owner is the MEMBER's word: it is trusted only when the Store
+		// recorded a placement of that owner with those labels here (a
+		// Tenant), else a member could plant a box "owned" by anyone, and
+		// one it named after the link would be ownerless, which every
+		// caller may use as its own.
 		boxOwner := bi.Owner
 		if boxOwner == wd.Link {
 			boxOwner = ""
 		}
-		pb := &placed{id: id, m: mb, inner: bi.ID, owner: boxOwner, labels: maps.Clone(bi.Spec.Labels), after: after}
+		unverified := !m.placedHereLocked(mb.id, boxOwner, bi.Spec.Labels)
+		if unverified {
+			boxOwner = ""
+		}
+		pb := &placed{id: id, m: mb, inner: bi.ID, owner: boxOwner, unverified: unverified, labels: maps.Clone(bi.Spec.Labels), after: after}
 		if len(bi.GPUs) > 0 { // an adopted box holds the cards it reports
 			pb.gres = &gpuRes{box: id, holds: slices.Clone(bi.GPUs)}
 			if mb.gpus == nil {
@@ -899,6 +951,31 @@ func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHell
 	m.event(Event{Kind: "member.enroll", Pool: mb.pool, Member: mb.id})
 	go m.askUnresolved(mb)
 	return w, nil
+}
+
+// placedHereLocked reports whether machine's Store record holds a placement
+// of owner's with labels (a Tenant: useLocked saves one before every box it
+// places). It is how an adopted box's owner, which only the member states,
+// is checked against what this fleet did.
+func (m *Manager) placedHereLocked(machine, owner string, labels map[string]string) bool {
+	rec := m.records[machine]
+	if rec == nil {
+		return false
+	}
+	return slices.ContainsFunc(rec.Tenants, func(t Tenant) bool { return t.Owner == owner && maps.Equal(t.Labels, labels) })
+}
+
+// sidewaysFor is the Manager's ownership rule for pb: another owner's box, or
+// an adopted one whose owner the Store cannot vouch for, is Sideways for
+// who (for the Authorizer), unless who is the fleet's owner.
+func sidewaysFor(who isolation.Identity, pb *placed) bool {
+	if who.Owner {
+		return false
+	}
+	if pb.unverified {
+		return true
+	}
+	return !(pb.owner == "" || who.ID == pb.owner)
 }
 
 // tellStaticLocked gives a static pool's provider its enrolled members.
@@ -1605,6 +1682,13 @@ func (m *Manager) boxInfo(mb *member, bi isolation.BoxInfo) isolation.BoxInfo {
 	m.mu.Lock()
 	if rec := m.records[mb.id]; rec != nil {
 		bi.Machine = rec.History
+	}
+	// The owner is the Manager's record, not the member's word (a member
+	// could name anyone): "" for a box it did not place or cannot vouch
+	// for, which host.list then shows to the fleet's owner only.
+	bi.Owner = ""
+	if pb := m.boxes[bi.ID]; pb != nil && !pb.unverified {
+		bi.Owner = pb.owner
 	}
 	m.mu.Unlock()
 	bi.Provided = attest(bi.Provided, mb.att)
