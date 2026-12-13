@@ -65,13 +65,6 @@ const (
 // AllGuarantees is the vocabulary, in the model's table order.
 var AllGuarantees = []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GNetTCPPorts, GLimitsCgroup, GEnvClean, GLinuxSame}
 
-// DefaultPolicy is a nil Spec.Policy: the box guarantees what aw4's sandbox
-// guarantees today, and nothing weaker runs.
-var DefaultPolicy = Policy{
-	Require: []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GEnvClean},
-	Prefer:  []Guarantee{GLimitsCgroup},
-}
-
 // Policy is what a project asks of the box its code runs in (dun.json,
 // .dun/isolation.json, aw4's config).
 type Policy struct {
@@ -154,8 +147,14 @@ func joinG(gs []Guarantee) string {
 }
 
 // Resolve picks a provider for pol from probes (Probes() for this
-// machine's). It never runs anything.
+// machine's), with hints from the default InstallSteps. It never runs
+// anything.
 func Resolve(pol Policy, probes []Probe, distro Distro) (Resolution, error) {
+	return ResolveWith(pol, probes, distro, InstallSteps)
+}
+
+// ResolveWith is Resolve with the implementor's install table.
+func ResolveWith(pol Policy, probes []Probe, distro Distro, steps []InstallStep) (Resolution, error) {
 	for _, g := range append(slices.Clone(pol.Require), pol.Prefer...) {
 		if !slices.Contains(AllGuarantees, g) {
 			return Resolution{}, fmt.Errorf("isolation: %q is not a guarantee (%s)", g, joinG(AllGuarantees))
@@ -203,7 +202,7 @@ func Resolve(pol Policy, probes []Probe, distro Distro) (Resolution, error) {
 				r.Missed = append(r.Missed, g)
 			}
 		}
-		r.Hints = hintsFor(p.Kind, r.Missed, probes, distro)
+		r.Hints = hintsFor(p.Kind, r.Missed, probes, distro, steps)
 		return r, nil
 	}
 	e := &UnmetError{Require: slices.Clone(pol.Require)}
@@ -223,7 +222,7 @@ func Resolve(pol Policy, probes []Probe, distro Distro) (Resolution, error) {
 	if e.Closest == "" {
 		want = pol.Require
 	}
-	e.Hints = hintsFor(e.Closest, want, probes, distro)
+	e.Hints = hintsFor(e.Closest, want, probes, distro, steps)
 	return Resolution{}, e
 }
 

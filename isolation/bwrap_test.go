@@ -74,7 +74,7 @@ func TestABoxWritesItsTreeAndNotItsGitOrHome(t *testing.T) {
 	tree := gitTree(t)
 	home, _ := os.UserHomeDir()
 	resolv, _ := filepath.EvalSymlinks("/etc/resolv.conf")
-	out, errb, code := box(t, Spec{Tree: tree}, `
+	out, errb, code := box(t, Spec{Kind: KindBwrap, Tree: tree}, `
 		echo ok > built && echo tree-writable
 		touch .git/hooks/pre-commit 2>/dev/null && echo GIT-HOOK-WRITABLE
 		touch .git/refs/heads/main 2>/dev/null && echo GIT-REF-WRITABLE
@@ -117,7 +117,7 @@ func TestAWorktreeGitdirIsWritableAndItsCommonDirIsNot(t *testing.T) {
 	os.WriteFile(filepath.Join(gitdir, "commondir"), []byte("../..\n"), 0o644)
 	tree := t.TempDir()
 	os.WriteFile(filepath.Join(tree, ".git"), []byte("gitdir: "+gitdir+"\n"), 0o644)
-	out, errb, _ := box(t, Spec{Tree: tree, Hide: []string{main}}, `
+	out, errb, _ := box(t, Spec{Kind: KindBwrap, Tree: tree, Hide: []string{main}}, `
 		touch `+gitdir+`/index && echo gitdir-writable
 		touch `+main+`/.git/objects/ab/x && echo objects-writable
 		touch `+main+`/.git/hooks/post-checkout 2>/dev/null && echo HOOK-WRITABLE
@@ -138,7 +138,7 @@ func TestABoxTmpIsItsOwnAndEmpty(t *testing.T) {
 	}
 	f.Close()
 	defer os.Remove(f.Name())
-	out, _, _ := box(t, Spec{}, `[ -e `+f.Name()+` ] && echo HOST-TMP-SEEN; touch /tmp/mine && echo tmp-writable; true`)
+	out, _, _ := box(t, Spec{Kind: KindBwrap}, `[ -e `+f.Name()+` ] && echo HOST-TMP-SEEN; touch /tmp/mine && echo tmp-writable; true`)
 	if strings.Contains(out, "HOST-TMP-SEEN") || !strings.Contains(out, "tmp-writable") {
 		t.Errorf("want an empty, writable /tmp of the box's own:\n%s", out)
 	}
@@ -170,9 +170,9 @@ func TestHostLoopbackIsRefusedExceptForwardedPorts(t *testing.T) {
 		spec Spec
 		want string
 	}{
-		{"egress, not forwarded", Spec{}, "refused"},
-		{"egress, forwarded", Spec{HostPorts: []int{port}}, "hello"},
-		{"none", Spec{Network: NetNone}, "refused"},
+		{"egress, not forwarded", Spec{Kind: KindBwrap}, "refused"},
+		{"egress, forwarded", Spec{Kind: KindBwrap, HostPorts: []int{port}}, "hello"},
+		{"none", Spec{Kind: KindBwrap, Network: NetNone}, "refused"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			out, errb, _ := box(t, c.spec, probe)
@@ -186,12 +186,12 @@ func TestHostLoopbackIsRefusedExceptForwardedPorts(t *testing.T) {
 func TestMountsAreReadOnlyUnlessRWAndAMissingOneRunsNothing(t *testing.T) {
 	needBwrap(t, NetEgress)
 	ro, rw := t.TempDir(), t.TempDir()
-	out, errb, _ := box(t, Spec{Mounts: []Mount{{Src: ro}, {Src: rw, RW: true}}},
+	out, errb, _ := box(t, Spec{Kind: KindBwrap, Mounts: []Mount{{Src: ro}, {Src: rw, RW: true}}},
 		`touch `+ro+`/x 2>/dev/null && echo RO-WRITABLE; touch `+rw+`/x && echo rw-writable; true`)
 	if strings.Contains(out, "RO-WRITABLE") || !strings.Contains(out, "rw-writable") {
 		t.Errorf("mounts:\n%s%s", out, errb)
 	}
-	_, err := Command(context.Background(), Spec{Mounts: []Mount{{Src: filepath.Join(ro, "missing")}}}, ExecSpec{Argv: []string{"true"}})
+	_, err := Command(context.Background(), Spec{Kind: KindBwrap, Mounts: []Mount{{Src: filepath.Join(ro, "missing")}}}, ExecSpec{Argv: []string{"true"}})
 	if err == nil {
 		t.Error("a missing mount started a box")
 	}
@@ -206,7 +206,7 @@ func TestASymlinkInTheTreeResolvesToAMount(t *testing.T) {
 	if err := os.Symlink(dep, filepath.Join(tree, "dep")); err != nil {
 		t.Fatal(err)
 	}
-	out, errb, _ := box(t, Spec{Tree: tree, Hide: []string{filepath.Dir(dep)}, Mounts: []Mount{{Src: dep}}}, `cat dep/go.mod`)
+	out, errb, _ := box(t, Spec{Kind: KindBwrap, Tree: tree, Hide: []string{filepath.Dir(dep)}, Mounts: []Mount{{Src: dep}}}, `cat dep/go.mod`)
 	if strings.TrimSpace(out) != "module dep" {
 		t.Errorf("got %q\n%s", out, errb)
 	}
@@ -220,7 +220,7 @@ func TestAnOverlayWriteNeverReachesItsLower(t *testing.T) {
 	os.WriteFile(filepath.Join(lower, "cached"), []byte("v1\n"), 0o644)
 	dst := filepath.Join(t.TempDir(), "gomod")
 	os.Mkdir(dst, 0o755)
-	spec := Spec{Overlays: []Overlay{{Lower: lower, Dst: dst}}}
+	spec := Spec{Kind: KindBwrap, Overlays: []Overlay{{Lower: lower, Dst: dst}}}
 	out, errb, _ := box(t, spec, `cat `+dst+`/cached; echo new > `+dst+`/fetched && echo written`)
 	if !strings.Contains(out, "v1") || !strings.Contains(out, "written") {
 		t.Fatalf("overlay:\n%s%s", out, errb)
@@ -238,7 +238,7 @@ func TestTheEnvIsExactlyTheSpecsThenTheExecsThenSecrets(t *testing.T) {
 	needBwrap(t, NetEgress)
 	t.Setenv("ISOLATION_HOST_ONLY", "leak")
 	ex := ExecSpec{Argv: []string{"env"}, Env: []string{"B=exec", "A=exec"}, Secrets: []string{"TOKEN=s3"}}
-	one, err := Command(context.Background(), Spec{Env: []string{"A=spec", "PATH=/usr/bin:/bin"}}, ex)
+	one, err := Command(context.Background(), Spec{Kind: KindBwrap, Env: []string{"A=spec", "PATH=/usr/bin:/bin"}}, ex)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +273,7 @@ func TestPortsAndNetworkThatDisagreeAreRefusedBeforeAnythingRuns(t *testing.T) {
 
 func TestLimitsWithNoCgroupParentFailClosed(t *testing.T) {
 	needBwrap(t, NetEgress)
-	_, err := Command(context.Background(), Spec{Limits: Limits{MemoryMax: 1 << 30}}, ExecSpec{Argv: []string{"true"}})
+	_, err := Command(context.Background(), Spec{Kind: KindBwrap, Limits: Limits{MemoryMax: 1 << 30}}, ExecSpec{Argv: []string{"true"}})
 	var ue *UnavailableError
 	if !errors.As(err, &ue) {
 		t.Fatalf("got %v, want *UnavailableError", err)
@@ -321,7 +321,7 @@ func cgroupParent(t *testing.T) string {
 func TestABoxRunsInItsOwnCgroupUnderTheParentAndReleaseRemovesIt(t *testing.T) {
 	needBwrap(t, NetEgress)
 	parent := cgroupParent(t)
-	spec := Spec{CgroupParent: parent, Limits: Limits{MemoryMax: 512 << 20, Pids: 256}}
+	spec := Spec{Kind: KindBwrap, CgroupParent: parent, Limits: Limits{MemoryMax: 512 << 20, Pids: 256}}
 	// A leftover that left its process group: release's cgroup.kill ends it.
 	ex := ExecSpec{Argv: []string{"bash", "-c", `cat /proc/self/cgroup; setsid sleep 600 </dev/null >/dev/null 2>&1 & head -c 8000000 /dev/zero | tail -c 1`}, Env: []string{"PATH=" + os.Getenv("PATH")}}
 	one, err := Command(context.Background(), spec, ex)
@@ -371,7 +371,7 @@ func TestABoxRunsInItsOwnCgroupUnderTheParentAndReleaseRemovesIt(t *testing.T) {
 func TestAReplacedSysProcAttrIsReportedNotReadAsZeroUsage(t *testing.T) {
 	needBwrap(t, NetEgress)
 	parent := cgroupParent(t)
-	one, err := Command(context.Background(), Spec{CgroupParent: parent}, ExecSpec{Argv: []string{"true"}})
+	one, err := Command(context.Background(), Spec{Kind: KindBwrap, CgroupParent: parent}, ExecSpec{Argv: []string{"true"}})
 	if err != nil {
 		var ue *UnavailableError
 		if errors.As(err, &ue) {
@@ -392,7 +392,7 @@ func TestAReplacedSysProcAttrIsReportedNotReadAsZeroUsage(t *testing.T) {
 func TestReleaseIsSafeWhenTheCommandNeverStarted(t *testing.T) {
 	needBwrap(t, NetEgress)
 	parent := cgroupParent(t)
-	one, err := Command(context.Background(), Spec{CgroupParent: parent}, ExecSpec{Argv: []string{"true"}})
+	one, err := Command(context.Background(), Spec{Kind: KindBwrap, CgroupParent: parent}, ExecSpec{Argv: []string{"true"}})
 	if err != nil {
 		var ue *UnavailableError
 		if errors.As(err, &ue) {
@@ -419,7 +419,7 @@ func TestStartTime(t *testing.T) {
 		var total time.Duration
 		for range runs {
 			t0 := time.Now()
-			box(t, Spec{Network: n, Tree: t.TempDir()}, "true")
+			box(t, Spec{Kind: KindBwrap, Network: n, Tree: t.TempDir()}, "true")
 			total += time.Since(t0)
 		}
 		t.Logf("%s: mean %v over %d boxes", n, total/runs, runs)
@@ -450,7 +450,7 @@ func TestABoxListenerIsNotPublishedOnTheHost(t *testing.T) {
 	script := `import socket,sys
 s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
 s.bind(("0.0.0.0",` + strconv.Itoa(port) + `)); s.listen(); print("ready",flush=True); sys.stdin.read()`
-	one, err := Command(context.Background(), Spec{}, ExecSpec{Argv: []string{"python3", "-c", script}, Env: []string{"PATH=" + os.Getenv("PATH")}})
+	one, err := Command(context.Background(), Spec{Kind: KindBwrap}, ExecSpec{Argv: []string{"python3", "-c", script}, Env: []string{"PATH=" + os.Getenv("PATH")}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,7 +498,7 @@ s.bind(("0.0.0.0",` + strconv.Itoa(port) + `)); s.listen(); print("ready",flush=
 
 func TestPastaPublishesNothingInbound(t *testing.T) {
 	a, err := bwrapArgv(hostFacts{pasta: "pasta", bwrap: "bwrap", home: "/home/u", resolv: "/etc/resolv.conf"},
-		Spec{Network: NetEgress, HostPorts: []int{5433}}, ExecSpec{Argv: []string{"true"}}, "/s")
+		Spec{Kind: KindBwrap, Network: NetEgress, HostPorts: []int{5433}}, ExecSpec{Argv: []string{"true"}}, "/s")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -526,7 +526,7 @@ func TestAFailedBoxStartIsABootstrapErrorNotTheCommandFailing(t *testing.T) {
 		{"no such command in the box", ExecSpec{Argv: []string{"/nonexistent-isolation-bin"}}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			one, err := Command(t.Context(), Spec{}, c.ex)
+			one, err := Command(t.Context(), Spec{Kind: KindBwrap}, c.ex)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -545,7 +545,7 @@ func TestAFailedBoxStartIsABootstrapErrorNotTheCommandFailing(t *testing.T) {
 func TestACanceledBoxIsNotABootstrapFailure(t *testing.T) {
 	needBwrap(t, NetEgress)
 	ctx, cancel := context.WithCancel(t.Context())
-	one, err := Command(ctx, Spec{}, ExecSpec{Argv: []string{"sh", "-c", "echo up; exec sleep 600"}, Env: []string{"PATH=" + os.Getenv("PATH")}})
+	one, err := Command(ctx, Spec{Kind: KindBwrap}, ExecSpec{Argv: []string{"sh", "-c", "echo up; exec sleep 600"}, Env: []string{"PATH=" + os.Getenv("PATH")}})
 	if err != nil {
 		t.Fatal(err)
 	}

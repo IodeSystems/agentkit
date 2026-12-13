@@ -49,8 +49,15 @@ func TestAPreferMissRunsWithAHintNamingTheFix(t *testing.T) {
 }
 
 // Nothing meets Require: refuse, naming each missing guarantee.
+// aw4Baseline is what aw4's sandbox guarantees today: aw4's to declare, in
+// aw4; the test only needs a strict policy.
+var aw4Baseline = Policy{
+	Require: []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GEnvClean},
+	Prefer:  []Guarantee{GLimitsCgroup},
+}
+
 func TestAnUnmetRequireFailsClosedNamingWhatIsMissing(t *testing.T) {
-	_, err := Resolve(DefaultPolicy, []Probe{landlockHere, bwrapMissing, hostHere}, Distro{ID: "fedora"})
+	_, err := Resolve(aw4Baseline, []Probe{landlockHere, bwrapMissing, hostHere}, Distro{ID: "fedora"})
 	var ue *UnmetError
 	if !errors.As(err, &ue) {
 		t.Fatalf("got %v, want *UnmetError", err)
@@ -96,7 +103,7 @@ func TestAnUnknownGuaranteeIsRefused(t *testing.T) {
 // The one-shot path records what it ran under.
 func TestACommandRecordsItsProviderVersionArchAndGuarantees(t *testing.T) {
 	needBwrap(t, NetEgress)
-	one, err := Command(t.Context(), Spec{}, ExecSpec{Argv: []string{"true"}})
+	one, err := Command(t.Context(), Spec{Policy: &aw4Baseline}, ExecSpec{Argv: []string{"true"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,5 +119,20 @@ func TestRedactEnvHidesSecretsAndDSNPasswords(t *testing.T) {
 	want := []string{"PORT=3000", "PGPASSWORD=<redacted>", "API_KEY=<redacted>", "DATABASE_URL=postgres://<redacted>@h/db"}
 	if !slices.Equal(got, want) {
 		t.Errorf("got %v", got)
+	}
+}
+
+func TestASpecWithNeitherKindNorPolicyIsRefused(t *testing.T) {
+	if _, err := Command(t.Context(), Spec{}, ExecSpec{Argv: []string{"true"}}); err == nil {
+		t.Error("a spec with no kind and no policy ran: there is no default policy")
+	}
+}
+
+func TestAnImplementorsInstallTableReplacesTheDefault(t *testing.T) {
+	steps := []InstallStep{{Kind: KindBwrap, When: "debian", Install: []string{"our-installer bwrap"}}}
+	r, _ := ResolveWith(Policy{Require: []Guarantee{GFSWriteScoped}, Prefer: []Guarantee{GProcPidNS}},
+		[]Probe{landlockHere, bwrapMissing}, ubuntu2404, steps)
+	if len(r.Hints) != 1 || len(r.Hints[0].Install) != 1 || r.Hints[0].Install[0] != "our-installer bwrap" {
+		t.Errorf("%+v", r.Hints)
 	}
 }

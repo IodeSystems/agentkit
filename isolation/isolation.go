@@ -64,8 +64,9 @@ func (l Limits) IsZero() bool { return l == Limits{} }
 // Spec is what an engine asks for when it creates a box: policy, decided by
 // the engine, applied by a provider.
 type Spec struct {
-	// Kind picks the provider outright. Empty: Policy resolves it (Resolve);
-	// a nil Policy is DefaultPolicy.
+	// Kind picks the provider outright; else Policy resolves it (Resolve).
+	// One of them is required: there is no library default policy (a
+	// baseline is the implementor's: aw4's sandbox, dun.json).
 	Kind   Kind    `json:"kind,omitempty"`
 	Policy *Policy `json:"policy,omitempty"`
 
@@ -156,10 +157,13 @@ type Provided struct {
 // Spec.Redacted(): what an engine shows, and recreates the box from after a
 // host reboot (which loses every box).
 type BoxInfo struct {
-	ID       string    `json:"id"`
-	Spec     Spec      `json:"spec"`
-	Provided Provided  `json:"provided"`
-	Created  time.Time `json:"created"`
+	ID       string   `json:"id"`
+	Spec     Spec     `json:"spec"`
+	Provided Provided `json:"provided"`
+	// Owner is the Identity.ID of the link that acquired it: same-owner
+	// access passes, other owners are Sideways (access.go).
+	Owner   string    `json:"owner,omitempty"`
+	Created time.Time `json:"created"`
 	// Attached is false while the box is orphaned and its timer runs.
 	Attached   bool  `json:"attached"`
 	Workspaces int   `json:"workspaces"`

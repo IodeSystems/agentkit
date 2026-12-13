@@ -8,7 +8,9 @@ package isolation
 
 import (
 	"context"
+	"fmt"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -17,25 +19,146 @@ type Identity struct {
 	// ID names the caller: "unix:1000", "ssh:SHA256:…", "dun:device/…".
 	ID string `json:"id"`
 	// Owner is set for the host's owner: only an owner link may change
-	// configuration (SetMCPServers, a workspace's project trust).
+	// configuration (SetMCPServers) or reach the root box without the
+	// Authorizer's allow.
 	Owner bool `json:"owner,omitempty"`
 }
 
-// Access is one call an Authorizer is asked about.
+// Access is one operation the Authorizer is asked about, with the whole
+// context an implementor's grant needs.
 type Access struct {
-	Who       Identity `json:"who"`
-	Op        string   `json:"op"` // the wire method: "fs.get", "port.dial", "mcp.open"…
-	Box       string   `json:"box,omitempty"`
-	Workspace string   `json:"workspace,omitempty"`
-	// Target is the path, address, job or server the call names.
+	Who Identity `json:"who"`
+	// Labels are the caller's session labels (its box's or workspace's),
+	// for a grant scoped to a session or project.
+	Labels    map[string]string `json:"labels,omitempty"`
+	Op        string            `json:"op"` // the wire method, or one of the Op* below
+	Box       string            `json:"box,omitempty"`
+	Workspace string            `json:"workspace,omitempty"`
+	// Target is the path, address, job, endpoint or server the call names.
 	Target string `json:"target,omitempty"`
+	// Owner is who owns the target (the box's or endpoint's owner id);
+	// Sideways is set when it is not the caller.
+	Owner    string `json:"owner,omitempty"`
+	Sideways bool   `json:"sideways,omitempty"`
+	// CallerGuarantees and TargetGuarantees are what each side is isolated
+	// by (a fork from a bwrap box into a landlock one is a downgrade).
+	CallerGuarantees []Guarantee `json:"caller_guarantees,omitempty"`
+	TargetGuarantees []Guarantee `json:"target_guarantees,omitempty"`
+	// Policy is set for an acquire, so a looser one than the project's can
+	// be asked about.
+	Policy *Policy `json:"policy,omitempty"`
 }
 
-// Authorizer decides an access. nil error allows; any error denies (wrap
-// ErrDenied). The agent asks before the call runs, and records the
-// decision either way. Owner-only operations are refused for a non-owner
-// link before an Authorizer is asked.
-type Authorizer func(ctx context.Context, a Access) error
+// Ops the Authorizer is asked about beyond the wire methods: every
+// cross-boundary decision, at the host agent that owns the target.
+const (
+	OpEndpointUse   = "endpoint.use"   // a use of another owner's endpoint
+	OpEndpointFork  = "endpoint.fork"  // a fork lease on one
+	OpEndpointFerry = "endpoint.ferry" // carrying one to another host
+	OpRootExec      = "root.exec"      // exec or fs in the root box (unconfined)
+	OpAcquire       = "box.acquire"    // every acquire (the implementor compares Policy)
+	OpProjectMCP    = "mcp.start-project"
+	OpSideways      = "box.sideways" // exec/fs/dir in a box not the caller's own
+)
+
+// Verdict is an Authorizer's answer.
+type Verdict string
+
+const (
+	Allow Verdict = "allow"
+	Deny  Verdict = "deny"
+	// Pending: the implementor is asking a person; the operation waits
+	// for Decisions.Decide(ID, …), bounded by its ctx (a lease's Wait).
+	Pending Verdict = "pending"
+)
+
+// Decision is an Authorizer's verdict and why.
+type Decision struct {
+	Verdict Verdict `json:"verdict"`
+	Reason  string  `json:"reason,omitempty"`
+	// ID names a Pending decision.
+	ID string `json:"id,omitempty"`
+}
+
+// Authorizer is the ONE decision hook: configuration and behaviour
+// (grants, once/always/no, project or global scopes, asking a person) are
+// the implementor's (dun, aw4); this package only asks, enforces the
+// answer and records it. With no Authorizer configured, every SIDEWAYS
+// access (another owner's target, the root box from a non-owner link, a
+// project MCP server) is denied, and same-owner operations pass: it fails
+// closed.
+type Authorizer func(ctx context.Context, a Access) (Decision, error)
+
+// Decisions holds Pending decisions until the implementor answers them.
+type Decisions struct {
+	mu      sync.Mutex
+	waiting map[string]chan Decision
+}
+
+// Await waits for id's answer, or ctx. A Pending that times out is a deny.
+func (d *Decisions) Await(ctx context.Context, id string) Decision {
+	d.mu.Lock()
+	if d.waiting == nil {
+		d.waiting = map[string]chan Decision{}
+	}
+	ch := d.waiting[id]
+	if ch == nil {
+		ch = make(chan Decision, 1)
+		d.waiting[id] = ch
+	}
+	d.mu.Unlock()
+	defer func() { d.mu.Lock(); delete(d.waiting, id); d.mu.Unlock() }()
+	select {
+	case dec := <-ch:
+		return dec
+	case <-ctx.Done():
+		return Decision{Verdict: Deny, Reason: "no answer before the wait ran out", ID: id}
+	}
+}
+
+// Decide answers a Pending decision (from the desk, a TUI prompt). An
+// answer may come before Await starts waiting.
+func (d *Decisions) Decide(id string, dec Decision) {
+	d.mu.Lock()
+	if d.waiting == nil {
+		d.waiting = map[string]chan Decision{}
+	}
+	ch := d.waiting[id]
+	if ch == nil {
+		ch = make(chan Decision, 1)
+		d.waiting[id] = ch
+	}
+	d.mu.Unlock()
+	select {
+	case ch <- dec:
+	default:
+	}
+}
+
+// authorize asks az (nil: the fail-closed default) and resolves a Pending
+// through ds. The error wraps ErrDenied with the reason.
+func authorize(ctx context.Context, az Authorizer, ds *Decisions, a Access) error {
+	if az == nil {
+		if a.Sideways {
+			return fmt.Errorf("%w: %s on %s: no authorizer is configured, and it crosses an owner boundary", ErrDenied, a.Op, a.Target)
+		}
+		return nil
+	}
+	dec, err := az(ctx, a)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %v", ErrDenied, a.Op, err)
+	}
+	if dec.Verdict == Pending {
+		if ds == nil {
+			return fmt.Errorf("%w: %s: pending with no Decisions to wait on", ErrDenied, a.Op)
+		}
+		dec = ds.Await(ctx, dec.ID)
+	}
+	if dec.Verdict != Allow {
+		return fmt.Errorf("%w: %s on %s: %s", ErrDenied, a.Op, a.Target, dec.Reason)
+	}
+	return nil
+}
 
 // Event is one entry in a box's record. Seq is monotonic per box: an
 // engine resumes Events from the last it saw.

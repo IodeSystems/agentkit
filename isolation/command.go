@@ -2,6 +2,7 @@ package isolation
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"runtime"
 	"slices"
@@ -47,8 +48,8 @@ type OneShot struct {
 // streams, Timeout and grace fields are ignored here: they are the caller's
 // exec.Cmd settings. ex.Argv, Dir, Env and Secrets apply.
 //
-// The provider is spec.Kind, else Resolve(spec.Policy or DefaultPolicy)
-// over the cached probes; either way the chosen provider is PROBED AGAIN
+// The provider is spec.Kind, else Resolve(spec.Policy) over the cached
+// probes (one of them is required); either way the chosen provider is PROBED AGAIN
 // now and the Require checked against that: the cache never grants one.
 //
 // With a cgroup, Cmd.SysProcAttr carries UseCgroupFD and CgroupFD. A caller
@@ -82,9 +83,12 @@ type Reprober interface {
 // pick resolves spec's provider and re-probes it: what Create and Command
 // share.
 func pick(spec Spec) (Resolution, Probe, error) {
-	pol := DefaultPolicy
-	if spec.Policy != nil {
+	var pol Policy
+	switch {
+	case spec.Policy != nil:
 		pol = *spec.Policy
+	case spec.Kind == "":
+		return Resolution{}, Probe{}, errors.New("isolation: a spec needs a Kind or a Policy (there is no default policy)")
 	}
 	var res Resolution
 	if spec.Kind != "" {

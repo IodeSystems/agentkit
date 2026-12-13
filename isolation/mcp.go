@@ -1,10 +1,11 @@
 package isolation
 
-// MCP configuration lives in the isolation layer (Carl, 2026-12-12). A Host,
-// a Box and a Workspace each carry named servers. The OWNER sets them (only
-// an owner link may call SetMCPServers); a workspace may also take its
-// project's declared servers, but only after the person trusts that project
-// (Trusted). MCP(name) starts a configured server where it runs (so a server
+// MCP configuration is carried by the isolation layer (Carl, 2026-12-12). A
+// Host's root box, a Box and a Workspace each carry named servers. The
+// OWNER sets them (only an owner link may call SetMCPServers); a server
+// whose Source is "project" (declared by the repository, not the person)
+// is started only when the Authorizer allows it (op "mcp.start-project"):
+// project trust is the implementor's decision, not a flag here. MCP(name) starts a configured server where it runs (so a server
 // that only works inside that network just works) and proxies it back: the
 // caller names a server, it never supplies a command. A workspace's servers
 // get the workspace's env, leases and config (a db MCP sees the forked
@@ -26,9 +27,6 @@ type MCPServer struct {
 	URL     string   `json:"url,omitempty"`
 	// Source is "owner" or "project".
 	Source string `json:"source,omitempty"`
-	// Trusted is set when the person trusted a project's declared server.
-	// An untrusted project server is listed, never started.
-	Trusted bool `json:"trusted,omitempty"`
 }
 
 // Redacted keeps env keys and drops their values.
@@ -47,7 +45,7 @@ func (m MCPServer) Redacted() MCPServer {
 // MCPServerInfo is a configured server and its state.
 type MCPServerInfo struct {
 	MCPServer
-	// State: "stopped", "running", "failed", "untrusted".
+	// State: "stopped", "running", "failed", "denied".
 	State string `json:"state"`
 	Error string `json:"error,omitempty"`
 }

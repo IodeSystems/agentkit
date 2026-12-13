@@ -8,18 +8,19 @@ package isolation
 //   - host: the owner declares them in the host agent's config; the agent
 //     probes reach (a TCP connect, an HTTP HEAD, an MCP initialize).
 //   - box: Spec.Expose, or published at runtime (Box.Publish: docker
-//     expose for boxes), named "<box>/<name>", private to the owning
-//     session unless Visible widens it, gone with the box (lease holders
-//     get "endpoint.gone").
+//     expose for boxes), named "<box>/<name>", gone with the box (lease
+//     holders get "endpoint.gone").
 //
 // A box uses an endpoint by being placed near it (placement's job), by a
 // FERRY (Expose dialing through the reaching host agent over the caller's
 // links: never a raw port on the LAN), or through MCP on the reaching host
 // (whose credentials never leave). Endpoints are resources (the "endpoint"
 // ResourceProvider: shared, exclusive, fork) and rules may name
-// "endpoint:<name>". Ferry is closed ([]) unless the owner, or a box
-// endpoint's Visible, opens it; every ferry is an event on both host
-// agents.
+// "endpoint:<name>". Ferry and SecretShip are the owner's DECLARATIONS;
+// whether a given use, fork or ferry is allowed is the implementor's
+// Authorizer's decision (access.go), asked at the host agent that owns the
+// endpoint, and with no Authorizer a use from another owner is denied.
+// Every ferry is an event on both host agents.
 //
 // Box to box (§6b): a box or workspace USES another's endpoint, declared
 // (Spec.Uses, WorkspaceSpec.Uses) or leased at runtime, and gets a local
@@ -28,9 +29,9 @@ package isolation
 // ferried. Wait blocks the acquire until the endpoint is published
 // (compose's depends_on). The host itself is a box, <host>/root, so a host
 // endpoint and a box endpoint are one model; ids are <host>/<box>/<name>.
-// The host agent that OWNS the endpoint checks both sides: the publisher's
-// Visible must admit the consumer's session or host, and the consumer's
-// rules must allow endpoint:<name>. The cross-host ferry lands with the remote transport; credential
+// The host agent that OWNS the endpoint enforces: the consumer's rules must
+// allow endpoint:<name>, and the Authorizer must allow the use (who may
+// see a box's endpoints is the implementor's: dun's grants, aw4's leases). The cross-host ferry lands with the remote transport; credential
 // proxies (postgres, http) come later.
 
 import (
@@ -49,25 +50,15 @@ type Endpoint struct {
 	// Scope is "host" or "box"; Box names the box for a box endpoint.
 	Scope string `json:"scope"`
 	Box   string `json:"box,omitempty"`
-	// Ferry is the hosts it may be carried to: nil or empty is none (use it
-	// where it is reachable, or through MCP); ["*"] is any paired host.
+	// Ferry is the owner's declaration of the hosts it may be carried to:
+	// nil or empty is none (use it where it is reachable, or through MCP);
+	// ["*"] is any. The Authorizer still decides each ferry.
 	Ferry []string `json:"ferry,omitempty"`
 	// Secret names a credential the reaching host holds and never ships;
 	// SecretShip is the owner's exception (a client in the box must hold
 	// it): then it is passed per exec as ExecSpec.Secrets, never stored.
 	Secret     string `json:"secret,omitempty"`
 	SecretShip bool   `json:"secret_ship,omitempty"`
-	// Visible is a box endpoint's audience (default: the owning session).
-	Visible Visibility `json:"visible,omitzero"`
-}
-
-// Visibility is who may lease a box endpoint. Widening it past the
-// project's policy is the person's choice; an agent cannot.
-type Visibility struct {
-	// Scope: "session" (the default), "sessions", "host", "hosts".
-	Scope string `json:"scope,omitempty"`
-	// Names lists the sessions or hosts for "sessions" / "hosts".
-	Names []string `json:"names,omitempty"`
 }
 
 // Reach is one host's probe of an endpoint.
@@ -88,10 +79,12 @@ type EndpointInfo struct {
 
 // Publish is a box endpoint to publish.
 type Publish struct {
-	Name    string     `json:"name"`
-	Port    int        `json:"port"`
-	Proto   string     `json:"proto,omitempty"` // default "tcp"
-	Visible Visibility `json:"visible,omitzero"`
+	Name  string `json:"name"`
+	Port  int    `json:"port"`
+	Proto string `json:"proto,omitempty"` // default "tcp"
+	// Labels are the publisher's, for the implementor's Authorizer (who
+	// may use it is its decision).
+	Labels map[string]string `json:"labels,omitempty"`
 }
 
 // Endpoints is the endpoint surface: a Host lists its own (owner-declared,

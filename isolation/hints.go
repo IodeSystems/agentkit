@@ -1,8 +1,10 @@
 package isolation
 
 // Hints: what another provider would add, and how to get it, per distro.
-// These are DATA (kindCan, installSteps), not strings in code paths: a
-// distro or a provider is a table row. The resolver attaches hints to a
+// These are DATA (kindCan, InstallSteps), not strings in code paths: a
+// distro or a provider is a table row, and an implementor replaces the
+// table (ResolveWith) with its own wording or packaging. The library never
+// prints or prompts: hints are returned, the implementor shows them. The resolver attaches hints to a
 // Prefer miss (run, and say it once) and to an unmet Require (refuse, and
 // say how to fix it).
 
@@ -99,32 +101,35 @@ var kindCan = map[Kind][]Guarantee{
 	KindSeatbelt: {GFSWriteScoped, GFSGitRO, GCacheNoPoison, GEnvClean},
 }
 
-// installStep is one row: for kind on distros matching when, these steps.
-type installStep struct {
-	kind Kind
-	// when matches a distro: a family ("debian", "fedora", "arch",
-	// "darwin"), optionally with a minimum version ("ubuntu>=24.04").
-	when    string
-	install []string
-	notes   []string
-	check   string
+// InstallStep is one row: for Kind on distros matching When, these steps.
+type InstallStep struct {
+	Kind Kind `json:"kind"`
+	// When matches a distro: a family ("debian", "fedora", "arch",
+	// "darwin", "linux"), optionally with a minimum version
+	// ("ubuntu>=24.04").
+	When    string   `json:"when"`
+	Install []string `json:"install,omitempty"`
+	Notes   []string `json:"notes,omitempty"`
+	Check   string   `json:"check,omitempty"`
 }
 
-var installSteps = []installStep{
-	{kind: KindBwrap, when: "debian", install: []string{"sudo apt install bubblewrap passt"}},
-	{kind: KindBwrap, when: "ubuntu>=24.04", notes: []string{
+// InstallSteps is the default table: the provider's own install facts,
+// with no implementor's command names in it.
+var InstallSteps = []InstallStep{
+	{Kind: KindBwrap, When: "debian", Install: []string{"sudo apt install bubblewrap passt"}},
+	{Kind: KindBwrap, When: "ubuntu>=24.04", Notes: []string{
 		"bwrap needs unprivileged user namespaces: an AppArmor profile for bwrap (recommended),",
 		"or sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0"}},
-	{kind: KindBwrap, when: "fedora", install: []string{"sudo dnf install bubblewrap passt"}},
-	{kind: KindBwrap, when: "arch", install: []string{"sudo pacman -S bubblewrap passt"}},
-	{kind: KindLandlock, when: "linux", notes: []string{"Landlock needs Linux 5.13+ with lsm=landlock enabled (net.tcp-ports: 6.7+, ABI 4)"}},
-	{kind: KindDocker, when: "linux", install: []string{"dockerd-rootless-setuptool.sh install"},
-		notes: []string{"the docker socket must be rootless; never add yourself to the docker group"}},
-	{kind: KindLima, when: "darwin", install: []string{"brew install lima && limactl start dun"}},
+	{Kind: KindBwrap, When: "fedora", Install: []string{"sudo dnf install bubblewrap passt"}},
+	{Kind: KindBwrap, When: "arch", Install: []string{"sudo pacman -S bubblewrap passt"}},
+	{Kind: KindLandlock, When: "linux", Notes: []string{"Landlock needs Linux 5.13+ with lsm=landlock enabled (net.tcp-ports: 6.7+, ABI 4)"}},
+	{Kind: KindDocker, When: "linux", Install: []string{"dockerd-rootless-setuptool.sh install"},
+		Notes: []string{"the docker socket must be rootless; never add yourself to the docker group"}},
+	{Kind: KindLima, When: "darwin", Install: []string{"brew install lima"}},
 }
 
-func (s installStep) matches(d Distro) bool {
-	fam, min, hasMin := strings.Cut(s.when, ">=")
+func (s InstallStep) matches(d Distro) bool {
+	fam, min, hasMin := strings.Cut(s.When, ">=")
 	if fam == "linux" {
 		return d.ID != "darwin"
 	}
@@ -162,7 +167,7 @@ func atoiSafe(s string) int {
 
 // hintsFor is a hint for each provider other than picked that would add
 // some of want, the available ones first.
-func hintsFor(picked Kind, want []Guarantee, probes []Probe, d Distro) []Hint {
+func hintsFor(picked Kind, want []Guarantee, probes []Probe, d Distro, steps []InstallStep) []Hint {
 	if len(want) == 0 {
 		return nil
 	}
@@ -186,12 +191,12 @@ func hintsFor(picked Kind, want []Guarantee, probes []Probe, d Distro) []Hint {
 		}
 		if !p.Available {
 			h.Reason = p.Reason
-			for _, s := range installSteps {
-				if s.kind == p.Kind && s.matches(d) {
-					h.Install = append(h.Install, s.install...)
-					h.Notes = append(h.Notes, s.notes...)
-					if s.check != "" {
-						h.Check = s.check
+			for _, s := range steps {
+				if s.Kind == p.Kind && s.matches(d) {
+					h.Install = append(h.Install, s.Install...)
+					h.Notes = append(h.Notes, s.Notes...)
+					if s.Check != "" {
+						h.Check = s.Check
 					}
 				}
 			}
