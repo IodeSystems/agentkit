@@ -798,15 +798,19 @@ func (p *localProc) Detach() error {
 
 func (p *localProc) info() JobInfo {
 	var kind string
-	var pids []int
+	var pids, argv = []int(nil), []string(nil)
 	if p.stray != nil {
-		kind, pids = "stray", p.e.strayPIDs(p.stray)
+		kind = "stray"
+		pids, argv = p.e.strayView(p.stray)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.sink.mu.Lock()
 	defer p.sink.mu.Unlock()
-	return JobInfo{ID: p.id, Name: p.name, Argv: p.spec.Argv, Started: p.start, Pty: p.pty != nil,
+	if argv == nil {
+		argv = p.spec.Argv
+	}
+	return JobInfo{ID: p.id, Name: p.name, Argv: argv, Started: p.start, Pty: p.pty != nil,
 		RingStart: p.sink.start, RingEnd: p.sink.end, LastOutput: p.sink.last, Exit: p.status,
 		Kind: kind, From: p.from, PIDs: pids}
 }

@@ -324,6 +324,35 @@ while [ ! -e S ]; do sleep 0.01; done; echo started`)
 	}
 }
 
+// dun saw it once in a real run: a `&` child adopted before it exec's is
+// still the forked shell, so a name read once at adoption names the shell
+// for the job's whole life. The name follows the exec.
+func TestAStrayAdoptedBeforeItExecsIsRenamedWhenItDoes(t *testing.T) {
+	e := engine()
+	dir := t.TempDir()
+	p, _, _ := keepExec(t, e, dir, `mkfifo F; ( read x < F; exec sleep 600 ) & echo started`)
+	js := strayJobs(t, e, p.ID())
+	if len(js) != 1 || js[0].Argv[0] == "sleep" {
+		t.Fatalf("stray jobs %+v: want one, not yet exec'd", js)
+	}
+	id := js[0].ID
+	defer e.killAll()
+	f, err := os.OpenFile(filepath.Join(dir, "F"), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("go\n")
+	_ = f.Close()
+	until(t, 10*time.Second, "the stray's name to follow its exec", func() bool {
+		for _, j := range strayJobs(t, e, p.ID()) {
+			if j.ID == id && slices.Equal(j.Argv, []string{"sleep", "600"}) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 func TestKeepBackgroundWithAPtyIsRefused(t *testing.T) {
 	_, err := engine().Exec(t.Context(), ExecSpec{Argv: []string{"true"}, KeepBackground: true, Pty: &PtySize{Rows: 24, Cols: 80}})
 	if err == nil {

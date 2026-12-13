@@ -85,6 +85,23 @@ type strayGroup struct {
 	members map[int]uint64 // pid → start time; under e.strayMu
 	exit    *ExitStatus    // the leader's, when this agent reaped it
 	out     *strayOut
+	// argv is the job's name, re-read at every refresh (strayArgv), not
+	// once at adoption: a `&` child is adopted while it may still be the
+	// forked shell, and only its exec gives it the name a desk shows
+	// ("npm run dev"). Under e.strayMu.
+	argv []string
+}
+
+// strayArgv is a stray group's current name: its leader's argv while the
+// leader is a member, else its oldest readable member's. nil when no
+// member's argv can be read (the last one ended).
+func strayArgv(pgid int, members map[int]uint64) []string {
+	if _, ok := members[pgid]; ok {
+		if argv := procArgv(pgid); argv != nil {
+			return argv
+		}
+	}
+	return oldestArgv(members)
 }
 
 // strayOut is the output one exec's stray jobs share.
@@ -225,13 +242,7 @@ func (e *execEngine) adoptStrays(p *localProc, groups map[int]map[int]uint64, dr
 	var jobs []*localProc
 	for _, pgid := range pgids {
 		members := groups[pgid]
-		argv := []string(nil)
-		if _, ok := members[pgid]; ok {
-			argv = procArgv(pgid)
-		}
-		if argv == nil {
-			argv = oldestArgv(members)
-		}
+		argv := strayArgv(pgid, members)
 		if argv == nil {
 			argv = []string{"?"}
 		}
@@ -241,7 +252,7 @@ func (e *execEngine) adoptStrays(p *localProc, groups map[int]map[int]uint64, dr
 		e.mu.Unlock()
 		sp := &localProc{e: e, id: id, spec: ExecSpec{Argv: argv}, start: now, done: make(chan struct{}),
 			background: true, sink: so.sink, from: p.id,
-			stray: &strayGroup{pgid: pgid, members: members, out: so}}
+			stray: &strayGroup{pgid: pgid, members: members, out: so, argv: argv}}
 		sp.out = sp.sink
 		jobs = append(jobs, sp)
 	}
@@ -365,6 +376,9 @@ func (e *execEngine) refreshStraysLocked() []*localProc {
 		if len(sp.stray.members) == 0 {
 			ended = append(ended, sp)
 		} else {
+			if argv := strayArgv(sp.stray.pgid, sp.stray.members); argv != nil {
+				sp.stray.argv = argv
+			}
 			live = append(live, sp)
 		}
 	}
@@ -494,6 +508,13 @@ func (e *execEngine) endStrays(ended []*localProc) {
 
 // strayPIDs is a stray job's live members, sorted.
 func (e *execEngine) strayPIDs(g *strayGroup) []int {
+	pids, _ := e.strayView(g)
+	return pids
+}
+
+// strayView is a stray job's live members and its current name, read
+// together under e.strayMu.
+func (e *execEngine) strayView(g *strayGroup) ([]int, []string) {
 	e.strayMu.Lock()
 	defer e.strayMu.Unlock()
 	pids := make([]int, 0, len(g.members))
@@ -501,5 +522,5 @@ func (e *execEngine) strayPIDs(g *strayGroup) []int {
 		pids = append(pids, pid)
 	}
 	slices.Sort(pids)
-	return pids
+	return pids, slices.Clone(g.argv)
 }
