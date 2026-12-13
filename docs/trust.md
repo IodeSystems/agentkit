@@ -64,8 +64,9 @@ running, and finished once (run). The rules (lessons from trust):
   embedder checked (`RequesterToken`, shown as "proposer: NAME"). Limits,
   dedupe and visibility key on its ID; only a host claims a run or enrolls.
 - **Limits.** At most 8 waiting per requester; at most 3 pending enrollments
-  in all (a key is free to make), one per name. Checked atomically
-  (`Store.CreateIf`).
+  in all (a key is free to make), one per name; and, when the Policy is an
+  `OverallWaitingLimiter`, at most its number waiting from everyone. Checked
+  atomically (`Store.CreateIf`).
 - **Context is a claim.** Name, hosts (outermost first), links, box, for:
   checked for shape (RFC 1123 names, <= 6 levels, <= 8 IPs and links, length
   caps; links http(s) with a host and no user part, no spaces, backslashes,
@@ -165,8 +166,15 @@ line:
   the script's environment under its name, before bash starts, as root's
   child. So a name that a loader, shell or interpreter reads is refused
   as a secret name (`trust.ReservedEnvName`): `LD_*`, `DYLD_*`, `BASH_*`,
-  `LC_*`, `GLIBC_*`, `SUDO_*`, `TRUST_*`, `WEBSIGN_*`, `PYTHON*`,
-  `PERL5*`, `RUBY*`, and `ENV`, `IFS`, `PS4`, `SHELLOPTS`, `BASHOPTS`,
+  `LC_*`, `GLIBC_*`, `SUDO_*`, `TRUST_*`, `WEBSIGN_*`; the interpreters'
+  loaders by exact name (`PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONHOME`,
+  `PYTHONINSPECT`, `PYTHONUSERBASE`, `PYTHONEXECUTABLE`,
+  `PYTHONPLATLIBDIR`, `PYTHONPYCACHEPREFIX`, `PYTHONBREAKPOINT`,
+  `PYTHON_PRESITE`, `PYTHONWARNINGS`, `PYTHONCASEOK`,
+  `PYTHON_FROZEN_MODULES`, `BROWSER`, `PERL5LIB`, `PERL5OPT`, `PERLLIB`,
+  `PERL5DB`, `PERLDB_OPTS`, `PERL_USE_UNSAFE_INC`, `PERL5SHELL`, `RUBYOPT`,
+  `RUBYLIB`, `RUBYLIB_PREFIX`, `RUBYPATH`, `RUBYSHELL`: so `RUBY_TOKEN`
+  and `PYTHON_PACKAGE_INDEX_TOKEN` are fine); and `ENV`, `IFS`, `PS4`, `SHELLOPTS`, `BASHOPTS`,
   `GLOBIGNORE`, `CDPATH`, `PROMPT_COMMAND`, `TMPDIR`, `GCONV_PATH`,
   `NLSPATH`, `LOCPATH`, `HOSTALIASES`, `RESOLV_HOST_CONF`, `MALLOC_CHECK_`,
   `NODE_OPTIONS`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, and every
@@ -262,7 +270,10 @@ What an embedder (iodesystems/trust is the first) can rely on and set:
   the transport's own wait (a socket's 60s, a proxy's cut), so one Wait is
   one round trip and the caller loops once per window. A Policy that is a
   `WaitingLimiter` sets each requester's waiting limit (one unix socket
-  serves every local user).
+  serves every local user); one that is an `OverallWaitingLimiter` caps
+  the waiting requests of all requesters together (cheap requesters, a
+  token per session, otherwise multiply the per-requester slots). A merge
+  into a waiting run takes no slot.
 - **Run secrets by link or out of band.** `Hooks.RunSecretsOutOfBand(ctx,
   run, name)`: true, that secret is neither fetched nor sent, and the
   claim names it in `RunClaim.OutOfBand` (exec reads it from its
@@ -282,12 +293,21 @@ What an embedder (iodesystems/trust is the first) can rely on and set:
 - **Decisions are checked like contexts**: `Reason` (`CheckReason`) and
   `By` (one line, at most 200 bytes) refuse control and bidi characters.
 - **Retention.** `Sweep(ctx, keep)` settles deadlines and deletes final
-  requests that ended more than keep ago (`Store.Delete`), never one that
-  is not final, nor a denial a waiting resubmission names. The local agent
+  requests that ended more than keep ago, in ONE `Store.DeleteMany` call.
+  A resubmit chain (linked by resubmit_of) goes whole, once every request
+  in it is final and past keep, so no refinement's resubmit_of dangles;
+  `DeleteMany` refuses (ErrConflict, deleting nothing) a batch that would
+  orphan a refinement filed after the sweep listed. The local agent
   keeps 24h (`DefaultRetention`). A result's `Error` is capped at 4 KiB
   (`MaxResultError`), as its streams are at 64 KiB.
-- **Labels.** `TokenRequester(via, id, name)`: via "socket" shows as
-  "socket: carl", "" as "proposer: name". `View.HostKeyed` is true only
+- **Labels.** `TokenRequester(via, id, name) (Requester, error)`: via
+  `ViaSocket` shows as "socket: carl", `ViaSession` as "session: carl", ""
+  or `ViaProposer` as "proposer: name"; any other via (ill-cased
+  included) is ErrInvalid, and a hand-built Requester with one is refused
+  at the ask.
+- **A refused enrollment** (an approved enroll or replace that
+  `Hosts.Put` refused) ends `error` with its reason in `Request.Refusal` /
+  `View.Refusal`, never as a run's `Result`. `View.HostKeyed` is true only
   for a run whose claim rests on the host's own key: claimed over
   securelink, or unclaimed with an enrolled host answering to its name.
 

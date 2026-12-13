@@ -110,9 +110,29 @@ var reservedEnvNames = map[string]bool{
 	// the C library and the resolver
 	"GCONV_PATH": true, "NLSPATH": true, "LOCPATH": true, "HOSTALIASES": true, "RESOLV_HOST_CONF": true,
 	"MALLOC_CHECK_": true, "MALLOC_PERTURB_": true, "LANGUAGE": true, "TZDIR": true,
-	// interpreters
-	"PYTHONPATH": true, "PYTHONSTARTUP": true, "PYTHONHOME": true, "PERL5LIB": true, "PERL5OPT": true, "PERLLIB": true,
-	"RUBYOPT": true, "RUBYLIB": true, "NODE_OPTIONS": true, "NODE_PATH": true, "JAVA_TOOL_OPTIONS": true, "_JAVA_OPTIONS": true,
+	// interpreters, by exact name: the ones their docs (python's "Command
+	// line and environment", perlrun's ENVIRONMENT, ruby(1)) say load or
+	// run code, or move where code is loaded from. Not a PYTHON/PERL5/RUBY
+	// prefix: that refused RUBY_TOKEN and PYTHON_PACKAGE_INDEX_TOKEN,
+	// ordinary secret names, for no gain.
+	//   python: the path and home; a startup file; the user site (its .pth
+	//   files run); the platform lib dir; a .pyc tree (a planted .pyc is
+	//   run); breakpoint()'s callable and the debug build's presite are
+	//   imported; a warnings filter imports its category's module (with
+	//   BROWSER, the known antigravity chain); case-insensitive and
+	//   unfrozen imports change what an import finds; inspect and the
+	//   macOS executable change what runs after or as the script.
+	"PYTHONPATH": true, "PYTHONSTARTUP": true, "PYTHONHOME": true, "PYTHONINSPECT": true, "PYTHONUSERBASE": true,
+	"PYTHONEXECUTABLE": true, "PYTHONPLATLIBDIR": true, "PYTHONPYCACHEPREFIX": true, "PYTHONBREAKPOINT": true,
+	"PYTHON_PRESITE": true, "PYTHONWARNINGS": true, "PYTHONCASEOK": true, "PYTHON_FROZEN_MODULES": true, "BROWSER": true,
+	//   perl: the lib paths; switches (-M loads a module); the debugger's
+	//   code and options; "." back on @INC; Windows' shell for system().
+	"PERL5LIB": true, "PERL5OPT": true, "PERLLIB": true, "PERL5DB": true, "PERLDB_OPTS": true,
+	"PERL_USE_UNSAFE_INC": true, "PERL5SHELL": true,
+	//   ruby: switches (-r loads a file); the lib path and its prefix;
+	//   -S's script path; the shell for system() (Windows).
+	"RUBYOPT": true, "RUBYLIB": true, "RUBYLIB_PREFIX": true, "RUBYPATH": true, "RUBYSHELL": true,
+	"NODE_OPTIONS": true, "NODE_PATH": true, "JAVA_TOOL_OPTIONS": true, "_JAVA_OPTIONS": true,
 	// git runs these
 	"GIT_SSH": true, "GIT_SSH_COMMAND": true, "GIT_EXEC_PATH": true, "GIT_CONFIG_GLOBAL": true, "GIT_CONFIG_SYSTEM": true,
 	"EDITOR": true, "VISUAL": true, "PAGER": true,
@@ -120,9 +140,10 @@ var reservedEnvNames = map[string]bool{
 
 // reservedEnvPrefixes are whole families: the dynamic loader (LD_, and
 // DYLD_ on macOS), bash (BASH_ENV, BASH_FUNC_x%%), the locale (LC_ALL
-// overrides LANG), glibc's tunables, sudo's, trust's own and websign's,
-// and the interpreters' option families.
-var reservedEnvPrefixes = []string{"LD_", "DYLD_", "BASH_", "LC_", "GLIBC_", "SUDO_", "TRUST_", "WEBSIGN_", "PYTHON", "PERL5", "RUBY"}
+// overrides LANG), glibc's tunables, sudo's, trust's own and websign's.
+// Only true families, every member of which is the family's: the
+// interpreters' names are listed exactly in reservedEnvNames.
+var reservedEnvPrefixes = []string{"LD_", "DYLD_", "BASH_", "LC_", "GLIBC_", "SUDO_", "TRUST_", "WEBSIGN_"}
 
 // ReservedEnvName reports whether name may not be a run's secret name
 // (see reservedEnvNames): it would set a variable that changes what the

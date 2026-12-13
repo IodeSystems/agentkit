@@ -66,6 +66,19 @@ type WaitingLimiter interface {
 	MaxWaiting(ctx context.Context, who Requester) int
 }
 
+// OverallWaitingLimiter is an optional Policy method: how many requests
+// may wait at once from everyone together (0, or a Policy without it: no
+// overall limit, only the per-requester one). A per-requester limit
+// bounds one requester; it does not bound an embedder whose requesters are
+// cheap to make (a token per session, a uid per local user): N of them
+// hold N times the slots, and the person's queue and the Store grow with
+// N. The Authority checks it in the same CreateIf check as the
+// per-requester limit, so racing asks cannot both slip under it. A merge
+// into a waiting run adds no request, so it is never refused by it.
+type OverallWaitingLimiter interface {
+	MaxWaitingOverall(ctx context.Context) int
+}
+
 // Keys holds trust's two keys. Neither private half need leave it.
 type Keys interface {
 	// X25519 is trust's securelink identity: the static key clients pin.
@@ -192,10 +205,17 @@ type Store interface {
 	// Get-then-Put would let two claims both win.
 	Update(ctx context.Context, id string, f func(*Request) error) error
 	List(ctx context.Context, f Filter) ([]Request, error)
-	// Delete removes request id (ErrNotFound when absent). Only
-	// Authority.Sweep calls it, for final requests past the retention
-	// window that nothing waiting refers to.
-	Delete(ctx context.Context, id string) error
+	// DeleteMany removes the requests ids, in one call and all or nothing
+	// (an absent id is skipped: a sweep that raced another is no error).
+	// It must refuse with ErrConflict, deleting none, when a request it
+	// keeps names one it would delete as its resubmit_of (an SQL store's
+	// foreign key does exactly this): Sweep chooses whole resubmit chains,
+	// but a refinement filed between its List and this call is one it
+	// never saw, and only the store, under its lock, can keep that
+	// refinement's resubmit_of from dangling. Only Authority.Sweep calls
+	// it, once per sweep: one round trip and one transaction for a
+	// day's worth of requests, not one each.
+	DeleteMany(ctx context.Context, ids []string) error
 }
 
 // Policy decides what needs no person, and what may not be asked at all.

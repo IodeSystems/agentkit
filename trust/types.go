@@ -336,7 +336,14 @@ type Request struct {
 	// TokenHash is the hex SHA-256 of the result token claim handed out.
 	TokenHash string      `json:"token_hash,omitempty"`
 	Result    *LiftResult `json:"result,omitempty"`
-	Ended     time.Time   `json:"ended,omitzero"`
+	// Refusal is why an approved enrollment or replacement did not take
+	// effect (Hosts.Put refused it: a name, alias or key taken since, or
+	// a save that failed); the request is then StateError. It is its own
+	// field, not a Result: a Result is what a target reported for a run,
+	// and an enrollment ran nothing, so an "exit code -1" there was a run
+	// that never was.
+	Refusal string    `json:"refusal,omitempty"`
+	Ended   time.Time `json:"ended,omitzero"`
 
 	// Version is the Store's, bumped by every Update.
 	Version int `json:"version"`
@@ -371,9 +378,22 @@ type Requester struct {
 	// Host is the host's record (RequesterHost only).
 	Host *HostRecord `json:"host,omitempty"`
 	// Via is what kind of token a RequesterToken is, as a page shows it
-	// ("socket", "session"): "" is "proposer", iodesystems/trust's.
+	// (ViaSocket, ViaSession): "" is ViaProposer, iodesystems/trust's.
 	Via string `json:"via,omitempty"`
 }
+
+// The kinds of token a RequesterToken may be (TokenRequester's via): what
+// a page puts before the requester's name. A closed set, so a page never
+// shows a label nobody defined.
+const (
+	// ViaProposer is a proposer token (iodesystems/trust's `trust
+	// enroll` tokens): "proposer: ci". "" means the same, and is stored.
+	ViaProposer = "proposer"
+	// ViaSocket is a local socket's caller, known by its uid: "socket: carl".
+	ViaSocket = "socket"
+	// ViaSession is a signed-in web session: "session: carl".
+	ViaSession = "session"
+)
 
 // HostRequester is host h as a requester.
 func HostRequester(h HostRecord) Requester {
@@ -382,16 +402,22 @@ func HostRequester(h HostRecord) Requester {
 }
 
 // TokenRequester is a token the embedder authenticated, as a requester.
-// via says what kind of token it is, as the page labels it: "" (or
-// "proposer") is a proposer token, "socket" a local socket's caller
-// ("socket: carl"), so the page never says "proposer: socket". via must
-// be lowercase letters, digits and dashes (else it is shown as
-// "proposer"); it is a label, not part of the identity (ID).
-func TokenRequester(via, id, name string) Requester {
-	if !ctxKindRE.MatchString(via) || via == "host" {
+// via says what kind of token it is, as the page labels it: "" or
+// ViaProposer is a proposer token, ViaSocket a local socket's caller
+// ("socket: carl"), ViaSession a web session; it is a label, not part of
+// the identity (ID). Any other via, "Socket" included, is an error: it
+// used to be shown as "proposer" silently, so an embedder's typo made a
+// socket caller look like a proposer token on the page a person decides
+// on, and nothing said so.
+func TokenRequester(via, id, name string) (Requester, error) {
+	switch via {
+	case ViaProposer:
 		via = ""
+	case "", ViaSocket, ViaSession:
+	default:
+		return Requester{}, fmt.Errorf("%w: token via %q: one of %q, %q, %q", ErrInvalid, via, ViaProposer, ViaSocket, ViaSession)
 	}
-	return Requester{Kind: RequesterToken, ID: "token:" + id, Name: name, Via: via}
+	return Requester{Kind: RequesterToken, ID: "token:" + id, Name: name, Via: via}, nil
 }
 
 // Label is the requester as a page shows it: "host: hz", "proposer: name",
@@ -400,7 +426,7 @@ func (r Requester) Label() string {
 	if r.Kind == RequesterToken {
 		via := r.Via
 		if via == "" {
-			via = "proposer"
+			via = ViaProposer
 		}
 		return via + ": " + r.Name
 	}

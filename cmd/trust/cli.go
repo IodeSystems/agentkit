@@ -344,6 +344,9 @@ func (a *app) report(v trust.View, asJSON, approvedIsOK bool) error {
 				line += " (output cut to its last part)"
 			}
 		}
+		if v.Refusal != "" {
+			line += ": " + v.Refusal
+		}
 		switch v.State {
 		case trust.StatePending:
 			line += ": waits for approval (" + v.URL + ")"
