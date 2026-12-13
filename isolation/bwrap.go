@@ -122,6 +122,9 @@ func (bwrapDriver) probe(userns bool) Probe {
 	} else {
 		p.Missing = append(p.Missing, "kernel:cgroup2")
 	}
+	// The host's GPUs (gpu.go): facts always, dev.gpu claims when the
+	// driver is whole; a box claims them only after its own check.
+	hostGPUs.probeGPUs(&p, false)
 	// Every claim above is measured here, now.
 	p.Provenance = probedAll(p.Guarantees)
 	return p
@@ -595,6 +598,10 @@ func (d bwrapDriver) prepareWith(spec Spec, ex ExecSpec, agent string, o bwrapNe
 		}
 	}
 	b.marks.cg = b.cg
+	if spec.gpu, err = planOf(spec); err != nil {
+		_, _, _ = b.release(false)
+		return nil, err
+	}
 	if b.argv, err = bwrapArgv(h, spec, ex, scratch); err != nil {
 		_, _, _ = b.release(false)
 		return nil, err
@@ -680,6 +687,7 @@ func (d bwrapDriver) startWith(ctx context.Context, spec Spec, agentPath string,
 			}
 			return b.cg.sample(), nil
 		},
+		Pids: b.marks.members,
 		SetLimits: func(l Limits) error {
 			if b.cg == nil {
 				return &UnavailableError{Kind: KindBwrap, Reason: "the box has no cgroup to set limits on"}
@@ -914,6 +922,7 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 		"--die-with-parent", "--new-session",
 		"--ro-bind", "/", "/",
 		"--dev", "/dev", "--proc", "/proc")
+	a = append(a, bwrapGPUArgs(spec.gpu)...)
 	if spec.Network == NetNone && h.dnsConf == "" {
 		a = append(a, "--unshare-net")
 	}

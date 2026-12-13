@@ -54,6 +54,10 @@ type Started struct {
 	// resolver's events (net.dns-deny) to sink from now on; the host sets
 	// one per box, and fills in Access.Box.
 	OnNetEvent func(sink func(Event))
+	// Pids, when set, is the box's live processes by host pid: what a
+	// GPU's compute apps are matched against (Usage.GPUs). Nil: not
+	// measured.
+	Pids func() []int
 }
 
 var (

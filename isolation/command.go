@@ -128,6 +128,11 @@ func Command(ctx context.Context, spec Spec, ex ExecSpec, opts ...CommandOptions
 	if err := unbuiltSpec(spec); err != nil {
 		return nil, err
 	}
+	if len(spec.GPUs) > 0 {
+		// A one-shot has no box agent to run the box's GPU check in
+		// (dev.gpu is measured per box) and no host to hold the card.
+		return nil, errors.New("isolation: Command refuses Spec.GPUs: a one-shot has no box agent to check its GPUs in, nor a host to hold them (Host.Acquire them)")
+	}
 	if err := unbuiltExec(ex); err != nil {
 		return nil, err
 	}
@@ -453,7 +458,7 @@ type boxNarrower interface {
 // forBox is p as a box with spec gets it from d: the shared narrowing,
 // the image rule (Spec.Image is docker's alone), then d's own.
 func forBox(d Driver, p Probe, spec Spec, hr *hostRules) Probe {
-	p = imageRule(narrow(declare(p, hr.declared), spec, hr.verified), spec)
+	p = gpuRule(imageRule(narrow(declare(p, hr.declared), spec, hr.verified), spec), spec)
 	if bn, ok := d.(boxNarrower); ok {
 		p = bn.narrowBox(p, spec)
 	}

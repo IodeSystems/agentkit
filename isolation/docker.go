@@ -472,6 +472,7 @@ func (d *dockerDriver) probe(measure bool) Probe {
 	if nf.egress || nf.none {
 		p.Guarantees = append(p.Guarantees, GNetPolicy)
 	}
+	hostGPUs.probeGPUs(&p, true) // gpu.go
 	p.Provenance = probedAll(p.Guarantees)
 	why := nf.domainsWhy
 	if why == "" {
@@ -973,6 +974,7 @@ func dockerCreateArgs(spec Spec, name, holder, agent string, labels []string) ([
 		a = append(a, "--cgroup-parent", slice)
 	}
 	a = append(a, dockerBinds(spec, agent)...)
+	a = append(a, dockerGPUArgs(spec.gpu)...)
 	keys := []string{}
 	for _, kv := range spec.Env {
 		k, _, ok := strings.Cut(kv, "=")
@@ -1952,6 +1954,20 @@ func (d *dockerDriver) Start(ctx context.Context, spec Spec, agentPath string) (
 	if err != nil {
 		return nil, err
 	}
+	// The box's GPUs: the host's plan with the driver's userspace, which
+	// must all be found (the box would have nodes and no library to use
+	// them with).
+	if spec.gpu, err = planOf(spec); err != nil {
+		return nil, err
+	}
+	if spec.gpu != nil {
+		gp := *spec.gpu
+		var miss []string
+		if gp.libs, miss = gpuUserspace(gp.smi); len(miss) > 0 {
+			return nil, &UnavailableError{Kind: KindDocker, Reason: "Spec.GPUs: the host's NVIDIA userspace is not all found (" + strings.Join(miss, ", ") + "): a docker box binds the host's libcuda, libnvidia-ml and nvidia-smi"}
+		}
+		spec.gpu = &gp
+	}
 	// A holder and its table: egress, or any preset with domain rules.
 	fenced := spec.Network == NetEgress || hasDomainRules(spec)
 	b, err := d.startBox(ctx, cli, inst, spec, agent, "box", fenced, fenced)
@@ -1975,6 +1991,7 @@ func (d *dockerDriver) Start(ctx context.Context, spec Spec, agentPath string) (
 		Stderr:     b.stderr.String,
 		Hostname:   b.name,
 		OnNetEvent: b.onNetEvent(),
+		Pids:       b.marks.members,
 		Bootstrap: func() error {
 			<-b.waited
 			b.mu.Lock()

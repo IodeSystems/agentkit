@@ -1500,3 +1500,101 @@ type MCPEntry struct{ Name string; Transport MCPTransport; Askable bool }
 - (a) A drop ends an open conn: reads and writes return `*HostUnavailableError` (also ErrGone under
   NoRedial), never a hang. A redial does not revive it.
 - (b) LocalHost.Close (so HostAgent.Close) closes every conn MCP handed out, without waiting for them.
+
+
+## 14. GPU exposure (Carl: v0.50.0, query AND compute level; aw4 + dun + the coordinator's review), AS BUILT
+
+isolation/gpu.go (+ gpu_test.go); hooks: Spec/BoxInfo/Usage/Capacity/Health fields (isolation.go),
+`Started.Pids` (driver.go), two guarantees + `Probe.GPUs` (guarantee.go), `lib:` Missing token + hint rows
+(hints.go), `gpuRule` in forBox and Command's refusal (command.go), the plan/hold/measure in
+LocalHost.Acquire, Capacity, Health, Usage, release (host.go), argv in bwrap.go and docker.go. No NVML
+binding: /proc and /dev, and the nvidia-smi CLI for queries.
+
+API:
+
+```go
+Spec.GPUs         []string // json "gpus": empty = none; ["all"]; else "GPU-…" UUIDs (nvidia-smi -L)
+Spec.GPUExclusive bool     // json "gpu_exclusive": only with GPUs
+Spec.GPUProfiling bool     // json "gpu_profiling": binds /dev/nvidia-uvm-tools; only with GPUs
+const GPUAll = "all"
+GDevGPU       = "dev.gpu"        // nvidia-smi -L in the box exits 0 and lists every requested card
+GDevGPUScoped = "dev.gpu-scoped" // no other card's /dev/nvidia<N> is present or openable in the box,
+                                 // and nvidia-smi -L lists exactly the requested cards
+type GPU struct{ UUID, Name, ComputeCap string; Minor int; PCI string; MemoryTotal int64; Index int }
+type GPUState struct{ GPU; Holders []GPUHolder; Missing bool }   // Capacity.GPUs, Health.GPUs
+type GPUHolder struct{ Box string; Exclusive bool }
+type GPUHold struct{ UUID string; Exclusive bool }               // BoxInfo.GPUs
+type GPUUsage struct{ UUID string; Memory Metric; Pids []int }   // Usage.GPUs (Box.Usage)
+type GPUBusyError struct{ UUID string; Holders []GPUHolder; Pids []int } // errors.Is(ErrBusy)
+Probe.GPUs []GPU; Health.GPUsMissing []string; Started.Pids func() []int
+```
+
+- **Default unchanged.** GPUs empty: the bwrap and docker argv are byte-identical to before (golden test,
+  checked against 3b6e859): no nvidia node, no driver bind, no /proc bind, no CUDA env.
+- **Validation.** `checkGPUSpec` (in unbuiltSpec, so Resolve, Acquire and a Filter's rewrite): "all" beside a
+  UUID, a UUID twice, a non-`GPU-` value, a `MIG-` UUID, GPUExclusive or GPUProfiling without GPUs: refused.
+  The plan (Resolve and Acquire) refuses a UUID not on this host, naming the host's; never another card.
+  Command refuses Spec.GPUs (no box agent to check in, no host to hold the card).
+- **Inventory.** `/proc/driver/nvidia/gpus/<pci>/information` ("GPU UUID", "Device Minor", "Bus Location",
+  "Model"), cross-checked with `nvidia-smi --query-gpu=uuid,pci.bus_id,name,compute_cap,memory.total,index`:
+  a UUID nvidia-smi puts at another PCI address (or one /proc lacks) fails the inventory, closed.
+- **Nodes bound** (bwrap `--dev-bind`; docker `--device src:dst:rw`): /dev/nvidiactl and /dev/nvidia-uvm
+  (required: a missing one fails Create, naming it), /dev/nvidia-modeset if present, /dev/nvidia-uvm-tools only
+  with GPUProfiling (profiling counters and the card's processes' unified-memory events, other boxes' and
+  the host's included), and only the chosen cards' /dev/nvidia<minor>. /dev/nvidia-caps is never bound (MIG
+  is out of scope; this host has nvidia-cap1/2 with MIG off) and the scoped check counts card nodes only.
+- **/proc.** bwrap: `--tmpfs /proc/driver/nvidia/gpus` then `--ro-bind` of each chosen card's entry back.
+  Docker cannot (runc refuses any mount inside /proc; no CAP_SYS_ADMIN in a rootless container): the other
+  cards' entries stay readable there, and dev.gpu-scoped rests on the measured listing (on driver 620.73.04
+  nvidia-smi lists only cards whose node it can open, measured in both).
+- **Docker userspace.** `nvidia-container-cli list --libraries` when installed (not on this host), else
+  `ldconfig -p` (this arch only), else the distros' lib dirs. Required: libcuda.so.1, libnvidia-ml.so.1,
+  nvidia-smi; optional: libnvidia-ptxjitcompiler.so.1, libnvidia-nvvm.so.4, libnvidia-gpucomp.so.<ver>,
+  libnvidia-tileiras.so.1 (what libcuda dlopens). Bound read-only at /usr/local/nvidia/lib64/<soname> and
+  /usr/local/nvidia/bin/nvidia-smi, LD_LIBRARY_PATH set unless the Spec sets it. Missing required pieces: the
+  docker probe does not claim dev.gpu (Missing `lib:…`/`bin:nvidia-smi`), the pick refuses, Start refuses.
+  The libraries' deps are glibc's, from the image: a musl image's check fails (no dev.gpu).
+- **Env.** CUDA_DEVICE_ORDER=PCI_BUS_ID and CUDA_VISIBLE_DEVICES=<UUIDs> unless Spec.Env sets them (the
+  caller wins). Indices renumber inside (the only card is device 0); host indices break; use UUIDs. A
+  convenience, not the wall: the wall is the nodes and the hidden /proc entries.
+- **Guarantees, per box, measured.** The bwrap and docker probes claim both when the driver is whole (the
+  host's word); `gpuRule` drops both for a box with no GPUs, drops dev.gpu-scoped for "all" (vacuous: no
+  other card; the safe reading is no claim) and for a Mount/Overlay/Tree that is or holds /dev (a docker bind
+  is not nodev), and makes lima, landlock, seatbelt and host unavailable for GPUs. After the box is up,
+  Acquire runs `nvidia-smi -L` IN the box and Stats every other card's node: Provided keeps only what that
+  saw, Probed, its Basis what nvidia-smi listed. A Require (or the Floor's) of a GPU guarantee the check did
+  not see fails Acquire, the box torn down and the hold freed. A Floor can require dev.gpu-scoped.
+- **Scoping.** Under cgroup v2 there is no devices file (an eBPF device program needs privileges a rootless
+  user lacks): bwrap's private /dev is what scopes. mknod of a char device needs CAP_MKNOD in the initial
+  user namespace: measured EPERM in a bwrap box and in a rootless docker container (which holds CAP_MKNOD in
+  its own namespace). bwrap's --bind/--ro-bind are nodev; both drivers set no_new_privs (nvidia-modprobe,
+  setuid, gains nothing).
+- **Contention.** Shared by default (two boxes on one UUID share it). GPUExclusive refuses (GPUBusyError,
+  ErrBusy) a card any box holds, and a shared request refuses a card held exclusively, naming the box; it
+  also runs `nvidia-smi --query-compute-apps=pid,used_memory,gpu_uuid` and refuses a card any host process
+  holds, naming the pid(s); a query that cannot run refuses the exclusive request (never assumed free).
+  Exclusive among boxes and host processes visible to NVML at Acquire; a process that opens the card later
+  is not prevented. dev.gpu-scoped is not exclusivity.
+- **Capacity / Health / List / Usage.** Capacity.GPUs: every card (the probes' cached facts, memory total)
+  with its holders. Health.GPUs from /proc only (no process run), a card the host had and lost `Missing`
+  and in GPUsMissing. BoxInfo.GPUs: the box's holds. Box.Usage: per card, the memory of compute apps whose
+  host pid is the box's (`Started.Pids`: boxMarks.members), Metric measured; when nvidia-smi or the pids
+  cannot be read, NotMeasured "gpu.memory" and no entry (never a 0). No utilization (NVML has none per
+  process without a sampling window).
+- **Boundaries, documented.** nvidiactl and nvidia-uvm are shared across every GPU box: a weaker boundary
+  than the CPU sandbox. GPU memory is not accounted or limited (no MIG, no cgroup GPU accounting): a box with
+  a card can use all of its memory. It is not promised to be scrubbed between processes.
+
+Ambiguities, safe reading taken: "all" never claims dev.gpu-scoped; a missing /dev/nvidia-uvm fails Create
+(CUDA needs it, the box cannot make it); a box whose check fails still runs without the claims unless they
+are required; Command refuses GPUs; MIG UUIDs are refused; docker's other-card /proc entries are visible
+(facts, not access) since runc forbids hiding them; uvm-tools only with GPUProfiling; libcudadebugger is not
+bound.
+
+Tests (real on this host, skip elsewhere): TestABoxWithNoGPUsSeesNoNvidiaNode,
+TestABoxWithOneCardSeesExactlyThatCard (the 5090: nvidia-smi -L exits 0 listing one, the 3080's node absent
+and unopenable, /proc lists one, env, Provided, Capacity holders, Health, Usage, freed at release),
+TestAllSeesEveryCardAndClaimsNoScope, TestAnUnknownGPUFailsCreate, TestAGPUBoxCannotMknodACardItWasNotGiven,
+TestExclusiveRefusesACardAHostProcessHoldsHere (ErrBusy naming the serving pid; query only),
+TestAGPUBoxWhoseCheckCannotRunClaimsNoGPU, TestADockerBoxWithOneCardSeesThatCard (a local ubuntu digest,
+never pulled), TestANoGPUBoxArgvIsByteIdentical; plus fake-driver/fake-nvidia-smi unit tests.
