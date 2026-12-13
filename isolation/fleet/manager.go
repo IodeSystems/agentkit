@@ -133,6 +133,11 @@ type Manager struct {
 	closed          bool
 	// handover: Handover ran; no new Acquire, the boxes run on.
 	handover bool
+	// unsaved is the taints whose save failed, by machine, until a retry
+	// lands them (record.go: taintLocked, unsavedSaver); unsavedKick wakes
+	// that retry.
+	unsaved     map[string][]isolation.Taint
+	unsavedKick chan struct{}
 	// pending counts connections before their hello, in all, by source, and
 	// those from sources no member enrolled from (strangers).
 	pending   int
@@ -240,6 +245,7 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 	}
 	m := &Manager{cfg: cfg, pools: map[string]*pool{}, members: map[string]*member{}, upgrades: map[string]chan upgradeBack{},
 		records: map[string]*MachineRecord{}, boxes: map[string]*placed{}, unresolved: map[string]*placed{}, changed: make(chan struct{}),
+		unsaved: map[string][]isolation.Taint{}, unsavedKick: make(chan struct{}, 1),
 		instance: cfg.Instance, bySource: map[string]int{}, knownSources: map[string]bool{}, knownKeys: map[string]bool{}, prehello: map[*securelink.Session]chan struct{}{}}
 	if m.instance == "" {
 		m.instance = crand.Text()
@@ -308,6 +314,8 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 	go m.scaler()
 	m.wg.Add(1)
 	go m.reconciler()
+	m.wg.Add(1)
+	go m.unsavedSaver()
 	return m, nil
 }
 
@@ -1107,17 +1115,24 @@ func (m *Manager) boxEndedAt(mb *member, in boxEnded) {
 }
 
 // loadAt is a member's member.load: the slots its other sessions hold.
+// A retiring member waits for this to read 0 (startRetireLocked): its
+// retirement starts here once the other Managers' boxes are gone.
 func (m *Manager) loadAt(mb *member, held int) {
 	m.mu.Lock()
 	mb.held = max(held, 0)
+	start := m.startRetireLocked(mb)
 	m.notifyLocked()
 	m.mu.Unlock()
 	m.event(Event{Kind: "member.load", Pool: mb.pool, Member: mb.id, Reason: fmt.Sprintf("%d slots held by its other sessions", held)})
+	if start {
+		go m.retire(mb, "its other managers' boxes are released")
+	}
 }
 
 func (m *Manager) drainedAt(mb *member) {
 	m.mu.Lock()
 	mb.drained = true
+	m.notifyLocked() // a retirement waits on it (emptied)
 	m.mu.Unlock()
 	m.event(Event{Kind: "member.drained", Pool: mb.pool, Member: mb.id})
 }
@@ -1327,22 +1342,32 @@ func (m *Manager) Undrain(ctx context.Context, member string) error {
 // isolation asks), or nothing is cleared. An ownerless taint is the
 // owner's only.
 func (m *Manager) Clear(ctx context.Context, member string) error {
+	// Every taint as stored now (another Manager on the Store may have
+	// added one) and every one held here unsaved: what is authorized and
+	// cleared is exactly this set. Read straight from the Store, not into
+	// the cache: nothing a caller who is then denied asks for may change
+	// what this Manager holds (a reload before the authorization was how
+	// a denied Clear once dropped a taint whose save had failed).
+	stored, ok, err := m.cfg.Store.LoadMachine(ctx, member)
+	if err != nil {
+		return fmt.Errorf("fleet: reload machine %s: %w", member, err)
+	}
 	m.mu.Lock()
 	mb := m.members[member]
-	// Every taint as stored now (another Manager on the Store may have
-	// added one): what is authorized and cleared is exactly this set.
-	rerr := m.reloadLocked(ctx, member)
-	var rec *MachineRecord
-	if r := m.records[member]; r != nil {
-		c := cloneRecord(*r)
-		rec = &c
+	unsaved := slices.Clone(m.unsaved[member])
+	pool := stored.Pool
+	if pool == "" && mb != nil {
+		pool = mb.pool
 	}
 	m.mu.Unlock()
-	if rerr != nil {
-		return rerr
-	}
-	if rec == nil {
+	if !ok && len(unsaved) == 0 {
 		return fmt.Errorf("fleet: member %s: %w", member, isolation.ErrNotFound)
+	}
+	taints := slices.Clone(stored.Tainted)
+	for _, t := range unsaved {
+		if !slices.ContainsFunc(taints, func(x isolation.Taint) bool { return x.Box == t.Box }) {
+			taints = append(taints, t)
+		}
 	}
 	var live []isolation.Taint
 	if mb != nil && !mb.gone {
@@ -1352,7 +1377,7 @@ func (m *Manager) Clear(ctx context.Context, member string) error {
 		}
 	}
 	if !isolation.IdentityFrom(ctx).Owner {
-		all := slices.Clone(rec.Tainted)
+		all := slices.Clone(taints)
 		for _, t := range live {
 			t.Box = member + "/" + t.Box
 			all = append(all, t)
@@ -1372,19 +1397,25 @@ func (m *Manager) Clear(ctx context.Context, member string) error {
 		}
 	}
 	// A merge, not the record from memory: the taints it read are removed
-	// from the record as stored, and one added since (not authorized here)
-	// stays.
+	// from the record as stored (reloaded now, after the authorization),
+	// and one added since (not authorized here) stays.
 	boxes := map[string]bool{}
-	for _, t := range rec.Tainted {
+	for _, t := range taints {
 		boxes[t.Box] = true
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	restore := m.forgetUnsavedLocked(member, boxes)
+	if err := m.reloadLocked(ctx, member); err != nil {
+		restore()
+		return err
+	}
 	if _, err := m.updateLocked(ctx, member, removeTaints(boxes)); err != nil {
+		restore()
 		return fmt.Errorf("fleet: clear %s: %w", member, err)
 	}
 	m.notifyLocked()
-	m.event(Event{Kind: "member.clear", Pool: rec.Pool, Member: member, Reason: "by " + isolation.IdentityFrom(ctx).ID})
+	m.event(Event{Kind: "member.clear", Pool: pool, Member: member, Reason: "by " + isolation.IdentityFrom(ctx).ID})
 	return nil
 }
 
@@ -1413,6 +1444,9 @@ func (m *Manager) allTaints(ctx context.Context) []isolation.Taint {
 	for _, r := range m.records {
 		recs = append(recs, cloneRecord(*r))
 	}
+	for id, ts := range m.unsaved { // held here, their save not landed yet
+		recs = append(recs, cloneRecord(MachineRecord{Instance: id, Tainted: ts}))
+	}
 	m.mu.Unlock()
 	lives := make([][]isolation.Taint, len(ms))
 	m.each(ctx, ms, func(ctx context.Context, i int, mb *member) error {
@@ -1435,6 +1469,7 @@ func (m *Manager) allTaints(ctx context.Context) []isolation.Taint {
 	for _, r := range recs {
 		for _, t := range r.Tainted {
 			if !seen[t.Box] {
+				seen[t.Box] = true
 				t.Report = isolation.CleanupReport{Box: t.Box}
 				out = append(out, t)
 			}
@@ -1495,7 +1530,7 @@ func (m *Manager) ClearTaint(ctx context.Context, box string) error {
 	}
 	m.mu.Lock()
 	mb := m.members[member]
-	rec := m.records[member]
+	hasRec := m.records[member] != nil || slices.ContainsFunc(m.unsaved[member], func(t isolation.Taint) bool { return t.Box == box })
 	m.mu.Unlock()
 	found := false
 	if mb != nil && !mb.gone {
@@ -1507,7 +1542,7 @@ func (m *Manager) ClearTaint(ctx context.Context, box string) error {
 			return err
 		}
 	}
-	if rec == nil {
+	if !hasRec {
 		if found {
 			return nil
 		}
@@ -1515,13 +1550,20 @@ func (m *Manager) ClearTaint(ctx context.Context, box string) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	wasUnsaved := slices.ContainsFunc(m.unsaved[member], func(t isolation.Taint) bool { return t.Box == box })
+	restore := m.forgetUnsavedLocked(member, map[string]bool{box: true})
 	recorded := false
 	next, err := m.updateLocked(ctx, member, func(r *MachineRecord) error {
 		recorded = slices.ContainsFunc(r.Tainted, func(t isolation.Taint) bool { return t.Box == box })
 		return removeTaints(map[string]bool{box: true})(r)
 	})
 	if err != nil {
+		restore()
 		return fmt.Errorf("fleet: clear taint %s: %w", box, err)
+	}
+	recorded = recorded || wasUnsaved
+	if next.Pool == "" && mb != nil {
+		next.Pool = mb.pool
 	}
 	if !recorded {
 		if found {

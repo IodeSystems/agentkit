@@ -7,7 +7,8 @@ package fleet
 // order so a refusal names the first rule that failed:
 //
 //   - it is up, not draining, not preempted, not retiring;
-//   - it is not tainted (MachineRecord.Tainted, or its own LocalHost's);
+//   - it is not tainted (MachineRecord.Tainted, one this Manager holds
+//     whose save failed (record.go, taintLocked), or its own LocalHost's);
 //   - it has a free slot;
 //   - its pool's limits allow another box (MaxUses, MaxAge);
 //   - its probes meet the Spec's policy, with the Attestor's guarantees as
@@ -231,8 +232,8 @@ func (m *Manager) checkLocked(mb *member, spec isolation.Spec, who isolation.Ide
 		return no(false, "member %s is preempted (its machine goes at %s)", mb.id, mb.preempt.UTC().Format(time.RFC3339))
 	case mb.draining || mb.retiring:
 		return no(false, "member %s is draining: %v", mb.id, isolation.ErrDraining)
-	case rec != nil && len(rec.Tainted) > 0:
-		return no(false, "member %s is tainted by %s (a person clears it: Manager.Clear)", mb.id, taintIDs(rec.Tainted))
+	case len(m.taintsLocked(mb.id)) > 0:
+		return no(false, "member %s is tainted by %s (a person clears it: Manager.Clear)", mb.id, taintIDs(m.taintsLocked(mb.id)))
 	case mb.used+mb.held >= mb.slots:
 		if mb.held > 0 {
 			return no(false, "member %s is full (%d slots, %d held by its other managers' sessions)", mb.id, mb.slots, mb.held)
@@ -264,6 +265,13 @@ func (m *Manager) checkLocked(mb *member, spec isolation.Spec, who isolation.Ide
 			return no(true, "pool %s is Ephemeral, which needs destroy; member %s is static and cannot be destroyed", mb.pool, mb.id)
 		}
 		return no(true, "member %s is static: it cannot be destroyed (After destroy is the default; wipe asks for the slot back)", mb.id)
+	}
+	if after == isolation.AfterDestroy && mb.held > 0 {
+		// Destroy ends the machine, and with it every box on it: the boxes
+		// of the member's other sessions (another Manager's: a handover's
+		// other half) are not this Manager's to end. Soft: they end, and
+		// the member's member.load says so.
+		return no(false, "member %s runs %d boxes of its other managers' sessions: After destroy would end them with the machine (wipe asks for the slot back)", mb.id, mb.held)
 	}
 	var tenants []Tenant
 	var hist isolation.MachineHistory
@@ -696,6 +704,19 @@ place:
 			m.mu.Unlock()
 		}
 		var ac *isolation.AtCapacityError
+		if errors.As(err, &ac) && ac.Name == slotsCapacity {
+			// The member is full across its managers: another Manager's
+			// box took the slot this one's hint (member.load) still
+			// counted free, and the member refused past its Slots
+			// (member.go, sessionHost.Acquire). It is full here until its
+			// next member.load says otherwise, and the Spec is placed
+			// again, elsewhere.
+			m.mu.Lock()
+			mb.held = max(mb.held, mb.slots-mb.used)
+			m.mu.Unlock()
+			m.event(Event{Kind: "box.place-retry", Pool: mb.pool, Member: mb.id, Reason: ac.Error()})
+			goto place
+		}
 		if errors.As(err, &ac) && strings.HasPrefix(ac.Name, "disk:") {
 			// The member is below a disk floor (isolation disk.go): it is
 			// at capacity, not failed. It takes nothing until its hint
@@ -988,15 +1009,8 @@ func (m *Manager) policyLocked(pb *placed, mb *member, rep *isolation.CleanupRep
 func (m *Manager) applyLocked(pb *placed, mb *member, taint string, retire bool) (string, bool) {
 	if taint != "" {
 		t := isolation.Taint{Box: pb.id, Owner: pb.owner, Labels: maps.Clone(pb.labels), At: clock()}
-		if _, err := m.updateLocked(context.Background(), mb.id, addTaint(t)); err != nil {
-			// Held in memory all the same: this Manager places nothing
-			// here, though a restart would forget it.
-			if rec := m.records[mb.id]; rec != nil {
-				c := cloneRecord(*rec)
-				_ = addTaint(t)(&c)
-				m.records[mb.id] = &c
-			}
-			taint += " (the taint was NOT saved: " + err.Error() + ")"
+		if err := m.taintLocked(context.Background(), mb.id, t); err != nil {
+			taint += " (the taint is NOT saved yet: " + err.Error() + "; it is held here and the save is retried)"
 		}
 	}
 	if retire {
@@ -1086,8 +1100,14 @@ func (m *Manager) askUnresolved(mb *member) {
 
 // startRetireLocked reports whether mb's retirement starts now: it is
 // retiring, empty and connected, and no retirement ran for it yet.
+//
+// Empty is every Manager's boxes, not only this one's: a slot the
+// member's other sessions hold (mb.held, member.load) is a box that a
+// terminate or a recreate would end, and it is not this Manager's. The
+// retirement waits for the member.load that says they are gone (loadAt
+// starts it then).
 func (m *Manager) startRetireLocked(mb *member) bool {
-	if !mb.retiring || mb.used > 0 || mb.gone || mb.retireStarted {
+	if !mb.retiring || mb.used > 0 || mb.held > 0 || mb.gone || mb.retireStarted {
 		return false
 	}
 	mb.retireStarted = true
@@ -1096,38 +1116,45 @@ func (m *Manager) startRetireLocked(mb *member) bool {
 
 // retire ends an empty member's machine: drained, then terminated (a
 // provider's: its desired count drops with it) or recreated (Static with
-// recreate: its history starts again, its taints stay).
+// recreate: see recreate).
+//
+// Nothing ends while any Manager's box runs there. startRetireLocked
+// waited for mb.held to read 0, but that is a hint: another Manager may
+// have placed a box since its last member.load. So the drain is the
+// member's (an admin's host.drain stops every session taking a box), and
+// the machine ends only once the member says that drain holds no box at
+// all (host.drained, which the member sends after the member.load of the
+// same change). A member that does not say so within the bound (another
+// Manager's box runs on) is not ended: it stays retiring and drained, and
+// the member.load that finds it empty starts the retirement again.
 func (m *Manager) retire(mb *member, why string) {
 	ctx, cancel := context.WithTimeout(m.ctx, 5*time.Minute)
 	defer cancel()
 	m.mu.Lock()
 	mb.draining, mb.retiring = true, true
+	mb.drained = false // the drain asked below is the one to hear from
 	p := m.pools[mb.pool]
 	m.mu.Unlock()
 	m.event(Event{Kind: "member.drain", Pool: mb.pool, Member: mb.id, Reason: why})
-	_ = mb.rh.Drain(ctx)
+	derr := mb.rh.Drain(ctx)
+	if !m.emptied(ctx, mb, derr) {
+		m.mu.Lock()
+		mb.retireStarted = false
+		held := mb.held
+		start := m.startRetireLocked(mb)
+		m.mu.Unlock()
+		m.event(Event{Kind: "member.retire-wait", Pool: mb.pool, Member: mb.id, Reason: fmt.Sprintf(
+			"%s: not ended while its other managers' sessions hold %d slots; it stays retiring, and ends once they are released", why, held)})
+		if start {
+			go m.retire(mb, why)
+		}
+		return
+	}
 	if sp := staticOf(p.Provider); sp != nil {
 		if sp.recreateFn == nil {
 			return
 		}
-		m.mu.Lock()
-		// The history starts again; the taints stay, and so do the GPU
-		// tenants (a recreated container runs on the same card).
-		_, _ = m.updateLocked(ctx, mb.id, func(r *MachineRecord) error {
-			if r.Instance == "" {
-				return errUnchanged
-			}
-			r.History = isolation.MachineHistory{ID: mb.id, Since: clock()}
-			r.Tenants = nil
-			return nil
-		})
-		m.mu.Unlock()
-		err := sp.recreateFn(ctx, mb.id)
-		reason := why
-		if err != nil {
-			reason += ": " + err.Error()
-		}
-		m.event(Event{Kind: "member.recreate", Pool: mb.pool, Member: mb.id, Reason: reason})
+		m.recreate(ctx, mb, sp, why)
 		return
 	}
 	if err := p.Provider.Terminate(ctx, mb.id); err != nil {
@@ -1146,6 +1173,93 @@ func (m *Manager) retire(mb *member, why string) {
 	m.event(Event{Kind: "member.terminate", Pool: mb.pool, Member: mb.id, Reason: why, Desired: p.desired})
 	_ = mb.rh.Close()
 	mb.sess.Close(errors.New("fleet: the member was terminated"))
+}
+
+// emptied waits, bounded by ctx, for mb to hold no box of any Manager's
+// after retire's drain: the member's host.drained with nothing held. A
+// member whose drain failed, or whose link is gone, can say nothing more:
+// the last word it said (mb.used, mb.held) decides.
+func (m *Manager) emptied(ctx context.Context, mb *member, derr error) bool {
+	for {
+		m.mu.Lock()
+		empty := mb.used == 0 && mb.held == 0
+		switch {
+		case mb.gone || derr != nil:
+			m.mu.Unlock()
+			return empty
+		case mb.drained && empty:
+			m.mu.Unlock()
+			return true
+		}
+		ch := m.changed
+		m.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+// The taint a recreate holds on its machine: "<member>/recreate-failed",
+// Via "recreate-failed", no Owner (the fleet owner's to clear).
+const (
+	recreateTaint     = "recreate-failed"
+	recreateFailedVia = "recreate-failed"
+)
+
+// recreate is a Static member's retirement: its recreate func, and then
+// its record starts again (History and Tenants reset; taints and GPU
+// tenants stay: a recreated container runs on the same card).
+//
+// The reset follows a recreate that SUCCEEDED, never precedes it: a
+// failed one left the machine as it was, with whatever its tenants left
+// there, and a record that forgot them would let another owner's Reuse
+// decide on a machine it was never meant to share. A failed recreate
+// taints the machine (Via "recreate-failed") for a person instead.
+//
+// That taint is taken BEFORE the recreate, and removed with the reset in
+// one compare-and-swap: the machine dials back in while its record still
+// names its old tenants, and without the taint a box placed on it before
+// the reset (by this Manager or another on the Store) would have its
+// tenant erased by that reset. A Manager that dies mid-recreate leaves
+// the taint: whether the machine was recreated is unknown, so a person
+// decides (Manager.Clear), as after a failed one.
+func (m *Manager) recreate(ctx context.Context, mb *member, sp *staticProvider, why string) {
+	guard := isolation.Taint{Box: mb.id + "/" + recreateTaint, Via: recreateFailedVia, At: clock()}
+	m.mu.Lock()
+	gerr := m.taintLocked(ctx, mb.id, guard)
+	m.mu.Unlock()
+	if err := sp.recreateFn(ctx, mb.id); err != nil {
+		m.event(Event{Kind: "member.recreate", Pool: mb.pool, Member: mb.id, Reason: why + ": " + err.Error()})
+		reason := "its recreate failed (" + err.Error() + "): the machine is as it was, its history and tenants stand, and a person clears it (Manager.Clear)"
+		if gerr != nil {
+			reason += " (the taint is NOT saved yet: " + gerr.Error() + "; it is held here and the save is retried)"
+		}
+		m.event(Event{Kind: "member.taint", Pool: mb.pool, Member: mb.id, Box: guard.Box, Reason: reason})
+		return
+	}
+	m.mu.Lock()
+	restore := m.forgetUnsavedLocked(mb.id, map[string]bool{guard.Box: true})
+	_, rerr := m.updateLocked(ctx, mb.id, func(r *MachineRecord) error {
+		if r.Instance == "" {
+			return errUnchanged
+		}
+		r.Tainted = slices.DeleteFunc(r.Tainted, func(t isolation.Taint) bool { return t.Box == guard.Box })
+		r.History = isolation.MachineHistory{ID: mb.id, Since: clock()}
+		r.Tenants = nil
+		return nil
+	})
+	if rerr != nil {
+		restore() // the record still names its tenants: the taint stays, for a person
+	}
+	m.notifyLocked()
+	m.mu.Unlock()
+	reason := why
+	if rerr != nil {
+		reason += ": recreated, but its record was not reset (" + rerr.Error() + "): it stays tainted " + recreateTaint + " for a person"
+	}
+	m.event(Event{Kind: "member.recreate", Pool: mb.pool, Member: mb.id, Reason: reason})
 }
 
 // scaler scales each provider pool down to Min: an empty member idle past
@@ -1177,7 +1291,10 @@ func (m *Manager) scaler() {
 		}
 		for _, mb := range m.liveLocked() {
 			p := m.pools[mb.pool]
-			if staticOf(p.Provider) != nil || mb.retiring || mb.used > 0 {
+			// Not a machine another Manager's box runs on (mb.held), nor one
+			// this Manager is not the host admin of: a terminate would end
+			// boxes that are not this Manager's (startRetireLocked, retire).
+			if staticOf(p.Provider) != nil || mb.retiring || mb.used > 0 || mb.held > 0 || !mb.hostAdmin {
 				continue
 			}
 			rec := m.records[mb.id]

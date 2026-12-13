@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/iodesystems/agentkit/isolation"
 )
@@ -164,4 +165,164 @@ func owners(ts []Tenant) int {
 		seen[t.Owner] = true
 	}
 	return len(seen)
+}
+
+// Taints whose save failed (secreview-2 H5).
+//
+// A taint is the only thing that keeps a dirty machine out of placement,
+// so one the Store refused is not dropped: it is held in m.unsaved, which
+// placement reads beside the record (taintsLocked) and which no reload
+// touches, because it is not the cache. That cache is replaced by every
+// reload (a conflict, a member's enroll, a Clear), and a taint kept only
+// in it was forgotten by the first one: a reconnecting member, or a Clear
+// that was then denied, put the machine back in placement. The save is
+// retried (unsavedSaver) until it lands, when other Managers on the Store
+// and this one's successor see it too; until then they cannot, which is
+// the one thing a Store that refuses writes costs.
+
+// unsavedRetryMin and unsavedRetryMax bound the retry of an unsaved
+// taint's save: doubling from min, never past max.
+const (
+	unsavedRetryMin = time.Second
+	unsavedRetryMax = time.Minute
+)
+
+// taintsLocked is every taint id's machine carries here: its record's and
+// the unsaved ones. m.mu is held.
+func (m *Manager) taintsLocked(id string) []isolation.Taint {
+	var out []isolation.Taint
+	if r := m.records[id]; r != nil {
+		out = slices.Clone(r.Tainted)
+	}
+	for _, t := range m.unsaved[id] {
+		if !slices.ContainsFunc(out, func(x isolation.Taint) bool { return x.Box == t.Box }) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// taintLocked saves t on id's record; a save that fails holds t in
+// m.unsaved (placement honours it at once) and wakes the retry. The error
+// is the save's, for the event. m.mu is held.
+func (m *Manager) taintLocked(ctx context.Context, id string, t isolation.Taint) error {
+	if _, err := m.updateLocked(ctx, id, addTaint(t)); err != nil {
+		if !slices.ContainsFunc(m.unsaved[id], func(x isolation.Taint) bool { return x.Box == t.Box }) {
+			t.Labels = maps.Clone(t.Labels)
+			m.unsaved[id] = append(m.unsaved[id], t)
+		}
+		select {
+		case m.unsavedKick <- struct{}{}:
+		default:
+		}
+		return err
+	}
+	return nil
+}
+
+// forgetUnsavedLocked drops the unsaved taints of id in boxes (a person
+// cleared them) and returns what puts them back, for a clear whose own
+// save then fails. m.mu is held.
+func (m *Manager) forgetUnsavedLocked(id string, boxes map[string]bool) (restore func()) {
+	var gone []isolation.Taint
+	keep := m.unsaved[id][:0:0]
+	for _, t := range m.unsaved[id] {
+		if boxes[t.Box] {
+			gone = append(gone, t)
+		} else {
+			keep = append(keep, t)
+		}
+	}
+	if len(keep) == 0 {
+		delete(m.unsaved, id)
+	} else {
+		m.unsaved[id] = keep
+	}
+	return func() {
+		for _, t := range gone {
+			if !slices.ContainsFunc(m.unsaved[id], func(x isolation.Taint) bool { return x.Box == t.Box }) {
+				m.unsaved[id] = append(m.unsaved[id], t)
+			}
+		}
+	}
+}
+
+// unsavedSaver retries the save of every unsaved taint, doubling its wait
+// from unsavedRetryMin to unsavedRetryMax while the Store refuses, and
+// says member.taint-saved for each that lands.
+func (m *Manager) unsavedSaver() {
+	defer m.wg.Done()
+	delay := unsavedRetryMin
+	for {
+		m.mu.Lock()
+		n := len(m.unsaved)
+		m.mu.Unlock()
+		if n == 0 {
+			delay = unsavedRetryMin
+			select {
+			case <-m.ctx.Done():
+				return
+			case <-m.unsavedKick:
+			}
+		}
+		t := time.NewTimer(delay)
+		select {
+		case <-m.ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+		if m.saveUnsaved() {
+			delay = min(delay*2, unsavedRetryMax)
+		} else {
+			delay = unsavedRetryMin
+		}
+	}
+}
+
+// saveUnsaved is one retry of every unsaved taint; it reports whether any
+// is still unsaved.
+func (m *Manager) saveUnsaved() (left bool) {
+	ctx, cancel := context.WithTimeout(m.ctx, time.Minute)
+	defer cancel()
+	var saved []Event
+	m.mu.Lock()
+	for _, id := range slices.Sorted(maps.Keys(m.unsaved)) {
+		ts := m.unsaved[id]
+		if m.records[id] == nil {
+			// No record cached: read the Store's, so the save below is
+			// made on it (a machine with no record at all keeps waiting
+			// for the enroll that makes one).
+			if err := m.reloadLocked(ctx, id); err != nil || m.records[id] == nil {
+				continue
+			}
+		}
+		_, err := m.updateLocked(ctx, id, func(r *MachineRecord) error {
+			changed := false
+			for _, t := range ts {
+				if addTaint(t)(r) == nil {
+					changed = true
+				}
+			}
+			if !changed {
+				return errUnchanged
+			}
+			return nil
+		})
+		if err != nil {
+			continue
+		}
+		delete(m.unsaved, id)
+		pool := m.records[id].Pool
+		for _, t := range ts {
+			saved = append(saved, Event{Kind: "member.taint-saved", Pool: pool, Member: id, Box: t.Box,
+				Reason: "the taint, held here since its save failed, is saved now"})
+		}
+	}
+	left = len(m.unsaved) > 0
+	m.mu.Unlock()
+	for _, ev := range saved {
+		m.event(ev)
+	}
+	return left
 }

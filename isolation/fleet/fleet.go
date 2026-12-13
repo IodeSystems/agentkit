@@ -319,8 +319,10 @@ type PoolInfo struct {
 
 // Event is a fleet event: member.upgrade, member.upgraded, member.enroll, member.refuse, member.replace,
 // member.detach, member.drain, member.undrain, member.drained,
-// member.drop, member.load, member.taint, member.clear, member.preempt,
-// member.terminate, member.recreate, manager.handover, pool.scale,
+// member.drop, member.load, member.taint, member.taint-saved (an unsaved
+// taint's retried save landed), member.clear, member.preempt,
+// member.terminate, member.recreate, member.retire-wait (a retirement held
+// back while other Managers' boxes run there), manager.handover, pool.scale,
 // box.place, box.release, box.reap (a box the Manager released on its
 // own: a canceled Acquire's, or one the sweep found).
 type Event struct {
