@@ -1,0 +1,58 @@
+package trust
+
+// Resolver puts trust behind isolation's (and mcpmgr's) secret seam: it
+// has isolation.SecretResolver's method set, so a host agent sets
+// LocalHostConfig.Secrets = &trust.Resolver{...} and a box's
+// SecretRef{Ref: "trust://GITHUB/token"} becomes a secret ask that waits
+// for a person (or a standing policy). This package does not import
+// isolation: the method set is the whole contract.
+//
+// Next steps, NOT built here: the profile grant layer (a box profile that
+// pre-approves refs), the broker (use without the value entering the box,
+// SecretRef.Broker), and host lifts (a box asking its host to run a lift).
+
+import (
+	"context"
+	"fmt"
+	"strings"
+)
+
+// ResolverScheme is the ref prefix a Resolver answers.
+const ResolverScheme = "trust://"
+
+// SecretResolver is isolation.SecretResolver's (and mcpmgr's) method set.
+type SecretResolver interface {
+	Resolve(ctx context.Context, ref string) (map[string]string, error)
+}
+
+// Resolver resolves trust://NAME[/KEY] refs through a Trust.
+type Resolver struct {
+	// Trust is any tier: an embedded Authority's Host, a Client.
+	Trust Trust
+	// Ctx is the context every ask carries (which box, for whom).
+	Ctx Context
+	// OnPending is told each ask that waits for a person.
+	OnPending OnPending
+	// Fallback resolves every other ref (nil: they are refused).
+	Fallback SecretResolver
+}
+
+// Resolve asks for ref's secret; NAME is every value, NAME/KEY one.
+func (r *Resolver) Resolve(ctx context.Context, ref string) (map[string]string, error) {
+	rest, ok := strings.CutPrefix(ref, ResolverScheme)
+	if !ok {
+		if r.Fallback != nil {
+			return r.Fallback.Resolve(ctx, ref)
+		}
+		return nil, fmt.Errorf("%w: %q is not a %s ref", ErrInvalid, ref, ResolverScheme)
+	}
+	name, key, sub := strings.Cut(rest, "/")
+	if !SecretNameRE.MatchString(name) || (sub && (key == "" || strings.Contains(key, "/"))) {
+		return nil, fmt.Errorf("%w: %q: want %sNAME or %sNAME/KEY", ErrInvalid, ref, ResolverScheme, ResolverScheme)
+	}
+	s, err := r.Trust.Secret(ctx, SecretAsk{Ref: rest, Ctx: r.Ctx, OnPending: r.OnPending})
+	if err != nil {
+		return nil, err
+	}
+	return s.Values, nil
+}
