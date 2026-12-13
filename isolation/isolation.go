@@ -7,6 +7,8 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -76,6 +78,21 @@ type Limits struct {
 
 // IsZero is true when no limit is set.
 func (l Limits) IsZero() bool { return l == Limits{} }
+
+// String is the limits set, as an Access Target names them
+// ("memory_max=1073741824 pids=64"); "" when none is.
+func (l Limits) String() string {
+	var parts []string
+	for _, f := range []struct {
+		name string
+		v    int64
+	}{{"memory_high", l.MemoryHigh}, {"memory_max", l.MemoryMax}, {"cpu_weight", l.CPUWeight}, {"pids", l.Pids}} {
+		if f.v != 0 {
+			parts = append(parts, f.name+"="+strconv.FormatInt(f.v, 10))
+		}
+	}
+	return strings.Join(parts, " ")
+}
 
 // Spec is what an engine asks for when it creates a box: policy, decided by
 // the engine, applied by a provider.
@@ -467,6 +484,24 @@ type Health struct {
 	Media map[Medium]int64 `json:"media,omitempty"`
 }
 
+// Redacted is h as a link that is not the host's owner sees it (host.health
+// over ServeHost; a fleet member's manager link without HostAdmin): each
+// disk's numbers stay (free, total, medium: what placement reads), its
+// path and its caches (names, budgets, reasons) go, and so do the
+// warnings, which name the owner's mounts and configuration. Load,
+// memory, pressure, box count, Tainted, GPUs and Media stay.
+func (h Health) Redacted() Health {
+	if len(h.Disk) > 0 {
+		ds := make([]DiskUsage, len(h.Disk))
+		for i, d := range h.Disk {
+			ds[i] = DiskUsage{Free: d.Free, Total: d.Total, Medium: d.Medium}
+		}
+		h.Disk = ds
+	}
+	h.Warnings = nil
+	return h
+}
+
 // Host is one machine's isolations: capacity, then boxes. A host agent
 // serves it; a Client speaks it over the wire.
 //
@@ -686,7 +721,13 @@ type Scope interface {
 
 	// Events replays the box's record from sequence from, then streams
 	// new events to fn until ctx is done: access (who opened which port,
-	// fetched which file), job ends, leases, edits.
+	// fetched which file), job ends, leases, edits. It is the BOX's
+	// record, kept and served by the agent inside it (box-agent, or a
+	// fleet member's): code that runs in the box can write, rewrite or
+	// withhold it. Use it to show what happened, not as an audit log;
+	// the host-side record of what each link was allowed to do is
+	// ServeHostConfig.Events (ServeConfig.Events for one scope), kept by
+	// the process serving the link.
 	Events(ctx context.Context, from int64, fn func(Event)) error
 }
 

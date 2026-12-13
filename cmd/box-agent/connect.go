@@ -29,6 +29,14 @@ package main
 //     against a successor's slots (fleet/member.go), but they do use the
 //     machine.
 //
+// Upgrades (design §17): with --upgrade-binary the manager may upgrade
+// this member (fleet.UpgradePolicy: a host admin link only, the binary
+// swapped at that path, which must be this binary); --release-key
+// (repeat: current and next) makes it SIGNED, taking only releases and
+// managers a release key signed. Without --upgrade-binary every upgrade
+// is refused. connect adopts a keep-boxes handover at start
+// (fleet.Resumed), so both modes are taken.
+//
 // A host that needs either embeds fleet.Member itself instead of running
 // connect: it builds its own isolation.LocalHost with Taints (a
 // TaintStore it persists) and Orphan (the bound for a box with no handle),
@@ -38,6 +46,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -47,6 +56,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -65,6 +75,8 @@ type connectOptions struct {
 	Declared *isolation.Declaration
 	Evidence []string // argv
 	Preempt  []string // argv
+	// Upgrade is --upgrade-binary and --release-key's policy; nil: none.
+	Upgrade *fleet.UpgradePolicy
 }
 
 // parseConnect reads connect's flags. Every one but the optional three is
@@ -74,8 +86,11 @@ func parseConnect(args []string, stderr io.Writer) (connectOptions, error) {
 	fs.SetOutput(stderr)
 	var o connectOptions
 	var declare, evidence, preempt string
-	var addrs, keys, admins multiFlag
+	var addrs, keys, admins, releaseKeys multiFlag
 	var noAdmin bool
+	var upgradeBin string
+	fs.StringVar(&upgradeBin, "upgrade-binary", "", "this member's binary, swapped in place by a manager's upgrade (absolute; its directory not group- or world-writable); default: no upgrade")
+	fs.Var(&releaseKeys, "release-key", "an ed25519 release key, base64 (repeat for a rotation): only releases and managers it signed upgrade this member")
 	fs.Var(&addrs, "manager", "a manager's host:port (repeat: one link each, paired with --manager-key in order)")
 	fs.Var(&keys, "manager-key", "a manager's static public key, base64 (pinned; repeat with --manager)")
 	fs.Var(&admins, "admin-key", "a manager key (base64) that is this member's host admin (repeat); default: a lone manager is")
@@ -142,6 +157,23 @@ func parseConnect(args []string, stderr io.Writer) (connectOptions, error) {
 		o.Declared = &d
 	}
 	o.Evidence, o.Preempt = strings.Fields(evidence), strings.Fields(preempt)
+	if len(releaseKeys) > 0 && upgradeBin == "" {
+		return o, errors.New("connect: --release-key without --upgrade-binary")
+	}
+	if upgradeBin != "" {
+		if !filepath.IsAbs(upgradeBin) {
+			return o, errors.New("connect: --upgrade-binary must be absolute")
+		}
+		pol := &fleet.UpgradePolicy{BinaryPath: upgradeBin, KeepBoxes: true}
+		for _, k := range releaseKeys {
+			b, err := base64.StdEncoding.DecodeString(k)
+			if err != nil || len(b) != ed25519.PublicKeySize {
+				return o, errors.New("connect: --release-key is not a base64 32-byte ed25519 key")
+			}
+			pol.ReleaseKeys = append(pol.ReleaseKeys, ed25519.PublicKey(b))
+		}
+		o.Upgrade = pol
+	}
 	return o, nil
 }
 
@@ -199,7 +231,7 @@ func runCmd(ctx context.Context, argv []string) ([]byte, error) {
 // memberConfig is o as a fleet.MemberConfig.
 func memberConfig(o connectOptions, kp securelink.Keypair, stderr io.Writer) fleet.MemberConfig {
 	cfg := fleet.MemberConfig{
-		Managers: o.Managers, Key: kp, Pool: o.Pool, Slots: o.Slots, Declared: o.Declared,
+		Managers: o.Managers, Key: kp, Pool: o.Pool, Slots: o.Slots, Declared: o.Declared, Upgrade: o.Upgrade,
 		Logf: func(format string, args ...any) { fmt.Fprintf(stderr, "box-agent: "+format+"\n", args...) },
 	}
 	if len(o.Evidence) > 0 {
@@ -223,6 +255,11 @@ func memberConfig(o connectOptions, kp securelink.Keypair, stderr io.Writer) fle
 
 // connect runs a fleet member until a signal, then releases its boxes.
 func connect(args []string) error {
+	// First: an upgrade's exec handed this process its boxes' descriptors.
+	res, err := fleet.Resumed()
+	if err != nil {
+		return err
+	}
 	o, err := parseConnect(args, os.Stderr)
 	if err != nil {
 		return err
@@ -231,7 +268,9 @@ func connect(args []string) error {
 	if err != nil {
 		return err
 	}
-	mem, err := fleet.NewMember(memberConfig(o, kp, os.Stderr))
+	mcfg := memberConfig(o, kp, os.Stderr)
+	mcfg.Resume = res
+	mem, err := fleet.NewMember(mcfg)
 	if err != nil {
 		return err
 	}
@@ -239,7 +278,7 @@ func connect(args []string) error {
 	if err != nil {
 		return err
 	}
-	h, err := isolation.NewLocalHost(isolation.LocalHostConfig{AgentPath: self, Declared: o.Declared,
+	h, err := res.LocalHost(isolation.LocalHostConfig{AgentPath: self, Declared: o.Declared,
 		// Every call reaches this host through the manager, which decided it.
 		Authorizer: fleet.ManagerDecides, OnEvent: mem.HostEvent})
 	if err != nil {

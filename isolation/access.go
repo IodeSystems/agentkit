@@ -138,6 +138,16 @@ const (
 	// reads that box's taint unredacted, so it never clears blind. The owner is asked about neither: its reads
 	// and clears always pass, and with no grant they stay the owner's only.
 	OpTaintClear = "host.clear-taint"
+	// OpUpgrade: a fleet manager's upgrade of a member's binary (design
+	// §17). Asked of the fleet Manager's Authorizer for a non-owner caller
+	// (Target the member), and of the member's Ceiling (Target the
+	// version; TargetLabels from, to, os, arch, mode, allow_downgrade).
+	OpUpgrade = "host.upgrade"
+	// OpSetLimits: a box.setlimits on a served handle (Target the limits
+	// asked, Limits.String). Sideways for anyone but the box's owner, so a
+	// link granted only open on another's box cannot resize it (shrink its
+	// memory to an OOM) unless the Authorizer allows this op too.
+	OpSetLimits = "box.setlimits"
 )
 
 // Verdict is an Authorizer's answer.

@@ -14,8 +14,19 @@ package isolation
 //   - net.policy: NetFull is the host's network, no rule enforced.
 //   - cache.no-poison: a read-write Mount whose source is, holds or is held
 //     by an owner's cache (XDG cache, Go build and module caches, pnpm,
-//     npm) writes it from inside.
-//   - fs.hide-host-data: a Mount, Overlay lower or Tree that is, or holds,
+//     npm) writes it from inside. So does EVERY read-write named mount
+//     (HostPolicy.Mounts, wherever its Src is): it is keyed by owner or
+//     label, never by box, so it is SHARED by the owner's boxes (a label
+//     scope: by every box of that label), and what one box writes there
+//     the next one reads (box A plants a go-build action entry, box B
+//     links it). A Cache budget says outright that it is a cache. The
+//     Verified path below is the only way such a mount keeps the claim,
+//     and only as declared.
+//   - fs.hide-host-data: NetFull is the host's network namespace, and so
+//     the host's ABSTRACT unix sockets (@/tmp/.X11-unix/X0, D-Bus's, any
+//     daemon's that binds one), which no mount hides: reachable from a
+//     NetFull box, measured (a host X server answered). A Mount, Overlay
+//     lower or Tree that is, or holds,
 //     a hidden directory or $HOME shows all of it (a Mount of /tmp shows
 //     every process's files and sockets). Anything inside /run, and a
 //     socket anywhere, is a daemon's (docker's, ssh-agent's, D-Bus's): the
@@ -61,8 +72,9 @@ import (
 // forSpec is p narrowed to what a box with spec gets.
 func forSpec(p Probe, spec Spec) Probe { return narrow(p, spec, nil) }
 
-// narrow is forSpec with the host owner's Verified statements: verified
-// maps an index of spec.Mounts (a named mount, resolved) to its statement.
+// narrow is forSpec with the host owner's named mounts: verified maps the
+// index in spec.Mounts of every READ-WRITE named mount (resolved) to its
+// Verified statement, "" when it has none.
 func narrow(p Probe, spec Spec, verified map[int]string) Probe {
 	drop := map[Guarantee]bool{}
 	// poisonBy is the Verified statements whose mounts drop
@@ -74,6 +86,7 @@ func narrow(p Probe, spec Spec, verified map[int]string) Probe {
 	}
 	if spec.Network == NetFull {
 		drop[GNetPolicy] = true
+		drop[GFSHideHostData] = true // the host's abstract unix sockets
 	}
 	home, _ := os.UserHomeDir()
 	caches := cachePaths(home)
@@ -126,16 +139,20 @@ func narrow(p Probe, spec Spec, verified map[int]string) Probe {
 				drop[GFSWriteScoped] = true
 			}
 		}
+		_, named := verified[i] // a RW named mount: shared by the owner's boxes
 		for _, c := range caches {
 			if under(src, c) || under(c, src) {
-				drop[GCacheNoPoison] = true
-				if v := verified[i]; v != "" {
-					if !slices.Contains(poisonBy, v) {
-						poisonBy = append(poisonBy, v)
-					}
-				} else {
-					unverified = true
+				named = true
+			}
+		}
+		if named {
+			drop[GCacheNoPoison] = true
+			if v := verified[i]; v != "" {
+				if !slices.Contains(poisonBy, v) {
+					poisonBy = append(poisonBy, v)
 				}
+			} else {
+				unverified = true
 			}
 		}
 		for _, g := range gitRO {

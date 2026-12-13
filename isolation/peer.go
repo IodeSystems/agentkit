@@ -6,10 +6,15 @@ package isolation
 // control. wire.go documents the methods; this file knows framing, ids,
 // streams and errors, not what a method means.
 //
-// Framing is one JSON object per line, read with bufio.Reader.ReadSlice's
-// growable sibling (ReadBytes), never a Scanner: a frame is unbounded (a
-// 64 KiB stream chunk in base64 is ~88 KiB) and a Scanner's token cap would
-// cut it (mcpmgr learned the same).
+// Framing is one JSON object per line, read with bufio.Reader.ReadSlice
+// into a growing buffer (readLine), never a Scanner: a Scanner stops for
+// good at its token cap, and a legitimate frame (an fs.read answer of
+// MaxRead in base64) is ~22 MiB. But the buffer is BOUNDED: a frame is read
+// whole before it can be decoded, so an unbounded read lets any far end
+// (before the handshake it is no one: a fleet Manager's member link takes
+// any key in a non-Paired pool) grow this end's heap with bytes that carry
+// no newline. Past LinkOptions.MaxFrame (64 KiB before the handshake) the
+// link fails with ErrFrameLimit.
 
 import (
 	"bufio"
@@ -19,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -71,6 +77,16 @@ type Peer struct {
 	done   chan struct{}
 	err    error
 	once   sync.Once
+
+	// Handing a link over across an exec (handover.go): serving counts
+	// the far end's calls being served; freezing makes the read loop stop
+	// at its read deadline and keep what it read of the next frame
+	// (carry, then frozen closed); wfrozen refuses every write after.
+	serving  atomic.Int64
+	freezing atomic.Bool
+	wfrozen  atomic.Bool
+	frozen   chan struct{}
+	carry    []byte
 }
 
 // Hello is the handshake each side sends.
@@ -250,10 +266,20 @@ func (p *Peer) write(f *frame) error {
 	b = append(b, '\n')
 	p.wmu.Lock()
 	defer p.wmu.Unlock()
-	select {
-	case <-p.done:
+	// p.ctx, not p.done: fail cancels p.ctx FIRST, and that cancel is
+	// what wakes every in-flight handler. Checking p.done alone left a
+	// window (cancel, then rw.Close, then close(done)) in which a handler
+	// that returned on its canceled ctx still got its reply onto the wire:
+	// the far end's pending call then SUCCEEDED, with whatever a canceled
+	// handler returns (often nil), after this end was closed, instead of
+	// failing with ErrClosed (TestClosingTheLinkFailsPendingCalls, about 1
+	// in 75 under -race). A write that took wmu before the cancel is one a
+	// handler finished before Close and is still sent.
+	if p.ctx.Err() != nil {
 		return ErrClosed
-	default:
+	}
+	if p.wfrozen.Load() {
+		return ErrClosed // handed over: the successor writes on this link
 	}
 	if _, err := p.rw.Write(b); err != nil {
 		go p.fail(fmt.Errorf("%w: %v", ErrClosed, err))
@@ -312,12 +338,54 @@ func (p *Peer) Notify(method string, params any) error {
 	return p.write(&frame{Method: method, Params: raw})
 }
 
+// readLine reads one '\n'-terminated line of at most max bytes (the newline
+// counted), or what is left at the end of r. Over max it stops reading and
+// returns ErrFrameLimit: what it buffered is at most max plus r's buffer.
+func readLine(r *bufio.Reader, max int) ([]byte, error) {
+	var line []byte
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if len(line)+len(chunk) > max {
+			return nil, fmt.Errorf("%w: a frame over %d bytes", ErrFrameLimit, max)
+		}
+		line = append(line, chunk...)
+		if err != bufio.ErrBufferFull {
+			return line, err
+		}
+	}
+}
+
+// frameLimit is the most one frame may be: helloFrame until the handshake
+// (the far end is not anyone yet), then this end's MaxFrame.
+func (p *Peer) frameLimit(helloDone bool) int {
+	switch {
+	case !helloDone:
+		return helloFrame
+	case p.cfg.link.MaxFrame > 0:
+		return p.cfg.link.MaxFrame
+	}
+	return defaultMaxFrame
+}
+
 func (p *Peer) readLoop(role string) {
 	inflight := map[int64]context.CancelFunc{}
 	var imu sync.Mutex
+	// helloDone: the server end answered isolation.hello, or the client
+	// end read its first response (dialPeer's hello is its first call,
+	// and it sends nothing else until the answer).
 	helloDone := false
 	for {
-		line, err := p.r.ReadBytes('\n')
+		// Capped (readLine): a stranger's endless line is a link failure,
+		// not the heap. On a handover's deadline readLine returns what it
+		// read of the frame, which the successor gets as the carry.
+		line, err := readLine(p.r, p.frameLimit(helloDone))
+		if err != nil && p.freezing.Load() && errors.Is(err, os.ErrDeadlineExceeded) {
+			// A handover (handover.go): what was read of the next frame
+			// goes to the successor with the link, unparsed.
+			p.carry = line
+			close(p.frozen)
+			return
+		}
 		if len(line) > 0 {
 			var f frame
 			if jerr := json.Unmarshal(line, &f); jerr != nil {
@@ -351,7 +419,9 @@ func (p *Peer) readLoop(role string) {
 				imu.Lock()
 				inflight[id] = cancel
 				imu.Unlock()
+				p.serving.Add(1)
 				go func(f frame) {
+					defer p.serving.Add(-1)
 					defer func() {
 						imu.Lock()
 						delete(inflight, id)
@@ -362,8 +432,12 @@ func (p *Peer) readLoop(role string) {
 						_ = p.reply(f.ID, nil, fmt.Errorf("%w: %s", ErrNotImplemented, f.Method))
 						return
 					}
-					res, herr := p.handler(ctx, p, f.Method, f.Params)
+					var after afterReply
+					res, herr := p.handler(context.WithValue(ctx, afterReplyKey{}, &after), p, f.Method, f.Params)
 					_ = p.reply(f.ID, res, herr)
+					if after.f != nil {
+						after.f(herr == nil)
+					}
 				}(f)
 			case f.Method != "": // a notification
 				switch f.Method {
@@ -383,6 +457,9 @@ func (p *Peer) readLoop(role string) {
 					}
 				}
 			case f.ID != nil: // a response
+				if !p.isServer() {
+					helloDone = true
+				}
 				p.pmu.Lock()
 				ch := p.pending[*f.ID]
 				delete(p.pending, *f.ID)
@@ -396,7 +473,7 @@ func (p *Peer) readLoop(role string) {
 			if errors.Is(err, io.EOF) {
 				p.fail(ErrClosed)
 			} else {
-				p.fail(fmt.Errorf("%w: %v", ErrClosed, err))
+				p.fail(fmt.Errorf("%w: %w", ErrClosed, err))
 			}
 			return
 		}
@@ -879,4 +956,22 @@ func (s *Stream) closeLocal(err error) {
 	}
 	s.cond.Broadcast()
 	s.mu.Unlock()
+}
+
+type afterReplyKey struct{}
+
+type afterReply struct{ f func(ok bool) }
+
+// AfterReply runs f once the reply to the call ctx is serving has been
+// written (ok: the reply was a result, not an error), on the handler's
+// goroutine. It is how a handler acts only after its caller has the
+// answer: an upgrade whose restart would close the link before the
+// reply was on it. False when ctx is not a call's.
+func AfterReply(ctx context.Context, f func(ok bool)) bool {
+	a, _ := ctx.Value(afterReplyKey{}).(*afterReply)
+	if a == nil {
+		return false
+	}
+	a.f = f
+	return true
 }

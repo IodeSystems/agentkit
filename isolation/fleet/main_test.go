@@ -25,13 +25,19 @@ import (
 
 // TestMain lets the test binary be the box agent: KindHost runs
 // `<agent> box`, and the members pass this executable as the agent.
+//
+// The upgrade tests (upgrade_test.go) also run it as a member process
+// (FLEETTEST_MEMBER) and as a release's binary: a copy of it with a
+// trailer naming its version and behavior, answering upgrade-check and
+// upgrade-watch through isolation.MaybeServeBoxAgent as any embedder's
+// binary does.
 func TestMain(m *testing.M) {
-	if len(os.Args) == 2 && os.Args[1] == "box" {
-		if err := isolation.BoxAgentMain(); err != nil {
-			fmt.Fprintln(os.Stderr, "box agent:", err)
-			os.Exit(1)
-		}
-		os.Exit(0)
+	if len(os.Args) == 2 && os.Args[1] == "upgrade-check" {
+		isolation.BuildVersion, _ = trailer()
+	}
+	isolation.MaybeServeBoxAgent() // box, dns, upgrade-check, upgrade-watch: serves and exits
+	if cfg := os.Getenv(memberEnv); cfg != "" {
+		os.Exit(memberMain(cfg))
 	}
 	os.Exit(m.Run())
 }
@@ -351,6 +357,10 @@ type memberOpt struct {
 	ceiling func(ctx context.Context, a isolation.Access) error
 	// served wraps the member's served host (a test's fault).
 	served func(isolation.Host) isolation.Host
+	// upgrade and version are the member's MemberConfig.Upgrade and
+	// Version.
+	upgrade *UpgradePolicy
+	version string
 }
 
 // testMember is one running member.
@@ -496,7 +506,7 @@ func (f *fixture) startMember(o memberOpt) *testMember {
 		dial = f.dial
 	}
 	mem, err := NewMember(MemberConfig{Managers: links, Dial: dial, Key: tm.key, Pool: o.pool,
-		Slots: o.slots, Declared: o.declared, Preempt: o.preempt, Ceiling: o.ceiling})
+		Slots: o.slots, Declared: o.declared, Preempt: o.preempt, Ceiling: o.ceiling, Upgrade: o.upgrade, Version: o.version})
 	if err != nil {
 		f.t.Fatal(err)
 	}

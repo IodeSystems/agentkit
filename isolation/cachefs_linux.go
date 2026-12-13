@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"strconv"
 	"syscall"
 	"time"
 	"unsafe"
@@ -22,6 +23,10 @@ type linuxDir struct {
 	// refuses past cacheMaxDepth (errTooDeep) rather than spend the host
 	// agent's fds on one.
 	depth int
+	// mode, when restore, is the permission bits the directory had before
+	// child made it enterable: put back at close.
+	mode    uint32
+	restore bool
 }
 
 // cacheMaxDepth is the deepest child opens: a cache's real layout is a few
@@ -99,6 +104,16 @@ func (d *linuxDir) child(name string) (cacheDir, error) {
 		return nil, errTooDeep
 	}
 	fd, err := syscall.Openat(d.fd, name, dirFlags, 0)
+	var mode uint32
+	restore := false
+	if err == syscall.EACCES {
+		// A directory its (same-uid) writer made unreadable (chmod 000):
+		// its bytes must still count against a budget and still be
+		// deletable (security review, 2026-12-13: a 000 directory hid
+		// 64 MiB from ScratchMax and from the go-build trimmer).
+		fd, mode, err = openUnreadable(d.fd, d.dev, name)
+		restore = err == nil
+	}
 	if err != nil {
 		return nil, &fs.PathError{Op: "openat", Path: name, Err: err}
 	}
@@ -108,10 +123,62 @@ func (d *linuxDir) child(name string) (cacheDir, error) {
 		return nil, &fs.PathError{Op: "fstat", Path: name, Err: err}
 	}
 	if uint64(st.Dev) != d.dev {
+		if restore {
+			_ = syscall.Fchmod(fd, mode)
+		}
 		syscall.Close(fd)
 		return nil, errCrossDevice
 	}
-	return &linuxDir{f: os.NewFile(uintptr(fd), name), fd: fd, dev: d.dev, depth: d.depth + 1}, nil
+	return &linuxDir{f: os.NewFile(uintptr(fd), name), fd: fd, dev: d.dev, depth: d.depth + 1, mode: mode, restore: restore}, nil
+}
+
+// oPath is O_PATH (the same value on every Linux arch Go supports but
+// alpha/parisc/sparc, which it does not): package syscall does not name it.
+const oPath = 0x200000
+
+// unreadableTries bounds the race with a writer that chmods the directory
+// back between this chmod and the open.
+const unreadableTries = 3
+
+// openUnreadable opens dirfd's name, a directory this uid cannot read or
+// search, by first giving its owner rwx: an O_PATH|O_NOFOLLOW handle pins
+// the inode (never a link: O_DIRECTORY on a link is ENOTDIR), it is checked
+// to be a directory on dev, and the chmod and the open both go through
+// that handle's /proc/self/fd entry, so no rename swapped in after the
+// check redirects either. It returns the directory's permission bits as
+// they were, for close to put back: a measure changes nothing it reads.
+func openUnreadable(dirfd int, dev uint64, name string) (int, uint32, error) {
+	err := error(syscall.EACCES)
+	for range unreadableTries {
+		pfd, perr := syscall.Openat(dirfd, name, oPath|syscall.O_NOFOLLOW|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+		if perr != nil {
+			return -1, 0, perr
+		}
+		var st syscall.Stat_t
+		if perr = syscall.Fstat(pfd, &st); perr != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR || uint64(st.Dev) != dev {
+			syscall.Close(pfd)
+			if perr == nil {
+				perr = syscall.EACCES
+			}
+			return -1, 0, perr
+		}
+		mode := st.Mode & 0o7777
+		magic := "/proc/self/fd/" + strconv.Itoa(pfd)
+		if perr = syscall.Chmod(magic, mode|0o700); perr != nil {
+			syscall.Close(pfd)
+			return -1, 0, perr // not ours (EPERM), or no /proc
+		}
+		fd, oerr := syscall.Open(magic, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+		syscall.Close(pfd)
+		if oerr == nil {
+			return fd, mode, nil
+		}
+		err = oerr
+		if oerr != syscall.EACCES {
+			break
+		}
+	}
+	return -1, 0, err
 }
 
 // atRemoveDir is AT_REMOVEDIR: unlinkat as rmdir. syscall.Unlinkat takes
@@ -180,7 +247,12 @@ func (d *linuxDir) rename(oldName, newName string) error {
 	return nil
 }
 
-func (d *linuxDir) close() error { return d.f.Close() }
+func (d *linuxDir) close() error {
+	if d.restore {
+		_ = syscall.Fchmod(d.fd, d.mode)
+	}
+	return d.f.Close()
+}
 
 // statfsOf is path's file system: free (to an unprivileged user) and total
 // bytes, and its st_dev.

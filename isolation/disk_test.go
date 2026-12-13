@@ -53,6 +53,7 @@ func lexists(p string) bool { _, err := os.Lstat(p); return err == nil }
 // and statfs the real one with free and total replaced when set.
 type testDisk struct {
 	*diskManager
+	cfg  LocalHostConfig
 	mu   sync.Mutex
 	evs  []Event
 	free atomic.Int64
@@ -80,9 +81,50 @@ func newTestDisk(t *testing.T, cfg LocalHostConfig) *testDisk {
 		}
 		return free, total, dev, err
 	}
-	td.diskManager = d
+	td.diskManager, td.cfg = d, cfg
 	t.Cleanup(d.close)
 	return td
+}
+
+// untrimmedHere is the platform's half of a trim test. Where trimming is
+// supported it returns false and the caller asserts the trim. Where it is
+// not (darwin: package syscall has no fd-relative delete, cachefs.go) it
+// asserts what the design promises instead and returns true: every entry
+// in keep is still there, no disk.trim event was sent, each cache was
+// MEASURED (numbers and a time) with errTrimUnsupported as its Reason, and
+// Health warns that caches are measured, never trimmed. Skipping blindly
+// would hide a darwin trimmer that deletes by path, or one that stops
+// measuring; both would be a regression of the documented behavior.
+func (td *testDisk) untrimmedHere(t *testing.T, keep ...string) bool {
+	t.Helper()
+	if trimSupported {
+		return false
+	}
+	for _, p := range keep {
+		if !lexists(p) {
+			t.Errorf("%s was deleted on a platform that never trims", p)
+		}
+	}
+	if ev := td.events("disk.trim"); len(ev) != 0 {
+		t.Errorf("disk.trim events on a platform that never trims: %+v", ev)
+	}
+	for _, c := range td.caches {
+		c.mu.Lock()
+		measured, bytes, reason := c.measured, c.bytes, c.reason
+		c.mu.Unlock()
+		if measured.IsZero() || bytes <= 0 {
+			t.Errorf("cache %s was not measured: %d bytes at %v", c.name, bytes, measured)
+		}
+		if reason != errTrimUnsupported.Error() {
+			t.Errorf("cache %s's reason is %q, want that it is never trimmed here", c.name, reason)
+		}
+	}
+	var hl Health
+	(&LocalHost{cfg: td.cfg, disk: td.diskManager}).diskHealth(&hl)
+	if !slices.Contains(hl.Warnings, "caches are measured, never trimmed, on this platform") {
+		t.Errorf("Health does not warn that caches are never trimmed: %q", hl.Warnings)
+	}
+	return true
 }
 
 func (td *testDisk) events(kind string) []Event {
@@ -123,6 +165,13 @@ func TestAGoBuildTrimTouchesOnlyGoBuildEntries(t *testing.T) {
 	td := newTestDisk(t, goBuildMount(src, CacheBudget{Kind: CacheGoBuild, MaxAge: time.Hour}))
 	td.measure(td.caches[0])
 	td.enforce(td.caches[0])
+	var all []string
+	for _, p := range append(append(slices.Clone(keep), gone...), "01/exe-d") {
+		all = append(all, filepath.Join(c, p))
+	}
+	if td.untrimmedHere(t, all...) {
+		return
+	}
 	for _, p := range keep {
 		if !lexists(filepath.Join(c, p)) {
 			t.Errorf("%s was deleted: only *-a and *-d in 00..ff are Go's to trim", p)
@@ -148,6 +197,9 @@ func TestATrimNeverTouchesAnEntryYoungerThanMinAge(t *testing.T) {
 	c := td.caches[0]
 	td.measure(c)
 	td.enforce(c)
+	if td.untrimmedHere(t, filepath.Join(root, "old"), filepath.Join(root, "young")) {
+		return
+	}
 	if lexists(filepath.Join(root, "old")) {
 		t.Error("the old entry was kept over a 1-byte cap")
 	}
@@ -636,6 +688,9 @@ func TestPressureTrimsTheOldestHoursAcrossCaches(t *testing.T) {
 	td.tot.Store(total)
 	td.free.Store(floor - need)
 	td.trimPressure(lowFS{path: a, dev: td.caches[0].dev, total: total, floor: floor})
+	if td.untrimmedHere(t, filepath.Join(a, "x"), filepath.Join(b, "y"), filepath.Join(a, "z")) {
+		return
+	}
 	if lexists(filepath.Join(a, "x")) || lexists(filepath.Join(b, "y")) {
 		t.Error("the two oldest hours were kept under pressure")
 	}

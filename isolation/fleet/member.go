@@ -79,6 +79,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -102,8 +103,10 @@ type ManagerLink struct {
 	// HostAdmin grants this manager the member's host-wide acts: a
 	// member-wide drain, every taint (read and clear), Reprobe, and the
 	// root box (still capped by the Ceiling, and asked only by a
-	// SingleOwner pool's Manager). Without it a manager acts on its own
-	// boxes only and never destroys the machine.
+	// SingleOwner pool's Manager), and the root box's MCP servers
+	// (host.mcp, host.mcp-list). Without it a manager acts on its own
+	// boxes only (their own MCP servers included) and never destroys the
+	// machine.
 	HostAdmin bool
 }
 
@@ -156,6 +159,16 @@ type MemberConfig struct {
 	// same (key, instance) before a new one may replace it (welcome).
 	// 0 = 10 s.
 	PingTimeout time.Duration
+	// Upgrade is the member's own rules for a manager's upgrade of its
+	// binary (memberupgrade.go); nil refuses every upgrade.
+	Upgrade *UpgradePolicy
+	// Version is this binary's version, told at hello and compared by an
+	// upgrade's downgrade guard; "" = isolation.AgentVersion().
+	Version string
+	// Resume is the state an upgrade's exec handed this process
+	// (Resumed): its boxes' owners, the box ends not yet told, and the
+	// upgrade's outcome to report. nil: none.
+	Resume *Resume
 }
 
 // ManagerDecides is a fleet member's Authorizer: every call reaches the
@@ -202,6 +215,9 @@ type msession struct {
 	flush    chan struct{} // box ends to send (cap 1)
 	cl       *securelink.ResumeClient
 	detach   chan struct{} // a transport dropped (cap 1)
+	// cert and certSig are the manager's certificate, from member.welcome
+	// (an upgrade of a signed member needs it).
+	cert, certSig []byte
 }
 
 func (ms *msession) owner() owner { return owner{key: ms.l.key, instance: ms.instance} }
@@ -234,6 +250,18 @@ type Member struct {
 	// silent handler. Atomic: the ping handler takes no lock (a slow link's
 	// liveness must not wait on the member's busiest mutex).
 	pingHold atomic.Pointer[chan struct{}]
+
+	// The upgrade (memberupgrade.go): one in flight (upgrading), its
+	// member-wide drain (upDrain), the outcome owed to the upgrading
+	// link's next hello (owed), and Run's restart requests.
+	upgrading bool
+	upDrain   bool
+	owed      *owedUpgrade
+	restartCh chan *restartReq
+	// rwg is the runners of Run's current round (a member.redial's too).
+	rwg *sync.WaitGroup
+	// runCancel ends the current round's runners (m.mu held to call it).
+	runCancel context.CancelFunc
 }
 
 // keptEnd is one box's final report, kept for member.box-report.
@@ -254,7 +282,7 @@ func NewMember(cfg MemberConfig) (*Member, error) {
 		return nil, errors.New("fleet: MemberConfig.Pool is required")
 	}
 	m := &Member{cfg: cfg, ready: make(chan struct{}), owners: map[string]owner{}, pending: map[owner][]boxEnded{},
-		ends: map[string]keptEnd{}}
+		ends: map[string]keptEnd{}, restartCh: make(chan *restartReq)}
 	seen := map[string]bool{}
 	for i, l := range cfg.Managers {
 		if len(l.Key) != 32 {
@@ -262,6 +290,9 @@ func NewMember(cfg MemberConfig) (*Member, error) {
 		}
 		if l.Addr == "" {
 			return nil, fmt.Errorf("fleet: MemberConfig.Managers[%d].Addr is required", i)
+		}
+		if err := isolation.CheckSecureID(l.Name, l.Key); err != nil {
+			return nil, fmt.Errorf("fleet: MemberConfig.Managers[%d].Name: %w", i, err)
 		}
 		ml := &mlink{cfg: l, key: securelink.KeyID(l.Key)}
 		ml.cfg.Key = slices.Clone(l.Key)
@@ -271,6 +302,11 @@ func NewMember(cfg MemberConfig) (*Member, error) {
 		}
 		seen[ml.id.ID] = true
 		m.links = append(m.links, ml)
+	}
+	if cfg.Resume != nil {
+		m.resume(cfg.Resume)
+	} else {
+		m.resumeFromDisk()
 	}
 	return m, nil
 }
@@ -493,11 +529,18 @@ func (h sessionHost) Capacity(ctx context.Context) (isolation.Capacity, error) {
 	return c, nil
 }
 
+// Health is the member's; without HostAdmin its disk paths, caches and
+// warnings are redacted (Health.Redacted): they are the machine's, and a
+// manager that acts on its own boxes only reads the numbers.
 func (h sessionHost) Health(ctx context.Context) (isolation.Health, error) {
 	if err := h.ceil(ctx, isolation.Access{Op: "host.health"}); err != nil {
 		return isolation.Health{}, err
 	}
-	return h.m.host.Health(ctx)
+	hl, err := h.m.host.Health(ctx)
+	if err != nil || h.ms.l.cfg.HostAdmin {
+		return hl, err
+	}
+	return hl.Redacted(), nil
 }
 
 func (h sessionHost) Endpoints(ctx context.Context) ([]isolation.EndpointInfo, error) {
@@ -521,7 +564,7 @@ func (h sessionHost) Resolve(ctx context.Context, spec isolation.Spec) (isolatio
 
 func (h sessionHost) Acquire(ctx context.Context, spec isolation.Spec) (isolation.Box, isolation.Resolution, error) {
 	h.m.mu.Lock()
-	d := h.ms.draining || h.m.adminDrain != nil || !h.m.preempted.IsZero()
+	d := h.ms.draining || h.m.adminDrain != nil || !h.m.preempted.IsZero() || h.m.upDrain
 	scoped := h.ms.instance != ""
 	h.m.mu.Unlock()
 	if d {
@@ -593,14 +636,30 @@ func (h sessionHost) Root(ctx context.Context) (isolation.Box, error) {
 	return h.m.host.Root(ctx)
 }
 
+// MCP is the member's ROOT box's server name (Host.MCP is root-scoped): a
+// process the member's person configured, unconfined on the machine, as
+// the root box is. So it is a host admin's only, as Root is, and capped by
+// the Ceiling. Before, only the Ceiling was asked and the member's host
+// then decided with ManagerDecides (it allows), so a manager without
+// HostAdmin reached the member's root servers. A box's own servers (a box
+// this session acquired, opened through its handle: mcp.* inside the
+// box's scope) are not this call and are not gated here.
 func (h sessionHost) MCP(ctx context.Context, name string) (isolation.MCPConn, error) {
+	if !h.ms.l.cfg.HostAdmin {
+		return isolation.MCPConn{}, fmt.Errorf("fleet: member: root MCP server %s: %v: %w", name, errNotAdmin, isolation.ErrDenied)
+	}
 	if err := h.ceil(ctx, isolation.Access{Op: "mcp.open", Box: "root", Target: name}); err != nil {
 		return isolation.MCPConn{}, err
 	}
 	return h.m.host.MCP(ctx, name)
 }
 
+// MCPList is the root box's servers: a host admin's only, as MCP is (the
+// names are the person's configuration).
 func (h sessionHost) MCPList(ctx context.Context) ([]isolation.MCPEntry, error) {
+	if !h.ms.l.cfg.HostAdmin {
+		return nil, fmt.Errorf("fleet: member: host.mcp-list: %v: %w", errNotAdmin, isolation.ErrDenied)
+	}
 	if err := h.ceil(ctx, isolation.Access{Op: "host.mcp-list"}); err != nil {
 		return nil, err
 	}
@@ -752,31 +811,61 @@ var _ isolation.Host = sessionHost{}
 // Run serves h to every manager until ctx ends: per link it dials, starts
 // a session, says hello, keeps it (resuming its transport), and dials
 // again (jittered backoff, up to 30 s) once the link has no session left.
-// It returns ctx's error.
+// It returns ctx's error, or ErrUpgradeRestart after an upgrade through
+// UpgradePolicy.Restart. An upgrade's exec in place never returns.
 func (m *Member) Run(ctx context.Context, h isolation.Host) error {
 	m.mu.Lock()
-	m.host, m.runCtx = h, ctx
+	m.host = h
+	owed := m.owed
 	m.mu.Unlock()
 	if m.cfg.Preempt != nil {
 		go m.watchPreempt(ctx)
 	}
-	var wg sync.WaitGroup
-	for _, l := range m.links {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			m.runner(ctx, l, false)
-		}()
+	if owed != nil && !owed.comeBackBy.IsZero() {
+		go m.comebackWatch(ctx, owed)
 	}
-	<-ctx.Done()
-	m.mu.Lock()
-	ss := slices.Clone(m.sessions)
-	m.mu.Unlock()
-	for _, ms := range ss {
-		ms.s.Close(errors.New("fleet: the member stopped"))
+	for {
+		rctx, rcancel := context.WithCancel(ctx)
+		wg := &sync.WaitGroup{}
+		m.mu.Lock()
+		m.runCtx, m.runCancel, m.rwg = rctx, rcancel, wg
+		for _, l := range m.links {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				m.runner(rctx, l, false)
+			}()
+		}
+		m.mu.Unlock()
+		var req *restartReq
+		select {
+		case <-ctx.Done():
+		case req = <-m.restartCh:
+		}
+		m.mu.Lock()
+		rcancel() // under m.mu: a member.redial adds to wg only before it
+		ss := slices.Clone(m.sessions)
+		m.mu.Unlock()
+		why := errors.New("fleet: the member stopped")
+		if req != nil {
+			why = errors.New("fleet: the member restarts (an upgrade)")
+		}
+		for _, ms := range ss {
+			ms.s.Close(why)
+		}
+		wg.Wait()
+		if req == nil {
+			return ctx.Err()
+		}
+		err := m.restart(req)
+		if req.watchdog != nil {
+			go func() { _, _ = req.watchdog.Wait() }()
+		}
+		if err != nil {
+			return err
+		}
+		m.logf("fleet member: serving again after an upgrade that did not restart the process")
 	}
-	wg.Wait()
-	return ctx.Err()
 }
 
 // errDuplicate is a hello the manager answered as a duplicate of a live
@@ -893,7 +982,8 @@ func (m *Member) open(ctx context.Context, l *mlink) (*msession, error) {
 func (m *Member) hello(ctx context.Context, ms *msession) error {
 	hctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	hello := isolation.MemberHello{Pool: m.cfg.Pool, Slots: m.cfg.Slots, Declared: m.cfg.Declared, HostAdmin: ms.l.cfg.HostAdmin}
+	hello := isolation.MemberHello{Pool: m.cfg.Pool, Slots: m.cfg.Slots, Declared: m.cfg.Declared, HostAdmin: ms.l.cfg.HostAdmin,
+		Version: m.version(), OS: runtime.GOOS, Arch: runtime.GOARCH}
 	caps, err := m.host.Capacity(hctx)
 	if err != nil {
 		return fmt.Errorf("fleet: the member's capacity: %w", err)
@@ -910,6 +1000,13 @@ func (m *Member) hello(ctx context.Context, ms *msession) error {
 	// it after.
 	m.mu.Lock()
 	hello.Held = m.heldOthersLocked(owner{key: ms.l.key})
+	owed := m.owed
+	if owed != nil && owed.key == ms.l.key {
+		u := owed.u
+		hello.Upgrade = &u
+	} else {
+		owed = nil
+	}
 	m.mu.Unlock()
 	var w memberWelcome
 	if err := ms.peer.Call(hctx, "member.hello", hello, &w); err != nil {
@@ -925,6 +1022,9 @@ func (m *Member) hello(ctx context.Context, ms *msession) error {
 		return fmt.Errorf("fleet: the manager's hello reply names instance %q, its member.welcome %q", w.Instance, ms.instance)
 	}
 	m.logf("fleet member: enrolled as %s in pool %s on %s (instance %s)", w.Member, w.Pool, ms.l.id.ID, w.Instance)
+	if owed != nil {
+		m.told(owed) // the manager has the upgrade's outcome
+	}
 	signal(ms.load)
 	return nil
 }
@@ -964,6 +1064,7 @@ func (m *Member) welcome(ms *msession, w memberWelcome) error {
 	}
 	m.mu.Lock()
 	ms.instance = w.Instance
+	ms.cert, ms.certSig = slices.Clone(w.Cert), slices.Clone(w.CertSig)
 	ms.live = true
 	m.sessions = append(m.sessions, ms)
 	close(m.ready)
@@ -1033,13 +1134,21 @@ func (m *Member) calls(ms *msession) map[string]func(context.Context, json.RawMe
 		},
 		"member.redial": func(context.Context, json.RawMessage) (any, error) {
 			m.mu.Lock()
-			ctx := m.runCtx
-			m.mu.Unlock()
+			ctx, wg := m.runCtx, m.rwg
 			if ctx == nil || ctx.Err() != nil {
+				m.mu.Unlock()
 				return nil, isolation.ErrClosed
 			}
-			go m.runner(ctx, ms.l, true)
+			wg.Add(1)
+			m.mu.Unlock()
+			go func() {
+				defer wg.Done()
+				m.runner(ctx, ms.l, true)
+			}()
 			return nil, nil
+		},
+		"member.upgrade": func(ctx context.Context, raw json.RawMessage) (any, error) {
+			return m.upgradeCall(ctx, ms, raw)
 		},
 		"member.bye": func(ctx context.Context, _ json.RawMessage) (any, error) {
 			return nil, m.bye(ctx, ms)

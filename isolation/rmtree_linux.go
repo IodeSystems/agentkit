@@ -33,10 +33,6 @@ import (
 	"syscall"
 )
 
-// oPath is O_PATH (linux/fcntl.h): an fd to the inode with no read
-// permission needed; package syscall does not export it.
-const oPath = 0x200000
-
 // rmMaxDepth is the deepest a removal walks before it lifts a subtree up.
 const rmMaxDepth = 64
 

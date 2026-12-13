@@ -139,7 +139,7 @@ func TestAllowRulesBecomeNftLinesAheadOfTheReject(t *testing.T) {
 	if !slices.Equal(lines, want) {
 		t.Errorf("got\n%s", strings.Join(lines, "\n"))
 	}
-	table := egressTable(lines)
+	table := egressTable(lines, nil)
 	if strings.Index(table, want[0]) > strings.Index(table, "reject") {
 		t.Error("an allow line comes after the reject")
 	}
