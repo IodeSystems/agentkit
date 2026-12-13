@@ -1161,7 +1161,7 @@ func (d *dockerDriver) reapDead(ctx context.Context, cli dockerCLI, self *docker
 		if !dead {
 			continue
 		}
-		if _, err := cli.run(ctx, nil, append([]string{"rm", "-f"}, ids...)...); err != nil && !noSuch(err) {
+		if err := cli.removeContainers(ctx, removeWait, true, ids...); err != nil {
 			errs = append(errs, err)
 		} else {
 			reaped = append(reaped, ids...)
@@ -1862,8 +1862,9 @@ func (b *dockerBox) release() (CleanupReport, error) {
 			}
 		}
 		for _, n := range b.names() {
-			if _, err := b.cli.run(ctx, nil, "rm", "-f", n); err != nil && !noSuch(err) &&
-				!strings.Contains(strings.ToLower(err.Error()), "already in progress") {
+			// An in-progress removal (the --rm, or a peer's reaper) is
+			// left to awaitGone below, which waits for every name.
+			if _, err := b.cli.run(ctx, nil, "rm", "-f", n); err != nil && !noSuch(err) && !removalInProgress(err) {
 				errs = append(errs, err)
 			}
 		}

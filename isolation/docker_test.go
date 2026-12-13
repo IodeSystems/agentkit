@@ -598,6 +598,28 @@ func fakeDocker(scenario string, args []string) int {
 		return 2
 	}
 	switch args[2] {
+	case "rm":
+		// "in-progress": another remover has it (the daemon's answer to a
+		// second rm); "stuck": the same, and it never goes; "refused":
+		// a removal the daemon will not do.
+		switch scenario {
+		case "in-progress", "stuck":
+			fmt.Fprintf(os.Stderr, "Error response from daemon: removal of container %s is already in progress\n", args[len(args)-1])
+			return 1
+		case "refused":
+			fmt.Fprintf(os.Stderr, "Error response from daemon: cannot remove container %q: device or resource busy\n", args[len(args)-1])
+			return 1
+		}
+	case "inspect":
+		// After the other remover finished: no such container.
+		if scenario == "in-progress" {
+			fmt.Fprintf(os.Stderr, "Error: No such container: %s\n", args[len(args)-1])
+			return 1
+		}
+		if scenario == "stuck" {
+			fmt.Println(args[len(args)-1])
+			return 0
+		}
 	case "info":
 		opts := []string{"name=seccomp,profile=builtin"}
 		if scenario == "rootless" {
