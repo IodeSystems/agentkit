@@ -246,12 +246,47 @@ func TestSyscallClaimNeedsEveryCanaryAndTheFilterShownInstalled(t *testing.T) {
 		{"no canary", p, nil, false},
 		{"observe", &SyscallPolicy{Preset: SysPresetSecure, Mode: SysObserve}, []sysCanaryCheck{rep, inst}, false},
 	} {
-		basis, why := sysJudge(c.p, boxSyscallsResult{Support: sup, Canaries: c.chks})
+		basis, why := sysJudge(KindDocker, c.p, boxSyscallsResult{Support: sup, Canaries: c.chks})
 		if (basis != "") != c.claim {
 			t.Errorf("%s: basis %q why %q", c.name, basis, why)
 		}
 		if c.claim && !strings.Contains(basis, c.p.Label()) {
 			t.Errorf("%s: the basis does not name the profile: %s", c.name, basis)
 		}
+	}
+}
+
+// A bwrap or lima box claims proc.syscalls only on calls its listener
+// SAW: a canary denied ahead of the policy (Outer) and a filter count are
+// what a planted trampoline answering every canary itself shows too
+// (secreview-3 C1), and no outer filter is expected there. Docker keeps
+// the outer path: its own profile answers first.
+func TestSyscallBwrapAndLimaRefuseAClaimTheListenerNeverSaw(t *testing.T) {
+	p := &SyscallPolicy{Preset: SysPresetSecure}
+	sup := sysSupport{Seccomp: true, Notify: true, Continue: true, Arch: "x86_64"}
+	rep := sysCanaryCheck{Name: "io_uring_setup", Want: linuxENOSYS, Got: linuxENOSYS, Baseline: linuxEFAULT, Reported: true, OK: true}
+	outer := sysCanaryCheck{Name: "io_uring_setup", Want: linuxENOSYS, Got: linuxEPERM, Baseline: linuxEPERM, Outer: true, OK: true}
+	ruleRep := sysCanaryCheck{Name: "unshare", Flag: "CLONE_NEWUSER", Want: linuxEPERM, Got: linuxEPERM, Baseline: 0, Reported: true, OK: true}
+	ruleOuter := sysCanaryCheck{Name: "unshare", Flag: "CLONE_NEWUSER", Want: linuxEPERM, Got: linuxEPERM, Baseline: linuxEPERM, Outer: true, OK: true}
+	inst := sysCanaryCheck{Name: "Seccomp_filters", Installed: true, Got: 3, Baseline: 2, OK: true}
+	for _, k := range []Kind{KindBwrap, KindLima} {
+		for _, c := range []struct {
+			name  string
+			chks  []sysCanaryCheck
+			claim bool
+		}{
+			{"reported", []sysCanaryCheck{rep, ruleRep, inst}, true},
+			{"outer then reported", []sysCanaryCheck{outer, rep, ruleRep, inst}, true},
+			{"outer and the count: nothing reported", []sysCanaryCheck{outer, inst}, false},
+			{"the rule unreported", []sysCanaryCheck{rep, ruleOuter, inst}, false},
+		} {
+			basis, why := sysJudge(k, p, boxSyscallsResult{Support: sup, Canaries: c.chks})
+			if (basis != "") != c.claim {
+				t.Errorf("%s %s: basis %q why %q", k, c.name, basis, why)
+			}
+		}
+	}
+	if basis, why := sysJudge(KindDocker, p, boxSyscallsResult{Support: sup, Canaries: []sysCanaryCheck{outer, ruleOuter, inst}}); basis == "" {
+		t.Errorf("docker: outer denials and the count no longer claim: %s", why)
 	}
 }

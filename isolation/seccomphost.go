@@ -174,8 +174,12 @@ func sysRule(p Probe, spec Spec) Probe {
 type hostSys struct {
 	mu     sync.Mutex
 	policy SyscallPolicy
-	seen   int64         // the newest record seq the watch handed on
-	wake   chan struct{} // closed (and replaced) at each
+	// unknown: policy is the Spec's, not the box's live one (a handover
+	// that carried none: BoxHandover.Syscalls). The barrier works on it;
+	// an update is refused (UpdateSyscalls).
+	unknown bool
+	seen    int64         // the newest record seq the watch handed on
+	wake    chan struct{} // closed (and replaced) at each
 }
 
 func newHostSys(p SyscallPolicy) *hostSys { return &hostSys{policy: p, wake: make(chan struct{})} }
@@ -233,6 +237,10 @@ func (hs *hostSys) waitSeen(seq int64) {
 // barrier is seen, not raced.
 var sysTestHooks atomic.Pointer[struct{ watch, waiting func() }]
 
+// sysMeasureHook lets a test fail an update AFTER the box's agent took
+// its policy and measured it: the undo path, deterministic.
+var sysMeasureHook atomic.Pointer[func(box string) error]
+
 // sysFlushProc is an exec of a filtered box whose Wait returns once its
 // denials (ExitStatus.Syscalls) reached OnEvent.
 type sysFlushProc struct {
@@ -281,19 +289,30 @@ func (b *localBox) sysFlush() {
 // sysMeasure sends p to the box's agent and measures it there: the
 // canaries pass, or proc.syscalls is not claimed. It returns the claim's
 // basis ("" when not claimed) and why not.
-func sysMeasure(ctx context.Context, sc *RemoteScope, p *SyscallPolicy) (basis, why string, err error) {
+func sysMeasure(ctx context.Context, sc *RemoteScope, kind Kind, p *SyscallPolicy) (basis, why string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	var res boxSyscallsResult
 	if err := sc.Peer().Call(ctx, "box.syscalls", boxSyscallsParams{Policy: p, Canary: true}, &res); err != nil {
 		return "", "", fmt.Errorf("isolation: box.syscalls: %w", err)
 	}
-	basis, why = sysJudge(p, res)
+	basis, why = sysJudge(kind, p, res)
 	return basis, why, nil
 }
 
-// sysJudge is the claim from what the box measured: a basis, or why not.
-func sysJudge(p *SyscallPolicy, res boxSyscallsResult) (basis, why string) {
+// sysOuterKinds are the kinds where a canary's call denied AHEAD of the
+// policy counts toward the claim: docker, whose default profile answers
+// first where both deny (its ERRNO outranks our user notification). In
+// a bwrap box (a lima guest's included) no filter is ours to expect
+// above the policy's, so the claim rests on what the listener SAW: an
+// unreported denial there is a filter we did not install, or a canary
+// that was not ours (secreview-3 C1: a planted trampoline answered every
+// canary itself), and it never stands in for the listener's report.
+var sysOuterKinds = []Kind{KindDocker}
+
+// sysJudge is the claim from what a box of kind measured: a basis, or why
+// not.
+func sysJudge(kind Kind, p *SyscallPolicy, res boxSyscallsResult) (basis, why string) {
 	facts := fmt.Sprintf("%s; arch %s; %s", p.Label(), res.Support.Arch, res.Support.detail())
 	if len(res.NotOnArch) > 0 {
 		facts += "; named but not on " + res.Support.Arch + ": " + strings.Join(res.NotOnArch, ", ")
@@ -309,6 +328,8 @@ func sysJudge(p *SyscallPolicy, res boxSyscallsResult) (basis, why string) {
 	}
 	var seen []string
 	installed := false
+	outerOK := slices.Contains(sysOuterKinds, kind)
+	reported := false
 	for _, c := range res.Canaries {
 		if c.Installed {
 			if c.OK {
@@ -326,6 +347,10 @@ func sysJudge(p *SyscallPolicy, res boxSyscallsResult) (basis, why string) {
 		if c.Flag != "" {
 			w += "(" + c.Flag + ")"
 		}
+		reported = reported || c.Reported
+		if !outerOK && !c.Reported && c.Flag != "" {
+			return "", fmt.Sprintf("the canary %s was denied and the listener never saw it: a %s box claims only what its listener reported; %s", w, kind, facts)
+		}
 		how := "reported by the listener"
 		switch {
 		case c.Outer:
@@ -337,6 +362,9 @@ func sysJudge(p *SyscallPolicy, res boxSyscallsResult) (basis, why string) {
 		// answered other than the unfiltered call does.
 		installed = installed || c.Reported || (!c.Outer && c.Got != c.Baseline)
 		seen = append(seen, fmt.Sprintf("%s returned %s (%s)", w, errnoName(c.Got), how))
+	}
+	if !outerOK && !reported {
+		return "", fmt.Sprintf("no canary call reached the listener: a %s box claims only what its listener reported (%s); %s", kind, strings.Join(seen, ", "), facts)
 	}
 	if !installed {
 		return "", "the canary's calls were denied, and nothing showed this policy's filter installed (no call reached the listener, no Seccomp_filters count): " + strings.Join(seen, ", ") + "; " + facts
@@ -354,7 +382,7 @@ func startSyscalls(ctx context.Context, sc *RemoteScope, spec Spec, floor Policy
 		pv = withSysClaim(pv, "")
 		return pv, nil, err
 	}
-	basis, why, err := sysMeasure(ctx, sc, p)
+	basis, why, err := sysMeasure(ctx, sc, pv.Kind, p)
 	if err != nil {
 		return pv, nil, err
 	}
@@ -442,12 +470,24 @@ func (h *LocalHost) UpdateSyscalls(ctx context.Context, box string, u SyscallUpd
 	if err := h.owns(ctx, b, "syscalls"); err != nil {
 		return err
 	}
+	// One update at a time per box, from its read of the policy to its
+	// store (secreview-3 M5): two that both read the same policy would
+	// each measure and store their own layers on it, and the first's
+	// tightening would be gone from the second's store while the agent
+	// runs the second's. The measure is inside it: the agent's policy and
+	// this record change together.
+	b.sysMu.Lock()
+	defer b.sysMu.Unlock()
 	var cur *SyscallPolicy
 	hs := b.sys.Load()
 	if hs != nil {
 		hs.mu.Lock()
 		c := hs.policy
+		unknown := hs.unknown
 		hs.mu.Unlock()
+		if unknown {
+			return fmt.Errorf("isolation: box %s: its live system-call policy is not known to this host (it was handed over without one): an update would be made on the Spec's, which may be looser than what the box runs; release the box", b.id)
+		}
 		cur = &c
 	}
 	next, loosens, err := u.apply(cur)
@@ -461,12 +501,25 @@ func (h *LocalHost) UpdateSyscalls(ctx context.Context, box string, u SyscallUpd
 			return err
 		}
 	}
-	basis, why, err := sysMeasure(ctx, b.scope, &next)
+	basis, why, err := sysMeasure(ctx, b.scope, b.pv.Kind, &next)
+	if hk := sysMeasureHook.Load(); hk != nil && err == nil {
+		err = (*hk)(b.id)
+	}
 	if err == nil && basis == "" && slices.Contains(b.pv.Guarantees, GProcSyscalls) {
 		err = fmt.Errorf("isolation: box %s claims %s and the updated policy would not: %s", b.id, GProcSyscalls, why)
 	}
 	if err != nil {
-		// Undo in the box: the old policy (or none) for the next exec.
+		if cur == nil {
+			// The box had no filter. An undo would be box.syscalls with no
+			// policy, which turns the agent's filter OFF for every exec
+			// after it: never sent (secreview-3 M1). The agent keeps what
+			// the update set, if it set anything, and this record says the
+			// update's policy, the tighter of the two the box can be
+			// running, so a later update starts from it.
+			b.sys.Store(newHostSys(next))
+			return err
+		}
+		// Undo in the box: the old policy for the next exec.
 		uctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		_ = b.scope.Peer().Call(uctx, "box.syscalls", boxSyscallsParams{Policy: cur}, nil)
 		cancel()

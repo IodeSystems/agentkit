@@ -714,7 +714,13 @@ type SyscallEvent struct {
 	// it ran).
 	Action SyscallAction `json:"action"`
 	Errno  int           `json:"errno"`
-	Mode   SyscallMode   `json:"mode"`
+	// WouldErrno is what enforce returns for the call under the policy
+	// (ENOSYS, EPERM, a rule's errno), in both modes: an observe run's
+	// Errno is 0 (the call ran), and what a caller does when the call
+	// fails depends on which errno it gets (most fall back on ENOSYS, few
+	// on EPERM). 0 for a call the policy does not deny.
+	WouldErrno int         `json:"would_errno,omitempty"`
+	Mode       SyscallMode `json:"mode"`
 	// Layer is who decided ("preset balanced", "layer 2").
 	Layer string `json:"layer"`
 	// Argv0 and PID are the process's (the last one seen), Exec the exec

@@ -146,6 +146,48 @@ type BoxHandover struct {
 	// successor that took Spec's would decide the next change's direction
 	// from limits the box no longer has.
 	Limits *Limits `json:"limits,omitempty"`
+	// Syscalls is the box's LIVE system-call policy (the host's record,
+	// after every UpdateSyscalls; nil: the box has no filter). Rebuilt
+	// from Spec instead, an owner's tightening made before the handover
+	// was dropped by the holder's next update in the successor, which
+	// starts from the record (secreview-3 M1).
+	Syscalls *SyscallPolicy `json:"syscalls,omitempty"`
+}
+
+// carrySys is b's live policy for its BoxHandover, nil for none.
+func carrySys(b *localBox) *SyscallPolicy {
+	hs := b.sys.Load()
+	if hs == nil {
+		return nil
+	}
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	if hs.unknown {
+		// Adopted unknown, handed on unknown: the Spec's, marked so again
+		// (adoptSys) by being left out.
+		return nil
+	}
+	p := hs.policy
+	p.Layers = slices.Clone(p.Layers)
+	return &p
+}
+
+// adoptSys is a successor's record of an adopted box's filter: the policy
+// the predecessor carried. A box whose Spec has a policy and whose
+// handover carried none (a predecessor that did not know the field, or
+// that adopted it so) gets the Spec's for the barrier, marked unknown: an
+// update on it is refused rather than made on a policy the box may have
+// tightened since.
+func adoptSys(b *localBox, bh BoxHandover) {
+	if bh.Syscalls != nil {
+		b.sys.Store(newHostSys(*bh.Syscalls))
+		return
+	}
+	if sp, err := effectiveSyscalls(b.spec.Syscalls, b.spec); err == nil && sp != nil {
+		hs := newHostSys(*sp)
+		hs.unknown = true
+		b.sys.Store(hs)
+	}
 }
 
 // HandoverHost is a Host that can hand its boxes to an exec'd successor:
@@ -432,7 +474,7 @@ wait:
 		b.mu.Lock()
 		bh := BoxHandover{ID: b.id, Spec: b.spec, Provided: b.pv, Owner: b.owner, Via: b.via, Created: b.created,
 			Hostname: b.hostname, TreeResolved: b.treeResolved, Seen: b.seen.Load(), Mem: b.mem, DiskScratch: b.diskScratch, Limits: b.limits, Driver: fb.dh.rec, Link: fb.ls,
-			GPUs: slices.Clone(b.gpus), Resources: rc}
+			GPUs: slices.Clone(b.gpus), Resources: rc, Syscalls: carrySys(b)}
 		for r := range b.pushed {
 			bh.Pushed = append(bh.Pushed, r)
 		}
@@ -695,12 +737,7 @@ func (h *LocalHost) adoptBox(bh BoxHandover) (err error) {
 		}
 	}
 	b.seen.Store(bh.Seen)
-	if sp, err := effectiveSyscalls(b.spec.Syscalls, b.spec); err == nil && sp != nil {
-		// The box agent keeps its filter; the host's barrier comes back
-		// with the Spec's policy (an UpdateSyscalls made before the
-		// handover is the agent's, not this record's).
-		b.sys.Store(newHostSys(*sp))
-	}
+	adoptSys(b, bh)
 	// The budgeted caches it mounts are held again (the predecessor's
 	// hold went with it).
 	if dirs, ov := h.cacheDirs(b.owner, b.spec); len(dirs) > 0 {

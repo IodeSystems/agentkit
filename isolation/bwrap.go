@@ -1128,6 +1128,17 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 		a = append(a, "--bind", filepath.Join(scratch, "tmp"), "/tmp")
 	}
 	if h.agent != "" {
+		// /run/isolation is a mount of its own, and the agent a read-only
+		// bind on it: neither can be renamed, removed or replaced by the
+		// box (EBUSY: both are mount points; EROFS: the binary). On the
+		// box's /run tmpfs alone, a filtered exec moved /run/isolation
+		// aside and planted a "trampoline" where the agent looked for its
+		// own (secreview-3 C1). The agent no longer execs itself by path
+		// (seccompagent.go), so this is the second wall: the path the box
+		// was started from stays the agent's for the box's life. The
+		// directory itself stays writable: the agent's secrets, facts and
+		// memory dirs are made in it, at its size, like docker's.
+		tmpfs(filepath.Dir(agentInBox))
 		a = append(a, "--ro-bind", h.agent, agentInBox)
 	}
 	a = append(a, orderedBindsIn(spec, scratch)...)

@@ -27,13 +27,17 @@ import (
 // every process the scope started. Its only caller is the box's host
 // agent, which decided already: the scope is served with no Owner.
 func ServeBoxAgent(rw io.ReadWriteCloser, cfg LocalConfig) error {
+	// The box's filter state, first: it opens the agent's own executable,
+	// which every trampoline is started from (seccompagent.go), before
+	// anything in the box could have run and replaced it. A box agent
+	// filters its execs once the host says so (box.syscalls); the host's
+	// own root scope never does.
+	sys := newSysAgent()
 	if err := undumpable(); err != nil {
 		return err
 	}
 	s := NewLocalScope(cfg)
-	// The box's filter state: a box agent filters its execs once the host
-	// says so (box.syscalls); the host's own root scope never does.
-	s.exec.sys = newSysAgent()
+	s.exec.sys = sys
 	defer s.Close()
 	wss := newAgentWorkspaces(s, cfg.Scratch)
 	defer wss.closeAll()

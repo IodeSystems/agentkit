@@ -24,6 +24,55 @@ measured each). The design doc's §19 is the same list.
 
   `proc.syscalls` is claimed only after the box's canary. **Kernel local
   privilege escalation is out of scope**: a kernel bug is a host compromise.
+
+  **What the claim rests on.** The box agent installs every filter: each exec
+  starts through its trampoline (the agent's own binary, which installs the
+  filter on itself and then execs the command), and the agent answers the
+  filter's user notifications. So the claim holds only while the box cannot
+  change which binary the trampoline is, nor what the agent hears:
+  - the agent opens its own executable (`/proc/self/exe`) at its start, before
+    any box process ran, and starts every trampoline and canary from that
+    descriptor (`/proc/self/fd/N`), never from a path. A review (secreview-3)
+    measured why: a filtered exec renamed `/run/isolation` aside, planted a
+    script at the agent's path, and every later exec ran unfiltered under
+    preset secure, with the claim kept;
+  - the agent's directory is a mount of its own and the agent a read-only bind
+    on it (bwrap and lima: `/run/isolation`; docker: `/.isolation`, a
+    read-only tmpfs, since a docker box is uid 0 on a writable root): neither
+    can be renamed, removed or replaced from the box. bwrap's `/run/isolation`
+    stays writable for the agent's secrets, facts and memory dirs;
+  - the box cannot reach the agent's descriptors or attach to it: the agent is
+    non-dumpable;
+  - a trampoline that answers with no listener for a filter that traps to one
+    is refused (the exec is killed, never run unfiltered);
+  - in bwrap and lima the claim needs the canary's calls SEEN by the listener
+    (every argument rule's, and at least one denied call's). Only docker may
+    claim on a denial ahead of the policy (docker's own profile answers first
+    there) together with the filter count. A bwrap box under a filter of its
+    host's (bwrap in a container), or on a kernel without user notification
+    (before 5.0), does not claim `proc.syscalls`.
+- **Processes in one box are not isolated from each other.** Every exec, job
+  and workspace of a box runs as the same uid in the same namespaces: one can
+  signal, ptrace (where the policy allows it), read the `/proc` and the files of
+  another, and change what another reads. A workspace is a working directory
+  and its grants, not a wall. Each exec's filter is its own (an exec's
+  `ExecSpec.Syscalls` tighten only it), but a looser exec in the same box can
+  act on behalf of a tighter one. Put code that must not reach other code in
+  another box.
+- **Every process the box agent starts is filtered** under the box's policy:
+  execs, background jobs and their descendants, workspace execs, and the box's
+  stdio MCP servers (the review found these started around the trampoline:
+  unfiltered in a box claiming `proc.syscalls`; their denials are recorded
+  under the exec id `mcp:<name>`). What runs beside the box, not in it, is
+  not: the DNS resolver (outside the box's mount namespace), lima's guest
+  helper, and the canary's own unfiltered baseline (the agent's binary, its
+  calls fixed).
+- **A live policy change** (`UpdateSyscalls`) is one at a time per box, and a
+  handover carries the box's live policy, not its Spec's: before, an owner's
+  tightening was dropped by the holder's next update in the successor. A box
+  handed over without one (an older predecessor) refuses updates. A failed
+  first update of a box with no filter leaves the update's policy in place
+  (the tighter state) rather than turning the filter off.
 - **Nested user namespaces are allowed** (bwrap) unless the policy is secure
   or paranoid: the code may make its own user, network and mount namespaces,
   which is the whole unprivileged kernel surface.
