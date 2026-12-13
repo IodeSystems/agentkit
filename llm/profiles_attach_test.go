@@ -344,7 +344,7 @@ func TestProfilePrecedenceMatchesDocumentedLadder(t *testing.T) {
 		c := capClient()
 		c.learn(key, fact("evidence", SourceObserved))
 		c.learn(key, fact("declared", SourceDeclared)) // refused: declared cannot replace evidence
-		attachUnmatched(c)                            // refused: profile cannot replace evidence
+		attachUnmatched(c)                             // refused: profile cannot replace evidence
 		have(t, c, "evidence", SourceObserved)
 	})
 }
