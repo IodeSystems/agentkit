@@ -150,7 +150,9 @@ func (s *LocalScope) ownerOf(pid int) (ws, job string) {
 	s.exec.mu.Lock()
 	defer s.exec.mu.Unlock()
 	for id, p := range s.exec.procs {
-		if p.pgid == pgrp {
+		// An ended job's id may be another group's now (group.go): a
+		// listener there is not that job's.
+		if p.lead != nil && p.lead.pid == pgrp && !p.lead.reaped() {
 			return "", id
 		}
 	}

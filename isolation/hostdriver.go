@@ -107,16 +107,14 @@ func hostDir(dir, tree string) string {
 	return dir
 }
 
-// killGroup SIGKILLs cmd's process group, while its leader is not reaped
-// (until then the kernel keeps the group's id from another).
-func killGroup(cmd *exec.Cmd, reaped func() bool) error {
-	if cmd.Process == nil || reaped() {
+// killGroup SIGKILLs l's process group while its leader is not reaped
+// (until then the kernel keeps the group's id from another: group.go).
+// A nil l (the command never started) has nothing to kill.
+func killGroup(l *leader) error {
+	if l == nil {
 		return nil
 	}
-	err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	if errors.Is(err, syscall.ESRCH) {
-		return nil
-	}
+	_, err := l.signalGroup(syscall.SIGKILL)
 	return err
 }
 
@@ -132,15 +130,23 @@ func (d hostDriver) Command(ctx context.Context, spec Spec, ex ExecSpec) (*OneSh
 	if err != nil {
 		return nil, err
 	}
-	reaped := func() bool { return cmd.ProcessState != nil }
-	cmd.Cancel = func() error { return killGroup(cmd, reaped) }
+	// The host owns the Wait: whether the leader is reaped is asked of its
+	// os.Process at each kill (reading cmd.ProcessState raced Wait's write
+	// of it from Cancel's goroutine).
+	lead := func() *leader {
+		if cmd.Process == nil {
+			return nil
+		}
+		return hostWaitedLeader(cmd.Process)
+	}
+	cmd.Cancel = func() error { return killGroup(lead()) }
 	var once sync.Once
 	one := &OneShot{Cmd: cmd,
-		Kill:      func() error { return killGroup(cmd, reaped) },
+		Kill:      func() error { return killGroup(lead()) },
 		Bootstrap: func() error { return nil }, // a plain child has no box to fail first
 	}
 	one.Release = func() (Usage, CleanupReport, error) {
-		once.Do(func() { _ = killGroup(cmd, reaped) })
+		once.Do(func() { _ = killGroup(lead()) })
 		return Usage{}, notChecked(""), nil
 	}
 	return one, nil
@@ -187,17 +193,12 @@ func (d hostDriver) Start(ctx context.Context, spec Spec, agentPath string) (*St
 	}
 	inR.Close()
 	outW.Close()
+	// This package owns the Wait: the leader is marked gone before the
+	// reap (leader.reap), so a late Kill or Release cannot signal its id.
+	lead := ownedLeader(cmd.Process.Pid)
 	waited := make(chan struct{})
 	var werr error
-	go func() { werr = cmd.Wait(); close(waited) }()
-	reaped := func() bool {
-		select {
-		case <-waited:
-			return true
-		default:
-			return false
-		}
-	}
+	go func() { werr = lead.reap(nil, cmd.Wait); close(waited) }()
 	link := &pipeLink{r: outR, w: inW}
 	return &Started{
 		Link:     link,
@@ -211,7 +212,7 @@ func (d hostDriver) Start(ctx context.Context, spec Spec, agentPath string) (*St
 			case <-waited:
 				return nil
 			case <-t.C:
-				return killGroup(cmd, reaped)
+				return killGroup(lead)
 			}
 		},
 		Usage: func() (Usage, error) { return Usage{}, nil },
@@ -219,7 +220,7 @@ func (d hostDriver) Start(ctx context.Context, spec Spec, agentPath string) (*St
 			return &UnavailableError{Kind: KindHost, Reason: "the host provider has no cgroup to set limits on"}
 		},
 		Release: func() (CleanupReport, error) {
-			_ = killGroup(cmd, reaped)
+			_ = killGroup(lead)
 			return notChecked(""), nil
 		},
 		Stderr:    stderr.String,

@@ -305,15 +305,11 @@ func (d bwrapDriver) Command(ctx context.Context, spec Spec, ex ExecSpec) (*OneS
 	}
 	cmd := exec.CommandContext(ctx, b.argv[0], b.argv[1:]...)
 	b.setup(cmd)
-	// os/exec owns the wait, so the group is signalled whenever a kill is
-	// asked (as before the report existed): Cancel runs before Wait reaps.
-	cmd.Cancel = func() error { return b.kill(cmd, nil) } // the whole box, not pasta alone
-	one := &OneShot{Cmd: cmd, Kill: func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return b.kill(cmd, nil)
-	}}
+	// The host owns the Wait, so whether the leader is reaped is asked of
+	// os.Process at each kill (hostWaitedLeader): a Cancel or Kill before
+	// the reap signals the group, one after it does not (group.go).
+	cmd.Cancel = func() error { return b.kill(cmd) } // the whole box, not pasta alone
+	one := &OneShot{Cmd: cmd, Kill: func() error { return b.kill(cmd) }}
 	var bootOnce sync.Once
 	var bootErr error
 	one.Bootstrap = func() error {
@@ -327,10 +323,12 @@ func (d bwrapDriver) Command(ctx context.Context, spec Spec, ex ExecSpec) (*OneS
 		if cmd.ProcessState != nil {
 			_ = one.Bootstrap() // read the status before the scratch goes
 		}
+		// After the host's Wait the leader's pid may be another's: the
+		// release signals and matches the group only as group.go allows.
 		if cmd.Process != nil {
-			b.marks.setLeader(cmd.Process.Pid)
+			b.marks.setLeader(hostWaitedLeader(cmd.Process))
 		}
-		return b.release(cmd.Process != nil, true)
+		return b.release(cmd.Process != nil)
 	}
 	return one, nil
 }
@@ -382,38 +380,30 @@ func (b *prepared) setup(cmd *exec.Cmd) {
 // kill ends the whole box: its process group, and its cgroup when the box
 // owns it. A borrowed cgroup (Spec.Cgroup) is never cgroup.kill'ed: it
 // holds the caller's own processes, and the kill would take them too; the
-// box's pid namespace takes what the group kill misses. reaped, when set,
-// says the group's leader was already waited for: its id may belong to
-// another group by now, so it is not signalled.
+// box's pid namespace takes what the group kill misses. A OneShot's
+// leader is named here on first use (its Process exists only once the host
+// started it); a Start's was named at its start.
 //
 // The first kill counts what it is about to end (CleanupReport.Killed) and
 // learns the box's namespaces while there is still a process to read them
 // from.
-func (b *prepared) kill(cmd *exec.Cmd, reaped func() bool) error {
+func (b *prepared) kill(cmd *exec.Cmd) error {
 	if cmd.Process == nil {
 		return nil
 	}
-	b.marks.setLeader(cmd.Process.Pid)
-	return b.end(reaped == nil || !reaped())
+	b.marks.setLeader(hostWaitedLeader(cmd.Process))
+	return b.end()
 }
 
-// end signals the box: its group (when group says the id is still the
-// box's), and its own cgroup. While a member of a group lives the kernel
-// does not hand its id to another, so a group kill is safe until the last
-// member is reaped, and only pid wrap-around (millions of forks) could
-// make a later one land on a stranger.
-func (b *prepared) end(group bool) error {
+// end signals the box: its group, while the group's id is provably still
+// the box's (boxMarks.signal, group.go: never once the leader is reaped
+// and no recorded member holds the id), and its own cgroup.
+func (b *prepared) end() error {
 	b.killOnce.Do(func() {
 		b.marks.learn()
 		b.killed = len(b.marks.members())
 	})
-	var err error
-	if leader := b.marks.leaderPID(); group && leader > 0 {
-		err = syscall.Kill(-leader, syscall.SIGKILL)
-		if errors.Is(err, syscall.ESRCH) {
-			err = nil // the group is gone already
-		}
-	}
+	err := b.marks.signal(syscall.SIGKILL)
 	if b.cg != nil && !b.cg.adopted {
 		err = b.cg.kill()
 	}
@@ -423,16 +413,15 @@ func (b *prepared) end(group bool) error {
 // release ends what is left of the box (end: a one-shot released while
 // its command still runs is killed, not left), removes its cgroup (when it
 // owns it) and scratch, then checks (reap.go): is anything of the box still
-// running, is anything it made still on disk. group says the leader's id
-// may still be signalled (end). Once: a second call returns the first's
+// running, is anything it made still on disk. Once: a second call returns the first's
 // report and error. The error wraps ErrDirty only when a check ran and
 // failed; ErrCgroupUnused (a replaced SysProcAttr) is an error, never dirt.
-func (b *prepared) release(started, group bool) (Usage, CleanupReport, error) {
+func (b *prepared) release(started bool) (Usage, CleanupReport, error) {
 	b.once.Do(func() {
 		var errs []error
 		owned := b.cg != nil && !b.cg.adopted
 		if started {
-			_ = b.end(group)
+			_ = b.end()
 		}
 		b.marks.learn() // what is still alive names its namespaces
 		if b.cg != nil {
@@ -527,7 +516,7 @@ func (d bwrapDriver) prepare(spec Spec, ex ExecSpec, agent string) (*prepared, e
 	}
 	b.marks.cg = b.cg
 	if b.argv, err = bwrapArgv(h, spec, ex, scratch); err != nil {
-		_, _, _ = b.release(false, false)
+		_, _, _ = b.release(false)
 		return nil, err
 	}
 	return b, nil
@@ -556,14 +545,14 @@ func (d bwrapDriver) Start(ctx context.Context, spec Spec, agentPath string) (*S
 	b.setup(cmd)
 	inR, inW, err := os.Pipe()
 	if err != nil {
-		_, _, _ = b.release(false, false)
+		_, _, _ = b.release(false)
 		return nil, err
 	}
 	outR, outW, err := os.Pipe()
 	if err != nil {
 		inR.Close()
 		inW.Close()
-		_, _, _ = b.release(false, false)
+		_, _, _ = b.release(false)
 		return nil, err
 	}
 	stderr := &tailBuf{max: 8 << 10}
@@ -573,23 +562,18 @@ func (d bwrapDriver) Start(ctx context.Context, spec Spec, agentPath string) (*S
 		inW.Close()
 		outR.Close()
 		outW.Close()
-		_, _, _ = b.release(false, false)
+		_, _, _ = b.release(false)
 		return nil, &BootstrapError{Kind: KindBwrap, Exit: ExitBootstrap, Reason: err.Error()}
 	}
 	inR.Close()
 	outW.Close()
-	b.marks.setLeader(cmd.Process.Pid)
+	// This package owns the Wait: the leader is marked gone before it is
+	// reaped (leader.reap), so no group signal can follow the reap.
+	lead := ownedLeader(cmd.Process.Pid)
+	b.marks.setLeader(lead)
 	waited := make(chan struct{})
 	var werr error
-	go func() { werr = cmd.Wait(); close(waited) }()
-	reaped := func() bool {
-		select {
-		case <-waited:
-			return true
-		default:
-			return false
-		}
-	}
+	go func() { werr = lead.reap(nil, cmd.Wait); close(waited) }()
 	pv := provided(probeOf(KindBwrap))
 	st := &Started{
 		// The agent's first bytes mean the box's command runs: its
@@ -598,7 +582,7 @@ func (d bwrapDriver) Start(ctx context.Context, spec Spec, agentPath string) (*S
 		Link:     &pipeLink{r: outR, w: inW, first: func() { go b.marks.learn() }},
 		Provided: pv,
 		Wait:     func() error { <-waited; return werr },
-		Kill:     func() error { return b.kill(cmd, reaped) },
+		Kill:     func() error { return b.end() },
 		Usage: func() (Usage, error) {
 			if b.cg == nil {
 				return Usage{}, nil
@@ -612,7 +596,7 @@ func (d bwrapDriver) Start(ctx context.Context, spec Spec, agentPath string) (*S
 			return b.cg.set(l)
 		},
 		Release: func() (CleanupReport, error) {
-			_, r, err := b.release(true, !reaped())
+			_, r, err := b.release(true)
 			return r, err
 		},
 	}

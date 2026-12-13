@@ -6,7 +6,8 @@ package isolation
 // borrowed (Spec.Cgroup still holds the caller's own processes).
 //
 // A box owns its process group (the leader this package starts, with
-// Setpgid), its namespaces (pasta's pid and user namespace around the outer
+// Setpgid, for as long as that group's id is provably still the box's:
+// group.go), its namespaces (pasta's pid and user namespace around the outer
 // bwrap, bwrap's own pid and user namespace around the command, and the
 // network namespace of an egress or none box) and, with a CgroupParent, the
 // cgroup made for it. Each is a different way out of a single kill: a
@@ -23,8 +24,14 @@ package isolation
 // says why). A namespace is the box's only when it differs from this
 // process's own: the host's namespaces are never "the box's". A one-shot
 // released after its command was waited for has no live process to learn
-// from: its pid namespace has ended with its init, and the check is the
-// process group and the owned cgroup.
+// from: its pid namespace has ended with its init, its leader's pid may be
+// another process's by now, and the check is the owned cgroup (and the
+// group, only while a member recorded earlier still holds its id).
+//
+// What a scan finds is recorded (pid and start time): a recorded process
+// still running is the box's whatever its group or namespaces say now, and
+// once the leader is reaped it is these, not the group id, that a kill
+// reaches (end in bwrap.go).
 //
 // The scan is /proc, so this is Linux's; on another OS there is no bwrap
 // box to check.
@@ -50,10 +57,13 @@ const nsGetParent = 0xb702
 // nsKinds are the namespaces a box's membership is judged by.
 var nsKinds = []string{"pid", "user", "net"}
 
-// procStat is the part of /proc/<pid>/stat the check reads.
+// procStat is the part of /proc/<pid>/stat the check reads. start is the
+// process's start time (clock ticks after boot): with the pid it names one
+// process, where a pid alone may be reused.
 type procStat struct {
 	pid, ppid, pgrp int
 	state           byte
+	start           uint64
 }
 
 // readStat reads /proc/<pid>/stat. The command name is in parentheses and
@@ -68,15 +78,16 @@ func readStat(pid int) (procStat, bool) {
 		return procStat{}, false
 	}
 	f := strings.Fields(string(b[i+1:]))
-	if len(f) < 3 || len(f[0]) != 1 {
+	if len(f) < 20 || len(f[0]) != 1 {
 		return procStat{}, false
 	}
 	ppid, err1 := strconv.Atoi(f[1])
 	pgrp, err2 := strconv.Atoi(f[2])
-	if err1 != nil || err2 != nil {
+	start, err3 := strconv.ParseUint(f[19], 10, 64) // field 22, starttime
+	if err1 != nil || err2 != nil || err3 != nil {
 		return procStat{}, false
 	}
-	return procStat{pid: pid, ppid: ppid, pgrp: pgrp, state: f[0][0]}, true
+	return procStat{pid: pid, ppid: ppid, pgrp: pgrp, state: f[0][0], start: start}, true
 }
 
 // nsInode is the inode of pid's namespace of kind ("user:[4026531837]"),
@@ -155,31 +166,105 @@ func nsAncestors(pid int, kind string) []uint64 {
 // status file names the box's pid namespace too, but only as a number, and
 // is not read for that reason.
 type boxMarks struct {
-	mu     sync.Mutex
-	leader int                            // the process group's id; 0 before the box ran
-	cg     *boxCgroup                     // an OWNED cgroup's procs are the box's; nil or adopted: not
-	ns     map[string]map[uint64]*os.File // kind → inode → the held namespace
-	done   bool                           // closed: nothing more is pinned
+	mu       sync.Mutex
+	lead     *leader                        // the process group's leader; nil before the box ran
+	cg       *boxCgroup                     // an OWNED cgroup's procs are the box's; nil or adopted: not
+	ns       map[string]map[uint64]*os.File // kind → inode → the held namespace
+	recorded map[int]recordedProc           // pid → what an earlier scan found there
+	done     bool                           // closed: nothing more is pinned
+}
+
+// recordedProc is a process a scan found as the box's. own: the box
+// started it (its group while that was provably the box's, the owned
+// cgroup, or a descendant of one of those), so a release may kill it; a
+// process found by namespace alone may be one the box did not start (a
+// person's nsenter) and is only reported.
+type recordedProc struct {
+	start uint64
+	own   bool
 }
 
 func newBoxMarks() *boxMarks {
-	m := &boxMarks{ns: map[string]map[uint64]*os.File{}}
+	m := &boxMarks{ns: map[string]map[uint64]*os.File{}, recorded: map[int]recordedProc{}}
 	for _, k := range nsKinds {
 		m.ns[k] = map[uint64]*os.File{}
 	}
 	return m
 }
 
-func (m *boxMarks) leaderPID() int {
+// setLeader names the box's group leader; the first one named stays.
+func (m *boxMarks) setLeader(l *leader) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.leader
+	if m.lead == nil {
+		m.lead = l
+	}
+	m.mu.Unlock()
 }
 
-func (m *boxMarks) setLeader(pid int) {
+// recordedAlive reports whether st is the process a scan recorded at its
+// pid (the same start time), and the record.
+func (m *boxMarks) recordedAlive(st procStat) (recordedProc, bool) {
+	r, ok := m.recorded[st.pid]
+	return r, ok && st.start != 0 && r.start == st.start
+}
+
+// liveRecordedLocked counts the recorded processes still unreaped (a
+// zombie holds its pid and group id, so it counts), only those in the
+// leader's group when inGroup; own is those of them the box started and
+// still running, the ones a release may signal by pid.
+func (m *boxMarks) liveRecordedLocked(inGroup bool) (n int, own []int) {
+	for pid := range m.recorded {
+		st, ok := readStat(pid)
+		if !ok {
+			continue
+		}
+		r, alive := m.recordedAlive(st)
+		if !alive || (inGroup && (m.lead == nil || st.pgrp != m.lead.pid)) {
+			continue
+		}
+		n++
+		if r.own && st.state != 'Z' && st.state != 'X' {
+			own = append(own, pid)
+		}
+	}
+	return n, own
+}
+
+// groupOursLocked reports whether the leader's group id is still the
+// box's (group.go): the leader unreaped, or a recorded member holding it.
+func (m *boxMarks) groupOursLocked() bool {
+	if m.lead == nil {
+		return false
+	}
+	if !m.lead.reaped() {
+		return true
+	}
+	n, _ := m.liveRecordedLocked(true)
+	return groupSignalSafe(true, n)
+}
+
+// signal ends the box's group: by its id while the leader is unreaped;
+// after the reap, the recorded processes the box started, one by one, and
+// never the id. A recorded member could hold the id (groupSignalSafe), but
+// the pids are exact where the id is only as good as the moment it was
+// checked. Nothing is signalled when neither proves itself the box's.
+func (m *boxMarks) signal(sig syscall.Signal) error {
 	m.mu.Lock()
-	m.leader = pid
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	if m.lead == nil {
+		return nil
+	}
+	if sent, err := m.lead.signalGroup(sig); sent {
+		return err
+	}
+	_, own := m.liveRecordedLocked(false)
+	var err error
+	for _, pid := range own {
+		if e := sysKill(pid, sig); e != nil && !errors.Is(e, syscall.ESRCH) {
+			err = e
+		}
+	}
+	return err
 }
 
 // mark holds pid's namespace of kind as the box's, unless it is this
@@ -208,7 +293,7 @@ func (m *boxMarks) mark(kind string, pid int) {
 func (m *boxMarks) learn() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.done || (m.leader == 0 && m.cg == nil) {
+	if m.done || (m.lead == nil && m.cg == nil) {
 		return // nothing ran: nothing to learn from
 	}
 	// Until nothing new: the group's members name pasta's namespaces,
@@ -255,12 +340,20 @@ func (m *boxMarks) members() []int {
 	return m.scanLocked()
 }
 
+// scanLocked finds the box's live processes and records them. A process
+// is the box's by the owned cgroup, its namespaces, an earlier record, or
+// its group: the last only while the group id is provably still the box's
+// (groupOursLocked), since after the leader's reap any process may lead a
+// group with that id.
 func (m *boxMarks) scanLocked() []int {
-	if m.countLocked() == 0 && (m.cg == nil || m.cg.adopted || !m.cg.populated()) &&
-		(m.leader == 0 || errors.Is(syscall.Kill(-m.leader, 0), syscall.ESRCH)) {
-		// No namespace held, no owned cgroup populated, no group left: a
-		// one-shot released after its command was waited for. Nothing to
-		// scan /proc for (a scan is ~20 ms on a desktop).
+	group := m.groupOursLocked()
+	if live, _ := m.liveRecordedLocked(false); live == 0 && m.countLocked() == 0 &&
+		(m.cg == nil || m.cg.adopted || !m.cg.populated()) &&
+		(!group || errors.Is(sysKill(-m.lead.pid, 0), syscall.ESRCH)) {
+		// No namespace held, no owned cgroup populated, no recorded process
+		// left, no group that is still the box's: a one-shot released after
+		// its command was waited for. Nothing to scan /proc for (a scan is
+		// ~20 ms on a desktop).
 		return nil
 	}
 	inCgroup := map[int]bool{}
@@ -279,6 +372,8 @@ func (m *boxMarks) scanLocked() []int {
 	}
 	self := os.Getpid()
 	member := map[int]bool{}
+	stats := map[int]procStat{}
+	own := map[int]bool{}
 	children := map[int][]int{}
 	var out []int
 	for _, d := range ds {
@@ -291,8 +386,12 @@ func (m *boxMarks) scanLocked() []int {
 			continue // gone, or a zombie: it holds a pid and nothing else
 		}
 		children[st.ppid] = append(children[st.ppid], pid)
-		if inCgroup[pid] || (m.leader > 0 && st.pgrp == m.leader) || m.inNS(pid) {
+		stats[pid] = st
+		rec, recorded := m.recordedAlive(st)
+		started := inCgroup[pid] || (group && st.pgrp == m.lead.pid) || (recorded && rec.own)
+		if started || recorded || m.inNS(pid) {
 			member[pid] = true
+			own[pid] = started
 			out = append(out, pid)
 		}
 	}
@@ -300,12 +399,24 @@ func (m *boxMarks) scanLocked() []int {
 	// group) shares the host's namespaces, and it is through its child, the
 	// inner bwrap in a session of its own, that the box's own namespaces
 	// are found. Nothing outside the box is a child of the box's.
+	// A descendant is the box's own when its ancestor is.
 	for i := 0; i < len(out); i++ {
 		for _, c := range children[out[i]] {
 			if !member[c] {
 				member[c] = true
+				own[c] = own[out[i]]
 				out = append(out, c)
 			}
+		}
+	}
+	if !m.done {
+		for _, pid := range out {
+			r := m.recorded[pid]
+			if r.start != stats[pid].start {
+				r = recordedProc{start: stats[pid].start}
+			}
+			r.own = r.own || own[pid]
+			m.recorded[pid] = r
 		}
 	}
 	return out
