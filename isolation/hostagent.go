@@ -128,6 +128,11 @@ func (a *HostAgent) Listen(path string) error {
 
 // Serve accepts links on Listen's socket until ctx ends (nil), Close
 // (nil), or the listener fails. It needs Listen first.
+//
+// A Serve that STARTS after Close returns ErrClosed, not nil: it served
+// nothing, and a caller whose shutdown signal landed between Listen and
+// Serve (a SIGTERM handler calling Close) should see that, not mistake it
+// for a session that ran. Treat both nil and ErrClosed as a clean stop.
 func (a *HostAgent) Serve(ctx context.Context) error {
 	a.mu.Lock()
 	ln, closed := a.ln, a.closed
