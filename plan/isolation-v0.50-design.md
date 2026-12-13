@@ -947,6 +947,31 @@ Rules:
 - Test: TestAStaticMemberRefusesADestroyPlacement; TestWipeNeverReusesAcrossOwners;
   TestADroppedLinkKillsJobsUnlessReattach; TestAReattachBoxStillEndsOnItsOrphanTimer;
   TestRootIsNotSubjectToReuse.
+- As built (Reattach; host.go's "Drop and close", drop.go):
+  - A handle goes one of two ways, and only the LAST one's going decides anything. CLOSED is the caller's
+    own act (`Box.Close`, `box.close` on the wire): the jobs run on, exactly as before Reattach existed, so
+    a caller that means to come back closes first and keeps them. DROPPED is the link ending under a handle
+    still open (`ServeHost`'s teardown calls `dropLink`, not `Close`): a client crash, `RemoteHost.Close`,
+    a fleet Manager's Detach. Why the split: aw4's default (kill on drop) only makes sense for the case
+    nobody chose; killing on an orderly Close would have broken every caller that closes and reopens.
+  - Drop, no Reattach (the default): every running job, workspace jobs too, is SIGKILLed through the box's
+    own Scope calls (no new agent wire), each recorded `job.drop-kill`; `Job` on one is `ErrGone` (not
+    NotFound: the new handle can tell "killed when the link dropped" from "never existed"). The kill runs
+    off the lock, bounded by 30 s; an `Open` during it waits for it, so a new handle never sees a job that
+    is about to die. A MAIN job killed so does NOT release the box (watch checks the gone set): the box
+    waits for Release or its orphan timer like a box with no main, because the drop says "the caller went
+    away", not "the work finished", and a release would Discard a pushed tree nobody decided on.
+  - Drop + Reattach: jobs run on, output into the ring; a new handle's `Job(id, 0, w)` replays it with no
+    gap (the test checks one pid and an unbroken counter across the drop).
+  - The orphan timer starts in all three cases: Reattach widens what survives a drop, never how long.
+  - A ServeHost in front of anything but a LocalHost (a RemoteHost's box, a fleet Manager's) can only
+    Close its boxes: the Box interface has no drop. Known limit: a client drop at a ServeHost serving a
+    fleet Manager reaches the member as a Close, so its jobs run on. Fixing it needs drop propagation
+    through fleetBox; deferred until a consumer serves a Manager that way.
+  - Behavior change for dun: its dund-restart tests now set Reattach (a dund crash without it kills jobs).
+  - Mutation-checked (each makes a test fail): Reattach ignored; no orphan timer for a dropped Reattach box
+    (also with the box.orphan event kept); a drop taken as a close; a drop-killed main releasing the box.
+    TestAClosedHandleKeepsItsJobsWithoutReattach; TestADropThatLeavesAHandleOpenKillsNothing.
 
 ## 9. Secrets
 
@@ -1217,6 +1242,28 @@ type Event struct { // member.enroll|refuse|drain|taint|preempt|terminate, pool.
     path (and remoteBox's host calls) returns `*HostUnavailableError` when its link is down.
   - New wire: manager→member `member.welcome {member, pool, instance}` → `{link}`, `member.ping`,
     `member.redial`, `member.bye`, `member.undrain`; member→manager `member.load {held}`.
+- As built (Detach; manager.go, member.go):
+  - Ending a Manager is one of two acts. `Close` is "stop and release" (member.bye, unchanged).
+    `Manager.Detach(ctx)` is "stop, keep the boxes", for a daemon's upgrade restart: no member.bye, the
+    links close, and every Host call after is ErrClosed as after Close. It has NO wire of its own: the
+    absence of bye is the whole message, so to a member a Detach and a crash are the same event, and there
+    is one recovery path (adopt at hello) instead of two. ctx bounds only the wait for the link goroutines.
+  - At the member the links ending DROP the handles the Manager held (§8): orphan timers start, jobs of a
+    box without Reattach are killed, jobs of a Reattach box run on. A successor with the same key AND the
+    same `Config.Instance` adopts the boxes at hello within the orphan bound. The default Instance is random
+    per process, so a host that wants adoption must persist it (Config.Instance's doc says so).
+  - Never last-one-wins across processes. Two Manager processes given one Instance (a botched restart:
+    the old one not yet gone) would otherwise silently steal each other's boxes. `member.welcome` now pings
+    an existing session to the same (key, instance) with `member.ping` (a manager-side handler, new: it
+    answers unless that session was replaced or the Manager closed) bounded by
+    `MemberConfig.PingTimeout` (0 = 10 s). One that answers keeps its boxes and the new session is refused
+    (ErrDenied); only a dead one (no transport, no answer, or an error answer) is replaced. The cost is up
+    to PingTimeout on a restart whose predecessor's link is half-open; the alternative was a split brain.
+  - Mutation-checked: Detach sending bye; a second live claimant replacing the first.
+    TestADetachedManagersSuccessorAdoptsTheBoxWithItsJobStillRunning;
+    TestADetachedBoxWithNoSuccessorEndsOnItsOrphanBound;
+    TestADetachKillsTheJobsOfABoxWithoutReattachButTheBoxIsAdopted;
+    TestASecondLiveManagerWithTheSameInstanceIsRefusedAtTheMember.
 
 ### 10c. isolation-provider-aws (nested module, opt-in; Carl OK'd the SDK)
 
