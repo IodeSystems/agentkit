@@ -1954,11 +1954,44 @@ boxagent.go, access.go, cmd/box-agent.
   box agent's and never notice; a manager re-reads a job by offset (`Job(id, from, w)`), as after a Reattach.
   Owners and pending ends carried, so each manager's session comes back as after a Detach (adopted at hello).
   The box's media (§16: its BoxMemory and disk scratch path) are carried in BoxHandover (`mem`, `disk_scratch`).
-  A box with a DNS resolver (Started.OnNetEvent/NetFlush: its event stream, flush control channel and flush state)
-  is refused for handover (CanHandOver) until a driver's handover carries them; today only bwrap and docker
-  boxes have one, and they are refused as kinds anyway. `box.record` calls are part of the link's quiesce.
+  `box.record` calls are part of the link's quiesce. handoverVersion 2.
+- Keep-boxes for real boxes (Carl, v0.50.0; handover_bwrap.go, handover_docker.go, handover_lima.go,
+  handover_host.go, nethandover.go). Per box, in order: refusal check, orphan timer + watch stopped, the driver's
+  `handoverPrep` (the resolver's reader frozen FIRST: its sink calls `box.record` on the link), link quiesce +
+  freeze, resources frozen (TTL timers and the sampler stopped, each lease written as `resCarry` with its
+  absolute `expires`), the driver's record + fds, then GPUs, resources and workspaces in BoxHandover
+  (`gpus`, `resources`, `workspaces`). Every exec'd leader (bwrap, the docker attach CLI, limactl) is an
+  `ownedLeader` whose lock the handover holds to the exec: the zombie is not reaped, the pid not reused.
+  - bwrap: record {pid, scratch, cgroup (+adopted), events, control, net, recorded procs, killed, stderr tail,
+    files}; fds by role: stderr, lock (the scratch dir's flock: without it the successor's disk sweep removes
+    the live scratch), events + control (the resolver), ns:<kind> (the held namespaces, keyed again by inode).
+    pasta and the nft egress chain live in the box's netns and need nothing; the cgroup is re-opened by path.
+  - docker: containers are daemon-owned; carried are the attach CLI's pid + its explicit stdio pipes (the box
+    link) and the resolver sidecar's (guard) pid + pipes, and the docker INSTANCE (id, lock path + fd, seq) in
+    the host carry: without its lock a peer's reaper takes the instance for dead and removes its containers.
+    The successor checks each container name is under `agentkit-<instance>-`.
+  - lima: the guest keeps running; limactl's pid and its stdin/stdout/stderr pipes, and the demux's position
+    mid-frame (`limaPos{raw, out, magic}`), stopped by deadlines on its own pipe ends.
+  - The resolver (netEvents): reader frozen by a read deadline; its partial line (`carry`, `skip`), the flush
+    nonce counter (`next`), `slow` and `ended` carried; a flush during the freeze returns at once (the
+    successor's first flush covers it). The successor's reader starts only when the host sets its sink, so a
+    denial raised in the window is read, delivered and flushed by the successor, once.
+  - Host: the instance id and the resource state lock (fd, inode checked against its path), carried: the
+    reapers see the instance alive. Resource leases come back with their timers on the carried deadlines (an
+    `expiring` that fell in the window is emitted late); their secrets (json:"-") are not carried, having been
+    delivered at acquire. A workspace grant with a Release is re-bound through the provider's `LeaseAdopter`
+    (`AdoptGrant(ctx, g) (release, error)`); one that cannot be is `lease.handover-lost`.
+  - Refused, before anything changes, by name: a box released or running a release; a driver without a
+    handover; a workspace being bound; open handles; a lease with a Release from a provider that is not a
+    LeaseAdopter; a resource with an acquire queued or in flight, whose expiry has begun, or with an acquire,
+    release or clean running.
+  - A failed exec thaws every box: links, resolver readers and control writers, resource timers re-armed.
 - Coming back: the successor owes the outcome to the upgrading link's next hello (record's link key); once that
-  hello is answered the record and the backup are removed and the Manager's waiter gets the report. No answered
+  hello is answered the record, the backup and anything staged are removed, THEN the member says
+  `member.upgrade-told {id}` (or, if that call did not get through, the next hello's `told`), and only then does
+  the Manager's waiter get the report: an Upgrade that returned finds nothing beside the binary and the member
+  not busy telling it. A crash between the answer and the removal leaves the record; the next start
+  (resumeFromDisk) owes the outcome again and removes them after that hello. Nothing is left for good. No answered
   hello within ComeBack (the successor's own timer, from the swap): restore the backup (rename), record phase
   "rolling-back", BeginHandover + Handover + exec the OLD binary in place (with the boxes), which reports
   `rolled-back` with the reason. A failed exec: restore, Thaw (the boxes back in this process), report
@@ -1967,10 +2000,9 @@ boxagent.go, access.go, cmd/box-agent.
   from the exec), kills a hung image when the record says the exec was in place, marks `restored`; the
   supervisor starts the old binary, which reads the record and reports `rolled-back` ("the watchdog restored
   ..."). The Manager waits Deadline + 3 x ComeBack + 15 s, then reports `lost` (and says what the member does).
-- Readings (safe side): keep-boxes is KindHost boxes only this round; bwrap, docker and lima boxes, workspaces,
-  GPUs, resources and boxes being released refuse it before anything changes (CanHandOver), so a fleet of
-  bwrap boxes upgrades by drain. Every job continues through a keep-boxes upgrade, Reattach or not. A resource
-  instance is not carried (the successor's is new). Restart + keep-boxes is refused. An equal version is
+- Readings (safe side): keep-boxes carries every driver's boxes (above); what it cannot carry is refused by
+  name before anything changes. Every job continues through a keep-boxes upgrade, Reattach or not. A resource
+  instance IS carried (the reapers must see it alive). Restart + keep-boxes is refused. An equal version is
   allowed. A box agent already inside a box keeps running its old image (a rename keeps the inode).
 - Tests: fleet/upgrade_test.go (in-process refusals send bytes that are not a binary, so a mutated check can at
   worst reach the self-test, never exec the test; multi-process tests run the test binary as a member process
@@ -1978,4 +2010,9 @@ boxagent.go, access.go, cmd/box-agent.
   drain upgrade (signed), keep-boxes with a counter job (one pid, no gap or duplicate, ring replay by offset),
   rollback when the new binary never says hello (boxes intact), failed exec (boxes intact), hung binary
   (watchdog + supervisor)); isolation/handover_test.go (thaw keeps the job and its output; a frozen link hands
-  on its partial frame; upgrade-check; the watchdog); cmd/box-agent/upgrade_test.go.
+  on its partial frame; upgrade-check; the watchdog); isolation/handover_drivers_test.go (in-process successor:
+  bwrap job + resolver + scratch, a resource's TTL, a workspace lease given back once, a GPU hold, the resolver
+  stream frozen mid-line); isolation/handover_exec_test.go (a real exec in place of the test binary per driver:
+  a counter job mid-write, ring replay, a denial in the window delivered and flushed, a lease keeping its TTL,
+  a failed exec thawing the box whole); fleet's TestAnUpgradeReturnsOnlyOnceTheMemberCleanedItUp;
+  cmd/box-agent/upgrade_test.go.

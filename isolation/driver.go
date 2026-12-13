@@ -71,6 +71,10 @@ type Started struct {
 	// (handover.go): the driver's record and the files beside the link.
 	// nil: a box of this driver cannot be handed over.
 	handover func() (*driverHandover, error)
+	// handoverPrep, when set, runs before the link is quiesced: a box
+	// resolver's reader stops there (nethandover.go). undo gives it back
+	// (a thaw, or a handover that failed after it).
+	handoverPrep func() (undo func(), err error)
 }
 
 var (

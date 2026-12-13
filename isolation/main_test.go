@@ -61,6 +61,15 @@ func TestMain(m *testing.M) {
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		os.Exit(0)
 	}
+	if len(os.Args) == 3 && os.Args[1] == "dnsask" {
+		// A box process asking its resolver (handover_drivers_test.go).
+		os.Exit(dnsAsk(os.Args[2]))
+	}
+	if len(os.Args) == 3 && os.Args[1] == handoverChildArg {
+		// A LocalHost process a keep-boxes test execs in place
+		// (handover_exec_test.go).
+		os.Exit(handoverChild(os.Args[2]))
+	}
 	if len(os.Args) >= 2 && os.Args[1] == "dns" {
 		DNSGuardMain(os.Args[2:]) // the box resolver (dnsguard.go)
 	}

@@ -700,62 +700,43 @@ func (d bwrapDriver) startWith(ctx context.Context, spec Spec, agentPath string,
 		_, _, _ = b.release(false)
 		return nil, err
 	}
-	stderr := &tailBuf{max: 8 << 10}
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, stderr
-	if err := cmd.Start(); err != nil {
+	// Its stderr is a pipe this package holds (not exec's copier): a
+	// keep-boxes handover (handover_bwrap.go) passes it on with the link,
+	// or pasta's or the agent's next stderr write after the exec would be
+	// a SIGPIPE.
+	errR, errW, err := os.Pipe()
+	if err != nil {
 		inR.Close()
 		inW.Close()
 		outR.Close()
 		outW.Close()
 		_, _, _ = b.release(false)
+		return nil, err
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, errW
+	if err := cmd.Start(); err != nil {
+		inR.Close()
+		inW.Close()
+		outR.Close()
+		outW.Close()
+		errR.Close()
+		errW.Close()
+		_, _, _ = b.release(false)
 		return nil, &BootstrapError{Kind: KindBwrap, Exit: ExitBootstrap, Reason: err.Error()}
 	}
 	inR.Close()
 	outW.Close()
+	errW.Close()
 	// This package owns the Wait: the leader is marked gone before it is
 	// reaped (leader.reap), so no group signal can follow the reap.
 	lead := ownedLeader(cmd.Process.Pid)
 	b.marks.setLeader(lead)
-	waited := make(chan struct{})
-	var werr error
-	go func() { werr = lead.reap(nil, cmd.Wait); close(waited) }()
-	pv := provided(probeOf(KindBwrap))
-	st := &Started{
-		// The agent's first bytes mean the box's command runs: its
-		// namespaces are learned then, so a box that later ends on its
-		// own still has them named for the release check.
-		Link:       &pipeLink{r: outR, w: inW, first: func() { go b.marks.learn() }},
-		Provided:   pv,
-		scratchDir: b.scratch,
-		Wait:       func() error { <-waited; return werr },
-		Kill:       func() error { return b.end() },
-		Usage: func() (Usage, error) {
-			if b.cg == nil {
-				return Usage{}, nil
-			}
-			return b.cg.sample(), nil
-		},
-		Pids: b.marks.members,
-		SetLimits: func(l Limits) error {
-			if b.cg == nil {
-				return &UnavailableError{Kind: KindBwrap, Reason: "the box has no cgroup to set limits on"}
-			}
-			return b.cg.set(l)
-		},
-		Release: func() (CleanupReport, error) {
-			_, r, err := b.release(true)
-			return r, err
-		},
-	}
-	st.Stderr = stderr.String
-	if b.evf != nil {
-		st.OnNetEvent, st.NetFlush = b.ev.set, b.ev.flush
-	}
-	st.Bootstrap = func() error {
-		<-waited
-		return bootstrapOf(cmd.ProcessState, b.status())
-	}
-	return st, nil
+	// The agent's first bytes mean the box's command runs: its namespaces
+	// are learned then, so a box that later ends on its own still has
+	// them named for the release check.
+	link := &pipeLink{r: outR, w: inW, first: func() { go b.marks.learn() }}
+	wait := func() (*os.ProcessState, error) { err := cmd.Wait(); return cmd.ProcessState, err }
+	return bwrapStarted(b, lead, link, errR, &tailBuf{max: 8 << 10}, wait), nil
 }
 
 // pipeLink is a box agent's stdio as one link. first, when set, runs once

@@ -456,6 +456,7 @@ func newLocalHost(cfg LocalHostConfig, ho *Handover) (*LocalHost, error) {
 		if cfg.Taints == nil {
 			h.taints = slices.Clone(ho.Taints) // a TaintStore's are the record
 		}
+		h.adoptInstance(ho) // the same instance, its locks still held (handover.go)
 	}
 	// The cards the host has now, so a Health can say which went missing
 	// (the driver's /proc list: no process run).
@@ -464,7 +465,7 @@ func newLocalHost(cfg LocalHostConfig, ho *Handover) (*LocalHost, error) {
 		return nil, err
 	}
 	if cfg.StateDir != "" {
-		if h.state, err = openResState(cfg.StateDir, h.instance); err != nil {
+		if h.state, err = h.openState(cfg.StateDir, ho); err != nil {
 			return nil, err
 		}
 		// What a dead run left, before this one takes a box.
