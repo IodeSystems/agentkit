@@ -45,6 +45,10 @@ plain tar, so an old agent still works. It uses `compress/gzip` at BestSpeed, fr
   `TreeMaxFiles` (default 1,000,000). Over either the unpack stops, what it wrote is removed, and the call
   errors. A limit is never raised by the far end.
 - Default: gzip when both sides offer it (no knob: it is never less safe).
+- The tree coming back at Release (`host.apply {token, stream, where, deleted, encoding}`, the host calling
+  the client's `ReleaseOptions.Apply`) is encoded the same way: gzip only when both ends list `tree.gzip`,
+  decoded and bounded by the RECEIVER's (the client's) `LinkOptions`; over a limit the Apply fails with
+  ErrTreeLimit and the box is kept.
 - Test: TestAPushedTreeIsGzippedWhenBothEndsOfferIt (count the bytes on the wire);
   TestTheWindowIsTheSmallerOfTheTwoEnds; TestADecompressionBombStopsAtTheLimitAndLeavesNothing; push to an
   agent without the feature still works.
@@ -63,6 +67,7 @@ type CleanupReport struct {
 	// NotChecked names checks this report did not run ("reaped", "scratch", "cgroup", "listeners"). Clean is
 	// true only when it is empty and every check held.
 	NotChecked     []string   `json:"not_checked,omitempty"`
+	Left           LeftCounts `json:"left"` // NEW: the three lists' lengths; kept by Redacted
 	ProcessesLeft  []LeftProcess `json:"processes_left,omitempty"` // what is still running, to act on
 	PathsLeft      []string      `json:"paths_left,omitempty"`     // scratch or mounts not removed
 	ListenersLeft  []Listener `json:"listeners_left,omitempty"`
@@ -70,6 +75,7 @@ type CleanupReport struct {
 	Errors         []string   `json:"errors,omitempty"`
 }
 type LeftProcess struct{ PID int; Argv []string; Cgroup string } // NEW
+type LeftCounts struct{ Processes, Paths, Listeners int } // NEW (dun)
 var ErrDirty = errors.New("isolation: the box did not clean up") // NEW
 type Taint struct{ Box string; At time.Time; Report CleanupReport } // NEW: a taint keeps its report
 
@@ -95,7 +101,7 @@ OneShot.Release func() (Usage, CleanupReport, error) // was func() (Usage, error
   `Load(ctx) ([]Taint, error)`, `Save(ctx, []Taint) error`, in §10b's Store pattern); nil keeps them in
   memory.
 - The report is actionable and OWNER ONLY: a non-owner's Release, Event or Health gets the report with
-  ProcessesLeft, PathsLeft and ListenersLeft emptied (Clean and the counts stay).
+  ProcessesLeft, PathsLeft and ListenersLeft emptied (Clean, Left and the errors stay).
 - Wire, owner only (the `ownerOnly` set): `host.taints` returns `[]Taint` (what is left, not just ids) and
   `host.clear-taint {box}`. Client: `RemoteHost.Taints(ctx) ([]Taint, error)` and `RemoteHost.ClearTaint(ctx,
   box) error`, with `LocalHost.Taints`/`ClearTaint` the same. `Health.Tainted` lists the ids; the full Taint is
@@ -104,6 +110,11 @@ OneShot.Release func() (Usage, CleanupReport, error) // was func() (Usage, error
 - The "box.release" event carries the report (`Event.Cleanup *CleanupReport`, NEW).
 - The wire: `host.release` returns the report.
 - Default: Release always reports. A dirty Release is an error, never silent.
+- `Left LeftCounts` (NEW, json `left`: `{Processes, Paths, Listeners int}`) counts the three lists on every
+  report and survives Redacted, so a non-owner session can say "1 process left" without parsing error text
+  (dun's ask).
+- Cost (dun, measured): a clean release takes 130-200 ms over a socket (250-370 ms under -race). A dirty one
+  takes the fixed 5 s wait (`emptyWait`: the check's grace for a leftover to exit) plus about 0.2-0.3 s.
 - Test: TestAReleaseThatLeavesAProcessIsDirtyAndTaintsTheHost (a child that escapes the process group on a
   host with no cgroup); TestACleanReleaseSaysSo; TestABorrowedCgroupNeverDecidesClean;
   TestATaintedHostRefusesAcquireByDefault; TestANotCheckedReportIsNeitherCleanNorDirty.

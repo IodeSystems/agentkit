@@ -462,6 +462,7 @@ func (b *prepared) release(started, group bool) (Usage, CleanupReport, error) {
 			r.ProcessesLeft = append(r.ProcessesLeft, leftProcess(pid))
 		}
 		r.ListenersLeft = b.marks.listenersLeft(left)
+		r = r.counted()
 		b.marks.close()
 		for _, e := range errs {
 			r.Errors = append(r.Errors, e.Error())

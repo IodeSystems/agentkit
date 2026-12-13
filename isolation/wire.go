@@ -19,8 +19,9 @@ package isolation
 // link's Identity before it runs, and recorded (access.go).
 //
 //	host.capacity  host.health  host.resolve {spec}  host.acquire {spec}
-//	host.list  host.open {id}  host.release {id, discard} (changes stream
-//	first, for a pushed tree)
+//	host.list  host.open {id}  host.release {id, discard, apply} (changes
+//	stream first, for a pushed tree: the host calls host.apply {token,
+//	stream, where, deleted, encoding} back, encoded as tree.changes is)
 //	mcp.servers  mcp.set {servers} (owner)  mcp.open {name, stream}
 //	box.info  box.limits  box.usage  box.events {from}
 //	ws.start {spec} (host agent to box agent: + grants, dir, roots)

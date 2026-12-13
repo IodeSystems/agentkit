@@ -168,11 +168,19 @@ type openResult struct {
 	Resolution *Resolution `json:"resolution,omitempty"`
 }
 
+// applyParams are host.apply's: the host calling the client back with one
+// pushed tree's changes, on Stream. The tar is a tree on the wire like
+// tree.push's and tree.changes' (treewire.go): Encoding is "gzip" only when
+// both ends offer tree.gzip, and the client bounds it by its own
+// LinkOptions. It is the same tree in the other direction, often the
+// bigger one (a build's output), so a plain tar here would give back on
+// the way home what tree.push saved on the way out.
 type applyParams struct {
-	Token   string   `json:"token"`
-	Stream  uint64   `json:"stream"`
-	Where   TreeRef  `json:"where"`
-	Deleted []string `json:"deleted,omitempty"`
+	Token    string   `json:"token"`
+	Stream   uint64   `json:"stream"`
+	Where    TreeRef  `json:"where"`
+	Deleted  []string `json:"deleted,omitempty"`
+	Encoding string   `json:"encoding,omitempty"` // as treeParams.Encoding
 }
 
 // releaseResult is host.release's answer. A release that ran (it has a
@@ -300,20 +308,27 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 		if in.Apply != "" {
 			token := in.Apply
 			opts.Apply = func(where TreeRef, tar io.Reader, deleted []string) error {
+				enc := treeEncoding(p)
 				st := p.OpenStream(false)
 				go func() {
-					if _, err := io.Copy(st, tar); err != nil {
+					w := treeWriter(st, enc)
+					_, err := io.Copy(w, tar)
+					if err == nil {
+						err = w.Close()
+					}
+					if err != nil {
 						_ = st.CloseWithError(err)
 						return
 					}
 					_ = st.CloseWrite()
 				}()
-				err := p.Call(ctx, "host.apply", applyParams{Token: token, Stream: st.ID(), Where: where, Deleted: deleted}, nil)
+				err := p.Call(ctx, "host.apply", applyParams{Token: token, Stream: st.ID(), Where: where, Deleted: deleted, Encoding: enc}, nil)
 				st.Close()
 				return err
 			}
 		}
 		rep, err := s.h.Release(hctx, in.ID, opts)
+		rep = rep.counted() // a Host outside this package may not count
 		if !who.Owner {
 			// What was left on the machine is the owner's to see.
 			rep = rep.Redacted()
@@ -392,8 +407,9 @@ type RemoteHostOptions struct {
 	// timers, for a NEW RemoteHost to Open.
 	NoRedial bool
 	// Link is this end's link limits (link.go): its stream window and the
-	// most a tree it fetches (Changes) may unpack. An invalid value is an
-	// error at NewRemoteHost, before any dial.
+	// most a tree it fetches (Changes) or is given back at Release (Apply)
+	// may unpack. An invalid value is an error at NewRemoteHost, before
+	// any dial.
 	Link LinkOptions
 	// Name is the host as errors name it (HostUnavailableError.Host).
 	Name string
@@ -458,7 +474,20 @@ func (rh *RemoteHost) handle(ctx context.Context, p *Peer, method string, raw js
 	if fn == nil {
 		return nil, fmt.Errorf("isolation: apply %s: %w", in.Token, ErrNotFound)
 	}
-	return nil, fn(in.Where, st, in.Deleted)
+	if err := checkEncoding(in.Encoding); err != nil {
+		return nil, err
+	}
+	// This end's limits, whatever the host sent: Apply sees only a tar
+	// that was decoded and checked entry by entry (treewire.go).
+	tr, err := treeReader(st, in.Encoding, p.cfg.link)
+	if err != nil {
+		return nil, err
+	}
+	err = fn(in.Where, tr, in.Deleted)
+	if lerr := tr.limitErr(); lerr != nil {
+		return nil, lerr // the cause; Apply's error only quotes it
+	}
+	return nil, err
 }
 
 // watch redials when p drops, with jittered backoff, then reopens every box.
@@ -596,7 +625,9 @@ func (rh *RemoteHost) List(ctx context.Context, opts ListOptions) ([]BoxInfo, er
 }
 
 // Release runs opts.Apply HERE: the host calls back with each pushed
-// tree's changes, and an Apply error keeps the box.
+// tree's changes, and an Apply error keeps the box. The tar Apply reads is
+// bounded by RemoteHostOptions.Link: over it, the read fails with
+// ErrTreeLimit, Release returns it and the box is kept.
 func (rh *RemoteHost) Release(ctx context.Context, id string, opts ReleaseOptions) (CleanupReport, error) {
 	in := hostParams{As: rh.as(ctx), ID: id, Discard: opts.Discard}
 	if opts.Apply != nil && !opts.Discard {
