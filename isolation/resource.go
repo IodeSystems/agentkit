@@ -301,25 +301,21 @@ type ResourceReleaseOptions struct {
 	Force bool `json:"force,omitempty"`
 }
 
-// ResourceOptions are a runtime AcquireResource's lifetime settings, as a
-// Spec's Resource carries them (WithResourceOptions): the Box method's
-// signature takes only params.
-type ResourceOptions struct {
-	TTL    time.Duration `json:"ttl,omitempty"`
-	NoWait bool          `json:"no_wait,omitempty"`
-}
-
-type resourceOptsKey struct{}
-
-// WithResourceOptions is ctx carrying o for Box.AcquireResource (a
-// RemoteHost sends them on).
-func WithResourceOptions(ctx context.Context, o ResourceOptions) context.Context {
-	return context.WithValue(ctx, resourceOptsKey{}, o)
-}
-
-func resourceOptionsFrom(ctx context.Context) ResourceOptions {
-	o, _ := ctx.Value(resourceOptsKey{}).(ResourceOptions)
-	return o
+// ResourceAcquireOptions is Box.AcquireResource's: what a Spec's Resource
+// carries besides its name. TTL and NoWait are arguments, not ctx values:
+// a ctx value crosses a link only if every hop re-serializes it, so a
+// wrapper that built a fresh ctx (a fleet hop, a host's own decorator)
+// would drop them silently: no TTL, a blocking wait, and no error to say
+// so. An argument every implementation must take cannot be dropped that
+// way.
+type ResourceAcquireOptions struct {
+	Params map[string]string `json:"params,omitempty"`
+	// TTL is the lifetime asked for (capped at the registration's
+	// MaxTTL); 0 = the registration's DefaultTTL, else the box's life.
+	TTL time.Duration `json:"ttl,omitempty"`
+	// NoWait: at capacity, an *AtCapacityError at once instead of a place
+	// in the queue.
+	NoWait bool `json:"no_wait,omitempty"`
 }
 
 // HeldResource is a resource a box holds, or is waiting for, as
@@ -369,7 +365,11 @@ type ResourceNotice struct {
 	Position int               `json:"position,omitempty"`
 	EstWait  time.Duration     `json:"est_wait,omitempty"`
 	// Reason is a dequeue's ("ctx", "granted", "refused") or an expiry's
-	// outcome ("released", "killed", "tainted", "destroyed").
+	// outcome ("released", "killed", "tainted", "destroyed"). An expiry
+	// is two resource.expired events: the first (no Reason) when it
+	// begins, the second naming the OnExpire action that ran. A prestart
+	// resource's: "killed" (its box released at once) or "tainted" (its
+	// box tainted and released after Grace).
 	Reason string    `json:"reason,omitempty"`
 	At     time.Time `json:"at,omitzero"` // resource.expiring: when it expires
 	Error  string    `json:"error,omitempty"`

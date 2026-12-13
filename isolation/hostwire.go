@@ -464,8 +464,7 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 		rctx := withLink(WithIdentity(ctx, hh.who), s.link)
 		switch method {
 		case "box.resource-acquire":
-			rctx = WithResourceOptions(rctx, ResourceOptions{TTL: in.TTL, NoWait: in.NoWait})
-			return hh.box.AcquireResource(rctx, in.Name, in.Params)
+			return hh.box.AcquireResource(rctx, in.Name, ResourceAcquireOptions{Params: in.Params, TTL: in.TTL, NoWait: in.NoWait})
 		case "box.resource-release":
 			return nil, hh.box.ReleaseResource(rctx, in.Name, ResourceReleaseOptions{Force: in.Force})
 		case "box.resource-clean":
@@ -1029,10 +1028,9 @@ func (b *remoteBox) SetLimits(ctx context.Context, l Limits) error {
 
 // AcquireResource is box.resource-acquire: the facts come back without
 // Secrets (they never cross a link to a client).
-func (b *remoteBox) AcquireResource(ctx context.Context, name string, params map[string]string) (ResourceFacts, error) {
-	o := resourceOptionsFrom(ctx)
+func (b *remoteBox) AcquireResource(ctx context.Context, name string, opts ResourceAcquireOptions) (ResourceFacts, error) {
 	var out ResourceFacts
-	return out, b.hostCall(ctx, "box.resource-acquire", hostParams{Name: name, Params: params, TTL: o.TTL, NoWait: o.NoWait}, &out)
+	return out, b.hostCall(ctx, "box.resource-acquire", hostParams{Name: name, Params: opts.Params, TTL: opts.TTL, NoWait: opts.NoWait}, &out)
 }
 func (b *remoteBox) ReleaseResource(ctx context.Context, name string, opts ResourceReleaseOptions) error {
 	return b.hostCall(ctx, "box.resource-release", hostParams{Name: name, Force: opts.Force}, nil)

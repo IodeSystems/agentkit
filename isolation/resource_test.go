@@ -420,13 +420,13 @@ func TestAParamOffTheAllowListIsRefused(t *testing.T) {
 		t.Fatalf("got %v, want the param named", err)
 	}
 	b := procBox(t, h, d, Spec{})
-	if _, err := b.AcquireResource(mine(t), "aw4-db", map[string]string{"template": "x", "owner": "y"}); !errors.Is(err, ErrDenied) || !strings.Contains(err.Error(), `"owner"`) {
+	if _, err := b.AcquireResource(mine(t), "aw4-db", ResourceAcquireOptions{Params: map[string]string{"template": "x", "owner": "y"}}); !errors.Is(err, ErrDenied) || !strings.Contains(err.Error(), `"owner"`) {
 		t.Fatalf("runtime: got %v", err)
 	}
 	if n := p.count("acquire"); n != 0 {
 		t.Errorf("the provider ran %d times for refused params", n)
 	}
-	if _, err := b.AcquireResource(mine(t), "aw4-db", map[string]string{"template": "x"}); err != nil {
+	if _, err := b.AcquireResource(mine(t), "aw4-db", ResourceAcquireOptions{Params: map[string]string{"template": "x"}}); err != nil {
 		t.Fatalf("an allowed param: %v", err)
 	}
 }
@@ -475,7 +475,7 @@ func TestAHostProviderIsGatedByTheAuthorizer(t *testing.T) {
 		t.Errorf("a box started before the gate refused: %d", n)
 	}
 	b := procBox(t, h, d, Spec{Labels: map[string]string{"project": "p"}})
-	if _, err := b.AcquireResource(mine(t), "db", nil); !errors.Is(err, ErrDenied) {
+	if _, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); !errors.Is(err, ErrDenied) {
 		t.Fatalf("at runtime: %v", err)
 	}
 	if n := p.count("acquire"); n != 0 {
@@ -493,7 +493,7 @@ func TestASidewaysAcquireIsDenied(t *testing.T) {
 	h, d, _ := resHost(t, reg(p), nil)
 	b := procBox(t, h, d, Spec{}) // session-a's
 	other := WithIdentity(t.Context(), Identity{ID: "session-b"})
-	if _, err := b.AcquireResource(other, "db", nil); !errors.Is(err, ErrDenied) {
+	if _, err := b.AcquireResource(other, "db", ResourceAcquireOptions{}); !errors.Is(err, ErrDenied) {
 		t.Fatalf("another session acquired on session-a's box: %v", err)
 	}
 	if err := b.ReleaseResource(other, "db", ResourceReleaseOptions{Force: true}); !errors.Is(err, ErrDenied) {
@@ -503,7 +503,7 @@ func TestASidewaysAcquireIsDenied(t *testing.T) {
 		t.Fatalf("the provider ran for a sideways caller")
 	}
 	// The host's owner may.
-	if _, err := b.AcquireResource(WithIdentity(t.Context(), Identity{ID: "unix:1", Owner: true}), "db", nil); err != nil {
+	if _, err := b.AcquireResource(WithIdentity(t.Context(), Identity{ID: "unix:1", Owner: true}), "db", ResourceAcquireOptions{}); err != nil {
 		t.Fatalf("the owner: %v", err)
 	}
 }
@@ -520,7 +520,7 @@ func TestAMidSessionAcquireReachesLaterExecs(t *testing.T) {
 	if out := runIn(t, b, `echo "[$PGDATABASE]"`); out != "[]\n" {
 		t.Fatalf("before the acquire: %q", out)
 	}
-	f, err := b.AcquireResource(mine(t), "db", nil)
+	f, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -543,11 +543,11 @@ func TestADoubleAcquireReturnsTheSameFacts(t *testing.T) {
 	p := newFakeRes("db")
 	h, d, _ := resHost(t, reg(p), nil)
 	b := procBox(t, h, d, Spec{})
-	f1, err := b.AcquireResource(mine(t), "db", nil)
+	f1, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	f2, err := b.AcquireResource(mine(t), "db", nil)
+	f2, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -565,7 +565,7 @@ func TestARunningJobDoesNotSeeANewResource(t *testing.T) {
 	b := procBox(t, h, d, Spec{})
 	flag := filepath.Join(t.TempDir(), "go")
 	j, out := job(t, b, flagWait(flag)+`echo "[$DB_NAME]"`)
-	if _, err := b.AcquireResource(mine(t), "db", nil); err != nil {
+	if _, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	os.WriteFile(flag, nil, 0o600)
@@ -581,7 +581,7 @@ func TestARunningJobSeesTheFactsFileAfterAnAcquire(t *testing.T) {
 	b := procBox(t, h, d, Spec{})
 	flag := filepath.Join(t.TempDir(), "go")
 	j, out := job(t, b, flagWait(flag)+`cat "$ISOLATION_RESOURCES/db.env"`)
-	f, err := b.AcquireResource(mine(t), "db", nil)
+	f, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -600,7 +600,7 @@ func TestTheSecretsFileIs0600(t *testing.T) {
 	h, d, _ := resHost(t, reg(p), nil)
 	needSecretsTmpfs(t)
 	b := procBox(t, h, d, Spec{})
-	if _, err := b.AcquireResource(mine(t), "db", nil); err != nil {
+	if _, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	dir := strings.TrimSpace(runIn(t, b, `echo "$ISOLATION_RESOURCES"`))
@@ -625,7 +625,7 @@ func TestTheFactsDirectoryIsRefusedOverFs(t *testing.T) {
 	p := newFakeRes("db")
 	h, d, _ := resHost(t, reg(p), nil)
 	b := procBox(t, h, d, Spec{})
-	if _, err := b.AcquireResource(mine(t), "db", nil); err != nil {
+	if _, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	dir := strings.TrimSpace(runIn(t, b, `echo "$ISOLATION_RESOURCES"`))
@@ -650,7 +650,7 @@ func TestAResourceSecretIsMaskedInOutputAndTheRecord(t *testing.T) {
 	// A job from before the acquire that reads the secrets file: masked
 	// from the acquire on, though it never got the value in its env.
 	early, earlyOut := job(t, b, flagWait(flag)+`cat "$ISOLATION_RESOURCES/db.secrets.env"`)
-	f, err := b.AcquireResource(mine(t), "db", nil)
+	f, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -705,7 +705,7 @@ func TestNeitherFactsFileReachesTheRecord(t *testing.T) {
 	p.facts = func(req ResourceRequest) ResourceFacts { return ResourceFacts{Env: map[string]string{"PGHOST": env}} }
 	h, d, _ := resHost(t, reg(p), nil)
 	b := procBox(t, h, d, Spec{})
-	if _, err := b.AcquireResource(mine(t), "db", nil); err != nil {
+	if _, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.ReleaseResource(mine(t), "db", ResourceReleaseOptions{}); err != nil {
@@ -722,7 +722,7 @@ func TestAReleasedResourceIsGoneFromLaterExecs(t *testing.T) {
 	p := newFakeRes("db")
 	h, d, _ := resHost(t, reg(p), nil)
 	b := procBox(t, h, d, Spec{})
-	if _, err := b.AcquireResource(mine(t), "db", nil); err != nil {
+	if _, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.ReleaseResource(mine(t), "db", ResourceReleaseOptions{}); err != nil {
@@ -743,7 +743,7 @@ func TestTheFactsFileIsGoneAfterRelease(t *testing.T) {
 	p := newFakeRes("db")
 	h, d, _ := resHost(t, reg(p), nil)
 	b := procBox(t, h, d, Spec{})
-	if _, err := b.AcquireResource(mine(t), "db", nil); err != nil {
+	if _, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	dir := strings.TrimSpace(runIn(t, b, `echo "$ISOLATION_RESOURCES"`))
@@ -763,7 +763,7 @@ func TestARunningJobRefusesReleaseWithErrBusyNamingIt(t *testing.T) {
 	p := newFakeRes("db")
 	h, d, _ := resHost(t, reg(p), nil)
 	b := procBox(t, h, d, Spec{})
-	if _, err := b.AcquireResource(mine(t), "db", nil); err != nil {
+	if _, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	flag := filepath.Join(t.TempDir(), "go")
@@ -786,7 +786,7 @@ func TestReleaseSucceedsAfterTheJobEnds(t *testing.T) {
 	p := newFakeRes("db")
 	h, d, _ := resHost(t, reg(p), nil)
 	b := procBox(t, h, d, Spec{})
-	if _, err := b.AcquireResource(mine(t), "db", nil); err != nil {
+	if _, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	flag := filepath.Join(t.TempDir(), "go")
@@ -805,7 +805,7 @@ func TestForceKillsTheJobThenReleases(t *testing.T) {
 	p := newFakeRes("db")
 	h, d, _ := resHost(t, reg(p), nil)
 	b := procBox(t, h, d, Spec{})
-	if _, err := b.AcquireResource(mine(t), "db", nil); err != nil {
+	if _, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	j, _ := job(t, b, "exec sleep 600")
@@ -827,7 +827,7 @@ func TestAnExecStartedBeforeTheAcquireDoesNotBlock(t *testing.T) {
 	b := procBox(t, h, d, Spec{})
 	flag := filepath.Join(t.TempDir(), "go")
 	j, _ := job(t, b, flagWait(flag))
-	if _, err := b.AcquireResource(mine(t), "db", nil); err != nil {
+	if _, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.ReleaseResource(mine(t), "db", ResourceReleaseOptions{}); err != nil {
@@ -844,7 +844,7 @@ func TestAFailedReleaseTaintsAndDestroys(t *testing.T) {
 	p.relErr = errors.New("server said no")
 	h, d, _ := resHost(t, reg(p), func(c *LocalHostConfig) { c.AllowWhenTainted = true })
 	b := procBox(t, h, d, Spec{})
-	if _, err := b.AcquireResource(mine(t), "db", nil); err != nil {
+	if _, err := b.AcquireResource(mine(t), "db", ResourceAcquireOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	err := b.ReleaseResource(mine(t), "db", ResourceReleaseOptions{})
@@ -1100,7 +1100,7 @@ func TestARuntimeAcquireWithMountsIsRefused(t *testing.T) {
 	p.facts = func(ResourceRequest) ResourceFacts { return ResourceFacts{Mounts: []Mount{{Src: src, Dst: "/data"}}} }
 	h, d, _ := resHost(t, reg(p), nil)
 	b := procBox(t, h, d, Spec{})
-	_, err := b.AcquireResource(mine(t), "vol", nil)
+	_, err := b.AcquireResource(mine(t), "vol", ResourceAcquireOptions{})
 	if !errors.Is(err, ErrDenied) || !strings.Contains(err.Error(), "Mounts") {
 		t.Fatalf("got %v", err)
 	}

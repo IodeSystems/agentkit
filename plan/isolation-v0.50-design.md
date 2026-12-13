@@ -326,11 +326,18 @@ Lifecycle at the host:
   last reason, after Destroy of every resource made so far and Release of the box (all or none, as §3).
 - `Box.CleanResource(ctx, name)` (NEW; wire `box.resource-clean {name}`, owner or the box's holder) runs Clean
   then Check.
-- On a running box (NEW; wire `box.resource-acquire {name, params}`, `box.resource-release {name, force}`,
+- On a running box (NEW; wire `box.resource-acquire {name, params, ttl, no_wait}`, `box.resource-release {name, force}`,
   `box.resources`):
 
 ```go
-func (b Box) AcquireResource(ctx context.Context, name string, params map[string]string) (ResourceFacts, error)
+func (b Box) AcquireResource(ctx context.Context, name string, opts ResourceAcquireOptions) (ResourceFacts, error)
+// TTL and NoWait are arguments, never ctx values (aw4): a ctx value crosses a link only if every hop
+// re-serializes it, and a wrapper that builds a fresh ctx drops it silently (no TTL, a blocking wait, no error).
+type ResourceAcquireOptions struct {
+	Params map[string]string `json:"params,omitempty"`
+	TTL    time.Duration     `json:"ttl,omitempty"`     // as Resource.TTL
+	NoWait bool              `json:"no_wait,omitempty"` // as Resource.NoWait
+}
 func (b Box) ReleaseResource(ctx context.Context, name string, opts ResourceReleaseOptions) error
 type ResourceReleaseOptions struct{ Force bool }
 func (b Box) Resources(ctx context.Context) ([]HeldResource, error)
@@ -349,7 +356,9 @@ type HeldResource struct {
     `ResourceFacts.AppliesTo` (NEW, "new execs") says so in the returned facts.
   - The FACTS FILE (aw4 and dun), so processes already running can pick up a mid-session acquire:
     `$ISOLATION_RESOURCES` (NEW) is a per-box directory on the box's tmpfs, fixed at box start, mode 0700,
-    in every exec's env. On acquire the box agent writes `<name>.env` (the facts WITHOUT Secrets, `KEY=value`
+    in every exec's env, of a box that can take a resource: its kind gives it that tmpfs (bwrap's /run, docker's
+    /run/isolation; host and landlock do not, and refuse resources, ErrNotImplemented) and the host has a
+    registration or the Spec names a resource. Any other box's env is unchanged (docker's env.clean). On acquire the box agent writes `<name>.env` (the facts WITHOUT Secrets, `KEY=value`
     lines) and `<name>.secrets.env` (the Secrets, 0600), each atomically (temp plus rename), readable only by
     the box user; on release it removes both. The library writes them, not the provider (a host-side script
     cannot write into the box). Neither file's content is ever recorded.
@@ -434,6 +443,13 @@ type HeldResource struct{ ... // also covers a PENDING acquire, so a desk can sh
      force-destroys the resource after `Grace`.
    - Always an event: `resource.expiring {name, at}` at 10% of the TTL or 5 minutes before expiry, whichever
      is SHORTER; `resource.expired` at T. Never silent.
+     `resource.expired` comes twice: when the expiry begins (no reason), then naming the action that ran
+     (`released`, `killed`, `tainted`, then `destroyed` after Grace; a prestart one `killed` or `tainted`).
+   - Extend never loses a race to the expiry (aw4): the expiry checks that it is still due and marks itself
+     begun in one step, so an `ExtendResource` (or heartbeat) either lands first, and the resource lives to
+     the expiry it returned, or is refused with `ErrGone`. Never a success the expiry then undoes.
+   - A box that ends on its own (its agent dies) is released by the host at once, its resources with it
+     (forced); the TTL and the restart reaper are not what reclaims them while the host lives.
    - The reaper: an EXPIRED lease is reclaimable with no liveness guess (the expiry is persisted in the
      handle). Tradeoff: a live holder that misses extensions during a daemon handover loses the resource;
      `resource.expiring` is its warning.

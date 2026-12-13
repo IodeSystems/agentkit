@@ -473,9 +473,10 @@ type Box interface {
 	// started AFTER it (ResourceFacts.AppliesTo), and its facts file
 	// ($ISOLATION_RESOURCES) the ones already running. Gated as
 	// OpHostResource (the owner or the box's holder). At capacity it
-	// queues until ctx ends; WithResourceOptions sets a TTL or NoWait. The
-	// returned facts never carry Secrets.
-	AcquireResource(ctx context.Context, name string, params map[string]string) (ResourceFacts, error)
+	// queues FIFO until it is served or ctx ends, unless opts.NoWait;
+	// opts.TTL bounds its life (ResourceAcquireOptions). The returned
+	// facts never carry Secrets.
+	AcquireResource(ctx context.Context, name string, opts ResourceAcquireOptions) (ResourceFacts, error)
 	// ReleaseResource gives one back before the box ends. An exec that got
 	// its Env or Secrets and still runs makes it ErrBusy, naming the exec,
 	// unless opts.Force (those execs are killed and reaped first). A
@@ -489,10 +490,15 @@ type Box interface {
 	// it waits for (State "pending", with its place and estimate).
 	Resources(ctx context.Context) ([]HeldResource, error)
 	// ExtendResource moves a TTL resource's expiry by d, capped at now +
-	// the registration's MaxTTL, and returns the new one.
+	// the registration's MaxTTL, and returns the new one: a success means
+	// it lives to that expiry. Once its expiry has begun it is ErrGone,
+	// never a success the expiry then undoes.
 	ExtendResource(ctx context.Context, name string, d time.Duration) (expires time.Time, err error)
 	// HeartbeatResources renews every held TTL resource to now + its TTL,
-	// capped the same way.
+	// capped the same way (one whose expiry has begun is ErrGone in the
+	// joined error; the rest are renewed). It renews TTLs only: a box's
+	// liveness is its process (a box that ends is released, resources
+	// and all) and its handles (the orphan timer).
 	HeartbeatResources(ctx context.Context) error
 
 	// Close drops this handle; the box keeps running (subject to its
