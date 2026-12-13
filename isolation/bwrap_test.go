@@ -743,3 +743,74 @@ func TestACanceledOneShotLeavesNoProcessOfItsBox(t *testing.T) {
 		tick.Stop()
 	}
 }
+
+// aw4 found its box reaching THIS host's other addresses (a VPN's
+// 10.100.0.4, docker's 172.17.0.1), where services bound to 0.0.0.0
+// answered: its own daemon API among them. And pasta maps the box's
+// gateway address to the host's loopback by default. With net.policy
+// claimed, a listener on 0.0.0.0 must be unreachable from an egress box at
+// every one of the host's non-loopback addresses and at the gateway.
+func TestAnEgressBoxCannotReachTheHostsOwnAddresses(t *testing.T) {
+	needBwrap(t, NetEgress)
+	if !slices.Contains((bwrapDriver{}).Probe().Guarantees, GNetPolicy) {
+		t.Skip("net.policy is not claimed here (no nft)")
+	}
+	ln, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	var targets []string
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && !n.IP.IsLoopback() {
+			targets = append(targets, n.IP.String())
+		}
+	}
+	if gw := defaultGateway(); gw != nil {
+		targets = append(targets, gw.String())
+	}
+	if len(targets) == 0 {
+		t.Skip("no non-loopback address")
+	}
+	// The host reaches each one: the test would prove nothing otherwise.
+	var script strings.Builder
+	for _, ip := range targets {
+		script.WriteString(`(exec 3<>/dev/tcp/` + ip + `/` + port + `) 2>/dev/null && echo "reached ` + ip + `"; `)
+	}
+	script.WriteString("echo done")
+	out, _, _ := box(t, Spec{Kind: KindBwrap}, script.String())
+	if strings.Contains(out, "reached") {
+		t.Errorf("an egress box reached the host's own listener:\n%s", out)
+	}
+	if !strings.Contains(out, "done") {
+		t.Fatalf("the probe did not run: %q", out)
+	}
+	t.Logf("refused at %v", targets)
+}
+
+func defaultGateway() net.IP {
+	b, err := os.ReadFile("/proc/net/route")
+	if err != nil {
+		return nil
+	}
+	for _, l := range strings.Split(string(b), "\n")[1:] {
+		f := strings.Fields(l)
+		if len(f) > 2 && f[1] == "00000000" {
+			if ip, _, ok := parseProcAddr(f[2]+":0000", false); ok {
+				return ip
+			}
+		}
+	}
+	return nil
+}
