@@ -649,7 +649,7 @@ func (m *Manager) serveMember(s *securelink.Session, stream io.ReadWriteCloser, 
 	// Until member.hello is decided the far end is any key a non-Paired
 	// pool let through the handshake: it may make this Manager buffer
 	// preHelloBytes in all, not a MaxFrame per frame for HelloTimeout.
-	lim := &helloLimit{ReadWriteCloser: stream, left: preHelloBytes}
+	lim := &helloLimit{ReadWriteCloser: stream, left: preHelloBytes, abort: s.Close}
 	dial := func(context.Context) (io.ReadWriteCloser, error) {
 		if used {
 			return nil, errors.New("fleet: a member link is not redialed: the member dials again")
@@ -714,11 +714,46 @@ const preHelloBytes = 1 << 20
 var errPreHelloBytes = fmt.Errorf("fleet: a member link sent over %d bytes before its member.hello was decided", preHelloBytes)
 
 // helloLimit is a member link's stream, read at most left bytes until lift.
+//
+// Past the cap it ends the SESSION (abort) before the link sees the error,
+// and so does a Close before lift (the link failed on anything else: its
+// own frame cap, the hello timeout, a refusal). A session stream's Close
+// flushes: it waits for the far end's acks. Those acks ride in the
+// stranger's frames, which sit unread behind this session's reader, itself
+// held by the full stream buffer the link stopped reading: the flush
+// waited on itself (until securelink's FlushTimeout) while the stranger's
+// writes stalled. A stranger over the cap is owed no flush; closed here
+// the stream's Close returns at once and the stranger reads why.
 type helloLimit struct {
 	io.ReadWriteCloser
 	mu     sync.Mutex
 	left   int
 	lifted bool
+	abort  func(error)
+	once   sync.Once
+}
+
+// errPreHelloEnded is the session's end when its link ends before
+// member.hello was accepted, for any reason but the byte cap.
+var errPreHelloEnded = errors.New("fleet: the member link ended before its member.hello was accepted")
+
+func (l *helloLimit) end(err error) {
+	if l.abort != nil {
+		l.once.Do(func() { l.abort(err) })
+	}
+}
+
+// Close before lift ends the session abortively first (see helloLimit).
+// Frames already written (a refusal's reply) are on the transport ahead
+// of the close frame; only a resend of unacknowledged ones is given up.
+func (l *helloLimit) Close() error {
+	l.mu.Lock()
+	lifted := l.lifted
+	l.mu.Unlock()
+	if !lifted {
+		l.end(errPreHelloEnded)
+	}
+	return l.ReadWriteCloser.Close()
 }
 
 func (l *helloLimit) Read(b []byte) (int, error) {
@@ -729,6 +764,7 @@ func (l *helloLimit) Read(b []byte) (int, error) {
 	}
 	if l.left <= 0 {
 		l.mu.Unlock()
+		l.end(errPreHelloBytes)
 		return 0, errPreHelloBytes
 	}
 	if len(b) > l.left {
