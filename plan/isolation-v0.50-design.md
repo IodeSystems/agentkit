@@ -809,6 +809,11 @@ Rules:
   `recreate` func (§10b) can recreate it. It is never retired.
 - Wipe needs a clean CleanupReport. A dirty one taints the member (§2) until a person clears it
   (`fleet.Manager.Clear`).
+- GPUs (Spec.GPUs) leave state a CleanupReport cannot see: GPU memory is not scrubbed between processes
+  by default. So after a box that held a GPU, a member is NOT wipe-reused for another owner unless its pool
+  declares a GPU scrub; the default is destroy (a provider machine) or retire (a Static one). Same-owner
+  wipe-reuse is unchanged. Placement counts GPUs from the member's Capacity, and honours GPUExclusive
+  (dun). A follow-up to wave 3 H, after the GPU item merges.
 - Test: TestAStaticMemberRefusesADestroyPlacement; TestWipeNeverReusesAcrossOwners;
   TestADroppedLinkKillsJobsUnlessReattach; TestAReattachBoxStillEndsOnItsOrphanTimer;
   TestRootIsNotSubjectToReuse.
