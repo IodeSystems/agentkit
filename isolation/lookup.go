@@ -245,7 +245,7 @@ func (s *LocalScope) Lookup(ctx context.Context, refs []string, opts LookupOptio
 			f.Kind = FoundHTTP
 		}
 		if lerr == nil {
-			l, ok := listening(ls, p.port)
+			l, ok := listening(ls, p.port, candidates(p.host))
 			if !ok {
 				f.Kind, f.Reason = "", "not listening"
 				continue
@@ -296,18 +296,48 @@ func (s *LocalScope) lookupPath(f *Found, p lookupRef) {
 }
 
 // listening is the TCP listener on port reachable on loopback.
-func listening(ls []Listener, port int) (Listener, bool) {
-	for _, l := range ls {
-		if l.Port != port || l.Proto != "tcp" {
-			continue
+// candidates are the loopback addresses a ref's host means, in the order
+// tried. localhost and this host's name mean BOTH families: Node 17+
+// resolves localhost to ::1 first, so a dev server (Vite on a Mac) often
+// listens on ::1 only. A literal address means itself: [::1] only v6,
+// 127.0.0.1 only v4.
+func candidates(host string) []net.IP {
+	if ip := net.ParseIP(host); ip != nil {
+		switch {
+		case ip.Equal(net.IPv4zero):
+			return []net.IP{net.IPv4(127, 0, 0, 1)}
+		case ip.Equal(net.IPv6unspecified):
+			return []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback}
 		}
-		h, _, err := net.SplitHostPort(l.Addr)
-		if err != nil {
-			h = l.Addr
-		}
-		ip := net.ParseIP(h)
-		if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
-			return l, true
+		return []net.IP{ip}
+	}
+	return []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback}
+}
+
+// listening is the TCP listener on port that accepts a connection to one
+// of want: the same address, or the unspecified address of its family ("::"
+// also takes v4 on a dual-stack socket). The first candidate that matches
+// wins.
+func listening(ls []Listener, port int, want []net.IP) (Listener, bool) {
+	for _, w := range want {
+		for _, l := range ls {
+			if l.Port != port || l.Proto != "tcp" {
+				continue
+			}
+			h, _, err := net.SplitHostPort(l.Addr)
+			if err != nil {
+				h = l.Addr
+			}
+			ip := net.ParseIP(h)
+			switch {
+			case ip == nil:
+			case ip.Equal(w):
+				return l, true
+			case ip.Equal(net.IPv4zero) && w.To4() != nil:
+				return l, true
+			case ip.Equal(net.IPv6unspecified):
+				return l, true
+			}
 		}
 	}
 	return Listener{}, false
@@ -322,21 +352,30 @@ func (s *LocalScope) probe(ctx context.Context, f *Found, p lookupRef, head bool
 	}
 	pctx, cancel := context.WithTimeout(ctx, d)
 	defer cancel()
-	host := p.host
-	if host == "localhost" || host == "0.0.0.0" || host == "::" || !isIP(host) {
-		host = "127.0.0.1"
-	}
-	addr := net.JoinHostPort(host, strconv.Itoa(p.port))
-	c, err := s.Dial(pctx, "tcp", addr)
 	f.Probed = true
-	if err != nil {
-		f.Kind, f.Reason = "", "not listening"
+	var c Conn
+	var addr string
+	if f.Addr != "" {
+		// Listed: the HEAD goes to the address that was listed, unless it
+		// is an unspecified one (then the candidates).
+		if h, _, err := net.SplitHostPort(f.Addr); err == nil && !net.ParseIP(h).IsUnspecified() {
+			addr = f.Addr
+			c, _ = s.Dial(pctx, "tcp", addr)
+		}
+	}
+	for _, ip := range candidates(p.host) {
+		if c != nil {
+			break
+		}
+		addr = net.JoinHostPort(ip.String(), strconv.Itoa(p.port))
+		c, _ = s.Dial(pctx, "tcp", addr)
+	}
+	if c == nil {
+		f.Kind, f.Reason, f.Addr, f.Proto = "", "not listening", "", ""
 		return
 	}
 	defer c.Close()
-	if f.Addr == "" {
-		f.Addr, f.Proto = addr, "tcp"
-	}
+	f.Addr, f.Proto = addr, "tcp" // the address that answered
 	if !head {
 		return
 	}
@@ -351,8 +390,6 @@ func (s *LocalScope) probe(ctx context.Context, f *Found, p lookupRef, head bool
 	}
 }
 
-func isIP(h string) bool { return net.ParseIP(h) != nil }
-
 // lookup serves scope.lookup (gated once as such already). Each network
 // ref may end in a connect inside the scope (HTTPProbe, or no listener
 // table there), and that connect is a net.dial: gated HERE, per distinct
@@ -360,6 +397,8 @@ func isIP(h string) bool { return net.ParseIP(h) != nil }
 // may be a box agent's, whose own dials this server never sees. A denied
 // address is answered "denied" and never reaches the scope. It is gated
 // whether or not a connect then happens (the serving side cannot know).
+// Every candidate address of a ref (localhost: 127.0.0.1 AND ::1) is
+// gated, and one denied denies the ref: the scope would try them all.
 func (s *server) lookup(ctx context.Context, p *Peer, in lookupParams) ([]Found, error) {
 	out := make([]Found, len(in.Refs))
 	verdict := map[string]error{}
@@ -368,13 +407,17 @@ func (s *server) lookup(ctx context.Context, p *Peer, in lookupParams) ([]Found,
 	for i, r := range in.Refs {
 		lr := parseLookupRef(r, "/", "/")
 		if lr.network && localHost(lr.host) {
-			addr := "tcp:" + net.JoinHostPort(lr.host, strconv.Itoa(lr.port))
-			err, seen := verdict[addr]
-			if !seen {
-				err = s.gate(ctx, p, "net.dial", addr, nil)
-				verdict[addr] = err
+			denied := false
+			for _, ip := range candidates(lr.host) {
+				addr := "tcp:" + net.JoinHostPort(ip.String(), strconv.Itoa(lr.port))
+				err, seen := verdict[addr]
+				if !seen {
+					err = s.gate(ctx, p, "net.dial", addr, nil)
+					verdict[addr] = err
+				}
+				denied = denied || err != nil
 			}
-			if err != nil {
+			if denied {
 				out[i] = Found{Ref: r, Reason: "denied"}
 				continue
 			}

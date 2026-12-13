@@ -302,3 +302,117 @@ func TestADeniedDialAnswersDeniedAndNeverReachesTheScope(t *testing.T) {
 		t.Errorf("the scope was asked %d times about a denied address", cs.calls)
 	}
 }
+
+// listen6 is a tcp listener on [::1] only; it skips where ::1 cannot be
+// bound.
+func listen6(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("no ::1 here: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+// noTable stands in for a host with no listener table (macOS).
+func noTable(t *testing.T) {
+	old := listenersOf
+	listenersOf = func(context.Context, func(int) (string, string)) ([]Listener, error) {
+		return nil, fmt.Errorf("no table: %w", ErrNotImplemented)
+	}
+	t.Cleanup(func() { listenersOf = old })
+}
+
+// Node 17+ resolves localhost to ::1 first, so Vite on a Mac often
+// listens on ::1 only: localhost must find it, by the listener table and by
+// the connect fallback, and report the address that answered.
+func TestLocalhostFindsADevServerListeningOnIPv6LoopbackOnly(t *testing.T) {
+	port := listen6(t)
+	want := "[::1]:" + strconv.Itoa(port)
+	check := func(t *testing.T, probed bool) {
+		l, _ := lookupScope(t, nil)
+		for _, ref := range []string{"http://localhost:" + strconv.Itoa(port) + "/", "localhost:" + strconv.Itoa(port), "http://[::1]:" + strconv.Itoa(port), "[::1]:" + strconv.Itoa(port)} {
+			got, err := l.Lookup(t.Context(), []string{ref}, LookupOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got[0].Kind == "" || got[0].Addr != want || got[0].Probed != probed {
+				t.Errorf("%s: %+v (want addr %s, probed %v)", ref, got[0], want, probed)
+			}
+		}
+		got, _ := l.Lookup(t.Context(), []string{"127.0.0.1:" + strconv.Itoa(port)}, LookupOptions{})
+		if got[0].Kind != "" {
+			t.Errorf("a v4 literal found a v6-only listener: %+v", got[0])
+		}
+	}
+	t.Run("table", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("the listener table is Linux's")
+		}
+		check(t, false)
+	})
+	t.Run("connect", func(t *testing.T) {
+		noTable(t)
+		check(t, true)
+	})
+}
+
+func TestAnIPv6RefIsNotAnsweredByAnIPv4OnlyListener(t *testing.T) {
+	listen6(t) // skip where ::1 cannot be bound
+	port, _ := listen(t)
+	check := func(t *testing.T) {
+		l, _ := lookupScope(t, nil)
+		got, err := l.Lookup(t.Context(), []string{"[::1]:" + strconv.Itoa(port), "http://[::1]:" + strconv.Itoa(port) + "/"}, LookupOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, g := range got {
+			if g.Kind != "" || g.Reason != "not listening" {
+				t.Errorf("a v4-only listener answered a [::1] ref: %+v", g)
+			}
+		}
+	}
+	t.Run("table", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("the listener table is Linux's")
+		}
+		check(t)
+	})
+	t.Run("connect", func(t *testing.T) {
+		noTable(t)
+		check(t)
+	})
+}
+
+func TestEveryAddressLocalhostMeansIsGatedAsADial(t *testing.T) {
+	port := listen6(t)
+	l, _ := lookupScope(t, nil)
+	var dials []string
+	cfg := ServeConfig{Scope: l, Owner: "session-a", Authorizer: func(ctx context.Context, a Access) (Decision, error) {
+		if a.Op == "net.dial" {
+			dials = append(dials, a.Target)
+			if strings.Contains(a.Target, "::1") {
+				return Decision{Verdict: Deny, Reason: "no v6"}, nil
+			}
+		}
+		return Decision{Verdict: Allow}, nil
+	}}
+	r := scopes()["remote"](t, Identity{ID: "session-a"}, cfg)
+	got, err := r.Lookup(t.Context(), []string{"localhost:" + strconv.Itoa(port)}, LookupOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dials) != 2 || got[0].Reason != "denied" {
+		t.Errorf("gated %q, got %+v: both addresses are asked, and one denied denies the ref", dials, got[0])
+	}
+}
