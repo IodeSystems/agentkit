@@ -143,11 +143,20 @@ const (
 	// (Target the member), and of the member's Ceiling (Target the
 	// version; TargetLabels from, to, os, arch, mode, allow_downgrade).
 	OpUpgrade = "host.upgrade"
-	// OpSetLimits: a box.setlimits on a served handle (Target the limits
-	// asked, Limits.String). Sideways for anyone but the box's owner, so a
-	// link granted only open on another's box cannot resize it (shrink its
+	// OpSetLimits: a box.setlimits on a served handle that only LOWERS
+	// limits (Target the limits asked, Limits.String; TargetLabels the
+	// box's plus limits.<field> = "lower", .from, .to per changed field:
+	// limits.go). Sideways for anyone but the box's owner, so a link
+	// granted only open on another's box cannot resize it (shrink its
 	// memory to an OOM) unless the Authorizer allows this op too.
 	OpSetLimits = "box.setlimits"
+	// OpRaiseLimits: a box.setlimits that RAISES any field above the box's
+	// current limits (a mixed request included), the same Target and
+	// labels (limits.<field> = "raise" for the raised ones). Loosening is
+	// the owner's: anyone else is Sideways, so it fails closed without a
+	// grant, and a fleet member's Ceiling is asked it. Never above the
+	// host's HostPolicy.MaxLimits, whoever asks.
+	OpRaiseLimits = "box.raise-limits"
 )
 
 // Verdict is an Authorizer's answer.

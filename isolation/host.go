@@ -567,6 +567,10 @@ type localBox struct {
 	diskScratch string
 	// gpus is the cards the box holds (gpu.go).
 	gpus []GPUHold
+	// limits is the box's limits after a SetLimits (nil: spec.Limits),
+	// under mu; lmu holds one SetLimits at a time (limits.go).
+	limits *Limits
+	lmu    sync.Mutex
 	// seen is the next event Seq the watch wants: carried by a handover.
 	seen atomic.Int64
 }
@@ -623,6 +627,9 @@ func (h *LocalHost) applyPolicy(ctx context.Context, who Identity, spec Spec, cr
 				return Spec{}, Spec{}, nil, err
 			}
 		}
+	}
+	if err := limitsUnder(pol.MaxLimits, spec.Limits); err != nil {
+		return Spec{}, Spec{}, nil, err
 	}
 	box, verified, err := resolveNamed(pol, who.ID, spec, create)
 	if err != nil {
@@ -947,7 +954,12 @@ func stderrOf(st *Started) string {
 
 // watch follows the box's record for its main job's exit.
 func (b *localBox) watch(ctx context.Context) {
-	_ = b.scope.Events(ctx, b.seen.Load(), func(ev Event) {
+	// Under mu: a thaw swaps the scope while the first watch may still be
+	// starting (the race detector caught one on a box thawed at once).
+	b.mu.Lock()
+	sc := b.scope
+	b.mu.Unlock()
+	_ = sc.Events(ctx, b.seen.Load(), func(ev Event) {
 		b.seen.Store(ev.Seq + 1) // a handover's successor watches on from here
 		if ev.Kind != "job.main-exit" {
 			return
@@ -1023,7 +1035,7 @@ func (b *localBox) info() BoxInfo {
 	u, _ := b.st.Usage()
 	u.WallMS = time.Since(b.created).Milliseconds()
 	return BoxInfo{ID: b.id, Spec: b.spec.Redacted(), Provided: b.pv, Owner: b.owner, Created: b.created, Attached: attached, Usage: u, Workspaces: nws,
-		Reattach: b.spec.Reattach, TreeResolved: b.treeResolved, Hostname: b.hostname, GPUs: slices.Clone(b.gpus)}
+		Reattach: b.spec.Reattach, TreeResolved: b.treeResolved, Hostname: b.hostname, GPUs: slices.Clone(b.gpus), Limits: b.curLimits()}
 }
 
 // Open is a new handle on a live box; it stops the orphan timer.
@@ -1468,7 +1480,9 @@ func (x *boxHandle) PushTree(ctx context.Context, dir string, tar io.Reader) err
 	return nil
 }
 
-func (x *boxHandle) SetLimits(ctx context.Context, l Limits) error { return x.b.st.SetLimits(l) }
+// SetLimits is limits.go's: the host's ceiling and the box's claims
+// checked, the change recorded.
+func (x *boxHandle) SetLimits(ctx context.Context, l Limits) error { return x.b.setLimits(ctx, l) }
 
 // Usage is the box's, with each resource's now (Usage.Resources).
 func (x *boxHandle) Usage(ctx context.Context) (Usage, error) {

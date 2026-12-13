@@ -1896,6 +1896,65 @@ check, docker's disk scratch back to a tmpfs.
 Open (not built): a host provider's memory data dir with a budget of its own; a sized memory overlay upper on bwrap;
 summing a box's tmpfs against MemoryMax.
 
+### 16a. A running box's limits, by direction (as built; security review, 2026-12-13)
+
+Gap: `box.setlimits` (Box.SetLimits) set whatever was asked. Gated as OpSetLimits with Target = Limits.String, the
+Authorizer saw the new values and never the direction, so a link granted a resize (to tighten a box) could LIFT it
+past what its Acquire was granted; and a lowering of MemoryMax under a memory tmpfs's size + headroom (rule 4 above)
+silently turned the promised ENOSPC into the OOM killer. Files: limits.go (all of it), small hunks in access.go,
+hostwire.go, host.go, handover.go, policy.go, isolation.go, serve.go.
+
+```go
+OpSetLimits   = "box.setlimits"     // a change that only lowers (tightens)
+OpRaiseLimits = "box.raise-limits"  // any field above the box's CURRENT limits; a mixed request is a raise
+// Access.TargetLabels, per changed field (memory_high, memory_max, cpu_weight, pids):
+//   limits.<field> = "raise" | "lower", limits.<field>.from, limits.<field>.to   ("max" = unlimited)
+// the box's own labels under "limits." are dropped from that Access (they are the acquirer's words)
+HostPolicy.MaxLimits Limits  // the host's ceiling, per field (0: none)
+BoxInfo.Limits Limits        // the box's limits now (Spec.Limits stays the Acquire's)
+BoxHandover.Limits *Limits   // carried to a successor
+```
+
+Rules:
+1. Direction is measured from the box's CURRENT limits (BoxInfo.Limits, at first the Acquire's), so a raise past
+   the acquired limits is always a raise, and so is restoring what a lowering took. A field asked as 0 is left as it
+   is (Limits' zero is unset), so no call removes a limit; a negative value is refused. Setting a limit on a field
+   that had none is a lowering; cpu_weight's unset value is the kernel's 100.
+2. OpRaiseLimits is the owner's by default: anyone else is Sideways (refused with no Authorizer), the same rule as
+   every loosening (the seccomp work's loosen op). A fleet member's Ceiling is asked it (the handle's Authorizer is
+   sessionHost's, Ceiling included).
+3. HostPolicy.MaxLimits is refused outright, the owner included: an Acquire asking more, or leaving a ceilinged field
+   unset (unlimited memory or pids; cpu_weight 100 against a ceiling under it), and a SetLimits whose result is
+   above it (HostPolicyError, Rule "MaxLimits", ErrDenied). The Filter runs first, so it can fill a caller's limits.
+4. Claims stay true: a MemoryMax under which the box's memory tmpfs (BoxMemory: the memory scratch's /tmp, else the
+   /run/isolation/mem dir, the one every memory workspace and data dir is on) breaks
+   size <= MemoryMax - max(256 MiB, MemoryMax/10) is refused, naming the tmpfs and the sizes. That is the only
+   limit-dependent claim: limits.cgroup's Basis is exactly rule 4; pids and cpu claim nothing a value breaks.
+5. Decided against what it changes: the wire gate notes the limits it decided from (withLimitsDecided); the host
+   that owns the box refuses the call (ErrBusy) if they changed before it lands, so two calls decided as
+   lowerings from the same value cannot land as a raise. SetLimits calls on one box run one at a time.
+6. Every attempt is a "box.setlimits" host event (OnEvent), Access.Op the direction's op, TargetLabels the per-field
+   from/to, Denied when refused; the served link's record keeps its access event as before (OpRaiseLimits is
+   recorded too).
+
+BEHAVIOR CHANGES: a non-owner's raise that an Authorizer allowed as OpSetLimits is now asked as OpRaiseLimits (a
+grant must name it); a lowering that breaks a memory medium's headroom, and a negative value, are refused; a
+SetLimits decided against limits that changed is ErrBusy.
+
+Tests (limits_test.go, fleet/limits_test.go): TestARaiseIsAskedAsItsOwnOpWithTheDirectionAndDeniedToANonOwner,
+TestALoweringIsOpSetLimits, TestAMixedLimitsRequestIsDecidedAsARaise,
+TestARaiseAboveTheHostCeilingIsRefusedEvenForTheOwner,
+TestAMemoryMaxLoweringThatBreaksAMemoryMediumsHeadroomIsRefused, TestEachSetLimitsIsAHostEventWithFromAndToPerField,
+TestASetLimitsDecidedAgainstStaleLimitsIsRefused, TestOnBwrapAHeadroomBreakingLoweringLeavesTheCgroupAlone (real
+bwrap + cgroup: memory.max read back), TestAHandoverCarriesTheBoxsCurrentLimits,
+TestAMembersCeilingIsAskedARaiseOfLimitsAsItsOwnOp. Mutations (each failed a test, reverted, diff clean): the raise asked
+as OpSetLimits, the box's limits.* labels kept, a mixed request decided by its first field, no ceiling at SetLimits,
+no ceiling at Acquire, no headroom check, no host event, no stale check, cpu_weight's unset not 100, the current limits
+not recorded, the handover record without them.
+
+Open (not built): a Pool-level limits ceiling on the fleet Manager (each member's HostPolicy.MaxLimits is the
+ceiling there); ScratchMax is not a Limits field and is not changed after Acquire.
+
 ## 17. Manager-driven member upgrade (as built; Carl, v0.50.0)
 
 The Manager supplies a member's new binary and triggers the swap and restart; the MEMBER decides, on its own

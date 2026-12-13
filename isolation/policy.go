@@ -60,12 +60,19 @@ type HostPolicy struct {
 	// Resources are the owner's registered host-side providers, by name
 	// (resource.go): a Spec names one, never defines it.
 	Resources map[string]ResourceRegistration
+	// MaxLimits is the host's ceiling on every box's Limits, per field
+	// (0: none on that field). An Acquire whose Spec (after the Filter)
+	// asks more, or leaves a ceilinged field unset (unlimited memory or
+	// pids; cpu_weight's unset is the kernel's 100), is refused, and so is
+	// a SetLimits above it, the owner's included: no grant lifts it
+	// (limits.go).
+	MaxLimits Limits
 }
 
 // IsZero is true when no rule is set.
 func (p HostPolicy) IsZero() bool {
 	return len(p.Floor.Require) == 0 && len(p.Floor.Prefer) == 0 && len(p.Floor.Providers) == 0 &&
-		len(p.Floor.Accept) == 0 && len(p.Mounts) == 0 && p.Filter == nil && len(p.Resources) == 0
+		len(p.Floor.Accept) == 0 && len(p.Mounts) == 0 && p.Filter == nil && len(p.Resources) == 0 && p.MaxLimits.IsZero()
 }
 
 // NamedMount is one host directory a Spec reaches by name.
