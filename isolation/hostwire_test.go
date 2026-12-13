@@ -185,8 +185,14 @@ func TestAnInProcessRedialKeepsTheBoxValueAndItsMainJob(t *testing.T) {
 	}
 	out.waitFor("up")
 	job := p.ID()
+	// Hold the redial until the orphan timer has started: the server
+	// closes a dropped link's handles in its own goroutine, and a redial
+	// that reopens first keeps the count above zero, so (correctly) no
+	// orphan timer starts at all. That was this test's flake.
+	l.pause()
 	l.drop()
 	evs.waitFor(t, "box.orphan", b.ID())
+	l.resume()
 	<-reconnected
 	js, err := b.Jobs(t.Context())
 	if err != nil || len(js) != 1 || js[0].ID != job || js[0].Exit != nil {
