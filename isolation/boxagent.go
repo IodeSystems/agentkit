@@ -12,6 +12,8 @@ package isolation
 import (
 	"fmt"
 	"os"
+	"syscall"
+	"time"
 )
 
 // boxAgentArg is the one argument after the agent's path in every
@@ -52,7 +54,26 @@ func IsBoxAgent() bool { return isBoxAgentArgs(os.Args) || isDNSAgentArgs(os.Arg
 // refuse domain rules: their resolver could never start. Otherwise it returns at once and does nothing. Call it first in
 // main, or in TestMain for a test binary that is its own agent, before
 // anything reads flags or writes to stdout: stdout is the box's link.
+//
+// It answers the two upgrade modes too (upgrade.go): `<bin> upgrade-check`
+// (version, platform, its own hash; exit 0) and `<bin> upgrade-watch
+// <record>` (an upgrade's watchdog), so a binary that embeds a fleet
+// member is upgradable with no code of its own.
 func MaybeServeBoxAgent() {
+	if len(os.Args) == 2 && os.Args[1] == upgradeCheckArg {
+		if err := serveUpgradeCheck(os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "upgrade-check:", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	if len(os.Args) == 3 && os.Args[1] == upgradeWatchArg {
+		if err := serveUpgradeWatch(os.Args[2], time.Now, func(pid int) error { return syscall.Kill(pid, syscall.SIGKILL) }); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if isDNSAgentArgs(os.Args) {
 		// It exits with its own status (125 on a setup failure: the box
 		// never starts unfenced).

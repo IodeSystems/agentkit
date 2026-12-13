@@ -43,6 +43,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -384,11 +385,22 @@ type LocalHost struct {
 	// gpus who holds which card.
 	gpu  gpuSource
 	gpus gpuLedger
+
+	// ho is a handover's state (handover.go): set, no box is acquired and
+	// a dropped handle is a closed one.
+	ho hostHandover
 }
 
 // NewLocalHost makes a host. With a TaintStore it loads the taints a
 // previous run left: a restart does not clear them.
 func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
+	return newLocalHost(cfg, nil)
+}
+
+// newLocalHost is NewLocalHost, and AdoptLocalHost's start (handover.go):
+// with ho, the box ids go on from the predecessor's and its taints are
+// kept, before anything else runs.
+func newLocalHost(cfg LocalHostConfig, ho *Handover) (*LocalHost, error) {
 	if err := unbuiltConfig(cfg); err != nil {
 		return nil, err
 	}
@@ -436,6 +448,12 @@ func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
 		docker: newDockerDriver(cfg.Docker, cfg.AgentPath), lima: newLimaDriver(cfg.Lima),
 		bwrap:    &bwrapHost{agent: cfg.AgentPath},
 		instance: crand.Text()[:16], clk: realClock{}, rq: map[string]*resQueue{}, gpu: hostGPUs}
+	if ho != nil {
+		h.next = ho.Next
+		if cfg.Taints == nil {
+			h.taints = slices.Clone(ho.Taints) // a TaintStore's are the record
+		}
+	}
 	// The cards the host has now, so a Health can say which went missing
 	// (the driver's /proc list: no process run).
 	h.gpus.known, _ = h.gpu.procGPUs()
@@ -540,6 +558,8 @@ type localBox struct {
 	takesRes bool
 	// gpus is the cards the box holds (gpu.go).
 	gpus []GPUHold
+	// seen is the next event Seq the watch wants: carried by a handover.
+	seen atomic.Int64
 }
 
 func (h *LocalHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) {
@@ -662,6 +682,11 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	if h.cfg.AgentPath == "" {
 		return nil, Resolution{}, errors.New("isolation: LocalHostConfig.AgentPath is not set")
 	}
+	done, herr := h.ho.enter()
+	if herr != nil {
+		return nil, Resolution{}, herr
+	}
+	defer done()
 	who := IdentityFrom(ctx)
 	asked := spec.Redacted()
 	if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: OpAcquire, Policy: spec.Policy, TargetLabels: spec.Labels, Spec: &asked}); err != nil {
@@ -914,7 +939,8 @@ func stderrOf(st *Started) string {
 
 // watch follows the box's record for its main job's exit.
 func (b *localBox) watch(ctx context.Context) {
-	_ = b.scope.Events(ctx, 0, func(ev Event) {
+	_ = b.scope.Events(ctx, b.seen.Load(), func(ev Event) {
+		b.seen.Store(ev.Seq + 1) // a handover's successor watches on from here
 		if ev.Kind != "job.main-exit" {
 			return
 		}
@@ -1045,6 +1071,12 @@ func (b *localBox) detach(dropped bool) {
 // detachedLocked is detach's work once the count went down (b.mu held).
 func (b *localBox) detachedLocked(dropped bool) {
 	if b.handles > 0 || b.released {
+		return
+	}
+	if b.h.ho.active.Load() {
+		// A handover (handover.go): the links end because this process is
+		// replaced, not because a caller went away. Nothing is killed, and
+		// the orphan timer starts in the successor.
 		return
 	}
 	if dropped && !b.spec.Reattach {

@@ -89,6 +89,10 @@ type memberWelcome struct {
 	// Duplicate: this Manager has a live session for the member already;
 	// the new one is not used.
 	Duplicate bool `json:"duplicate,omitempty"`
+	// Cert and CertSig are the Manager's certificate (Config.Cert), on
+	// member.welcome only: a signed member's upgrades need it.
+	Cert    []byte `json:"cert,omitempty"`
+	CertSig []byte `json:"cert_sig,omitempty"`
 }
 
 type memberLoad struct {
@@ -147,6 +151,9 @@ type Manager struct {
 	afterPing func(member string, misses int)
 	// closedA mirrors closed for the lock-free member.ping handler.
 	closedA atomic.Bool
+	// upgrades is each upgrade in flight's waiter for the member's hello
+	// that reports it (upgrade.go), by upgrade id.
+	upgrades map[string]chan upgradeBack
 }
 
 type pool struct {
@@ -226,7 +233,7 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 	if cfg.Store == nil {
 		return nil, errors.New("fleet: Config.Store is required: machine history and taints must survive a restart")
 	}
-	m := &Manager{cfg: cfg, pools: map[string]*pool{}, members: map[string]*member{},
+	m := &Manager{cfg: cfg, pools: map[string]*pool{}, members: map[string]*member{}, upgrades: map[string]chan upgradeBack{},
 		records: map[string]*MachineRecord{}, boxes: map[string]*placed{}, unresolved: map[string]*placed{}, changed: make(chan struct{}),
 		instance: cfg.Instance, bySource: map[string]int{}, knownSources: map[string]bool{}, knownKeys: map[string]bool{}, prehello: map[*securelink.Session]chan struct{}{}}
 	if m.instance == "" {
@@ -730,7 +737,9 @@ func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHell
 	}
 	w := memberWelcome{Member: mb.id, Pool: mb.pool, Instance: m.instance}
 	var wd memberWelcomed
-	if err := mb.rh.Peer().Call(ctx, "member.welcome", w, &wd); err != nil {
+	ww := w
+	ww.Cert, ww.CertSig = m.cfg.Cert, m.cfg.CertSig
+	if err := mb.rh.Peer().Call(ctx, "member.welcome", ww, &wd); err != nil {
 		return memberWelcome{}, fmt.Errorf("fleet: member.welcome: %w", err)
 	}
 	octx := own(ctx)
@@ -844,6 +853,9 @@ func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHell
 		m.event(Event{Kind: "member.replace", Pool: mb.pool, Member: mb.id, Reason: "its old session did not answer member.ping"})
 	}
 	m.event(Event{Kind: "member.enroll", Pool: mb.pool, Member: mb.id})
+	if h.Upgrade != nil {
+		m.upgradeBack(mb, *h.Upgrade)
+	}
 	go m.askUnresolved(mb)
 	return w, nil
 }
@@ -1081,7 +1093,10 @@ func (m *Manager) infoLocked(mb *member) MemberInfo {
 	caps.Kinds = overlaid(mb)
 	mi := MemberInfo{ID: mb.id, Pool: mb.pool, Arch: mb.caps.Arch, Slots: mb.slots, Free: max(mb.slots-mb.used-mb.held, 0),
 		Held: mb.held, Provided: bestProvided(mb), ColdStart: pi.ColdStart, CostPerHour: pi.CostPerHour, Preempted: mb.preempt,
-		Capacity: caps, HostAdmin: mb.hostAdmin}
+		Capacity: caps, HostAdmin: mb.hostAdmin, Version: mb.hello.Version, OS: mb.hello.OS}
+	if mi.Arch == "" {
+		mi.Arch = mb.hello.Arch
+	}
 	if rec != nil {
 		mi.History = rec.History
 	}
