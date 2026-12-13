@@ -44,6 +44,10 @@ package fleet
 // manager counts them as used: a box whose manager is gone stops counting
 // once it is released (that manager's Close: member.bye) or reaped by the
 // host's orphan bound (a drop).
+// That count is a hint, and it trails: two managers placing at once each
+// read a free slot. So the member enforces Slots itself: an Acquire past
+// them is refused as at capacity (sessionHost.Acquire), and the manager
+// places the box elsewhere.
 //
 // A transport that drops resumes the securelink session underneath; a
 // session that ends (Linger ran out, the manager restarted) is a new one:
@@ -250,6 +254,16 @@ type Member struct {
 	// silent handler. Atomic: the ping handler takes no lock (a slow link's
 	// liveness must not wait on the member's busiest mutex).
 	pingHold atomic.Pointer[chan struct{}]
+	// claimPing, when set (tests), answers welcome's liveness check of an
+	// old session in place of its member.ping when ok.
+	claimPing atomic.Pointer[func(o *msession) (alive, ok bool)]
+	// claims is the (key, instance) scopes a member.welcome is claiming
+	// now: recorded before the old session's ping, so a second claimant of
+	// the same scope meanwhile is refused (welcome).
+	claims map[owner]*msession
+	// reserved is the Acquires past the slot check and not yet in owners:
+	// counted against Slots with them (sessionHost.Acquire).
+	reserved int
 
 	// The upgrade (memberupgrade.go): one in flight (upgrading), its
 	// member-wide drain (upDrain), the outcome owed to the upgrading
@@ -281,7 +295,7 @@ func NewMember(cfg MemberConfig) (*Member, error) {
 	if cfg.Pool == "" {
 		return nil, errors.New("fleet: MemberConfig.Pool is required")
 	}
-	m := &Member{cfg: cfg, ready: make(chan struct{}), owners: map[string]owner{}, pending: map[owner][]boxEnded{},
+	m := &Member{cfg: cfg, ready: make(chan struct{}), owners: map[string]owner{}, pending: map[owner][]boxEnded{}, claims: map[owner]*msession{},
 		ends: map[string]keptEnd{}, restartCh: make(chan *restartReq)}
 	seen := map[string]bool{}
 	for i, l := range cfg.Managers {
@@ -577,11 +591,28 @@ func (h sessionHost) Acquire(ctx context.Context, spec isolation.Spec) (isolatio
 	if err := h.ceil(ctx, isolation.Access{Op: isolation.OpAcquire, Spec: &asked, Policy: spec.Policy, TargetLabels: spec.Labels}); err != nil {
 		return nil, isolation.Resolution{}, err
 	}
+	// Slots are the member's, across every manager. Each Manager counts
+	// the others' boxes only from member.load, a hint that trails every
+	// Acquire, so two Managers placing at once each saw a free slot and a
+	// 1-slot member ran two boxes. The member is where they meet: past
+	// its Slots (its boxes, and the Acquires reserved and still starting)
+	// it refuses, as at capacity, which a Manager takes as "full, place
+	// it elsewhere" (place.go).
+	h.m.mu.Lock()
+	if n, slots := len(h.m.owners)+h.m.reserved, h.m.slots(); n >= slots {
+		h.m.mu.Unlock()
+		return nil, isolation.Resolution{}, &isolation.AtCapacityError{Name: slotsCapacity,
+			Reason: fmt.Sprintf("fleet member is full: %d of its %d slots are taken, across every manager", n, slots)}
+	}
+	h.m.reserved++
+	h.m.mu.Unlock()
 	b, res, err := h.m.host.Acquire(ctx, spec)
+	h.m.mu.Lock()
+	h.m.reserved--
 	if err != nil {
+		h.m.mu.Unlock()
 		return nil, res, err
 	}
-	h.m.mu.Lock()
 	h.m.owners[b.ID()] = h.ms.owner()
 	ss := slices.Clone(h.m.sessions)
 	h.m.mu.Unlock()
@@ -592,6 +623,13 @@ func (h sessionHost) Acquire(ctx context.Context, spec isolation.Spec) (isolatio
 	}
 	return b, res, nil
 }
+
+// slotsCapacity is the AtCapacityError Name of a member past its Slots.
+const slotsCapacity = "fleet:slots"
+
+// slots is the boxes the member runs at once: MemberConfig.Slots, and 1
+// for none (as a Manager reads a hello's).
+func (m *Member) slots() int { return max(m.cfg.Slots, 1) }
 
 func (h sessionHost) List(ctx context.Context, opts isolation.ListOptions) ([]isolation.BoxInfo, error) {
 	if err := h.ceil(ctx, isolation.Access{Op: "host.list"}); err != nil {
@@ -1037,6 +1075,13 @@ func (m *Member) hello(ctx context.Context, ms *msession) error {
 // only a dead one (no answer within PingTimeout, no transport attached,
 // or an answer that it was replaced) is closed, and its boxes are this
 // one's (member.replace). Never last-one-wins.
+//
+// The claim is recorded (m.claims) before the ping and held until it is
+// decided: two new sessions claiming one Instance while its old session
+// is silent each pinged it, each found it dead, and both became live
+// owners of its boxes. The second claimant meanwhile is refused at once,
+// as it would be by a live session; its member redials, and by then it
+// meets the winner, which answers.
 func (m *Member) welcome(ms *msession, w memberWelcome) error {
 	if w.Instance == "" {
 		return errors.New("fleet: member.welcome names no instance")
@@ -1049,6 +1094,13 @@ func (m *Member) welcome(ms *msession, w memberWelcome) error {
 		}
 		return fmt.Errorf("%w: member.welcome again, for another instance", isolation.ErrDenied)
 	}
+	scope := owner{key: ms.l.key, instance: w.Instance}
+	if c := m.claims[scope]; c != nil {
+		m.mu.Unlock()
+		m.logf("fleet member: member.refuse: a new session to %s claims instance %s, which another new session is claiming now", ms.l.id.ID, w.Instance)
+		return fmt.Errorf("%w: instance %s is being claimed on this member by another session (its old session's ping is pending): refused, not raced", isolation.ErrDenied, w.Instance)
+	}
+	m.claims[scope] = ms
 	var old []*msession
 	for _, o := range m.sessions {
 		if o.l.key == ms.l.key && o.instance == w.Instance {
@@ -1058,11 +1110,15 @@ func (m *Member) welcome(ms *msession, w memberWelcome) error {
 	m.mu.Unlock()
 	for _, o := range old {
 		if m.answers(o) {
+			m.mu.Lock()
+			delete(m.claims, scope)
+			m.mu.Unlock()
 			m.logf("fleet member: member.refuse: a new session to %s claims instance %s, whose session here still answers member.ping", ms.l.id.ID, w.Instance)
 			return fmt.Errorf("%w: instance %s has a live session on this member (it answers member.ping): refused, not replaced", isolation.ErrDenied, w.Instance)
 		}
 	}
 	m.mu.Lock()
+	delete(m.claims, scope)
 	ms.instance = w.Instance
 	ms.cert, ms.certSig = slices.Clone(w.Cert), slices.Clone(w.CertSig)
 	ms.live = true
@@ -1085,6 +1141,11 @@ func (m *Member) welcome(ms *msession, w memberWelcome) error {
 // with no transport attached does not (it cannot), nor does one whose
 // manager says it was replaced or closed (an error reply).
 func (m *Member) answers(o *msession) bool {
+	if f := m.claimPing.Load(); f != nil {
+		if alive, ok := (*f)(o); ok {
+			return alive
+		}
+	}
 	if !o.s.Attached() {
 		return false
 	}

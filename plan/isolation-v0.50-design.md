@@ -1229,6 +1229,7 @@ type Event struct { // member.enroll|refuse|drain|taint|preempt|terminate, pool.
   - Slots: `MemberHello.Held` and `member.load {held}` tell each session the boxes of the member's OTHER
     LIVE sessions; `MemberInfo.Free = Slots - own - Held`. A box whose manager has no live session does not
     count (the coordinator's rule), so a member can run over Slots while a same-Instance restart adopts.
+    (Superseded: round 3's (a) counts them, and secreview-2's M6 enforces Slots at the member.)
   - `Manager.Handover(ctx)`: closes `Config.Listen` FIRST, refuses new Acquires (ErrDraining), then sends
     `member.redial` to every member, which dials that link's Addr again WITHOUT dropping its session. A
     duplicate of a live session at one Manager is answered `{"duplicate": true}` and dropped by the member.
@@ -1340,6 +1341,35 @@ type Event struct { // member.enroll|refuse|drain|taint|preempt|terminate, pool.
     the member's to refuse (ErrBusy); a provider machine is not destroyed after a GPU box, it only takes
     no other owner's box (the reading that keeps both safe and cheap).
   - Mutation-checked (each fails its test, reverted, diff clean): see the round-3 commit message.
+- As built (secreview-2's fleet findings, 2026-12-13; review2_test.go, each test fails with its fix reverted):
+  - **No machine ends under another Manager's box (H4).** A destroy placement is refused (soft) on a member
+    whose other sessions hold a slot (`mb.held > 0`). A retirement (a destroy box's end, the scaler's idle or
+    spent) does not start while `held > 0` (`startRetireLocked`); the member.load that reads 0 starts it
+    (`loadAt`). Started, it ends the machine only on the MEMBER's word: an admin's host.drain stops every
+    session's Acquire, and the Manager waits (bounded, 5 min) for host.drained with nothing held (`emptied`),
+    because `held` trails another Manager's Acquire. A member that does not say so stays retiring and
+    drained (`member.retire-wait`), and its next empty member.load starts the retirement again. The scaler
+    retires only a member it is host admin of with `held == 0`.
+  - **A taint whose save failed is kept (H5).** `Manager.unsaved` (record.go `taintLocked`) holds it beside the
+    record cache, which every reload replaces; placement, Taints and Clear read both (`taintsLocked`), so a
+    reconnecting member's enroll or any reload cannot drop it. `unsavedSaver` retries the save (1 s doubling
+    to 1 min) and says `member.taint-saved`. Clear reads the stored record straight from the Store (not into
+    the cache), authorizes over stored + unsaved + live, and only then reloads and removes; a denied Clear
+    changes nothing. Allowance: until the save lands only this Manager sees the taint.
+  - **A Static recreate resets the record only after it succeeded (M5).** `recreate` taints the machine
+    (`<member>/recreate-failed`, `Via` "recreate-failed", no Owner) BEFORE the recreate func runs, and removes
+    that taint with the History/Tenants reset in one CAS after it succeeded: the machine dials back in
+    before the reset, and the taint keeps a box from being placed there (by any Manager on the Store) whose
+    tenant the reset would erase. A failed recreate leaves the taint and the tenants (`member.taint`); so does
+    a Manager that dies mid-recreate.
+  - **Slots are the member's (M6).** `sessionHost.Acquire` refuses past `MemberConfig.Slots` (0 reads 1, as a
+    Manager reads the hello), counting `owners` plus `reserved` (Acquires past the check and still starting)
+    under the member's lock: `*isolation.AtCapacityError{Name: "fleet:slots"}`. The Manager takes it as full,
+    not failed: `held` is raised to fill the member until its next member.load, and the Spec is placed again
+    (`box.place-retry`), elsewhere; a targeted one gets the PlacementError "is full".
+  - **One claimant per Instance at a time (M7).** `welcome` records the (key, instance) claim (`Member.claims`)
+    before pinging the old session and holds it until decided; a second claimant meanwhile is refused at once
+    (ErrDenied), its member redials, and then meets the winner, which answers the ping.
 
 ### 10c. isolation-provider-aws (nested module, opt-in; Carl OK'd the SDK)
 

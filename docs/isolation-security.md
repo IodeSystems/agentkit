@@ -62,6 +62,19 @@ measured each). The design doc's §19 is the same list.
 - **Fleet members' `probed` claims are self-reported**: measured by the
   member's own agent, on the member. The manager has the member's word (and an
   Attestor's, where enrollment has one), not a measurement of its own.
+- **Fleet Managers sharing a member** (a handover's overlap) see each other's
+  boxes only through the member: its Slots are enforced AT the member (an
+  Acquire past them is refused, and the Manager places the box elsewhere), and
+  no Manager destroys, recreates or terminates a machine, or places a destroy
+  box on it, while another Manager's box runs there; that retirement waits for
+  the member to say its drain holds no box. A machine whose retirement waits
+  takes no box meanwhile.
+- **A taint the Store refused** is held by the Manager that took it (it places
+  nothing on the machine, whatever reloads) and its save is retried; until a
+  save lands, another Manager on the Store, or this one's successor, does not
+  see it. A failed Static recreate taints the machine (`Via`
+  `recreate-failed`) and keeps its tenants; a Manager that dies mid-recreate
+  leaves that taint, for a person to clear.
 
 ## A box's own hostname
 
