@@ -5,6 +5,7 @@ package isolation
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -364,7 +365,15 @@ func (r *RemoteScope) ReadFile(ctx context.Context, path string, off, limit int6
 	return out.Data, r.call(ctx, "fs.read", fsParams{Path: path, Off: off, Limit: limit}, &out)
 }
 
+// WriteFile sends data in one fs.write up to MaxWrite, and streams it with
+// fs.put past that: a frame is bounded at the far end (LinkOptions.MaxFrame),
+// and a scope's WriteFile is a Put of the bytes anyway (temp file, rename).
+// The far end's gate sees op "fs.put" for such a write.
 func (r *RemoteScope) WriteFile(ctx context.Context, path string, data []byte, perm fs.FileMode) error {
+	if len(data) > MaxWrite {
+		_, err := r.Put(ctx, path, bytes.NewReader(data), perm)
+		return err
+	}
 	return r.call(ctx, "fs.write", fsParams{Path: path, Data: data, Perm: perm}, nil)
 }
 
@@ -429,19 +438,36 @@ func (r *RemoteScope) Edit(ctx context.Context, path string, edits []Edit, expec
 	return out, r.call(ctx, "fs.edit", fsParams{Path: path, Edits: edits, Expect: expectSHA}, &out)
 }
 
+// maxEventLine is the most one line of a watch or events stream may be. A
+// json.Decoder buffers a value whole, however long, and the far end of
+// box.events is the box's own agent (box-authored): a box that writes one
+// endless value would grow the host's heap. An event is a few hundred
+// bytes; a line past this ends the reading, as a malformed one does.
+const maxEventLine = 1 << 20
+
+// decodeLines calls fn with each JSON line of r until r ends, a line does
+// not decode, or one is over maxEventLine.
+func decodeLines[T any](r io.Reader, fn func(T)) {
+	br := bufio.NewReader(r)
+	for {
+		line, err := readLine(br, maxEventLine)
+		if len(bytes.TrimSpace(line)) > 0 {
+			var v T
+			if json.Unmarshal(line, &v) != nil {
+				return
+			}
+			fn(v)
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
 func (r *RemoteScope) Watch(ctx context.Context, path string, fn func(FileEvent)) error {
 	st := r.c().p.OpenStream(false)
 	defer st.Close()
-	go func() {
-		dec := json.NewDecoder(bufio.NewReader(st))
-		for {
-			var e FileEvent
-			if dec.Decode(&e) != nil {
-				return
-			}
-			fn(e)
-		}
-	}()
+	go decodeLines(st, fn)
 	err := r.call(ctx, "fs.watch", fsParams{Path: path, Stream: st.ID()}, nil)
 	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 		return nil
@@ -605,16 +631,7 @@ func (r *RemoteScope) MCP(ctx context.Context, name string) (MCPConn, error) {
 func (r *RemoteScope) Events(ctx context.Context, from int64, fn func(Event)) error {
 	st := r.c().p.OpenStream(false)
 	defer st.Close()
-	go func() {
-		dec := json.NewDecoder(bufio.NewReader(st))
-		for {
-			var e Event
-			if dec.Decode(&e) != nil {
-				return
-			}
-			fn(e)
-		}
-	}()
+	go decodeLines(st, fn)
 	err := r.call(ctx, "box.events", map[string]any{"from": from, "stream": st.ID()}, nil)
 	if ctx.Err() != nil {
 		return nil

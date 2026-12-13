@@ -1413,7 +1413,9 @@ func (b *dockerBox) startGuard(ctx context.Context, cfg dnsGuardConfig, ups []st
 	ready := make(chan error, 1)
 	br := bufio.NewReaderSize(out, 4096)
 	go func() {
-		line, err := br.ReadString('\n')
+		// ReadSlice, not ReadString: the line is bounded by br's 4 KiB.
+		raw, err := br.ReadSlice('\n')
+		line := string(raw)
 		if err != nil || strings.TrimSpace(line) != "ready" {
 			ready <- fmt.Errorf("the box's resolver did not start: %s", strings.TrimSpace(line+" "+errb.String()))
 			return

@@ -95,6 +95,13 @@ const (
 	// on and fails closed without (bwrap's net.policy: pasta and nft; a
 	// cgroup's limits). Where it is the second, the guarantee's Basis says
 	// so: a caller that wants only measured claims reads it.
+	// "Here" is the machine that ran the probe: a fleet member's Probed
+	// guarantees are its own report, made by the agent the member runs,
+	// sent over its link. A member that lies (a modified agent, a
+	// compromised machine) reports whatever it likes, and the Manager
+	// cannot measure it from outside. Admitting a machine to a pool (its
+	// Attestor accepting the key) is the act of trust that makes those
+	// reports count.
 	Probed Provenance = "probed"
 	// Declared: stated by config (a raw host in a VM or container:
 	// LocalHostConfig.Declared, a pool's recorded declaration).
@@ -139,7 +146,9 @@ type Policy struct {
 	Providers []Kind `json:"providers,omitempty"`
 	// Accept is which provenances meet Require (and count for Prefer). nil
 	// = Probed only: a declared or attested guarantee never meets a
-	// Require silently.
+	// Require silently. On a fleet, Probed is the member's self-report
+	// (see Probed): the default trusts every pooled machine's agent, so
+	// pool membership, not Accept, is where a lying machine is kept out.
 	Accept []Provenance `json:"accept,omitempty"`
 }
 

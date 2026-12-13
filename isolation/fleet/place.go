@@ -807,7 +807,7 @@ func (m *Manager) placedOf(id string) (*placed, error) {
 // same-owner calls are asked too.
 func (m *Manager) owns(ctx context.Context, pb *placed, op string) error {
 	who := isolation.IdentityFrom(ctx)
-	sideways := !(who.Owner || pb.owner == "" || who.ID == pb.owner)
+	sideways := sidewaysFor(who, pb)
 	if !sideways && m.cfg.Authorizer == nil {
 		return nil
 	}
