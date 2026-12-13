@@ -64,13 +64,30 @@ func checkName(what, name string) error {
 	return nil
 }
 
-// checkEnv refuses an entry with no "=" or an empty key, as Spec.Env does:
-// never skipped, so a caller that wants leniency filters first.
+// checkEnv refuses an entry with no "=" or an empty key, as Spec.Env does,
+// and one with a NUL anywhere: never skipped, so a caller that wants
+// leniency filters first. The error names the entry by its index, never
+// its text: an entry is often a secret (a value pasted without its KEY=).
 func checkEnv(what string, env []string) error {
-	for _, kv := range env {
-		if k, _, ok := strings.Cut(kv, "="); !ok || k == "" {
-			return fmt.Errorf("isolation: %s entry %q is not KEY=VALUE", what, kv)
+	for i, kv := range env {
+		if err := checkNUL(what, i, kv); err != nil {
+			return err
 		}
+		if k, _, ok := strings.Cut(kv, "="); !ok || k == "" {
+			return fmt.Errorf("isolation: %s entry %d (of %d) is not KEY=VALUE", what, i+1, len(env))
+		}
+	}
+	return nil
+}
+
+// checkNUL refuses a NUL in an env entry. An env entry ends at a NUL in
+// every form it travels in below Go: execve's envp, and the NUL-separated
+// --args file a one-shot's secrets reach bwrap through (bwrap.go), where
+// "x\x00--ro-bind\x00/host/file\x00/etc/hostname" became bwrap arguments
+// (security review 2026-12-13: a host file bound into the box).
+func checkNUL(what string, i int, kv string) error {
+	if strings.IndexByte(kv, 0) >= 0 {
+		return fmt.Errorf("isolation: %s entry %d holds a NUL byte", what, i+1)
 	}
 	return nil
 }
@@ -477,12 +494,11 @@ func (a *agentWorkspaces) wsStart(ctx context.Context, in wsStartParams) (info W
 	for _, g := range grants {
 		env = append(env, g.Secrets...)
 		// A grant's secrets are delivered like ExecSpec.Secrets, so they
-		// are masked like them: in every exec of the workspace (on top of
-		// the box's own) and in the box's record, which the workspace
-		// shares.
+		// join the box's masker like them: masked in every exec of the box
+		// and its workspaces and in the box's record, which they share.
 		secrets = append(secrets, secretValues(g.Secrets)...)
 	}
-	box.rec.secrets.add(secrets...)
+	box.rec.mask.Extend(secrets)
 	box.mu.Lock()
 	mcp := slices.Clone(box.mcp)
 	box.mu.Unlock()
@@ -495,7 +511,7 @@ func (a *agentWorkspaces) wsStart(ctx context.Context, in wsStartParams) (info W
 	sc := &LocalScope{localFS: box.localFS, rec: box.rec, mcp: mcp}
 	sc.exec = newExecEngine(env, rdir, func(ev Event) { ev.Workspace = spec.Name; box.rec.add(ev) })
 	sc.exec.ring, sc.exec.provided = ring, pv
-	sc.exec.secrets, sc.exec.secretDir, sc.exec.record = secrets, box.exec.secretDir, &box.rec.secrets
+	sc.exec.secrets, sc.exec.secretDir, sc.exec.mask = secrets, box.exec.secretDir, box.rec.mask
 	// The box's resources reach the workspace's execs too, and count them
 	// as users (resourceagent.go).
 	box.resources().attach(sc.exec)

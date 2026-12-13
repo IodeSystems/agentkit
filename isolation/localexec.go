@@ -19,11 +19,13 @@ package isolation
 //
 // Secrets (secret.go, mask.go): an exec's Secrets join its env, its
 // SecretFiles are written into the box's SecretDir before it starts and
-// removed when it ends, and every value the engine delivered (the box's,
-// a workspace grant's, the exec's own unless NoMask) is masked in its
-// stdout and stderr BEFORE either is written or kept in a job's ring, so
-// the caller, a Job replay and every viewer see "***". A SecretRef that
-// reaches the engine was resolved by nobody on the way: it is refused.
+// removed when it ends, and its values join the box's masker. Its stdout
+// and stderr are masked with that masker's whole set (every value
+// delivered in the box so far, the exec's own left out only under NoMask)
+// BEFORE either is written or kept in a job's ring, so the caller, a Job
+// replay and every viewer see "***" for the forms mask.go names: a guard
+// against accidental spillage, not a wall. A SecretRef that reaches the
+// engine was resolved by nobody on the way: it is refused.
 
 import (
 	"context"
@@ -40,6 +42,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/iodesystems/agentkit/secretmask"
 )
 
 // DefaultRingSize is a background job's kept output when the host agent's
@@ -56,12 +60,14 @@ type execEngine struct {
 	// onEvent records (job ends).
 	onEvent func(Event)
 	// secrets are the values of the base env's secrets (the box's, a
-	// workspace grant's), masked in every exec's output (under mu).
+	// workspace grant's): never left out of an exec's masking by NoMask
+	// (under mu).
 	secrets []string
-	// secretDir is SecretDir in this namespace; record is the record's
-	// set every delivered value joins (nil: no record to mask).
+	// secretDir is SecretDir in this namespace. mask is the box's masker
+	// (its record's, mask.go): every value delivered joins it, and every
+	// exec's streams are masked with all of it. Never nil.
 	secretDir string
-	record    *secretSet
+	mask      *secretmask.Masker
 	// res is the box's delivered resources (resourceagent.go), shared with
 	// every workspace's engine; nil takes none (the root box, a test's
 	// scope).
@@ -85,7 +91,7 @@ func newExecEngine(env []string, dir string, onEvent func(Event)) *execEngine {
 	if onEvent == nil {
 		onEvent = func(Event) {}
 	}
-	return &execEngine{env: env, dir: dir, ring: DefaultRingSize, onEvent: onEvent, procs: map[string]*localProc{}}
+	return &execEngine{env: env, dir: dir, ring: DefaultRingSize, onEvent: onEvent, procs: map[string]*localProc{}, mask: secretmask.New(nil)}
 }
 
 // localProc is one exec.
@@ -141,61 +147,18 @@ type outSink struct {
 	// and ends.
 	ended bool
 	// masks are stdout's and stderr's masking (mask.go), indexed by
-	// stream; nil when the exec has no secret to mask. Each holds its
+	// stream; nil when the sink masks nothing (a test's). Each holds its
 	// stream's carry-over, so they run under mu, in the order written.
-	masks [3]*maskStream
-	// maskVals is what masks were compiled from, so a resource delivered
-	// while the exec runs can be added (extendMask).
-	maskVals []string
+	// They follow the box's masker: a value delivered while the exec runs
+	// (a resource, another exec's secret) is masked from then on.
+	masks [3]*secretmask.Stream
 }
 
-func (s *outSink) setMasker(m *masker) {
+func (s *outSink) setMasker(m *secretmask.Masker) {
 	if m == nil {
 		return
 	}
-	s.masks[1], s.masks[2] = &maskStream{m: m}, &maskStream{m: m}
-}
-
-// extendMask adds values to the sink's masking, its carry-over kept: a
-// resource delivered while the exec runs (a job that reads the facts file
-// and prints it) is masked from then on.
-func (s *outSink) extendMask(values []string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.maskVals = append(s.maskVals, values...)
-	m := newMasker(s.maskVals)
-	if m == nil {
-		return
-	}
-	for _, i := range []int{1, 2} {
-		if s.masks[i] == nil {
-			s.masks[i] = &maskStream{m: m}
-		} else {
-			s.masks[i].m = m
-		}
-	}
-}
-
-// extendMasks is extendMask on every running exec of e.
-func (e *execEngine) extendMasks(values []string) {
-	e.mu.Lock()
-	ps := make([]*localProc, 0, len(e.procs))
-	for _, p := range e.procs {
-		ps = append(ps, p)
-	}
-	e.mu.Unlock()
-	seen := map[*outSink]bool{}
-	for _, p := range ps {
-		p.outMu.Lock()
-		sink := p.out
-		p.outMu.Unlock()
-		for _, s := range []*outSink{p.sink, sink} {
-			if s != nil && !seen[s] {
-				seen[s] = true
-				s.extendMask(values)
-			}
-		}
-	}
+	s.masks[1], s.masks[2] = m.Stream(), m.Stream()
 }
 
 // write keeps b and hands it on. Nothing is written under s.mu: a writer
@@ -207,10 +170,18 @@ func (e *execEngine) extendMasks(values []string) {
 // (attachment): it never slows the job.
 func (s *outSink) write(stream int, b []byte) {
 	s.mu.Lock()
+	if s.ended {
+		// After finish the output is complete: its carry-over was flushed
+		// as final, so a late writer (a setsid straggler past
+		// OutputGrace) would complete a value whose start already went
+		// out in clear. Dropped, never written.
+		s.mu.Unlock()
+		return
+	}
 	s.last = time.Now()
 	if ms := s.masks[stream]; ms != nil {
 		// Masked before anything sees it: the writer, the ring, a viewer.
-		if b = ms.write(b); len(b) == 0 {
+		if b = ms.Write(b); len(b) == 0 {
 			s.mu.Unlock()
 			return
 		}
@@ -277,6 +248,7 @@ func (s *outSink) drop(a *attachment) {
 
 // finish marks the output complete: each stream's held carry-over is
 // written (masked as final), then viewers write what is left and end.
+// Every write after it is dropped (write).
 func (s *outSink) finish() {
 	type tail struct {
 		w io.Writer
@@ -288,7 +260,7 @@ func (s *outSink) finish() {
 		if ms == nil {
 			continue
 		}
-		b := ms.flush()
+		b := ms.Flush()
 		if len(b) == 0 {
 			continue
 		}
@@ -405,6 +377,11 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 	if err := checkEnv("exec secret", spec.Secrets); err != nil {
 		return nil, err
 	}
+	for i, kv := range spec.Env {
+		if err := checkNUL("exec env", i, kv); err != nil {
+			return nil, err
+		}
+	}
 	if err := checkSecretFiles(spec.SecretFiles); err != nil {
 		return nil, err
 	}
@@ -431,15 +408,12 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 	e.next++
 	id := "p" + strconv.Itoa(e.next)
 	ring := e.ring
-	mask := slices.Clone(e.secrets)
+	base := slices.Clone(e.secrets)
 	e.mu.Unlock()
 	own := append(secretValues(spec.Secrets), fileValues(spec.SecretFiles)...)
-	if e.record != nil {
-		e.record.add(own...) // the record is masked whatever NoMask says
-	}
-	if !spec.NoMask {
-		mask = append(mask, own...)
-	}
+	// The box's set, before the exec can print anything: every exec's
+	// streams and the record are masked with it, whatever NoMask says.
+	e.mask.Extend(own)
 
 	p := &localProc{e: e, id: id, spec: spec, start: time.Now(), done: make(chan struct{}),
 		background: spec.Background || spec.Main, name: spec.Name,
@@ -456,9 +430,20 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 	// the exec's own; their secrets masked whatever NoMask says (they are
 	// the box's, not the exec's).
 	resEnv, resSecrets, resValues := e.res.take(p)
-	mask = append(mask, resValues...)
-	p.sink.maskVals = mask
-	p.sink.setMasker(newMasker(mask))
+	mask := e.mask
+	if spec.NoMask {
+		// Only what this exec alone brought: a value that is also the
+		// box's, a grant's or a resource's stays masked.
+		keep := append(base, resValues...)
+		var mine []string
+		for _, v := range own {
+			if !slices.Contains(keep, v) {
+				mine = append(mine, v)
+			}
+		}
+		mask = mask.Without(mine)
+	}
+	p.sink.setMasker(mask)
 	files, err := writeSecretFiles(e.secretDir, spec.SecretFiles)
 	if err != nil {
 		return nil, err
@@ -899,9 +884,12 @@ func (p *localProc) info() JobInfo {
 	if argv == nil {
 		argv = p.spec.Argv
 	}
-	return JobInfo{ID: p.id, Name: p.name, Argv: argv, Started: p.start, Pty: p.pty != nil,
+	// Masked with the box's whole set, NoMask or not: a listing (Jobs, a
+	// job.end, a host's job.drop-kill) is as public as the record, and a
+	// stray's argv, read from /proc, holds its exec's expanded values.
+	return maskJobInfo(p.e.mask, JobInfo{ID: p.id, Name: p.name, Argv: argv, Started: p.start, Pty: p.pty != nil,
 		RingStart: p.sink.start, RingEnd: p.sink.end, LastOutput: p.sink.last, Exit: p.status,
-		Kind: kind, From: p.from, PIDs: pids}
+		Kind: kind, From: p.from, PIDs: pids})
 }
 
 // Job reattaches to a background job.

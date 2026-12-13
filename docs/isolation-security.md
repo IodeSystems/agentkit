@@ -44,7 +44,8 @@ measured each). The design doc's §19 is the same list.
   reads (a go-build entry). A `Verified` statement keeps it as declared only.
 - **Secrets**: never on an argv (a one-shot's reach bwrap through fd 4 of a
   0600 file removed before bwrap runs); in the command they are its
-  environment, readable by its own uid.
+  environment, readable by its own uid. What masking covers, and does not,
+  is under "Masking" below.
 - **Box-authored output**: what Apply and Release hand back (the tree's
   changes) is written by the box; apply it as untrusted data. **Box.Events** is
   driven by the box: a feed, not an audit log.
@@ -54,6 +55,92 @@ measured each). The design doc's §19 is the same list.
 - **Fleet members' `probed` claims are self-reported**: measured by the
   member's own agent, on the member. The manager has the member's word (and an
   Attestor's, where enrollment has one), not a measurement of its own.
+
+## Masking
+
+**What it is for: accidental spillage, not intentional exfiltration.** A
+process that holds a secret can always encode it in a form no masker knows.
+The controls for intent are which secrets a box gets at all (deliver a value
+only to the box that needs it) and trust's consent. Masking catches the
+mistakes: a token a build prints in a debug line, a `.env` one exec wrote and
+another cat'd, a file secret's trailing newline, a PEM printed on a pty, an
+argv in a job list, a refused DNS name that quotes a value. The algorithm is
+`agentkit/secretmask`, one copy shared by isolation and trust.
+
+**What is covered.** Each box has one masker, its record's. Every value
+delivered in the box joins it for the box's life: the box's own Secrets and
+SecretFiles, a workspace grant's, a resource's, each exec's Secrets and
+SecretFiles (resolved SecretRefs included). It is applied, with the WHOLE
+set as it stands at each write, to:
+
+- every exec's stdout and stderr, in the box and in its workspaces (so a job's
+  ring, its Job replay and a stray's ring), before anything is written or
+  kept;
+- `JobInfo.Argv`, `Name` and exit reason, in Jobs and every event carrying
+  one (a stray's argv, read from /proc, holds its exec's expanded values; the
+  host's `job.drop-kill` to OnEvent is the box's masked copy);
+- every string field of every event in the box's record, at any depth (by
+  reflection: a field added later is masked without anyone remembering to);
+  `box.record` returns that masked copy and it is what the host hands
+  OnEvent for a resolver's `net.dns-deny`. When the box cannot answer (it is
+  ending), the refused name is withheld from OnEvent rather than sent in
+  clear.
+
+The forms caught, per value: the value; the value less trailing whitespace;
+for a multi-line value its CRLF form (a pty's ONLCR), its LF form, and each
+line of 8 bytes or more; and for each of the first two of 8 bytes or more,
+its base64 (standard and URL, padded or not, and `echo "$S" | base64`'s
+prefix) and URL-escaped forms. A value split across writes is caught (a
+carry-over is held back while it could start a form). Once an exec's output
+has finished (its carry-over flushed), later writes from a straggler are
+dropped, so a value cannot be completed after the flush. `secretstore.File`
+delivers a file less ONE trailing newline, as `op read --no-newline` does.
+`ExecSpec.NoMask` leaves out of that exec's own streams only the values it
+alone brought; the record and listings are masked regardless.
+
+**What is not, and the allowances:**
+
+- **Encodings it does not know:** hex, JSON or shell escaping (`\u002d`),
+  gzip or any compression, rot13, a reversed or re-cased value, a value cut
+  in two by the process itself, base64 wrapped across lines (`base64` wraps
+  at 76 columns: a value over 57 bytes), base64 of a larger blob that holds
+  the value past its start (its 3-byte alignment differs), and the last one
+  or two bytes of `echo "$S" | base64`.
+- **Not retroactive:** output written before a value was delivered is not
+  rescanned (a value delivered while a job runs is masked from then on).
+- **Short values over-mask.** A value under 8 bytes is masked raw only, and
+  every occurrence of it in ordinary output becomes `***` (a 4-character
+  password masks that word everywhere in the box). A whitespace-only value
+  is not masked at all (it would replace every space or newline). Lines of a
+  multi-line value under 8 bytes are not forms of their own (a JSON file's
+  `}`), so a short line printed alone is not caught.
+- **Masking is an oracle.** A `***` in the output says the text there was a
+  delivered value. Where the output's producer does not hold the secret
+  (an exec that echoes input from outside the box, a server returning a
+  guess), anyone who can choose that input can confirm a guess of a whole
+  value, of a multi-line value's line, or of a value less its last two
+  bytes (the base64-prefix form). Masking every exec with the box's whole
+  set (above) makes every exec in the box such a producer for every value
+  in it. It confirms guesses; it does not leak a value's bytes.
+- **Two secrets that overlap** in the output are masked as their union, one
+  `***`: no part of either shows. Two that are adjacent, or a secret next to
+  text that happens to start another's form, are masked as two runs; the
+  boundary between them is visible.
+- **fs and tree.changes are not masked.** A value a process writes to a
+  file comes back in clear through `fs.*` reads and the tree's changes
+  (Apply, Release): treat both as holding whatever the box held. Only the
+  SecretDir is refused to fs.*.
+- **A one-shot Command does not mask** (no box agent): its output is the
+  caller's pipe, as it was before isolation.
+- **A one-shot's secrets file:** the `--args` file of a bwrap one-shot's
+  ExecSpec.Secrets is 0600 in a 0700 scratch, removed by the box's first
+  shell before bwrap runs, and by the one-shot at a failed Start, at
+  Bootstrap and at Release. A crash of the host process between preparing
+  the box and that shell's removal leaves it in the dead box's scratch until
+  the scratch reaper removes the directory (pasta closes every inherited fd
+  above 2, so a pipe or memfd cannot carry it). NUL is refused in every env
+  and secret entry: the file is NUL-separated, and a NUL once added bwrap
+  arguments.
 
 ## A box's own hostname
 

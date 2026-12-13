@@ -82,7 +82,7 @@ func NewLocalScope(cfg LocalConfig) *LocalScope {
 	}
 	s := &LocalScope{localFS: &localFS{allow: cfg.Allow, secretDir: sd}, rec: newRecord(), mcp: cfg.MCP, resParent: cfg.resourcesParent}
 	s.exec = newExecEngine(cfg.Env, cfg.Dir, func(ev Event) { s.rec.add(ev) })
-	s.exec.secretDir, s.exec.record = sd, &s.rec.secrets
+	s.exec.secretDir, s.exec.mask = sd, s.rec.mask
 	_ = s.apply(BoxAgentConfig{RingSize: cfg.RingSize, Provided: cfg.Provided})
 	return s
 }
@@ -99,7 +99,7 @@ func (s *LocalScope) apply(c BoxAgentConfig) error {
 		return err
 	}
 	values := append(secretValues(c.Secrets), fileValues(c.SecretFiles)...)
-	s.rec.secrets.add(values...)
+	s.rec.mask.Extend(values)
 	s.mu.Lock()
 	s.secretFiles = append(s.secretFiles, files...)
 	var resDir string

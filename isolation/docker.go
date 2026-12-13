@@ -1005,7 +1005,11 @@ func dockerCreateArgs(spec Spec, name, holder, agent string, labels []string) ([
 	a = append(a, dockerBinds(spec, agent)...)
 	a = append(a, dockerGPUArgs(spec.gpu)...)
 	keys := []string{}
-	for _, kv := range spec.Env {
+	for i, kv := range spec.Env {
+		// A NUL would end the argument in execve: refused, not cut.
+		if err := checkNUL("env", i, kv); err != nil {
+			return nil, err
+		}
 		k, _, ok := strings.Cut(kv, "=")
 		if !ok || k == "" {
 			return nil, fmt.Errorf("isolation: env entry %q is not KEY=VALUE", redactKV(kv))

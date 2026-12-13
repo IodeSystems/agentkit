@@ -125,7 +125,7 @@ func TestNoMaskUnmasksOnlyTheExecsOwnSecrets(t *testing.T) {
 	if out != "*** "+own+"\n" {
 		t.Errorf("NoMask: %q: the box's secret is not the exec's to unmask; its own is", out)
 	}
-	if got := s.rec.secrets.masker().String(own); got != maskWith {
+	if got := s.rec.mask.String(own); got != maskWith {
 		t.Errorf("a NoMask exec's secret is not masked in the record: %q", got)
 	}
 }
@@ -664,5 +664,85 @@ func TestASecretFileIsOnTheBoxsTmpfsForTheExecsLifeInABwrapBox(t *testing.T) {
 	}
 	if _, err := b.ReadFile(t.Context(), SecretDir+"/box", 0, 0); !errors.Is(err, ErrDenied) {
 		t.Errorf("fs.read of the box's secret: %v", err)
+	}
+}
+
+// M3: a one-shot's secrets reach bwrap through a NUL-separated --args
+// file: a NUL in a value ended the field, and what followed became bwrap
+// arguments of the caller's (a --ro-bind of a host file over a box path,
+// confirmed). Refused in every path that builds an argv or envp from an
+// entry: secrets, env, a docker box's env.
+func TestANULInASecretOrEnvEntryIsRefusedBeforeAnyArgvIsBuilt(t *testing.T) {
+	h := hostFacts{bwrap: "/usr/bin/bwrap", home: "/home/u"}
+	inject := "x\x00--ro-bind\x00/etc/passwd\x00/etc/hostname"
+	for name, c := range map[string]struct {
+		spec Spec
+		ex   ExecSpec
+	}{
+		"secret value": {Spec{Kind: KindBwrap, Network: NetNone}, ExecSpec{Argv: []string{"true"}, Secrets: []string{"K=" + inject}}},
+		"secret key":   {Spec{Kind: KindBwrap, Network: NetNone}, ExecSpec{Argv: []string{"true"}, Secrets: []string{"K\x00--x=v"}}},
+		"spec env":     {Spec{Kind: KindBwrap, Network: NetNone, Env: []string{"E=" + inject}}, ExecSpec{Argv: []string{"true"}}},
+		"exec env":     {Spec{Kind: KindBwrap, Network: NetNone}, ExecSpec{Argv: []string{"true"}, Env: []string{"E=" + inject}}},
+	} {
+		if a, err := bwrapArgv(h, c.spec, c.ex, "/s"); err == nil {
+			t.Errorf("%s: bwrap argv built: %q", name, a)
+		} else if strings.Contains(err.Error(), "passwd") {
+			t.Errorf("%s: the error quotes the entry: %v", name, err)
+		}
+	}
+	if _, err := dockerCreateArgs(Spec{Kind: KindDocker, Image: "img", Env: []string{"E=" + inject}}, "n", "h", "/a", nil); err == nil {
+		t.Error("docker: an env entry with a NUL reached the docker argv")
+	}
+	e := engine()
+	for name, spec := range map[string]ExecSpec{
+		"exec secret": {Argv: []string{"true"}, Secrets: []string{"K=" + inject}},
+		"exec env":    {Argv: []string{"true"}, Env: []string{"E=" + inject}},
+	} {
+		if _, err := e.Exec(t.Context(), spec); err == nil {
+			t.Errorf("box exec %s: accepted", name)
+		}
+	}
+	s := pathScope(t, "")
+	if err := s.apply(BoxAgentConfig{Secrets: []string{"K=" + inject}}); err == nil {
+		t.Error("box secret with a NUL: accepted")
+	}
+}
+
+// checkEnv quoted the whole bad entry: a value pasted without its KEY=
+// (the commonest mistake) is the secret itself, in an error a log keeps.
+func TestABadEnvEntrysErrorNeverQuotesIt(t *testing.T) {
+	v := genSecret(t)
+	for _, kv := range []string{v, "=" + v, "K=" + v + "\x00"} {
+		err := checkEnv("exec secret", []string{"A=1", kv})
+		if err == nil {
+			t.Fatalf("%q accepted", kv)
+		}
+		if strings.Contains(err.Error(), v[:8]) {
+			t.Errorf("the error quotes the entry: %v", err)
+		}
+	}
+}
+
+// Low: a one-shot's secrets file stayed in its scratch until Release when
+// the box's first shell never got to remove it (Start failed, or the
+// process died first): a caller that held the OneShot kept the values on
+// disk for as long as it liked.
+func TestAOneShotsSecretsFileGoesAtAFailedStartAndAtAnEarlyExit(t *testing.T) {
+	needBwrap(t, NetNone)
+	for name, path := range map[string]string{"start fails": "/nonexistent/bwrap", "exits first": "/bin/false"} {
+		root := t.TempDir()
+		one, err := Command(t.Context(), Spec{Kind: KindBwrap, Network: NetNone, scratchRoot: root}, ExecSpec{Argv: []string{"true"}, Secrets: []string{"K=" + genSecret(t)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if left, _ := filepath.Glob(filepath.Join(root, "box-*", secretArgsFile)); len(left) != 1 {
+			t.Fatalf("%s: the file is not where the test looks: %v", name, left)
+		}
+		one.Cmd.Path = path // the box's first shell never runs
+		_, _ = one.Run()
+		if left, _ := filepath.Glob(filepath.Join(root, "box-*", secretArgsFile)); len(left) != 0 {
+			t.Errorf("%s: the secrets file outlived the run: %v", name, left)
+		}
+		one.Release()
 	}
 }

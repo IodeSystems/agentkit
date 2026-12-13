@@ -227,15 +227,28 @@ func (b *localBox) flushOnWait(p Process, err error) (Process, error) {
 	return netFlushProc{Process: p, flush: b.st.NetFlush}, nil
 }
 
-// netEvent is a box resolver's event at the host: the box's id on it, to
-// OnEvent and into the box's own record (Box.Events streams the box's
-// record, and a denial is the box's), in the resolver's order.
+// netEvent is a box resolver's event at the host: the box's id on it, into
+// the box's own record (Box.Events streams the box's record, and a denial
+// is the box's), then to OnEvent, in the resolver's order. OnEvent gets
+// the copy box.record returns, masked with every value delivered in the
+// box: the host holds none of them, and a refused name can quote one
+// (`curl $TOKEN.example`). When the box cannot answer (it is ending), the
+// name is withheld rather than sent unmasked.
 func (b *localBox) netEvent(ev Event) {
 	ev.Access = &Access{Box: b.id}
-	b.h.event(ev)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = b.scope.Peer().Call(ctx, "box.record", recordParams{Event: ev}, nil)
+	var masked Event
+	if err := b.scope.Peer().Call(ctx, "box.record", recordParams{Event: ev}, &masked); err != nil || masked.Kind == "" {
+		masked = ev
+		if ev.DNS != nil {
+			d := *ev.DNS
+			d.Name = "(withheld: the box could not mask it)"
+			masked.DNS = &d
+		}
+	}
+	masked.Seq = 0 // the box's numbering, not the host's
+	b.h.event(masked)
 }
 
 // recordParams is box.record's: a host-side event (a resolver's) for the

@@ -63,6 +63,8 @@ import (
 	"slices"
 	"syscall"
 	"time"
+
+	"github.com/iodesystems/agentkit/secretmask"
 )
 
 // procEntry is one process as the platform's process table shows it
@@ -260,13 +262,12 @@ func (e *execEngine) adoptStrays(p *localProc, groups map[int]map[int]uint64, dr
 		jobs = append(jobs, sp)
 	}
 	// The switch: from here every byte read off the exec's pipes goes to
-	// the strays' ring, masked by the exec's own maskStreams (their
-	// carry-over with them). The copiers are halted here, the pipes'
+	// the strays' ring, masked by the exec's own streams (their
+	// carry-over with them; they follow the box's masker). The copiers are halted here, the pipes'
 	// pre-exit bytes already in the exec's sink (pipehandover.go).
 	p.outMu.Lock()
 	p.sink.mu.Lock()
-	so.sink.masks, p.sink.masks = p.sink.masks, [3]*maskStream{}
-	so.sink.maskVals = p.sink.maskVals
+	so.sink.masks, p.sink.masks = p.sink.masks, [3]*secretmask.Stream{}
 	p.sink.mu.Unlock()
 	p.out = so.sink
 	p.outMu.Unlock()

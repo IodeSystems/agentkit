@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/iodesystems/agentkit/isolation"
@@ -38,6 +39,18 @@ func (envResolver) Resolve(ctx context.Context, ref string) (map[string]string, 
 // File resolves "file:<path>" for a path inside dir: relative to dir, or
 // absolute and under it. The file is read through an os.Root on dir, so
 // neither ".." nor a symlink carries the read out of it.
+//
+// The value is the file's bytes less ONE trailing newline ("\n" or
+// "\r\n"), as `op read --no-newline` gives a 1Password field: a secret
+// written with `echo tok > f` is "tok", not "tok\n", so the variable a
+// command sees is the token it expects and the form a masker matches is
+// the one $(cat f) prints. A second newline is the value's own.
+//
+// Refused, before a byte is read: dir writable by group or others (anyone
+// who can write there can swap a secret for one of their own, or a FIFO),
+// and any file that is not a regular one. A FIFO is refused at its open
+// (O_NONBLOCK, then a stat of what was opened), so a writer that never
+// comes cannot hang the resolver; ctx is checked before the read.
 func File(dir string) isolation.SecretResolver { return fileResolver{dir: dir} }
 
 type fileResolver struct{ dir string }
@@ -67,7 +80,21 @@ func (f fileResolver) Resolve(ctx context.Context, ref string) (map[string]strin
 		return nil, fmt.Errorf("secretstore: %s: %w", ref, err)
 	}
 	defer root.Close()
-	fh, err := root.Open(rel)
+	if di, err := root.Stat("."); err != nil {
+		return nil, fmt.Errorf("secretstore: %s: %w", ref, err)
+	} else if di.Mode().Perm()&0o022 != 0 {
+		return nil, fmt.Errorf("secretstore: %s: %s is writable by group or others (%v): refused", ref, f.dir, di.Mode().Perm())
+	}
+	if li, err := root.Lstat(rel); err == nil && !li.Mode().IsRegular() && li.Mode()&os.ModeSymlink == 0 {
+		return nil, fmt.Errorf("secretstore: %s: not a regular file", ref)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("secretstore: %s: %w", ref, err)
+	}
+	// O_NONBLOCK: an open of a FIFO that the Lstat above did not see (a
+	// swap between the two) returns at once instead of waiting for a
+	// writer; the Stat below then refuses it.
+	fh, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("secretstore: %s: %w", ref, err)
 	}
@@ -86,7 +113,11 @@ func (f fileResolver) Resolve(ctx context.Context, ref string) (map[string]strin
 	if len(b) > maxSecretFile {
 		return nil, fmt.Errorf("secretstore: %s: over %d bytes", ref, maxSecretFile)
 	}
-	return map[string]string{filepath.Base(rel): string(b)}, nil
+	v := string(b)
+	if t, ok := strings.CutSuffix(v, "\n"); ok {
+		v = strings.TrimSuffix(t, "\r")
+	}
+	return map[string]string{filepath.Base(rel): v}, nil
 }
 
 // OpTimeout bounds one `op read`: op may prompt (a biometric unlock) and
