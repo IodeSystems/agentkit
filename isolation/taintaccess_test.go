@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -145,15 +146,21 @@ func TestATaintReadGrantSeesOnlyRedactedTaintsAndCannotClear(t *testing.T) {
 	if left, _ := h.Taints(t.Context()); len(left) != 2 {
 		t.Errorf("the host lost a taint to a refused clear: %d left", len(left))
 	}
-	// The read was asked as the whole host, Sideways, with the link's kind.
+	// The read was asked per box, as the whole host's Target, Sideways,
+	// with the link's kind; something was listed, so no unscoped ask.
 	var read []Access
 	for _, a := range g.asked {
 		if a.Op == OpTaintRead {
 			read = append(read, a)
 		}
 	}
-	if len(read) != 1 || read[0].Target != TaintReadAll || !read[0].Sideways || read[0].Who != otherLink || read[0].Link != otherLink {
-		t.Errorf("the read's Access: %+v", read)
+	if len(read) != 2 {
+		t.Fatalf("the read's asks: %+v", read)
+	}
+	for _, a := range read {
+		if a.Box == "" || a.Target != TaintReadAll || !a.Sideways || a.Who != otherLink || a.Link != otherLink {
+			t.Errorf("the read's Access: %+v", a)
+		}
 	}
 }
 
@@ -240,5 +247,161 @@ func TestWithNoTaintGrantANonOwnerIsStillDeniedBoth(t *testing.T) {
 		if err := rh.ClearTaint(t.Context(), "box-x"); err != nil {
 			t.Errorf("%s, the owner's clear: %v", name, err)
 		}
+	}
+}
+
+// ownGrants grants each identity the taint ops on boxes it owns, and the
+// unscoped read (no Box) to anyone it knows: two daemons on one host.
+func ownGrants(known ...string) Authorizer {
+	return func(_ context.Context, a Access) (Decision, error) {
+		if a.Op != OpTaintRead && a.Op != OpTaintClear {
+			return Decision{Verdict: Deny, Reason: "not a taint op"}, nil
+		}
+		if !slices.Contains(known, a.Who.ID) {
+			return Decision{Verdict: Deny, Reason: "unknown"}, nil
+		}
+		if a.Op == OpTaintRead && a.Box == "" {
+			return Decision{Verdict: Allow}, nil
+		}
+		if a.Owner == a.Who.ID {
+			return Decision{Verdict: Allow}, nil
+		}
+		return Decision{Verdict: Deny, Reason: "not its box"}, nil
+	}
+}
+
+// Two daemons share one host, each granted only its own boxes' taints by
+// owner. Before taints carried their box's owner, a grant could be scoped
+// by box id only, and the whole-host read showed every client's boxes.
+func TestTwoDaemonsOnOneHostSeeAndClearEachOthersTaints(t *testing.T) {
+	az := ownGrants("session:d1", "session:d2")
+	left := func(box, owner string) Taint {
+		return Taint{Box: box, Owner: owner, Labels: map[string]string{"daemon": owner}, At: time.Now(),
+			Report: CleanupReport{Box: box, PathsLeft: []string{"/p/" + box}}.counted()}
+	}
+	h, err := NewLocalHost(LocalHostConfig{Authorizer: az, Taints: &memTaints{load: []Taint{
+		left("box-1", "session:d1"), left("box-2", "session:d2"), left("box-3", "session:d1")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { h.Close() })
+	rh := servedOver(t, h, ownerLink, ServeHostConfig{})
+	d1, d2 := WithSession(t.Context(), "d1"), WithSession(t.Context(), "d2")
+
+	boxes := func(ctx context.Context) []string {
+		t.Helper()
+		ts, err := rh.Taints(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, tt := range ts {
+			if len(tt.Report.PathsLeft) != 1 || tt.Report.PathsLeft[0] != "/p/"+tt.Box {
+				t.Errorf("%s came back redacted to its clear grant: %+v", tt.Box, tt.Report)
+			}
+			out = append(out, tt.Box)
+		}
+		slices.Sort(out)
+		return out
+	}
+	if got := boxes(d1); !slices.Equal(got, []string{"box-1", "box-3"}) {
+		t.Errorf("d1 sees %v, want its own box-1 and box-3", got)
+	}
+	if got := boxes(d2); !slices.Equal(got, []string{"box-2"}) {
+		t.Errorf("d2 sees %v, want its own box-2", got)
+	}
+	if err := rh.ClearTaint(d1, "box-2"); !errors.Is(err, ErrDenied) {
+		t.Errorf("d1 cleared d2's taint: %v", err)
+	}
+	if err := rh.ClearTaint(d2, "box-1"); !errors.Is(err, ErrDenied) {
+		t.Errorf("d2 cleared d1's taint: %v", err)
+	}
+	if err := rh.ClearTaint(d2, "box-2"); err != nil {
+		t.Fatalf("d2 clearing its own: %v", err)
+	}
+	// d2's own boxes are clean now: it reads an empty set, not a refusal,
+	// while d1's taints stay hidden from it.
+	if got := boxes(d2); len(got) != 0 {
+		t.Errorf("d2 after its clear sees %v", got)
+	}
+	if err := rh.ClearTaint(d1, "box-1"); err != nil {
+		t.Fatalf("d1 clearing its own: %v", err)
+	}
+	if left, _ := h.Taints(t.Context()); len(left) != 1 || left[0].Box != "box-3" {
+		t.Errorf("the host holds %+v, want box-3", left)
+	}
+	// A session the Authorizer does not know is still refused the read.
+	if ts, err := rh.Taints(WithSession(t.Context(), "stranger")); !errors.Is(err, ErrDenied) {
+		t.Errorf("a stranger read the taints: %v %v", ts, err)
+	}
+}
+
+// policyHost is a Host wrapper the way aw4's PolicyHost is one: it embeds
+// the Host interface, so nothing but Host's methods reaches ServeHost
+// unless it forwards them. Taints and ClearTaint are forwarded (the gated
+// calls under test); forwarding names the AuthorizerSource as well.
+type policyHost struct {
+	Host
+	inner *LocalHost
+}
+
+func (p policyHost) Taints(ctx context.Context) ([]Taint, error) { return p.inner.Taints(ctx) }
+func (p policyHost) ClearTaint(ctx context.Context, box string) error {
+	return p.inner.ClearTaint(ctx, box)
+}
+
+type forwardingPolicyHost struct{ policyHost }
+
+func (f forwardingPolicyHost) Authorizer() Authorizer { return f.inner.Authorizer() }
+func (f forwardingPolicyHost) Decisions() *Decisions  { return f.inner.Decisions() }
+
+// A wrapper that forwards AuthorizerSource has its host's grants honored
+// on the link. Before, ServeHost found the Authorizer only through an
+// unexported *LocalHost method, so every wrapper's non-owner gated call
+// was refused with no reason.
+func TestAWrappedHostLosesItsAuthorizerOnTheLink(t *testing.T) {
+	g := &taintGrants{grants: map[string]map[string][]string{
+		otherLink.ID: {OpTaintRead: {TaintReadAll}, OpTaintClear: {"box-x"}},
+	}}
+	h := taintedHost(t, g.az, nil)
+	rh := servedOver(t, forwardingPolicyHost{policyHost{Host: h, inner: h}}, otherLink, ServeHostConfig{})
+	ts, err := rh.Taints(t.Context())
+	if err != nil || len(ts) != 2 {
+		t.Fatalf("a forwarding wrapper's granted read: %+v %v", ts, err)
+	}
+	if err := rh.ClearTaint(t.Context(), "box-x"); err != nil {
+		t.Errorf("a forwarding wrapper's granted clear: %v", err)
+	}
+}
+
+// A wrapper that does not forward still fails closed, but its denial says
+// why: no Authorizer was reachable, not that a grant was refused. The
+// owner, never asked, passes as before.
+func TestAWrapperWithoutAuthorizerSourceIsDeniedWithNoReason(t *testing.T) {
+	g := &taintGrants{grants: map[string]map[string][]string{
+		otherLink.ID: {OpTaintRead: {TaintReadAll}, OpTaintClear: {"box-x"}},
+	}}
+	h := taintedHost(t, g.az, nil)
+	w := policyHost{Host: h, inner: h}
+	if _, ok := Host(w).(AuthorizerSource); ok {
+		t.Fatal("the bare wrapper is an AuthorizerSource: the test proves nothing")
+	}
+	rh := servedOver(t, w, otherLink, ServeHostConfig{})
+	const why = "no Authorizer is reachable through this Host (implement isolation.AuthorizerSource)"
+	if _, err := rh.Taints(t.Context()); !errors.Is(err, ErrDenied) || !strings.Contains(err.Error(), why) {
+		t.Errorf("the read's denial: %v", err)
+	}
+	if err := rh.ClearTaint(t.Context(), "box-x"); !errors.Is(err, ErrDenied) || !strings.Contains(err.Error(), why) {
+		t.Errorf("the clear's denial: %v", err)
+	}
+	if left, _ := h.Taints(t.Context()); len(left) != 2 {
+		t.Errorf("a refused clear cleared: %+v", left)
+	}
+	owner := servedOver(t, w, ownerLink, ServeHostConfig{})
+	if ts, err := owner.Taints(t.Context()); err != nil || len(ts) != 2 {
+		t.Errorf("the owner's read through the bare wrapper: %+v %v", ts, err)
+	}
+	if err := owner.ClearTaint(t.Context(), "box-x"); err != nil {
+		t.Errorf("the owner's clear through the bare wrapper: %v", err)
 	}
 }

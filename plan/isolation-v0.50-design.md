@@ -105,8 +105,11 @@ OneShot.Release func() (Usage, CleanupReport, error) // was func() (Usage, error
 - Wire: `host.taints` returns `[]Taint` (what is left, not just ids) and `host.clear-taint {box}`. The owner's,
   or a grant's (dun + aw4, 2026-12-13): `OpTaintRead` (Target `"*"`, `TaintReadAll`) and `OpTaintClear`
   (Target and Box the box), asked of the Authorizer for a non-owner only (Sideways), so with none or no
-  grant it stays owner-only. Redaction follows the grant: a box the caller may clear comes back whole (it
-  never clears blind), every other one Redacted under a read grant; neither grant is ErrDenied. Client: `RemoteHost.Taints(ctx) ([]Taint, error)` and `RemoteHost.ClearTaint(ctx,
+  grant it stays owner-only. A Taint keeps its box's `Owner` and `Labels` (taken at Acquire, persisted by
+  the TaintStore), and every ask carries them as `Access.Owner`/`TargetLabels` (aw4, 2026-12-13: two
+  daemons on one host each read and clear only their own). The read is filtered PER BOX like MCPList:
+  a box the caller may clear comes back whole (it never clears blind), one it may read Redacted, one with
+  neither is left out; with nothing listed the read is asked once unscoped (no Box): [] or ErrDenied. Client: `RemoteHost.Taints(ctx) ([]Taint, error)` and `RemoteHost.ClearTaint(ctx,
   box) error`, with `LocalHost.Taints`/`ClearTaint` the same. `Health.Tainted` lists the ids; the full Taint is
   through `host.taints`. Clearing writes through the TaintStore (which now stores `[]Taint`), and each clear
   is a `host.taint-cleared {box, who}` event in the root box's record.

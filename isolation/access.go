@@ -108,12 +108,14 @@ const (
 	OpHostResource = "resource.host"
 	// OpSecretUse: a SecretRef's resolution (Target the Ref).
 	OpSecretUse = "secret.use"
-	// OpTaintRead: a non-owner's host.taints, Target TaintReadAll. Granted,
-	// it reads every taint Redacted (taintaccess.go).
+	// OpTaintRead: a non-owner's host.taints, Target TaintReadAll, asked
+	// per tainted box (Box, Owner, TargetLabels the box's): granted, it
+	// reads that box's taint Redacted. Asked once more with no Box when
+	// nothing is listed: [] or the refusal (taintaccess.go).
 	OpTaintRead = "host.taints"
 	// OpTaintClear: a non-owner's host.clear-taint, Target (and Box) the
-	// box. Granted on a box, it also reads that box's taint unredacted, so
-	// it never clears blind. The owner is asked about neither: its reads
+	// box, Owner and TargetLabels its taint's. Granted on a box, it also
+	// reads that box's taint unredacted, so it never clears blind. The owner is asked about neither: its reads
 	// and clears always pass, and with no grant they stay the owner's only.
 	OpTaintClear = "host.clear-taint"
 )

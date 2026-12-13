@@ -37,8 +37,10 @@ import (
 // not reach the host (its orphan timer fired, its main job exited) a
 // reconnect found it released, or a Release found its release run by
 // another caller (release.go: the report is that release's). It is also
-// ErrNotFound.
-var ErrGone = errors.New("isolation: the box ended while its host was unreachable")
+// ErrNotFound. Its text names neither cause: a late Release on a host that
+// was reachable throughout matches it too, and a message that blamed the
+// link sent the reader looking for an outage that never happened.
+var ErrGone = errors.New("isolation: the box is gone")
 
 type goneError struct{ id string }
 
@@ -74,9 +76,16 @@ func WithSession(ctx context.Context, session string) context.Context {
 type sessionKey struct{}
 
 // ServeHostConfig is a served Host's link-side settings. Its decisions are
-// the host's: ServeHost asks the Authorizer of the Host it serves (a
-// LocalHost's LocalHostConfig.Authorizer), so there is one to set and none
-// to forget. A Host with none (not a LocalHost) is the fail-closed default.
+// the host's: ServeHost asks the Authorizer of the Host it serves, found
+// through AuthorizerSource (a LocalHost's LocalHostConfig.Authorizer), so
+// there is one to set. There is still one to forget: a Host that WRAPS
+// another (aw4's PolicyHost, fleet.Manager) embeds the Host interface,
+// which does not carry the method, so the wrapper must forward
+// Authorizer() (and Decisions(), for Pending) itself. One that does not is
+// served fail-closed: every non-owner gated call is denied, naming the
+// missing AuthorizerSource rather than looking like a refused grant. There
+// is deliberately no ServeHostConfig.Authorizer: a second place to set it
+// is a second place for the link and the host to disagree.
 type ServeHostConfig struct {
 	// Events is the record the served scopes' access events are kept in
 	// (ServeConfig.Events; nil: none kept), and host.mcp's opens with them:
@@ -88,17 +97,47 @@ type ServeHostConfig struct {
 	Link LinkOptions
 }
 
-// authorizerOf is the Authorizer a Host decides with, when it has one.
-type authorizerOf interface {
-	authorizer() (Authorizer, *Decisions)
+// AuthorizerSource is a Host that names the Authorizer it decides with:
+// how ServeHost finds the one to ask about the calls it gates on the link
+// (box scopes, taints). *LocalHost implements it; a wrapper around a Host
+// forwards it, or its link denies every non-owner gated call. A source
+// whose Authorizer is nil is the ordinary fail-closed default (exactly
+// the Sideways calls are denied).
+type AuthorizerSource interface {
+	Authorizer() Authorizer
+}
+
+// DecisionsSource is a Host that names the Decisions its Authorizer's
+// Pending verdicts are answered through. Optional beside AuthorizerSource:
+// without it a Pending on the link is a deny ("pending with no Decisions
+// to wait on"), never a wait nobody can end.
+type DecisionsSource interface {
+	Decisions() *Decisions
+}
+
+// noAuthorizerSource is what ServeHost decides with for a Host that is not
+// an AuthorizerSource: nil's verdicts (deny exactly the Sideways calls),
+// with a reason that names the missing method. Without it a wrapper that
+// forgot to forward read as an Authorizer that refused every grant, which
+// is where aw4 spent its time looking.
+func noAuthorizerSource(_ context.Context, a Access) (Decision, error) {
+	if a.Sideways {
+		return Decision{Verdict: Deny, Reason: "no Authorizer is reachable through this Host (implement isolation.AuthorizerSource)"}, nil
+	}
+	return Decision{Verdict: Allow}, nil
 }
 
 // ServeHost answers link's calls from h. It returns at once; the link
 // serves until it closes, and then its handles are closed.
 func ServeHost(rw io.ReadWriteCloser, link Identity, h Host, cfg ServeHostConfig) *Peer {
 	s := &hostServer{h: h, cfg: cfg, link: link, handles: map[string]*hostHandle{}}
-	if a, ok := h.(authorizerOf); ok {
-		s.az, s.ds = a.authorizer()
+	if a, ok := h.(AuthorizerSource); ok {
+		s.az = a.Authorizer()
+	} else {
+		s.az = noAuthorizerSource
+	}
+	if d, ok := h.(DecisionsSource); ok {
+		s.ds = d.Decisions()
 	}
 	handler := s.handle
 	if err := cfg.Link.check(); err != nil {

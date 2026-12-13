@@ -114,9 +114,16 @@ type ResourceRelease struct {
 }
 
 // Dirty reports whether a check that RAN failed: what taints a host. A
-// NotChecked report is not dirty, whatever its booleans say.
+// NotChecked report is not dirty, whatever its booleans say. Left counts
+// as much as the lists it counts: a Redacted report (a non-owner's, or one
+// relayed over a link) has no lists, and one whose only leftover was a
+// path (ScratchRemoved still true: the scratch went, a mount did not)
+// would otherwise read clean to everyone but the owner.
 func (r CleanupReport) Dirty() bool {
 	if len(r.ProcessesLeft) > 0 || len(r.PathsLeft) > 0 || len(r.ListenersLeft) > 0 || len(r.ResourcesLeft) > 0 {
+		return true
+	}
+	if r.Left.Processes > 0 || r.Left.Paths > 0 || r.Left.Listeners > 0 {
 		return true
 	}
 	for _, rr := range r.Resources {
@@ -148,9 +155,18 @@ func notChecked(box string) CleanupReport {
 // Taint is a box whose cleanup failed, kept with its report until a
 // person clears it.
 type Taint struct {
-	Box    string        `json:"box"`
-	At     time.Time     `json:"at"`
-	Report CleanupReport `json:"report"`
+	Box string `json:"box"`
+	// Owner and Labels are the box's, as Acquire took them (BoxInfo.Owner,
+	// Spec.Labels): a grant on taints is scoped by them (Access.Owner,
+	// Access.TargetLabels), so two daemons sharing a host each read and
+	// clear their own boxes' taints and not each other's. They are kept
+	// with the taint, and persisted by a TaintStore, because the box itself
+	// is gone by the time anyone asks: a restarted host must scope a taint
+	// it has no box for.
+	Owner  string            `json:"owner,omitempty"`
+	Labels map[string]string `json:"labels,omitempty"`
+	At     time.Time         `json:"at"`
+	Report CleanupReport     `json:"report"`
 }
 
 // TaintStore persists a host's taints across restarts, in agent.Store's
