@@ -632,7 +632,7 @@ func TestDenialsAreEventsRateLimitedPerName(t *testing.T) {
 	askGuard(t, g, "pypi.org", dnsTypeAAAA)
 	var got []DNSDenial
 	for len(g.events) > 0 {
-		got = append(got, <-g.events)
+		got = append(got, *(<-g.events).DNSDenial)
 	}
 	want := []DNSDenial{
 		{Name: "pypi.org", QType: "A", Reason: "not-allowed"},

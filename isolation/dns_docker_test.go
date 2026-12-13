@@ -35,7 +35,7 @@ func startDockerDomainBox(t *testing.T, env *dockerEnv, spec Spec, up *fakeUpstr
 		t.Fatal(err)
 	}
 	t.Cleanup(d.close)
-	spec.Kind, spec.Image = KindDocker, testDockerBase
+	spec.Kind, spec.Image = KindDocker, env.base
 	spec.Env = append(spec.Env, "PATH=/usr/sbin:/usr/bin:/sbin:/bin")
 	if err := dockerRefuse(spec, d.cfg); err != nil {
 		t.Fatal(err)
@@ -180,14 +180,23 @@ func TestADockerHostMeasuresNetDomainsAndReportsDenials(t *testing.T) {
 	if m, err := boxQuery(t.Context(), b, "udp", dnsGuardIP+":53", "pypi.org", dnsTypeAAAA); err != nil || m.Header.rcode() != dnsRcodeNXDomain {
 		t.Fatalf("%v %+v", err, m)
 	}
-	if !waitFor(5*time.Second, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return slices.ContainsFunc(evs, func(e Event) bool {
-			return e.Kind == "net.dns-deny" && e.DNS != nil && e.DNS.Name == "pypi.org" && e.DNS.QType == "AAAA" && e.Access != nil && e.Access.Box == b.ID()
-		})
-	}) {
-		t.Errorf("no net.dns-deny for pypi.org: %+v", evs)
+	// The real sidecar's flush (its stdin, docker's -i attach): once it
+	// returns the denial is an event, with no wait of the test's own.
+	flushStart := time.Now()
+	h.box(b.ID()).st.NetFlush()
+	if d := time.Since(flushStart); d >= netFlushTimeout {
+		t.Errorf("the resolver's flush ran out (%s): its marker never came back", d)
+	}
+	mu.Lock()
+	got := slices.ContainsFunc(evs, func(e Event) bool {
+		return e.Kind == "net.dns-deny" && e.DNS != nil && e.DNS.Name == "pypi.org" && e.DNS.QType == "AAAA" && e.Access != nil && e.Access.Box == b.ID()
+	})
+	mu.Unlock()
+	if !got {
+		t.Errorf("no net.dns-deny for pypi.org after a flush: %+v", evs)
+	}
+	if !denialInRecord(t, b, "pypi.org") {
+		t.Error("the denial is not in the box's record (Box.Events)")
 	}
 	plain := dockerHost(t, env, false, nil)
 	spec.Image = testDockerBase

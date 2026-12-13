@@ -1223,6 +1223,14 @@ func (b *dockerBox) onNetEvent() func(func(Event)) {
 	return b.ev.set
 }
 
+// onNetFlush is Started.NetFlush: set only with a resolver.
+func (b *dockerBox) onNetFlush() func() {
+	if b.guard == "" {
+		return nil
+	}
+	return b.ev.flush
+}
+
 // names is the containers this box started, the box first.
 func (b *dockerBox) names() []string {
 	n := []string{b.name}
@@ -1386,9 +1394,14 @@ func (b *dockerBox) startGuard(ctx context.Context, cfg dnsGuardConfig, ups []st
 	if err != nil {
 		return err
 	}
+	ctl, err := cmd.StdinPipe() // flush requests (guardControl), via -i
+	if err != nil {
+		return err
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	b.ev.control(ctl)
 	b.guardCmd = cmd
 	ready := make(chan error, 1)
 	br := bufio.NewReaderSize(out, 4096)
@@ -2051,6 +2064,7 @@ func (d *dockerDriver) Start(ctx context.Context, spec Spec, agentPath string) (
 		Hostname:   b.name,
 		scratchDir: scratch,
 		OnNetEvent: b.onNetEvent(),
+		NetFlush:   b.onNetFlush(),
 		Pids:       b.marks.members,
 		Bootstrap: func() error {
 			<-b.waited

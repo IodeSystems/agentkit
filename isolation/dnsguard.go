@@ -67,6 +67,19 @@ type dnsGuardConfig struct {
 	// Events is where denial events go: a FIFO the host reads (bwrap);
 	// "" is stdout, after a "ready" line (docker).
 	Events string `json:"events,omitempty"`
+	// Control is where the host's flush requests come from (guardControl):
+	// a FIFO in the scratch (bwrap, whose stdin is the box agent's link);
+	// "" is stdin in the sidecar mode (docker's -i attach), none otherwise.
+	Control string `json:"control,omitempty"`
+}
+
+// guardEvent is one line of the guard's event stream: a denial, or the
+// answer to a flush request (Flush, the host's nonce). A box cannot write
+// either: the stream is the guard's own, and a refused name is only ever
+// a JSON string inside a denial.
+type guardEvent struct {
+	*DNSDenial
+	Flush string `json:"flush,omitempty"`
 }
 
 // dnsElem is one set element to (re)write.
@@ -117,8 +130,12 @@ type dnsGuard struct {
 	setMu sync.Mutex
 	elems map[string]time.Time // set/addr → when its element expires
 
-	lim    *denyLimiter
-	events chan DNSDenial
+	lim *denyLimiter
+	// events is the stream to the host, in order: a denial is queued
+	// BEFORE its answer is sent, and a flush marker after every denial
+	// queued before its request was read, which is what makes a flush a
+	// barrier (guardControl).
+	events chan guardEvent
 }
 
 // dnsMaxElems bounds the learned map (each entry is a set element too).
@@ -126,7 +143,7 @@ const dnsMaxElems = 4 * dnsSetSize
 
 func newDNSGuard(cfg dnsGuardConfig, set dnsSetter) (*dnsGuard, error) {
 	g := &dnsGuard{cfg: cfg, set: set, now: time.Now, elems: map[string]time.Time{},
-		lim: newDenyLimiter(30*time.Second, 4096), events: make(chan DNSDenial, 256)}
+		lim: newDenyLimiter(30*time.Second, 4096), events: make(chan guardEvent, 256)}
 	for _, c := range cfg.Covered {
 		p, err := netip.ParsePrefix(c)
 		if err != nil {
@@ -350,19 +367,78 @@ func (g *dnsGuard) learn(ctx context.Context, els []dnsElem) error {
 	return nil
 }
 
-// deny records a refused name, rate-limited per name.
+// deny records a refusal, rate-limited per denyKey (DNSDenial says what
+// one event means).
 func (g *dnsGuard) deny(name string, qtype uint16, reason string) {
-	n, ok := g.lim.allow(name, g.now())
+	n, ok := g.lim.allow(denyKey(name, qtype, reason), g.now())
 	if !ok {
 		return
 	}
 	select {
-	case g.events <- DNSDenial{Name: name, QType: dnsTypeName(qtype), Reason: reason, Suppressed: n}:
+	case g.events <- guardEvent{DNSDenial: &DNSDenial{Name: name, QType: dnsTypeName(qtype), Reason: reason, Suppressed: n}}:
 	default: // the host is not reading: drop, never block a query
 	}
 }
 
-// denyLimiter reports a name at most once per window, counting the rest.
+// denyKey is what the limiter counts a refusal under. "not-allowed" and
+// "denied" refuse the NAME, every type of it alike (decide), so one key
+// per name: a resolver's A and AAAA for one lookup are one event, not
+// two. "qtype" refuses one type of a name that is otherwise answered
+// (TXT no rule lists, ANY, AXFR, IXFR), so its type is part of the key.
+func denyKey(name string, qtype uint16, reason string) string {
+	if reason == "qtype" {
+		return name + "/" + dnsTypeName(qtype)
+	}
+	return name
+}
+
+// writeEvents encodes the stream to out, one JSON line each, until
+// g.events is closed. A failed write is skipped: the host is gone or not
+// reading, and the queries go on either way.
+func (g *dnsGuard) writeEvents(out io.Writer) {
+	enc := json.NewEncoder(out)
+	for ev := range g.events {
+		_ = enc.Encode(ev)
+	}
+}
+
+// guardControl reads the host's flush requests from r until it ends: a
+// line "flush <nonce>" (nonce: 1..64 letters, digits, '-') queues a
+// {"flush":nonce} marker behind every event queued so far. The host
+// sends one once an exec it ran has exited (and at release), and waits
+// for the marker: every denial of a query the exec saw answered is
+// queued before that answer was sent, so it is in the stream ahead of
+// the marker. Anything else on r is ignored. The marker's send blocks
+// (a full stream means the host is not reading, and then nobody waits
+// for the marker either), so only this reader stalls, never a query.
+func (g *dnsGuard) guardControl(r io.Reader) {
+	br := bufio.NewReaderSize(r, 256)
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return
+		}
+		nonce, ok := strings.CutPrefix(strings.TrimSpace(line), "flush ")
+		if !ok || !validNonce(nonce) {
+			continue
+		}
+		g.events <- guardEvent{Flush: nonce}
+	}
+}
+
+func validNonce(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// denyLimiter reports a key at most once per window, counting the rest.
 type denyLimiter struct {
 	mu     sync.Mutex
 	window time.Duration
@@ -608,12 +684,19 @@ func DNSGuardMain(args []string) {
 	} else {
 		fmt.Fprintln(os.Stdout, "ready")
 	}
-	go func() {
-		enc := json.NewEncoder(out)
-		for ev := range g.events {
-			_ = enc.Encode(ev)
+	go g.writeEvents(out)
+	switch {
+	case cfg.Control != "":
+		// Read-write: the open never waits for the host's end, and a
+		// read never sees EOF while the host holds it.
+		f, err := os.OpenFile(cfg.Control, os.O_RDWR, 0)
+		if err != nil {
+			fail(err)
 		}
-	}()
+		go g.guardControl(f)
+	case len(command) == 0:
+		go g.guardControl(os.Stdin) // the sidecar: docker's attach
+	}
 	go g.serve(context.Background(), uc, tl)
 	if len(command) == 0 {
 		// The sidecar: until it is killed with its box.
