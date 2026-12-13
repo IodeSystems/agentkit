@@ -15,7 +15,10 @@ package isolation
 // Every Open (and Acquire, and Root) on the link is a HANDLE: the box's
 // Scope served as the identity that opened it, addressed by box.call.
 // Streams and callbacks (net.accept, host.apply) share the link. A link
-// that drops closes its handles, which starts each box's orphan timer.
+// that ends DROPS the handles still open on it (host.go's "Drop and
+// close"): each box's orphan timer starts, and a box without
+// Spec.Reattach whose last handle that was has its jobs killed. A
+// handle's own box.close is a close, not a drop.
 
 import (
 	"context"
@@ -191,10 +194,21 @@ func ServeHost(rw io.ReadWriteCloser, link Identity, h Host, cfg ServeHostConfig
 		s.handles = map[string]*hostHandle{}
 		s.mu.Unlock()
 		for _, hh := range hs {
-			_ = hh.box.Close()
+			dropBox(hh.box)
 		}
 	}()
 	return p
+}
+
+// dropBox is a handle the link ended under: a LocalHost's box hears it as
+// a drop (boxHandle.dropLink); any other Box (a RemoteHost's, a fleet
+// Manager's, a test's) is Closed, which is all its interface can say.
+func dropBox(b Box) {
+	if d, ok := b.(interface{ dropLink() }); ok {
+		d.dropLink()
+		return
+	}
+	_ = b.Close()
 }
 
 type hostServer struct {
@@ -907,7 +921,9 @@ func (rh *RemoteHost) ClearTaint(ctx context.Context, box string) error {
 }
 
 // Close ends the link and stops redialing. The boxes are not released:
-// their handles close with the link, and their orphan timers decide.
+// at the host their open handles are DROPPED with the link (not closed:
+// a box without Spec.Reattach has its jobs killed; Close each Box first
+// to keep them), and their orphan timers decide.
 func (rh *RemoteHost) Close() error {
 	rh.mu.Lock()
 	rh.closed = true

@@ -20,8 +20,17 @@ type Config struct {
 	// one per process). A member scopes boxes by (key, instance): two
 	// Managers sharing one key and address (a daemon handover) are two
 	// sessions on each member, each seeing only its own boxes. A Manager
-	// restarted with the SAME Instance gets its boxes back (dun persists
-	// one); a new one does not.
+	// restarted with the SAME Instance gets its boxes back; a new one does
+	// not. The default is random PER PROCESS, so a restarted Manager is a
+	// different instance and cannot adopt what it left (Detach, a crash):
+	// if adoption is the point, persist the Instance (a state file) and
+	// pass the same value again (dun does).
+	//
+	// Two LIVE processes given one Instance are never last-one-wins: at
+	// each member, the second is refused (member.refuse) for as long as
+	// the first's session there still answers its ping, and taken
+	// (member.replace) only where the first's session is dead. The first
+	// keeps its boxes until then.
 	Instance string
 	// MemberTimeout bounds each member's part of a fan-out read (Members,
 	// Taints, Health, List, Capacity, Endpoints, MCPList), asked of every
