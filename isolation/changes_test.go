@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -78,9 +79,12 @@ func TestChangesReturnsWhileTheBoxSwapsFilesForFIFOs(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stop atomic.Bool
-	defer stop.Store(true)
+	var wg sync.WaitGroup
+	defer func() { stop.Store(true); wg.Wait() }() // before TempDir's cleanup
 	for name := range files {
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			p, tf, tp := filepath.Join(dir, name), filepath.Join(dir, "."+name+".t"), filepath.Join(dir, "."+name+".p")
 			for !stop.Load() {
 				_ = os.WriteFile(tf, []byte("changed"), 0o644)
