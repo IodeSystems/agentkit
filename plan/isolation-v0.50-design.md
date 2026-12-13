@@ -1028,13 +1028,22 @@ const OpSecretUse = "secret.use" // NEW Access op, Target = the Ref
 - Each ref is authorized (`OpSecretUse`: TargetLabels, Who, Link), recorded as `secret.use` by ref only, and
   delivered as Env (like `ExecSpec.Secrets`) or a File on tmpfs under `/run/isolation/secrets/`, removed at
   exec end or Release.
-- Masking, on by default: the box agent replaces every delivered value (and its base64 and URL-escaped forms,
-  for values of 8 bytes or more) with `***` in every stream flowing back: exec Stdout and Stderr, the job
-  ring and Job replay, and the record. `ResourceFacts.Secrets` (§4b) are masked exactly like
-  `ExecSpec.Secrets`. A value split across writes is caught by a carry-over buffer the length of the longest
-  secret's longest form. Limit (aw4): the whole value's base64 and URL-escaped forms are caught, but any
-  other encoding is not, and neither is base64 of a larger blob that contains the value (its alignment
-  differs). `ExecSpec.NoMask` (NEW) turns it off per exec. Masking is a backstop to egress rules, not a wall.
+- Masking, on by default, guards against ACCIDENTAL spillage (a .env one exec wrote and another cat'd, a
+  file secret's trailing newline, a PEM on a pty, an argv in a job list, a denial that quotes a name), not
+  intentional exfiltration: a process that holds a secret can always encode it. The controls for intent are
+  which secrets a box gets at all and trust's consent. The algorithm is `agentkit/secretmask` (one copy,
+  shared with trust). Each box has ONE masker, its record's: every value delivered in the box joins it
+  (the box's, a grant's, a resource's, each exec's Secrets and SecretFiles) for the box's life, and every
+  exec's Stdout and Stderr (the box's and its workspaces', the job ring and Job replay, a stray's ring),
+  JobInfo's Argv and Name (Jobs, and every event carrying one) and every string of every recorded event
+  (box.record returns that masked copy, which is what the host hands OnEvent) are masked with ALL of it.
+  Forms: the value, the value less trailing whitespace, a multi-line value's CRLF form (pty ONLCR) and each
+  line of 8 bytes or more, and for those of 8 bytes or more their base64 and URL-escaped forms; overlapping
+  matches mask their union. A value split across writes is caught by a carry-over shorter than the longest
+  form; after an exec's output finished, a straggler's later writes are dropped. Not caught: any other
+  encoding, base64 of a larger blob that contains the value (its alignment differs), fs reads and
+  tree.changes (docs/isolation-security.md, "Masking"). `ExecSpec.NoMask` (NEW) leaves out of the exec's
+  own streams only the values it alone brought.
 - Backends: an in-tree `isolation/secretstore` (NEW, stdlib) with `Env()`, `File(dir)` and
   `OnePassword(account)`, the last via the `op read` CLI (no shell, timeout). AWS Secrets Manager goes in
   isolation-provider-aws. Vault and 1Password Connect over HTTP come later.

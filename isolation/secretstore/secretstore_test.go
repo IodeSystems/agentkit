@@ -1,6 +1,7 @@
 package secretstore
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -8,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/iodesystems/agentkit/isolation"
 )
@@ -69,7 +72,7 @@ func TestEnvResolvesASetVariableAndRefusesAnUnsetOne(t *testing.T) {
 }
 
 func TestFileReadsInsideItsDirAndNeverOutOfIt(t *testing.T) {
-	dir, out := t.TempDir(), t.TempDir()
+	dir, out := secretsDir(t), t.TempDir()
 	v := gen(t)
 	os.WriteFile(filepath.Join(dir, "token"), []byte(v+"\n"), 0o600)
 	os.MkdirAll(filepath.Join(dir, "sub"), 0o700)
@@ -77,7 +80,7 @@ func TestFileReadsInsideItsDirAndNeverOutOfIt(t *testing.T) {
 	os.WriteFile(filepath.Join(out, "theirs"), []byte("not yours"), 0o600)
 	os.Symlink(filepath.Join(out, "theirs"), filepath.Join(dir, "link"))
 	r := File(dir)
-	for ref, want := range map[string]string{"file:token": v + "\n", "file:sub/pw": v, "file:" + filepath.Join(dir, "token"): v + "\n"} {
+	for ref, want := range map[string]string{"file:token": v, "file:sub/pw": v, "file:" + filepath.Join(dir, "token"): v} {
 		m, err := r.Resolve(t.Context(), ref)
 		if err != nil || len(m) != 1 {
 			t.Errorf("%s: %v %v", ref, m, err)
@@ -85,7 +88,7 @@ func TestFileReadsInsideItsDirAndNeverOutOfIt(t *testing.T) {
 		}
 		for _, got := range m {
 			if got != want {
-				t.Errorf("%s: %q, want the file's bytes exactly", ref, got)
+				t.Errorf("%s: %q, want the file's bytes less one trailing newline", ref, got)
 			}
 		}
 	}
@@ -146,4 +149,77 @@ func TestEachResolverSatisfiesTheIsolationInterface(t *testing.T) {
 	if _, err := File("").Resolve(t.Context(), "file:x"); err == nil || errors.Is(err, isolation.ErrNotImplemented) {
 		t.Errorf("a File with no dir: %v", err)
 	}
+}
+
+// A file secret written with `echo tok > f` was delivered as "tok\n": the
+// token a command sent was wrong, and $(cat f) printed a form no masker
+// had. One newline goes, as op read --no-newline; a second is the value's.
+func TestFileTrimsExactlyOneTrailingNewline(t *testing.T) {
+	dir := secretsDir(t)
+	v := gen(t)
+	for name, body := range map[string]string{"lf": v + "\n", "crlf": v + "\r\n", "two": v + "\n\n", "none": v} {
+		os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600)
+	}
+	for name, want := range map[string]string{"lf": v, "crlf": v, "two": v + "\n", "none": v} {
+		m, err := File(dir).Resolve(t.Context(), "file:"+name)
+		if err != nil || m[name] != want {
+			t.Errorf("%s: %q %v, want %q", name, m[name], err, want)
+		}
+	}
+}
+
+// A FIFO in the secrets dir hung the resolver in open(2) until a writer
+// came: a host agent's Resolve never returned.
+func TestFileRefusesAFIFOWithoutHanging(t *testing.T) {
+	dir := secretsDir(t)
+	if err := syscall.Mkfifo(filepath.Join(dir, "pipe"), 0o600); err != nil {
+		t.Skip(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := File(dir).Resolve(t.Context(), "file:pipe")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("a FIFO resolved")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Resolve hung on a FIFO")
+	}
+}
+
+func TestFileRefusesASecretsDirOthersCanWrite(t *testing.T) {
+	for _, mode := range []os.FileMode{0o770, 0o707, 0o777} {
+		dir := t.TempDir()
+		os.WriteFile(filepath.Join(dir, "token"), []byte(gen(t)), 0o600)
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := File(dir).Resolve(t.Context(), "file:token"); err == nil {
+			t.Errorf("dir %v: resolved", mode)
+		}
+	}
+}
+
+func TestFileHonoursACanceledContext(t *testing.T) {
+	dir := secretsDir(t)
+	os.WriteFile(filepath.Join(dir, "token"), []byte(gen(t)), 0o600)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := File(dir).Resolve(ctx, "file:token"); !errors.Is(err, context.Canceled) {
+		t.Errorf("%v", err)
+	}
+}
+
+// secretsDir is a temp dir as a secrets dir must be: 0700 (a test's umask
+// may leave t.TempDir group-writable, which File refuses).
+func secretsDir(t *testing.T) string {
+	t.Helper()
+	d := t.TempDir()
+	if err := os.Chmod(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return d
 }

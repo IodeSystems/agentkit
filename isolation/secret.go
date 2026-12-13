@@ -22,7 +22,9 @@ package isolation
 //   - The BOX AGENT delivers and masks: env on top of the exec's, files
 //     written 0400 with O_EXCL into SecretDir (refused unless it is a tmpfs)
 //     and removed when the exec ends (box files when the box does), and
-//     every value masked in that exec's streams and in the box's record.
+//     every value joins the box's masker, which every exec's streams,
+//     Jobs and the box's record are masked with (mask.go: a guard
+//     against accidental spillage, in the forms it names).
 //     fs.* refuses every path inside SecretDir, so a file secret is read
 //     only by the box's own processes, never over the link. A box agent has
 //     no resolver: a ref that reaches it is refused.

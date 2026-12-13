@@ -648,8 +648,9 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 			return nil, err
 		}
 		in.Event.Seq = 0
-		s.cfg.agent.Record(in.Event)
-		return nil, nil
+		// The masked copy back: it is what the host hands OnEvent
+		// (dnsbox.go), which knows none of the box's values.
+		return s.cfg.agent.Record(in.Event), nil
 
 	case "ws.start", "ws.list", "ws.info", "ws.leases", "ws.port", "ws.close", "ws.call":
 		return s.handleWS(ctx, p, method, raw)

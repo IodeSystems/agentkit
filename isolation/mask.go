@@ -1,82 +1,40 @@
 package isolation
 
-// Masking delivered secret values (design §9): the box agent replaces every
-// value it delivered (ExecSpec.Secrets, resolved SecretRefs, SecretFiles,
-// the box's own and a workspace grant's) with "***" in every stream flowing
-// back: an exec's stdout and stderr, a job's ring (so Job replay), and the
-// box's record. It is a BACKSTOP to egress rules, not a wall: a process that
-// holds a value can always get it out in a form this does not know.
+// Masking delivered secret values (design §9). The algorithm (which forms
+// of a value are caught, overlaps, a value split across writes) is
+// agentkit/secretmask's, the one copy every consumer shares; this file is
+// where isolation applies it.
 //
-// What is caught, for each value:
+// What masking is FOR: accidental spillage. A token a build prints in a
+// debug line, a .env one exec wrote and another cat'd, a file secret's
+// trailing newline, a PEM on a pty, a job's argv in a listing, an event
+// that quotes a path. It is NOT a guard against intentional exfiltration:
+// a process that holds a secret can always encode it in a form no masker
+// knows. The controls for intent are which secrets a box gets at all and
+// trust's consent (docs/isolation-security.md, "Masking").
 //
-//   - the value itself, at any length;
-//   - for values of 8 bytes or more (shorter ones would mask ordinary
-//     output): its base64, standard and URL alphabets, unpadded (so the
-//     padded form is caught too, less its "="), plus the base64 of its
-//     longest 3-byte-aligned prefix, which is what `echo "$S" | base64`
-//     starts with (the trailing newline changes only the last group): at
-//     most the value's last two bytes then show through, encoded;
-//   - its URL-escaped forms (query and path escaping), when they differ.
-//
-// What is NOT caught (aw4's limits, written down so nobody leans on it):
-// any other encoding (hex, JSON or shell escaping, gzip, rot13, a value cut
-// in two by the process itself, base64 wrapped across lines: `base64`
-// wraps at 76 columns, so a value over 57 bytes); and base64 of a LARGER
-// blob that contains the value anywhere but its start, because its 3-byte
-// alignment differs and the encoded bytes share nothing with the forms
-// above.
-//
-// A value split across two writes (a pipe read ends mid-value) is caught:
-// each stream keeps a carry-over of at most the longest form less one
-// byte, held back only while it is a prefix of some form, and written at
-// the next write or when the stream ends.
+// Where it applies. A box holds ONE secretmask.Masker, its record's
+// (record.mask): every value delivered in the box joins it (the box's own
+// Secrets and SecretFiles, a workspace grant's, a resource's, each exec's
+// Secrets and SecretFiles) and stays for the box's life. Every exec's
+// stdout and stderr (and so a job's ring, its replay and the strays'
+// ring), in the box and in its workspaces, is masked with that WHOLE set
+// as it is at each write, not with the values of the exec that delivered
+// them: a value exec A wrote to disk is masked when exec B prints it. So
+// are JobInfo's Argv, Name and exit reason (Jobs, and every event that
+// carries one) and every string field of every recorded Event (maskEvent).
+// ExecSpec.NoMask leaves out of the exec's own streams only the values it
+// alone brought (Without): the caller holds those already.
 
 import (
-	"bytes"
-	"encoding/base64"
-	"net/url"
-	"slices"
+	"reflect"
 	"strings"
-	"sync"
+
+	"github.com/iodesystems/agentkit/secretmask"
 )
 
 // maskWith is what a masked value is replaced by.
-const maskWith = "***"
-
-// maskMinEncoded is the shortest value whose encoded forms are masked.
-const maskMinEncoded = 8
-
-// maskForms is every form of values that output is masked for, longest
-// first (so a match is the longest at its position), deduplicated.
-func maskForms(values []string) [][]byte {
-	seen := map[string]bool{}
-	var out [][]byte
-	add := func(s string) {
-		if s != "" && !seen[s] {
-			seen[s] = true
-			out = append(out, []byte(s))
-		}
-	}
-	for _, v := range values {
-		if v == "" {
-			continue
-		}
-		add(v)
-		if len(v) < maskMinEncoded {
-			continue
-		}
-		add(base64.RawStdEncoding.EncodeToString([]byte(v)))
-		add(base64.RawURLEncoding.EncodeToString([]byte(v)))
-		if n := len(v) / 3 * 3; n < len(v) {
-			add(base64.StdEncoding.EncodeToString([]byte(v[:n])))
-			add(base64.URLEncoding.EncodeToString([]byte(v[:n])))
-		}
-		add(url.QueryEscape(v))
-		add(url.PathEscape(v))
-	}
-	slices.SortStableFunc(out, func(a, b []byte) int { return len(b) - len(a) })
-	return out
-}
+const maskWith = secretmask.Mask
 
 // secretValues is the values of KEY=VALUE entries.
 func secretValues(kvs []string) []string {
@@ -89,168 +47,86 @@ func secretValues(kvs []string) []string {
 	return vs
 }
 
-// masker is one compiled set of forms. Immutable: streams and the record
-// share one.
-type masker struct {
-	forms [][]byte
-	// first indexes forms by their first byte, so a position costs one
-	// lookup unless it could start a form.
-	first [256][]int
-}
-
-func newMasker(values []string) *masker {
-	forms := maskForms(values)
-	if len(forms) == 0 {
-		return nil
-	}
-	m := &masker{forms: forms}
-	for i, f := range forms {
-		m.first[f[0]] = append(m.first[f[0]], i)
-	}
-	return m
-}
-
-// scan masks data. With final false it stops at the first position where
-// the rest of data is a proper prefix of a form (the value may go on in the
-// next write) and returns that tail as held; with final true it holds
-// nothing.
-func (m *masker) scan(data []byte, final bool) (out, held []byte) {
-	out = make([]byte, 0, len(data))
-	i := 0
-	for i < len(data) {
-		matched, partial := 0, false
-		for _, fi := range m.first[data[i]] {
-			f := m.forms[fi]
-			rest := data[i:]
-			if len(rest) >= len(f) {
-				if matched == 0 && bytes.Equal(rest[:len(f)], f) {
-					matched = len(f) // forms are longest first
-				}
-			} else if !final && bytes.HasPrefix(f, rest) {
-				// A longer form may still match here: wait for it, even
-				// when a shorter one matched already.
-				partial = true
-				break
-			}
-		}
-		if partial {
-			return out, append([]byte(nil), data[i:]...)
-		}
-		if matched > 0 {
-			out = append(out, maskWith...)
-			i += matched
-			continue
-		}
-		out = append(out, data[i])
-		i++
-	}
-	return out, nil
-}
-
-// String masks s whole (the record: nothing is split).
-func (m *masker) String(s string) string {
-	if m == nil || s == "" {
-		return s
-	}
-	out, _ := m.scan([]byte(s), true)
-	return string(out)
-}
-
-// maskStream is one output stream's masking state: its carry-over.
-type maskStream struct {
-	m     *masker
-	carry []byte
-}
-
-// write masks b and returns what may be written now.
-func (s *maskStream) write(b []byte) []byte {
-	data := b
-	if len(s.carry) > 0 {
-		data = append(s.carry, b...)
-	}
-	out, held := s.m.scan(data, false)
-	s.carry = held
-	return out
-}
-
-// flush is the stream's end: the carry-over, masked as final.
-func (s *maskStream) flush() []byte {
-	if len(s.carry) == 0 {
-		return nil
-	}
-	out, _ := s.m.scan(s.carry, true)
-	s.carry = nil
-	return out
-}
-
-// secretSet is the values a box delivered, for its record: every value
-// delivered in the box stays masked in it for the box's life (an event may
-// quote it after the exec that had it ended).
-type secretSet struct {
-	mu     sync.Mutex
-	values map[string]bool
-	m      *masker
-}
-
-func (s *secretSet) add(values ...string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.values == nil {
-		s.values = map[string]bool{}
-	}
-	grew := false
-	for _, v := range values {
-		if v != "" && !s.values[v] {
-			s.values[v] = true
-			grew = true
-		}
-	}
-	if grew {
-		all := make([]string, 0, len(s.values))
-		for v := range s.values {
-			all = append(all, v)
-		}
-		s.m = newMasker(all)
-	}
-}
-
-func (s *secretSet) masker() *masker {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.m
-}
-
-// maskEvent is ev with every free-text field masked: what an access names
-// (an argv[0], a path), why it was denied, and a job's argv, name and exit
-// reason. ev's pointers are the caller's, so what changes is copied.
-func maskEvent(m *masker, ev Event) Event {
-	if m == nil {
+// maskEvent is ev with EVERY string in it masked, at any depth (Access,
+// Job and its exit, DNS, Disk, Cleanup, Resource, labels, map keys and
+// values): generic, by reflection, so a field added to Event or to any
+// type it carries is masked without anyone remembering to (the record
+// once skipped DNS and Disk, and a refused name quoted a value in clear).
+// ev's pointers, slices and maps are the caller's: what is reachable is
+// copied, never written through.
+func maskEvent(m *secretmask.Masker, ev Event) Event {
+	if m.Empty() {
 		return ev
 	}
-	ev.Denied = m.String(ev.Denied)
-	if ev.Access != nil {
-		a := *ev.Access
-		a.Target = m.String(a.Target)
-		ev.Access = &a
+	return maskValue(m, reflect.ValueOf(ev)).Interface().(Event)
+}
+
+// maskJobInfo is j masked as maskEvent masks it (Jobs: a listing is as
+// public as the record).
+func maskJobInfo(m *secretmask.Masker, j JobInfo) JobInfo {
+	if m.Empty() {
+		return j
 	}
-	if ev.Job != nil {
-		j := *ev.Job
-		j.Argv = slices.Clone(j.Argv)
-		for i := range j.Argv {
-			j.Argv[i] = m.String(j.Argv[i])
+	return maskValue(m, reflect.ValueOf(j)).Interface().(JobInfo)
+}
+
+// maskValue is a deep copy of v with every string masked. A struct's
+// unexported fields (time.Time's) are copied as they are: nothing in them
+// is text a caller reads.
+func maskValue(m *secretmask.Masker, v reflect.Value) reflect.Value {
+	switch v.Kind() {
+	case reflect.String:
+		out := reflect.New(v.Type()).Elem()
+		out.SetString(m.String(v.String()))
+		return out
+	case reflect.Pointer:
+		if v.IsNil() {
+			return v
 		}
-		j.Name = m.String(j.Name)
-		if j.Exit != nil {
-			x := *j.Exit
-			x.Reason = m.String(x.Reason)
-			j.Exit = &x
+		out := reflect.New(v.Type().Elem())
+		out.Elem().Set(maskValue(m, v.Elem()))
+		return out
+	case reflect.Struct:
+		out := reflect.New(v.Type()).Elem()
+		out.Set(v)
+		for i := 0; i < v.NumField(); i++ {
+			if out.Field(i).CanSet() {
+				out.Field(i).Set(maskValue(m, v.Field(i)))
+			}
 		}
-		ev.Job = &j
+		return out
+	case reflect.Slice:
+		if v.IsNil() {
+			return v
+		}
+		out := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		for i := 0; i < v.Len(); i++ {
+			out.Index(i).Set(maskValue(m, v.Index(i)))
+		}
+		return out
+	case reflect.Array:
+		out := reflect.New(v.Type()).Elem()
+		for i := 0; i < v.Len(); i++ {
+			out.Index(i).Set(maskValue(m, v.Index(i)))
+		}
+		return out
+	case reflect.Map:
+		if v.IsNil() {
+			return v
+		}
+		out := reflect.MakeMapWithSize(v.Type(), v.Len())
+		it := v.MapRange()
+		for it.Next() {
+			out.SetMapIndex(maskValue(m, it.Key()), maskValue(m, it.Value()))
+		}
+		return out
+	case reflect.Interface:
+		if v.IsNil() {
+			return v
+		}
+		out := reflect.New(v.Type()).Elem()
+		out.Set(maskValue(m, v.Elem()))
+		return out
 	}
-	if ev.Resource != nil {
-		n := *ev.Resource
-		n.Error, n.Reason = m.String(n.Error), m.String(n.Reason)
-		ev.Resource = &n
-	}
-	return ev
+	return v
 }

@@ -60,9 +60,10 @@ type ExecSpec struct {
 	// when the exec ends, and masked like Secrets.
 	SecretFiles map[string]string `json:"secret_files,omitempty"`
 	// NoMask turns off the masking of THIS exec's own secrets (Secrets,
-	// SecretRefs, SecretFiles) in its output streams. The box's secrets
-	// and a workspace grant's stay masked: they are not the caller's to
-	// unmask. The record is masked either way.
+	// SecretRefs, SecretFiles) in its output streams: the values it alone
+	// brought. Every other value delivered in the box (the box's, a
+	// grant's, a resource's, another exec's) stays masked: they are not
+	// the caller's to unmask. The record and Jobs are masked either way.
 	NoMask bool `json:"no_mask,omitempty"`
 
 	// Stdin, when set, is copied to the command's stdin, then closed. Nil is

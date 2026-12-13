@@ -63,9 +63,11 @@ type OneShot struct {
 	Kill func() error
 
 	// kind is the provider, for a probe a failed start drops; stop ends
-	// the Timeout's timer.
-	kind Kind
-	stop context.CancelFunc
+	// the Timeout's timer; unstarted removes what waits on disk for a
+	// start that did not happen (bwrap's secretArgsFile), at once.
+	kind      Kind
+	stop      context.CancelFunc
+	unstarted func()
 }
 
 // Command is the one-shot path, for a caller whose contract is *exec.Cmd
@@ -235,6 +237,9 @@ func (o *OneShot) Run() (ExitStatus, error) {
 	if err := o.Cmd.Start(); err != nil {
 		if o.stop != nil {
 			o.stop()
+		}
+		if o.unstarted != nil {
+			o.unstarted()
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return ExitStatus{}, err

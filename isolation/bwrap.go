@@ -372,16 +372,24 @@ func (d bwrapDriver) Command(ctx context.Context, spec Spec, ex ExecSpec) (*OneS
 	// the reap signals the group, one after it does not (group.go).
 	cmd.Cancel = func() error { return b.kill(cmd) } // the whole box, not pasta alone
 	one := &OneShot{Cmd: cmd, Kill: func() error { return b.kill(cmd) }}
+	// The secrets file (secretArgsFile) is removed by the box's first
+	// shell before bwrap runs; on every path where that shell did not get
+	// there (Start failed, the shell died first) it goes here, at once,
+	// not at Release.
+	dropSecrets := func() { _ = os.Remove(filepath.Join(b.scratch, secretArgsFile)) }
+	one.unstarted = dropSecrets
 	var bootOnce sync.Once
 	var bootErr error
 	one.Bootstrap = func() error {
 		if cmd.ProcessState == nil {
 			return errors.New("isolation: Bootstrap is read after the command has exited")
 		}
+		dropSecrets()
 		bootOnce.Do(func() { bootErr = bootstrapOf(cmd.ProcessState, b.status()) })
 		return bootErr
 	}
 	one.Release = func() (Usage, CleanupReport, error) {
+		dropSecrets()
 		if cmd.ProcessState != nil {
 			_ = one.Bootstrap() // read the status before the scratch goes
 		}
@@ -709,9 +717,16 @@ func (d bwrapDriver) prepareWith(spec Spec, ex ExecSpec, agent string, o bwrapNe
 // secret on bwrap's --setenv was there for every process on the host to
 // read). The box's first shell opens it as fd 4 and REMOVES it before it
 // execs bwrap (or pasta's nft load), so it is on disk from prepare to the
-// box's start (or to its Release, for a OneShot never run), 0600 in a
-// 0700 directory: what reads it there can read the box's
-// /proc/<pid>/environ too. bwrap closes fd 4 once read: the command does
+// box's start, 0600 in a 0700 directory: what reads it there can read the
+// box's /proc/<pid>/environ too. Where the shell never got to its rm (Run's
+// Start failed, the shell died first), the one-shot removes it at once:
+// at the failed Start, at Bootstrap (read after the exit), and at Release.
+// The window left is a CRASH of the host process between prepare and the
+// shell's rm (milliseconds; a OneShot made and never run holds it until
+// Release): the file then stays in the dead box's scratch until the
+// scratch reaper (scratch.go) removes the directory. A pipe or memfd would
+// close it, but pasta closes every inherited fd above 2, so nothing but a
+// path reaches the shell. bwrap closes fd 4 once read: the command does
 // not inherit it. Once the command runs
 // the values are in its environment (owner-only, like any env), not on
 // disk and not on an argv. The box agent's path (Start) never had them on
@@ -1140,7 +1155,10 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 	}
 	a = append(a, "--clearenv")
 	env := append(append([]string(nil), spec.Env...), ex.Env...)
-	for _, kv := range env {
+	for i, kv := range env {
+		if err := checkNUL("env", i, kv); err != nil {
+			return nil, err
+		}
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok || k == "" {
 			return nil, fmt.Errorf("isolation: env entry %q is not KEY=VALUE", redactKV(kv))
@@ -1149,10 +1167,10 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 	}
 	// ExecSpec.Secrets last (a later --setenv wins, so a secret overrides
 	// an env entry of its key, as before), from fd 4: never on this argv.
-	for _, kv := range ex.Secrets {
-		if k, _, ok := strings.Cut(kv, "="); !ok || k == "" {
-			return nil, errors.New("isolation: a secret entry is not KEY=VALUE")
-		}
+	// The fd's content is NUL-separated (secretArgs): a NUL in a key or
+	// value would end the field and start bwrap arguments of the caller's.
+	if err := checkEnv("secret", ex.Secrets); err != nil {
+		return nil, err
 	}
 	if secrets {
 		a = append(a, "--args", "4")

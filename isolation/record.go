@@ -9,16 +9,20 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"github.com/iodesystems/agentkit/secretmask"
 )
 
 // recordKeep is how many events a box keeps for replay.
 const recordKeep = 4096
 
 type record struct {
-	// secrets is every value delivered in the box (mask.go): each event
-	// is masked with them before it is kept, so neither a replay nor a
-	// subscriber ever sees one.
-	secrets secretSet
+	// mask is every value delivered in the box (mask.go): each event is
+	// masked with them before it is kept, and the masked copy is what add
+	// returns (what a host forwards to OnEvent), so neither a replay, a
+	// subscriber nor the host's hook sees one. Every exec's streams in the
+	// box share it.
+	mask *secretmask.Masker
 
 	mu   sync.Mutex
 	seq  int64
@@ -26,11 +30,13 @@ type record struct {
 	subs map[chan struct{}]struct{}
 }
 
-func newRecord() *record { return &record{subs: map[chan struct{}]struct{}{}} }
+func newRecord() *record {
+	return &record{mask: secretmask.New(nil), subs: map[chan struct{}]struct{}{}}
+}
 
-// add numbers ev and keeps it.
+// add numbers ev, masks it and keeps it; it returns the masked copy.
 func (r *record) add(ev Event) Event {
-	ev = maskEvent(r.secrets.masker(), ev)
+	ev = maskEvent(r.mask, ev)
 	r.mu.Lock()
 	r.seq++
 	ev.Seq = r.seq

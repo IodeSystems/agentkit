@@ -13,9 +13,10 @@ package isolation
 //   - every exec started AFTER it gets the facts' Env and Secrets, after
 //     the box's env and before the exec's own (ResourceFacts.AppliesTo);
 //     jobs already running keep theirs;
-//   - every Secrets value is masked in every exec's output from then on,
-//     the ones already running included (a job that reads the facts file
-//     and prints it), and in the box's record, like ExecSpec.Secrets;
+//   - every Secrets value joins the box's masker: masked (in the forms
+//     mask.go names) in every exec's output from then on, the ones already
+//     running included (a job that reads the facts file and prints it),
+//     and in the box's record, like ExecSpec.Secrets;
 //   - the FACTS FILE: $ISOLATION_RESOURCES (fixed at box start, in every
 //     exec's env) is a 0700 directory on the box's tmpfs, and the agent
 //     writes <name>.env (Env, KEY=value lines) and <name>.secrets.env (the
@@ -169,7 +170,7 @@ func (r *boxResources) set(in resSetParams) error {
 		}
 	}
 	if r.rec != nil {
-		r.rec.secrets.add(s.values...)
+		r.rec.mask.Extend(s.values)
 	}
 	r.mu.Lock()
 	if old := r.sets[in.Name]; old != nil {
@@ -181,11 +182,10 @@ func (r *boxResources) set(in resSetParams) error {
 	engines := slices.Clone(r.engines)
 	r.mu.Unlock()
 	// Execs already running never got the values in their env, but one may
-	// read the facts file: from now on its output is masked for them too.
-	if len(s.values) > 0 {
-		for _, e := range engines {
-			e.extendMasks(s.values)
-		}
+	// read the facts file: from now on its output is masked for them too
+	// (their streams follow their engine's masker, the record's in a box).
+	for _, e := range engines {
+		e.mask.Extend(s.values)
 	}
 	return nil
 }

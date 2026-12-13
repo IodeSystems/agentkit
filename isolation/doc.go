@@ -67,16 +67,22 @@
 // the box's own tmpfs under SecretDir, which fs.* refuses and which an
 // exec's files leave when it ends.
 //
-// Every delivered value is MASKED, on by default, in what flows back from
-// the box: an exec's stdout and stderr, a job's ring and its replay, and
-// the box's record ("***"; mask.go). It catches the value, its base64
-// (and the base64 of `echo "$S" | base64`) and its URL-escaped forms, even
-// split across writes. It does NOT catch any other encoding (hex, JSON or
-// shell escaping, compression, base64 wrapped across lines), nor base64 of
-// a larger blob that holds the value past its start (the alignment
-// differs), nor a value a process copies into a file that is then read by
-// fs.* or brought back by tree.changes. Masking is a backstop to egress
-// rules, not a wall: a box that holds a value can get it out.
+// Masking guards against ACCIDENTAL spillage, not intentional
+// exfiltration: a process that holds a secret can always encode it. The
+// controls for intent are which secrets a box gets at all and trust's
+// consent. What it covers ("***"; mask.go, agentkit/secretmask): every
+// value delivered in the box joins the box's one masker, and every exec's
+// stdout and stderr (in the box and its workspaces, a job's ring and
+// replay, a stray's ring), Jobs' Argv and Name, and every string of every
+// event in the box's record (and so a host's OnEvent copy of a resolver
+// denial) are masked with all of it. A form is caught when it is the
+// value, the value less trailing whitespace, a multi-line value's CRLF
+// form or one of its lines, or (8 bytes or more) the base64 or
+// URL-escaped form of one of those, even split across writes. Not
+// caught: any other encoding (hex, JSON or shell escaping, compression,
+// base64 wrapped across lines), base64 of a larger blob that holds the
+// value past its start, and a value read back by fs.* or tree.changes
+// (docs/isolation-security.md, "Masking", is the whole list).
 //
 // # Dependencies
 //
