@@ -1,0 +1,221 @@
+package isolation
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"testing"
+)
+
+// pair is a client and a server peer over an in-memory link.
+func pair(t *testing.T, h Handler) (client, server *Peer) {
+	t.Helper()
+	a, b := net.Pipe()
+	server = Accept(b, "box", Identity{ID: "test"}, h)
+	client, err := Dial(t.Context(), a, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Close(); server.Close() })
+	return client, server
+}
+
+func TestACallRoundTripsAndTheHandshakeNamesTheRole(t *testing.T) {
+	c, _ := pair(t, func(ctx context.Context, p *Peer, m string, params json.RawMessage) (any, error) {
+		var in struct{ N int }
+		json.Unmarshal(params, &in)
+		return map[string]any{"m": m, "n": in.N + 1, "who": p.Identity.ID}, nil
+	})
+	var out struct {
+		M   string
+		N   int
+		Who string
+	}
+	if err := c.Call(t.Context(), "x.y", map[string]int{"n": 41}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.M != "x.y" || out.N != 42 || out.Who != "test" || c.Hello.Role != "box" {
+		t.Errorf("%+v %+v", out, c.Hello)
+	}
+}
+
+func TestSentinelsAndTypedErrorsSurviveTheLink(t *testing.T) {
+	errs := map[string]error{
+		"nf":   ErrNotFound,
+		"deny": &remoteErr{msg: "x", sentinel: ErrDenied},
+		"una":  &UnavailableError{Kind: KindBwrap, Reason: "r"},
+		"conf": &ConflictError{Path: "/a", CurrentSHA: "abc"},
+		"boot": &BootstrapError{Kind: KindBwrap, Exit: 1, Reason: "r"},
+	}
+	c, _ := pair(t, func(ctx context.Context, p *Peer, m string, _ json.RawMessage) (any, error) { return nil, errs[m] })
+	if err := c.Call(t.Context(), "nf", nil, nil); !errors.Is(err, ErrNotFound) {
+		t.Errorf("nf: %v", err)
+	}
+	if err := c.Call(t.Context(), "deny", nil, nil); !errors.Is(err, ErrDenied) {
+		t.Errorf("deny: %v", err)
+	}
+	var ue *UnavailableError
+	if err := c.Call(t.Context(), "una", nil, nil); !errors.As(err, &ue) || ue.Reason != "r" {
+		t.Errorf("una: %v", err)
+	}
+	var ce *ConflictError
+	if err := c.Call(t.Context(), "conf", nil, nil); !errors.As(err, &ce) || ce.CurrentSHA != "abc" {
+		t.Errorf("conf: %v", err)
+	}
+	if err := c.Call(t.Context(), "boot", nil, nil); !errors.Is(err, ErrBootstrap) {
+		t.Errorf("boot: %v", err)
+	}
+}
+
+func TestADifferentMajorVersionIsRefusedAtTheHandshake(t *testing.T) {
+	a, b := net.Pipe()
+	srv := Accept(b, "box", Identity{}, nil)
+	defer srv.Close()
+	cl := newPeer(a, true, "client", nil)
+	defer cl.Close()
+	err := cl.Call(t.Context(), "isolation.hello", Hello{Version: "9.0"}, nil)
+	if err == nil {
+		t.Fatal("a 9.0 client was accepted")
+	}
+}
+
+func TestACallBeforeTheHandshakeIsDenied(t *testing.T) {
+	a, b := net.Pipe()
+	srv := Accept(b, "box", Identity{}, func(context.Context, *Peer, string, json.RawMessage) (any, error) { return "ran", nil })
+	defer srv.Close()
+	cl := newPeer(a, true, "client", nil)
+	defer cl.Close()
+	if err := cl.Call(t.Context(), "fs.read", nil, nil); !errors.Is(err, ErrDenied) {
+		t.Errorf("got %v", err)
+	}
+}
+
+// A megabyte through a 64 KiB window arrives whole and in order.
+func TestAStreamCarriesMoreThanItsWindowInOrder(t *testing.T) {
+	got := make(chan []byte, 1)
+	c, _ := pair(t, func(ctx context.Context, p *Peer, m string, params json.RawMessage) (any, error) {
+		var in struct{ Stream uint64 }
+		json.Unmarshal(params, &in)
+		s := p.AcceptStream(in.Stream, false)
+		b, err := io.ReadAll(s)
+		got <- b
+		return len(b), err
+	})
+	want := make([]byte, 1<<20)
+	rand.Read(want)
+	s := c.OpenStream(false)
+	done := make(chan error, 1)
+	go func() {
+		var n int
+		done <- c.Call(t.Context(), "sink", map[string]uint64{"stream": s.ID()}, &n)
+	}()
+	if _, err := s.Write(want); err != nil {
+		t.Fatal(err)
+	}
+	s.CloseWrite()
+	if !bytes.Equal(<-got, want) {
+		t.Error("the stream's bytes differ")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A reader that never drains its stream blocks only that stream: calls
+// still go through.
+func TestAStalledStreamDoesNotBlockTheLink(t *testing.T) {
+	c, _ := pair(t, func(ctx context.Context, p *Peer, m string, params json.RawMessage) (any, error) {
+		if m == "stall" {
+			var in struct{ Stream uint64 }
+			json.Unmarshal(params, &in)
+			p.AcceptStream(in.Stream, false) // never read
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return "pong", nil
+	})
+	s := c.OpenStream(false)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go c.Call(ctx, "stall", map[string]uint64{"stream": s.ID()}, nil)
+	wrote := make(chan struct{})
+	go func() { s.Write(make([]byte, 4*streamWindow)); close(wrote) }()
+	var out string
+	if err := c.Call(t.Context(), "ping", nil, &out); err != nil || out != "pong" {
+		t.Fatalf("ping behind a stalled stream: %q %v", out, err)
+	}
+	select {
+	case <-wrote:
+		t.Error("the writer did not wait for credit")
+	default:
+	}
+	s.Close()
+}
+
+func TestADatagramStreamKeepsMessageBoundaries(t *testing.T) {
+	got := make(chan []string, 1)
+	c, _ := pair(t, func(ctx context.Context, p *Peer, m string, params json.RawMessage) (any, error) {
+		var in struct{ Stream uint64 }
+		json.Unmarshal(params, &in)
+		s := p.AcceptStream(in.Stream, true)
+		var msgs []string
+		buf := make([]byte, 100)
+		for range 3 {
+			n, err := s.Read(buf)
+			if err != nil {
+				return nil, err
+			}
+			msgs = append(msgs, string(buf[:n]))
+		}
+		got <- msgs
+		return nil, nil
+	})
+	s := c.OpenStream(true)
+	for _, m := range []string{"a", "bc", "def"} {
+		s.Write([]byte(m))
+	}
+	go c.Call(t.Context(), "dgram", map[string]uint64{"stream": s.ID()}, nil)
+	if m := <-got; len(m) != 3 || m[0] != "a" || m[1] != "bc" || m[2] != "def" {
+		t.Errorf("got %q", m)
+	}
+}
+
+func TestACanceledCallCancelsTheHandler(t *testing.T) {
+	canceled := make(chan struct{})
+	started := make(chan struct{})
+	c, _ := pair(t, func(ctx context.Context, p *Peer, m string, _ json.RawMessage) (any, error) {
+		close(started)
+		<-ctx.Done()
+		close(canceled)
+		return nil, ctx.Err()
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	errc := make(chan error, 1)
+	go func() { errc <- c.Call(ctx, "slow", nil, nil) }()
+	<-started
+	cancel()
+	<-canceled
+	if err := <-errc; !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v", err)
+	}
+}
+
+func TestClosingTheLinkFailsPendingCalls(t *testing.T) {
+	started := make(chan struct{})
+	c, s := pair(t, func(ctx context.Context, p *Peer, m string, _ json.RawMessage) (any, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, nil
+	})
+	errc := make(chan error, 1)
+	go func() { errc <- c.Call(context.Background(), "slow", nil, nil) }()
+	<-started
+	s.Close()
+	if err := <-errc; !errors.Is(err, ErrClosed) {
+		t.Errorf("got %v", err)
+	}
+}
