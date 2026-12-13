@@ -1,0 +1,408 @@
+package isolation
+
+// The bwrap + pasta kind: aw4's local sandbox (aw4/internal/sandbox) as
+// mechanism, its policy (which tool dirs, which proxies, which env) left to
+// the caller's Spec.
+//
+// One box is pasta (a network namespace: egress, no route to the host's
+// loopback or its own addresses except Spec.HostPorts, DNS answered by pasta
+// at dnsAddr) around bwrap (user, pid and mount namespaces; a new session;
+// dies with its parent), around the command:
+//
+//   - / read-only; /dev and /proc the box's own;
+//   - /home, /run, /tmp, /mnt, /media, /srv, /var/tmp and $HOME emptied
+//     (tmpfs), plus Spec.Hide; /tmp is the box's own scratch;
+//   - resolv.conf rebound (it is often a link into /run, which is hidden):
+//     pasta's DNS address for egress, the host's real file for full;
+//   - Spec.Mounts, then Spec.Overlays (a read-only lower, a tmpfs upper of
+//     the box's own: overlayfs makes two mounts sharing an upper undefined,
+//     and a box per command runs many at once), then the tree read-write,
+//     then its git protections (gitBinds);
+//   - the environment cleared, then Spec.Env, ExecSpec.Env, ExecSpec.Secrets.
+//
+// Inbound forwarding is OFF in both directions (-t none -u none): pasta's
+// default "auto" would publish every port a box listens on to the host's
+// interfaces, the LAN included. Box to host goes through Box.Dial.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+)
+
+// dnsAddr is where pasta answers DNS inside an egress box, forwarding to the
+// host's resolver.
+const dnsAddr = "169.254.53.53"
+
+// hiddenDirs are the top-level directories every bwrap box sees empty, when
+// the host has them.
+var hiddenDirs = []string{"/home", "/run", "/tmp", "/mnt", "/media", "/srv", "/var/tmp"}
+
+type bwrapDriver struct{}
+
+func init() { Register(bwrapDriver{}) }
+
+func (bwrapDriver) Kind() Kind { return KindBwrap }
+
+func (bwrapDriver) Available() error {
+	if _, err := exec.LookPath("bwrap"); err != nil {
+		return &UnavailableError{Kind: KindBwrap, Reason: "bwrap (bubblewrap) is not installed"}
+	}
+	return nil
+}
+
+// hostFacts is what a box's argv depends on from the host: read per box, so
+// a test can set them.
+type hostFacts struct {
+	bwrap, pasta string
+	home         string
+	uid, gid     int
+	// resolv is where /etc/resolv.conf really is.
+	resolv string
+	hidden []string
+}
+
+func readHostFacts(net Network) (hostFacts, error) {
+	gap := func(r string) error { return &UnavailableError{Kind: KindBwrap, Reason: r} }
+	h := hostFacts{uid: os.Getuid(), gid: os.Getgid()}
+	var err error
+	if h.bwrap, err = exec.LookPath("bwrap"); err != nil {
+		return h, gap("bwrap (bubblewrap) is not installed")
+	}
+	if net == NetEgress {
+		if h.pasta, err = exec.LookPath("pasta"); err != nil {
+			return h, gap("pasta (passt) is not installed; egress-only networking needs it")
+		}
+		if _, err := os.Stat("/dev/net/tun"); err != nil {
+			return h, gap("pasta needs /dev/net/tun")
+		}
+	}
+	if h.home, err = os.UserHomeDir(); err != nil {
+		return h, gap("no home directory to hide: " + err.Error())
+	}
+	if h.resolv, err = filepath.EvalSymlinks("/etc/resolv.conf"); err != nil {
+		h.resolv = "/etc/resolv.conf"
+	}
+	for _, d := range hiddenDirs {
+		if fi, err := os.Stat(d); err == nil && fi.IsDir() {
+			h.hidden = append(h.hidden, d)
+		}
+	}
+	return h, nil
+}
+
+// scratch is a box's own directory on the host: its /tmp and resolv.conf.
+// It lives in the user's cache dir, not /tmp, which a box per command would
+// otherwise fill with the very directory it hides.
+func newScratch() (string, error) {
+	base, err := os.UserCacheDir()
+	if err != nil {
+		base = os.TempDir()
+	}
+	base = filepath.Join(base, "agentkit-isolation")
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		return "", err
+	}
+	dir, err := os.MkdirTemp(base, "box-")
+	if err != nil {
+		return "", err
+	}
+	if err := os.Mkdir(filepath.Join(dir, "tmp"), 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "resolv.conf"), []byte("nameserver "+dnsAddr+"\n"), 0o600); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	return dir, nil
+}
+
+func (d bwrapDriver) Command(ctx context.Context, spec Spec, ex ExecSpec) (*exec.Cmd, func() (Usage, error), error) {
+	spec.Network = netOf(spec)
+	if err := validate(spec, ex); err != nil {
+		return nil, nil, err
+	}
+	h, err := readHostFacts(spec.Network)
+	if err != nil {
+		return nil, nil, err
+	}
+	scratch, err := newScratch()
+	if err != nil {
+		return nil, nil, fmt.Errorf("isolation: box scratch: %w", err)
+	}
+	var cg *boxCgroup
+	if spec.CgroupParent != "" || !spec.Limits.IsZero() {
+		if spec.CgroupParent == "" {
+			_ = os.RemoveAll(scratch)
+			return nil, nil, &UnavailableError{Kind: KindBwrap, Reason: "limits were asked and no cgroup parent was given to apply them under"}
+		}
+		if cg, err = newCgroup(KindBwrap, spec.CgroupParent, spec.Limits); err != nil {
+			_ = os.RemoveAll(scratch)
+			return nil, nil, err
+		}
+	}
+	args, err := bwrapArgv(h, spec, ex, scratch)
+	if err != nil {
+		if cg != nil {
+			_, _ = cg.release(false)
+		}
+		_ = os.RemoveAll(scratch)
+		return nil, nil, err
+	}
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.Dir = "/"
+	// pasta and bwrap need nothing from the environment; the command's is
+	// set by --clearenv and --setenv.
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	if cg != nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: cg.fd}
+	}
+	var (
+		once sync.Once
+		use  Usage
+		rerr error
+	)
+	release := func() (Usage, error) {
+		once.Do(func() {
+			if cg != nil {
+				use, rerr = cg.release(cmd.Process != nil)
+			}
+			if err := os.RemoveAll(scratch); err != nil {
+				rerr = errors.Join(rerr, err)
+			}
+		})
+		return use, rerr
+	}
+	return cmd, release, nil
+}
+
+func (d bwrapDriver) Start(ctx context.Context, spec Spec, agentPath string) (*Started, error) {
+	return nil, fmt.Errorf("isolation: the agent-backed bwrap box: %w (use Command for one-shot)", ErrNotImplemented)
+}
+
+func netOf(spec Spec) Network {
+	if spec.Network == "" {
+		return NetEgress
+	}
+	return spec.Network
+}
+
+// validate refuses a spec that would not mean what it says. Every refusal is
+// before anything runs.
+func validate(spec Spec, ex ExecSpec) error {
+	bad := func(format string, a ...any) error {
+		return fmt.Errorf("isolation: %s", fmt.Sprintf(format, a...))
+	}
+	if len(ex.Argv) == 0 || ex.Argv[0] == "" {
+		return bad("no command")
+	}
+	switch spec.Network {
+	case NetEgress, NetNone, NetFull:
+	default:
+		return bad("network %q is not none, egress or full", spec.Network)
+	}
+	if len(spec.HostPorts) > 0 && spec.Network != NetEgress {
+		return bad("host ports are forwarded only with egress networking (network %s)", spec.Network)
+	}
+	for _, p := range spec.HostPorts {
+		if p <= 0 || p > 65535 {
+			return bad("%d is not a port", p)
+		}
+	}
+	mustDir := func(what, p string) error {
+		if !filepath.IsAbs(p) {
+			return bad("%s %q is not an absolute path", what, p)
+		}
+		if _, err := os.Stat(p); err != nil {
+			return bad("%s: %v", what, err)
+		}
+		return nil
+	}
+	if spec.Tree != "" {
+		if err := mustDir("tree", spec.Tree); err != nil {
+			return err
+		}
+	}
+	for _, m := range spec.Mounts {
+		if err := mustDir("mount", m.Src); err != nil {
+			return err
+		}
+		if m.Dst != "" && !filepath.IsAbs(m.Dst) {
+			return bad("mount destination %q is not absolute", m.Dst)
+		}
+	}
+	for _, o := range spec.Overlays {
+		if err := mustDir("overlay lower", o.Lower); err != nil {
+			return err
+		}
+		if !filepath.IsAbs(o.Dst) {
+			return bad("overlay destination %q is not absolute", o.Dst)
+		}
+	}
+	for _, d := range spec.Hide {
+		if !filepath.IsAbs(d) {
+			return bad("hidden path %q is not absolute", d)
+		}
+	}
+	if ex.Dir != "" && !filepath.IsAbs(ex.Dir) {
+		return bad("exec dir %q is not absolute", ex.Dir)
+	}
+	return nil
+}
+
+// bwrapArgv is the whole argv: pasta (egress only), bwrap, the command.
+func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, error) {
+	var a []string
+	switch spec.Network {
+	case NetEgress:
+		ports := "none"
+		if len(spec.HostPorts) > 0 {
+			s := make([]string, len(spec.HostPorts))
+			for i, n := range spec.HostPorts {
+				s[i] = strconv.Itoa(n)
+			}
+			ports = strings.Join(s, ",")
+		}
+		a = append(a, h.pasta,
+			"--config-net", "--no-map-gw", "--quiet",
+			"-t", "none", "-u", "none",
+			"-T", ports, "-U", "none",
+			"--dns-forward", dnsAddr,
+			"--")
+	}
+	a = append(a, h.bwrap,
+		"--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+		"--uid", strconv.Itoa(h.uid), "--gid", strconv.Itoa(h.gid),
+		"--die-with-parent", "--new-session",
+		"--ro-bind", "/", "/",
+		"--dev", "/dev", "--proc", "/proc")
+	if spec.Network == NetNone {
+		a = append(a, "--unshare-net")
+	}
+	for _, d := range h.hidden {
+		a = append(a, "--tmpfs", d)
+	}
+	a = append(a, "--tmpfs", h.home)
+	for _, d := range spec.Hide {
+		a = append(a, "--tmpfs", d)
+	}
+	if within(h.resolv, "/run") || within(h.resolv, "/tmp") {
+		a = append(a, "--dir", filepath.Dir(h.resolv))
+	}
+	switch spec.Network {
+	case NetEgress:
+		a = append(a, "--ro-bind", filepath.Join(scratch, "resolv.conf"), h.resolv)
+	case NetFull:
+		a = append(a, "--ro-bind", h.resolv, h.resolv)
+	}
+	a = append(a, "--bind", filepath.Join(scratch, "tmp"), "/tmp")
+	for _, m := range spec.Mounts {
+		dst := m.Dst
+		if dst == "" {
+			dst = m.Src
+		}
+		flag := "--ro-bind"
+		if m.RW {
+			flag = "--bind"
+		}
+		a = append(a, flag, m.Src, dst)
+	}
+	for _, o := range spec.Overlays {
+		a = append(a, "--overlay-src", o.Lower, "--tmp-overlay", o.Dst)
+	}
+	if spec.Tree != "" {
+		a = append(a, "--bind", spec.Tree, spec.Tree)
+		a = append(a, gitBinds(spec.Tree)...)
+	}
+	a = append(a, "--clearenv")
+	env := append(append(append([]string(nil), spec.Env...), ex.Env...), ex.Secrets...)
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			return nil, fmt.Errorf("isolation: env entry %q is not KEY=VALUE", redactKV(kv))
+		}
+		a = append(a, "--setenv", k, v)
+	}
+	dir := ex.Dir
+	if dir == "" {
+		dir = spec.Tree
+	}
+	if dir == "" {
+		dir = "/"
+	}
+	a = append(a, "--chdir", dir, "--")
+	return append(a, ex.Argv...), nil
+}
+
+// redactKV keeps an env entry's key for an error, never its value.
+func redactKV(kv string) string {
+	if len(kv) > 16 {
+		return kv[:16] + "..."
+	}
+	return kv
+}
+
+// gitBinds keeps what in a tree's git runs code, or moves work, unwritable:
+// the common directory (hooks, config, refs) is mounted read-only. What a
+// build legitimately writes stays writable: the object store (content
+// addressed data; a build that runs git add writes a blob) and a worktree's
+// own gitdir (its index and HEAD). Ported from aw4's sandbox.gitBinds.
+//
+// A .git directory (a project worked in place) is read-only but for its
+// objects: its index is renamed into place in .git itself, so a command that
+// writes the index there fails.
+func gitBinds(tree string) []string {
+	dotgit := filepath.Join(tree, ".git")
+	fi, err := os.Lstat(dotgit)
+	if err != nil {
+		return nil
+	}
+	if fi.IsDir() {
+		return append([]string{"--ro-bind", dotgit, dotgit}, writableIfDir(filepath.Join(dotgit, "objects"))...)
+	}
+	b, err := os.ReadFile(dotgit)
+	if err != nil {
+		return nil
+	}
+	gitdir, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir:")
+	if !ok {
+		return nil
+	}
+	gitdir = strings.TrimSpace(gitdir)
+	if !filepath.IsAbs(gitdir) {
+		gitdir = filepath.Join(tree, gitdir)
+	}
+	common := gitdir
+	if c, err := os.ReadFile(filepath.Join(gitdir, "commondir")); err == nil {
+		common = strings.TrimSpace(string(c))
+		if !filepath.IsAbs(common) {
+			common = filepath.Join(gitdir, common)
+		}
+	}
+	common = filepath.Clean(common)
+	if _, err := os.Stat(common); err != nil {
+		return nil
+	}
+	out := []string{"--ro-bind", common, common}
+	out = append(out, writableIfDir(filepath.Join(common, "objects"))...)
+	return append(out, writableIfDir(gitdir)...)
+}
+
+func writableIfDir(d string) []string {
+	if fi, err := os.Stat(d); err == nil && fi.IsDir() {
+		return []string{"--bind", d, d}
+	}
+	return nil
+}
+
+func within(p, dir string) bool {
+	return p == dir || strings.HasPrefix(p, dir+string(filepath.Separator))
+}

@@ -1,0 +1,506 @@
+package isolation
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// These tests are the acceptance test for aw4's swap: aw4/internal/sandbox's
+// properties (home hidden, host ports refused, git read-only, the tree
+// writable, the env clean, the module overlay throwaway), proved against the
+// real bwrap and pasta. They skip where either is missing or user namespaces
+// are refused.
+
+func needBwrap(t *testing.T, net Network) {
+	t.Helper()
+	if _, err := readHostFacts(net); err != nil {
+		t.Skipf("no bwrap box here: %v", err)
+	}
+	if out, err := exec.Command("bwrap", "--unshare-user", "--ro-bind", "/", "/", "true").CombinedOutput(); err != nil {
+		t.Skipf("bwrap cannot make a user namespace here: %v %s", err, out)
+	}
+}
+
+// box runs script under bash in a one-shot box and returns stdout, stderr
+// and the exit code.
+func box(t *testing.T, spec Spec, script string, env ...string) (string, string, int) {
+	t.Helper()
+	ex := ExecSpec{Argv: []string{"bash", "-c", script}, Env: append([]string{"PATH=" + os.Getenv("PATH")}, env...)}
+	cmd, release, err := Command(context.Background(), spec, ex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	code := 0
+	if err := cmd.Run(); err != nil {
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			t.Fatalf("run: %v\n%s", err, errb.String())
+		}
+		code = ee.ExitCode()
+	}
+	if _, err := release(); err != nil {
+		t.Errorf("release: %v", err)
+	}
+	return out.String(), errb.String(), code
+}
+
+func gitTree(t *testing.T) string {
+	t.Helper()
+	tree := t.TempDir()
+	for _, d := range []string{".git/hooks", ".git/objects/ab", ".git/refs/heads"} {
+		if err := os.MkdirAll(filepath.Join(tree, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return tree
+}
+
+func TestABoxWritesItsTreeAndNotItsGitOrHome(t *testing.T) {
+	needBwrap(t, NetEgress)
+	tree := gitTree(t)
+	home, _ := os.UserHomeDir()
+	resolv, _ := filepath.EvalSymlinks("/etc/resolv.conf")
+	out, errb, code := box(t, Spec{Tree: tree}, `
+		echo ok > built && echo tree-writable
+		touch .git/hooks/pre-commit 2>/dev/null && echo GIT-HOOK-WRITABLE
+		touch .git/refs/heads/main 2>/dev/null && echo GIT-REF-WRITABLE
+		touch .git/config 2>/dev/null && echo GIT-CONFIG-WRITABLE
+		touch .git/objects/ab/cd && echo objects-writable
+		[ -z "$(ls -A "$HOME_SEEN" 2>/dev/null)" ] && echo home-empty
+		[ -z "$(find /run -type f ! -path "$RESOLV")" ] && echo run-empty
+		[ -z "$SSH_AUTH_SOCK$DBUS_SESSION_BUS_ADDRESS$XDG_RUNTIME_DIR$HOME" ] && echo env-clean
+		echo "uid=$(id -u)"
+		touch /usr/x 2>/dev/null && echo ROOT-WRITABLE
+		true`, "HOME_SEEN="+home, "RESOLV="+resolv)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s%s", code, out, errb)
+	}
+	for _, want := range []string{"tree-writable", "objects-writable", "home-empty", "run-empty", "env-clean", "uid=" + strconv.Itoa(os.Getuid())} {
+		if !strings.Contains(out, want) {
+			t.Errorf("want %q in:\n%s%s", want, out, errb)
+		}
+	}
+	for _, bad := range []string{"GIT-HOOK-WRITABLE", "GIT-REF-WRITABLE", "GIT-CONFIG-WRITABLE", "ROOT-WRITABLE"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("%s:\n%s", bad, out)
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(tree, "built")); err != nil || string(b) != "ok\n" {
+		t.Errorf("the tree's write did not reach the host: %q %v", b, err)
+	}
+}
+
+// A linked worktree (.git is a file naming a gitdir in another repository's
+// common dir): the common dir comes back read-only, its objects and the
+// worktree's own gitdir writable.
+func TestAWorktreeGitdirIsWritableAndItsCommonDirIsNot(t *testing.T) {
+	needBwrap(t, NetEgress)
+	main := gitTree(t)
+	gitdir := filepath.Join(main, ".git", "worktrees", "w")
+	if err := os.MkdirAll(gitdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(gitdir, "commondir"), []byte("../..\n"), 0o644)
+	tree := t.TempDir()
+	os.WriteFile(filepath.Join(tree, ".git"), []byte("gitdir: "+gitdir+"\n"), 0o644)
+	out, errb, _ := box(t, Spec{Tree: tree, Hide: []string{main}}, `
+		touch `+gitdir+`/index && echo gitdir-writable
+		touch `+main+`/.git/objects/ab/x && echo objects-writable
+		touch `+main+`/.git/hooks/post-checkout 2>/dev/null && echo HOOK-WRITABLE
+		true`)
+	if !strings.Contains(out, "gitdir-writable") || !strings.Contains(out, "objects-writable") {
+		t.Errorf("want the gitdir and objects writable:\n%s%s", out, errb)
+	}
+	if strings.Contains(out, "HOOK-WRITABLE") {
+		t.Errorf("the common dir's hooks were writable:\n%s", out)
+	}
+}
+
+func TestABoxTmpIsItsOwnAndEmpty(t *testing.T) {
+	needBwrap(t, NetEgress)
+	f, err := os.CreateTemp("/tmp", "isolation-host-")
+	if err != nil {
+		t.Skip("no host /tmp")
+	}
+	f.Close()
+	defer os.Remove(f.Name())
+	out, _, _ := box(t, Spec{}, `[ -e `+f.Name()+` ] && echo HOST-TMP-SEEN; touch /tmp/mine && echo tmp-writable; true`)
+	if strings.Contains(out, "HOST-TMP-SEEN") || !strings.Contains(out, "tmp-writable") {
+		t.Errorf("want an empty, writable /tmp of the box's own:\n%s", out)
+	}
+}
+
+// Egress boxes reach no host loopback port except those forwarded; a none
+// box reaches nothing.
+func TestHostLoopbackIsRefusedExceptForwardedPorts(t *testing.T) {
+	needBwrap(t, NetEgress)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Write([]byte("hello\n"))
+			c.Close()
+		}
+	}()
+	port := ln.Addr().(*net.TCPAddr).Port
+	probe := `exec 3<>/dev/tcp/127.0.0.1/` + strconv.Itoa(port) + ` && head -1 <&3 || echo refused`
+	for _, c := range []struct {
+		name string
+		spec Spec
+		want string
+	}{
+		{"egress, not forwarded", Spec{}, "refused"},
+		{"egress, forwarded", Spec{HostPorts: []int{port}}, "hello"},
+		{"none", Spec{Network: NetNone}, "refused"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out, errb, _ := box(t, c.spec, probe)
+			if strings.TrimSpace(out) != c.want {
+				t.Errorf("got %q, want %q\n%s", out, c.want, errb)
+			}
+		})
+	}
+}
+
+func TestMountsAreReadOnlyUnlessRWAndAMissingOneRunsNothing(t *testing.T) {
+	needBwrap(t, NetEgress)
+	ro, rw := t.TempDir(), t.TempDir()
+	out, errb, _ := box(t, Spec{Mounts: []Mount{{Src: ro}, {Src: rw, RW: true}}},
+		`touch `+ro+`/x 2>/dev/null && echo RO-WRITABLE; touch `+rw+`/x && echo rw-writable; true`)
+	if strings.Contains(out, "RO-WRITABLE") || !strings.Contains(out, "rw-writable") {
+		t.Errorf("mounts:\n%s%s", out, errb)
+	}
+	_, _, err := Command(context.Background(), Spec{Mounts: []Mount{{Src: filepath.Join(ro, "missing")}}}, ExecSpec{Argv: []string{"true"}})
+	if err == nil {
+		t.Error("a missing mount started a box")
+	}
+}
+
+// dun's worktrees reach a go.mod `replace ../x` through a symlink beside the
+// tree; the symlink resolves inside the box when its target is mounted.
+func TestASymlinkInTheTreeResolvesToAMount(t *testing.T) {
+	needBwrap(t, NetEgress)
+	tree, dep := t.TempDir(), t.TempDir()
+	os.WriteFile(filepath.Join(dep, "go.mod"), []byte("module dep\n"), 0o644)
+	if err := os.Symlink(dep, filepath.Join(tree, "dep")); err != nil {
+		t.Fatal(err)
+	}
+	out, errb, _ := box(t, Spec{Tree: tree, Hide: []string{filepath.Dir(dep)}, Mounts: []Mount{{Src: dep}}}, `cat dep/go.mod`)
+	if strings.TrimSpace(out) != "module dep" {
+		t.Errorf("got %q\n%s", out, errb)
+	}
+}
+
+// The module cache's shape: the lower is seen, a write lands in the box's
+// own upper, never in the lower, and is gone with the box.
+func TestAnOverlayWriteNeverReachesItsLower(t *testing.T) {
+	needBwrap(t, NetEgress)
+	lower := t.TempDir()
+	os.WriteFile(filepath.Join(lower, "cached"), []byte("v1\n"), 0o644)
+	dst := filepath.Join(t.TempDir(), "gomod")
+	os.Mkdir(dst, 0o755)
+	spec := Spec{Overlays: []Overlay{{Lower: lower, Dst: dst}}}
+	out, errb, _ := box(t, spec, `cat `+dst+`/cached; echo new > `+dst+`/fetched && echo written`)
+	if !strings.Contains(out, "v1") || !strings.Contains(out, "written") {
+		t.Fatalf("overlay:\n%s%s", out, errb)
+	}
+	if _, err := os.Stat(filepath.Join(lower, "fetched")); err == nil {
+		t.Error("the write reached the lower")
+	}
+	out, _, _ = box(t, spec, `[ -e `+dst+`/fetched ] && echo LEAKED; true`)
+	if strings.Contains(out, "LEAKED") {
+		t.Error("one box saw another's upper")
+	}
+}
+
+func TestTheEnvIsExactlyTheSpecsThenTheExecsThenSecrets(t *testing.T) {
+	needBwrap(t, NetEgress)
+	t.Setenv("ISOLATION_HOST_ONLY", "leak")
+	ex := ExecSpec{Argv: []string{"env"}, Env: []string{"B=exec", "A=exec"}, Secrets: []string{"TOKEN=s3"}}
+	cmd, release, err := Command(context.Background(), Spec{Env: []string{"A=spec", "PATH=/usr/bin:/bin"}}, ex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		k, v, _ := strings.Cut(l, "=")
+		got[k] = v
+	}
+	if got["A"] != "exec" || got["B"] != "exec" || got["TOKEN"] != "s3" || got["ISOLATION_HOST_ONLY"] != "" {
+		t.Errorf("env: %v", got)
+	}
+}
+
+func TestPortsAndNetworkThatDisagreeAreRefusedBeforeAnythingRuns(t *testing.T) {
+	for _, s := range []Spec{
+		{Network: NetNone, HostPorts: []int{5433}},
+		{HostPorts: []int{0}},
+		{Network: "lan"},
+		{Tree: "relative"},
+	} {
+		if _, _, err := Command(context.Background(), s, ExecSpec{Argv: []string{"true"}}); err == nil {
+			t.Errorf("%+v was accepted", s)
+		}
+	}
+}
+
+func TestLimitsWithNoCgroupParentFailClosed(t *testing.T) {
+	needBwrap(t, NetEgress)
+	_, _, err := Command(context.Background(), Spec{Limits: Limits{MemoryMax: 1 << 30}}, ExecSpec{Argv: []string{"true"}})
+	var ue *UnavailableError
+	if !errors.As(err, &ue) {
+		t.Fatalf("got %v, want *UnavailableError", err)
+	}
+}
+
+func TestTheStubKindsFailClosed(t *testing.T) {
+	for _, k := range []Kind{KindDocker, KindLima, KindHost, "nope"} {
+		_, _, err := Command(context.Background(), Spec{Kind: k}, ExecSpec{Argv: []string{"true"}})
+		var ue *UnavailableError
+		if !errors.As(err, &ue) {
+			t.Errorf("%s: got %v, want *UnavailableError", k, err)
+		}
+	}
+}
+
+// cgroupParent is a delegated cgroup with no processes, made beside this
+// test process's own, or a skip.
+func cgroupParent(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		t.Skip("no /proc/self/cgroup")
+	}
+	rel, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "0::")
+	if !ok {
+		t.Skip("not cgroup v2")
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(filepath.Join("/sys/fs/cgroup", rel)), "isolation-test-")
+	if err != nil {
+		t.Skipf("no delegated cgroup to make a parent in: %v", err)
+	}
+	t.Cleanup(func() {
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			if e.IsDir() {
+				os.Remove(filepath.Join(dir, e.Name()))
+			}
+		}
+		os.Remove(dir)
+	})
+	return dir
+}
+
+func TestABoxRunsInItsOwnCgroupUnderTheParentAndReleaseRemovesIt(t *testing.T) {
+	needBwrap(t, NetEgress)
+	parent := cgroupParent(t)
+	spec := Spec{CgroupParent: parent, Limits: Limits{MemoryMax: 512 << 20, Pids: 256}}
+	// A leftover that left its process group: release's cgroup.kill ends it.
+	ex := ExecSpec{Argv: []string{"bash", "-c", `cat /proc/self/cgroup; setsid sleep 600 </dev/null >/dev/null 2>&1 & head -c 8000000 /dev/zero | tail -c 1`}, Env: []string{"PATH=" + os.Getenv("PATH")}}
+	cmd, release, err := Command(context.Background(), spec, ex)
+	if err != nil {
+		var ue *UnavailableError
+		if errors.As(err, &ue) {
+			t.Skip(err)
+		}
+		t.Fatal(err)
+	}
+	defer release()
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), filepath.Base(parent)+"/isolation-") {
+		t.Errorf("the box did not run in a child of the parent: %s", out)
+	}
+	entries, _ := os.ReadDir(parent)
+	var child string
+	for _, e := range entries {
+		if e.IsDir() {
+			child = filepath.Join(parent, e.Name())
+		}
+	}
+	if got := strings.TrimSpace(string(must(os.ReadFile(filepath.Join(child, "memory.max"))))); got != strconv.Itoa(512<<20) {
+		t.Errorf("memory.max = %s", got)
+	}
+	u, err := release()
+	if err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if u.MemoryPeak == 0 {
+		t.Errorf("no peak: %+v", u)
+	}
+	if _, err := os.Stat(child); err == nil {
+		t.Error("release left the box's cgroup")
+	}
+	if _, err := release(); err != nil {
+		t.Errorf("a second release: %v", err)
+	}
+}
+
+// aw4's proc.Run replaces SysProcAttr; release says so instead of reading
+// zero usage.
+func TestAReplacedSysProcAttrIsReportedNotReadAsZeroUsage(t *testing.T) {
+	needBwrap(t, NetEgress)
+	parent := cgroupParent(t)
+	cmd, release, err := Command(context.Background(), Spec{CgroupParent: parent}, ExecSpec{Argv: []string{"true"}})
+	if err != nil {
+		var ue *UnavailableError
+		if errors.As(err, &ue) {
+			t.Skip(err)
+		}
+		t.Fatal(err)
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := release(); !errors.Is(err, ErrCgroupUnused) {
+		t.Errorf("got %v, want ErrCgroupUnused", err)
+	}
+}
+
+func TestReleaseIsSafeWhenTheCommandNeverStarted(t *testing.T) {
+	needBwrap(t, NetEgress)
+	parent := cgroupParent(t)
+	_, release, err := Command(context.Background(), Spec{CgroupParent: parent}, ExecSpec{Argv: []string{"true"}})
+	if err != nil {
+		var ue *UnavailableError
+		if errors.As(err, &ue) {
+			t.Skip(err)
+		}
+		t.Fatal(err)
+	}
+	if _, err := release(); err != nil {
+		t.Errorf("release: %v", err)
+	}
+	entries, _ := os.ReadDir(parent)
+	for _, e := range entries {
+		if e.IsDir() {
+			t.Errorf("left %s", e.Name())
+		}
+	}
+}
+
+// The start time aw4 measures today is ~0.1 s for a box with egress.
+func TestStartTime(t *testing.T) {
+	needBwrap(t, NetEgress)
+	for _, n := range []Network{NetEgress, NetNone} {
+		const runs = 10
+		var total time.Duration
+		for range runs {
+			t0 := time.Now()
+			box(t, Spec{Network: n, Tree: t.TempDir()}, "true")
+			total += time.Since(t0)
+		}
+		t.Logf("%s: mean %v over %d boxes", n, total/runs, runs)
+	}
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+// pasta's default (-t auto) publishes every port a box listens on to the
+// host's interfaces, the LAN included. A box's listener must not be reachable
+// from outside it.
+func TestABoxListenerIsNotPublishedOnTheHost(t *testing.T) {
+	needBwrap(t, NetEgress)
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("no python3 for the in-box listener")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0") // a free port to reuse inside
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	script := `import socket,sys
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+s.bind(("0.0.0.0",` + strconv.Itoa(port) + `)); s.listen(); print("ready",flush=True); sys.stdin.read()`
+	cmd, release, err := Command(context.Background(), Spec{}, ExecSpec{Argv: []string{"python3", "-c", script}, Env: []string{"PATH=" + os.Getenv("PATH")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	stdin, _ := cmd.StdinPipe()
+	stdout, _ := cmd.StdoutPipe()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { stdin.Close(); cmd.Wait() }()
+	buf := make([]byte, 6)
+	if _, err := stdout.Read(buf); err != nil || string(buf[:5]) != "ready" {
+		t.Fatalf("the box's listener did not start: %q %v", buf, err)
+	}
+	var ips []string
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() != nil {
+			ips = append(ips, ipn.IP.String())
+		}
+	}
+	// pasta's auto mode scans for listeners about once a second, so a
+	// published port appears only after a scan: keep dialing past two.
+	// This is a bounded wait for something that must NOT happen; there is
+	// no event to wait on instead.
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.After(2500 * time.Millisecond)
+	for {
+		for _, ip := range ips {
+			c, err := net.DialTimeout("tcp", net.JoinHostPort(ip, strconv.Itoa(port)), 200*time.Millisecond)
+			if err == nil {
+				c.Close()
+				t.Fatalf("the box's port %d is reachable from the host at %s", port, ip)
+			}
+		}
+		select {
+		case <-deadline:
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+func TestPastaPublishesNothingInbound(t *testing.T) {
+	a, err := bwrapArgv(hostFacts{pasta: "pasta", bwrap: "bwrap", home: "/home/u", resolv: "/etc/resolv.conf"},
+		Spec{Network: NetEgress, HostPorts: []int{5433}}, ExecSpec{Argv: []string{"true"}}, "/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := strings.Join(a, " ")
+	for _, want := range []string{"-t none", "-u none", "-T 5433", "-U none", "--no-map-gw"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("pasta argv lacks %q: %s", want, s)
+		}
+	}
+}

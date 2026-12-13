@@ -78,9 +78,11 @@ func (l Limits) IsZero() bool { return l == Limits{} }
 type Spec struct {
 	Kind Kind `json:"kind"`
 	// Tree is the directory the box works in, read-write at the same path.
-	// When it (or a parent) holds .git, its git common dir (config, hooks,
-	// refs) is read-only and only the object store and a worktree's own gitdir
-	// stay writable: a command cannot plant a hook or move a branch.
+	// When it holds .git (a directory, or a worktree's gitdir file), the git
+	// common dir (config, hooks, refs) is read-only and only the object store
+	// and a worktree's own gitdir stay writable: a command cannot plant a
+	// hook, set core.hooksPath or move a branch. Which directory is the tree
+	// (the repository root, say) is the caller's choice.
 	Tree string `json:"tree,omitempty"`
 	// Mounts are extra binds, read-only unless RW.
 	Mounts []Mount `json:"mounts,omitempty"`
@@ -108,20 +110,32 @@ type Spec struct {
 	// Never put a secret here: it lives as long as the box (ExecSpec.Secrets).
 	Env []string `json:"env,omitempty"`
 	// Orphan is how long the box outlives the link that created it, should
-	// that link drop and no one reattach (Host.Open). 0 means the kind's
-	// default; the host agent owns this cleanup, not the engine.
+	// that link drop and no one reattach (Host.Open). 0 means the host's
+	// default; negative means until Host.Destroy (a dund session box that
+	// sits idle for days: the engine owns that lifetime). The host agent owns
+	// the timed cleanup, not the engine.
 	Orphan time.Duration `json:"orphan,omitempty"`
 	// Labels are the engine's own, round-tripped verbatim (session, run id).
+	// They are the RECOVERY KEY: an engine that lost a box's id (a crash
+	// between Create and its own write) finds it again with Host.List and
+	// its labels.
 	Labels map[string]string `json:"labels,omitempty"`
 }
 
-// BoxInfo is what a host says about one of its boxes.
+// Redacted is s without its Env (which a box keeps for its life, and a
+// listing must not show).
+func (s Spec) Redacted() Spec {
+	s.Env = nil
+	return s
+}
+
+// BoxInfo is what a host says about one of its boxes. Spec is the box's
+// Spec.Redacted(): what an engine shows, and recreates the box from after a
+// host reboot (which loses every box).
 type BoxInfo struct {
-	ID      string            `json:"id"`
-	Kind    Kind              `json:"kind"`
-	Tree    string            `json:"tree,omitempty"`
-	Created time.Time         `json:"created"`
-	Labels  map[string]string `json:"labels,omitempty"`
+	ID      string    `json:"id"`
+	Spec    Spec      `json:"spec"`
+	Created time.Time `json:"created"`
 	// Attached is false while the box is orphaned and its timer runs.
 	Attached bool  `json:"attached"`
 	Usage    Usage `json:"usage"`
@@ -191,6 +205,11 @@ type Host interface {
 	// Destroy kills everything in the box and removes it. Destroying a box
 	// that is gone is not an error.
 	Destroy(ctx context.Context, id string) error
+	// MCP starts a network-local MCP server the host's owner configured
+	// under name (a VPN-only service, a LAN database), run under the host
+	// agent's own policy with no box, and returns its stdio. Box.MCP is the
+	// separate list of servers that need a box's tree. Either may be empty.
+	MCP(ctx context.Context, name string) (io.ReadWriteCloser, error)
 	Close() error
 }
 
@@ -203,9 +222,14 @@ type Box interface {
 	// Exec starts argv in the box. The returned Process streams to the
 	// spec's writers; Wait gives the exit.
 	Exec(ctx context.Context, spec ExecSpec) (Process, error)
-	// Job reattaches to a background job by id; Jobs lists them.
-	Job(ctx context.Context, id string) (Process, error)
+	// Job reattaches to a background job by id, replaying its kept output
+	// from byte offset from (clamped to JobInfo.RingStart: the caller sees
+	// what was dropped as RingStart-from). Jobs lists them.
+	Job(ctx context.Context, id string, from int64) (Process, error)
 	Jobs(ctx context.Context) ([]JobInfo, error)
+	// Events calls fn for each job that ends, until ctx is done, so an
+	// engine wakes a session without polling Jobs.
+	Events(ctx context.Context, fn func(Event)) error
 
 	FS
 
@@ -249,6 +273,19 @@ type FS interface {
 	// Remove removes path; recursive for a directory with entries. A path
 	// that is gone is not an error.
 	Remove(ctx context.Context, path string, recursive bool) error
+}
+
+// Event is something that happened in a box.
+type Event struct {
+	Kind string   `json:"kind"` // "job.end"
+	Job  *JobInfo `json:"job,omitempty"`
+}
+
+// PortLister is optional: a Box that implements it lists the TCP ports
+// listening in its network namespace, so the desk's preview finds a dev
+// server the model did not name.
+type PortLister interface {
+	Listeners(ctx context.Context) ([]int, error)
 }
 
 // Watcher is optional (dun's editor wants it, aw4 does not): a Box that
@@ -298,3 +335,8 @@ type UnavailableError struct {
 func (e *UnavailableError) Error() string {
 	return fmt.Sprintf("isolation: kind %s cannot run here: %s", e.Kind, e.Reason)
 }
+
+// ErrCgroupUnused is release's error when a started command never ran in
+// the box's cgroup: its SysProcAttr was replaced and the limits did not
+// apply.
+var ErrCgroupUnused = errors.New("isolation: the box's cgroup never held a process (was cmd.SysProcAttr replaced? its CgroupFD must be kept)")

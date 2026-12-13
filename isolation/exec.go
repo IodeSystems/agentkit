@@ -66,7 +66,8 @@ type ExecSpec struct {
 	// Background makes a job: Exec returns at once, the command survives
 	// ctx and the caller's link, its output is kept in a bounded ring for
 	// Box.Job to replay, and Host.Destroy (or the job's own Timeout) ends
-	// it. Name is how Jobs lists it.
+	// it. Name is how Jobs lists it. With Pty too, it is a terminal that
+	// outlives a desk reload: the ring replays the screen's output.
 	Background bool   `json:"background,omitempty"`
 	Name       string `json:"name,omitempty"`
 }
@@ -87,6 +88,14 @@ type Process interface {
 	Signal(sig syscall.Signal) error
 	// Resize is for a Pty exec; ErrNotImplemented otherwise.
 	Resize(size PtySize) error
+	// Stdin is the command's input for a handle that did not pass
+	// ExecSpec.Stdin: a reattached pty job's keyboard. Nil when there is
+	// none (a foreground exec given a Stdin reader, or no input at all).
+	Stdin() io.WriteCloser
+	// Background promotes a running foreground exec to a job named name
+	// without restarting it: the group kill at exit stops applying and the
+	// ring starts (dun's exec_promote, an exec past its budget).
+	Background(name string) error
 	// Detach stops streaming to this handle without stopping a background
 	// job. For a foreground exec it is Signal(SIGKILL).
 	Detach() error
@@ -112,6 +121,15 @@ type JobInfo struct {
 	Name    string    `json:"name,omitempty"`
 	Argv    []string  `json:"argv"`
 	Started time.Time `json:"started"`
+	Pty     bool      `json:"pty,omitempty"`
+	// RingStart and RingEnd are byte offsets into the job's output (stdout
+	// and stderr interleaved as written): RingEnd is all it ever wrote, and
+	// RingStart the oldest byte still kept.
+	RingStart int64 `json:"ring_start"`
+	RingEnd   int64 `json:"ring_end"`
+	// LastOutput is when it last wrote (zero: never), for a caller that
+	// flags a silent job.
+	LastOutput time.Time `json:"last_output,omitzero"`
 	// Exit is nil while it runs.
 	Exit *ExitStatus `json:"exit,omitempty"`
 }

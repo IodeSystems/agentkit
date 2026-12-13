@@ -18,11 +18,19 @@ import (
 // ex's streams, Timeout and grace fields are ignored here: they are the
 // caller's exec.Cmd settings. ex.Env and ex.Secrets are applied.
 //
-// release, called once after the command has exited, reads the usage of
-// the box's cgroup (when Limits or CgroupParent made one) and removes it and
-// the box's scratch. With a cgroup, cmd.SysProcAttr carries UseCgroupFD: a
-// caller that replaces SysProcAttr must keep CgroupFD, or clone into its own
-// cgroup and leave Limits zero.
+// release reads the usage of the box's cgroup (when Limits or CgroupParent
+// made one), kills anything left in it (cgroup.kill: a process that escaped
+// the group with setsid), removes it and the box's scratch. It is never nil
+// when err is nil, is safe to call whether or not cmd ever started, and is
+// idempotent: defer it right after Command returns. It owns the cgroup
+// directory's FD: open from Command until release, so it must not run
+// before cmd.Start.
+//
+// With a cgroup, cmd.SysProcAttr carries UseCgroupFD and CgroupFD. A
+// caller that REPLACES SysProcAttr (aw4's proc.Run sets Setpgid on a new
+// one) silently runs the box outside its cgroup: no limits, no peak. Merge
+// into it instead. release reports that case as ErrCgroupUnused rather than
+// reading it as zero usage.
 //
 // Command does not look argv[0] up on the host (aw4's adapter does, to keep
 // its *exec.Error); a missing binary inside the box exits 127 from bwrap's
