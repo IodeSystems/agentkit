@@ -11,7 +11,7 @@ import (
 var (
 	bwrapHere    = Probe{Kind: KindBwrap, Available: true, Implemented: true, StartCost: 100e6, Guarantees: kindCan[KindBwrap]}
 	landlockHere = Probe{Kind: KindLandlock, Available: true, Implemented: true, StartCost: 1e6, Guarantees: landlockGuarantees(4)}
-	bwrapMissing = Probe{Kind: KindBwrap, Implemented: true, Reason: "bwrap (bubblewrap) is not installed", Missing: []string{"bwrap"}}
+	bwrapMissing = Probe{Kind: KindBwrap, Implemented: true, Reason: "bwrap (bubblewrap) is not installed", Missing: []string{"bin:bwrap"}}
 	hostHere     = Probe{Kind: KindHost, Available: true, Implemented: true, Guarantees: []Guarantee{GEnvClean, GLinuxSame}}
 	ubuntu2404   = Distro{ID: "ubuntu", Like: []string{"debian"}, Version: "24.04"}
 )
@@ -47,7 +47,7 @@ func TestAPreferMissRunsWithAHintNamingTheFix(t *testing.T) {
 			t.Errorf("hint lacks %q:\n%s", want, s)
 		}
 	}
-	if !slices.Equal(h.Missing, []string{"bwrap"}) || h.Distro.ID != "ubuntu" {
+	if !slices.Equal(h.Missing, []string{"bin:bwrap"}) || h.Distro.ID != "ubuntu" {
 		t.Errorf("a hint carries the probe's Missing and the distro as data: %+v", h)
 	}
 }
@@ -56,7 +56,7 @@ func TestAPreferMissRunsWithAHintNamingTheFix(t *testing.T) {
 // sends the person to install something that cannot help.
 func TestHintsOfferOnlyBuiltProvidersThatRunOnThisOS(t *testing.T) {
 	pol := Policy{Require: []Guarantee{GFSWriteScoped}, Prefer: []Guarantee{GFSHideHostData}}
-	lima := Probe{Kind: KindLima, Implemented: true, Reason: "limactl is not installed", Missing: []string{"limactl"}}
+	lima := Probe{Kind: KindLima, Implemented: true, Reason: "limactl is not installed", Missing: []string{"bin:limactl"}}
 	stub := Probe{Kind: KindDocker, Reason: "not built"}
 	r, err := Resolve(pol, []Probe{landlockHere, lima, stub, bwrapMissing}, ubuntu2404)
 	if err != nil {
@@ -103,7 +103,7 @@ func TestAnUnmetRequireFailsClosedNamingWhatIsMissing(t *testing.T) {
 	if len(ue.Hints) == 0 || !slices.Contains(ue.Hints[0].Install, "sudo dnf install bubblewrap passt") {
 		t.Errorf("no fedora fix in the hints: %+v", ue.Hints)
 	}
-	if !strings.Contains(err.Error(), "bwrap adds") || !strings.Contains(err.Error(), "missing bwrap") {
+	if !strings.Contains(err.Error(), "bwrap adds") || !strings.Contains(err.Error(), "missing bin:bwrap") {
 		t.Errorf("the error does not state the facts:\n%v", err)
 	}
 }

@@ -446,24 +446,50 @@ func TestNoRedialEndsEveryBoxOnTheFirstDrop(t *testing.T) {
 	}
 }
 
+// waitServing returns once the socket exists: Serve listens in its own
+// goroutine, so a dial before that finds nothing. It looks rather than
+// dials, so no link reaches Accept; a dial after this is queued by the
+// listener even before the accept loop runs.
+func waitServing(t *testing.T, path string, done chan error) {
+	t.Helper()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSocket != 0 {
+			return
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("the host agent ended before serving: %v", err)
+		case <-t.Context().Done():
+			t.Fatal("the host agent never served")
+		case <-tick.C:
+		}
+	}
+}
+
 // serveAgent runs a socket host agent for the test.
 func serveAgent(t *testing.T, cfg HostAgentConfig) string {
 	t.Helper()
 	needBwrap(t, NetEgress)
-	path := filepath.Join(t.TempDir(), "host.sock")
-	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	// A directory Serve makes (0700): t.TempDir may be group-writable
+	// under a 002 umask, which Serve refuses.
+	path := filepath.Join(sockDir(t), "run", "host.sock")
+	cfg.Host.AgentPath = agentPath(t)
+	ha, err := NewHostAgent(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.Host.AgentPath = agentPath(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- serveHostAgent(ctx, ln, cfg) }()
+	go func() { done <- ha.Serve(ctx, path) }()
+	waitServing(t, path, done)
 	t.Cleanup(func() {
 		cancel()
 		if err := <-done; err != nil {
 			t.Errorf("the host agent ended with %v", err)
 		}
+		ha.Close()
 	})
 	return path
 }
@@ -550,7 +576,7 @@ func TestAHostAgentsAcceptRefusesALinkBeforeAnyCall(t *testing.T) {
 	path := serveAgent(t, HostAgentConfig{
 		Accept: func(id Identity) error {
 			asked.Add(1)
-			if !strings.HasPrefix(id.ID, "unix:") {
+			if id.Kind != UnixPeer || !strings.HasPrefix(id.ID, "unix:") {
 				t.Errorf("Accept saw %+v", id)
 			}
 			return errors.New("not this uid")

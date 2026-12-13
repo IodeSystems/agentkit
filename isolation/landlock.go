@@ -43,13 +43,16 @@ func (landlockDriver) Probe() Probe {
 	abi := landlockABI()
 	if abi == 0 {
 		p.Reason = "the kernel has no Landlock (5.13+, lsm=landlock)"
-		p.Missing = []string{"landlock"}
+		p.Missing = []string{"kernel:landlock"}
 		return p
 	}
 	p.Version = "abi " + strconv.Itoa(abi)
 	p.Detail = map[string]string{"abi": strconv.Itoa(abi)}
 	// What it will deliver here once built: shown by doctor; Meets is false
 	// while it is unavailable.
+	if abi < 4 {
+		p.Missing = []string{"kernel:landlock-abi>=4"} // net.tcp-ports
+	}
 	p.Guarantees = landlockGuarantees(abi)
 	p.Reason = "the landlock exec helper is not built yet (kernel ABI " + strconv.Itoa(abi) + " is present)"
 	return p

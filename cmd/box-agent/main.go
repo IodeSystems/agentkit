@@ -5,14 +5,18 @@
 //	                        (isolation.Driver.Start runs it). Not by hand.
 //	box-agent serve <sock>  a long-lived host agent: a LocalHost (this
 //	                        binary as its boxes' agent) on a unix socket;
-//	                        identity by the peer's uid
+//	                        identity by the peer's uid. SIGTERM or SIGINT
+//	                        releases every box before it exits.
 //	box-agent dial <sock>   joins stdin/stdout to that socket: the far end
 //	                        of `ssh host limactl shell vm -- box-agent dial`
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/iodesystems/agentkit/isolation"
@@ -24,7 +28,7 @@ func main() {
 	case len(os.Args) == 2 && os.Args[1] == "box":
 		err = isolation.BoxAgentMain()
 	case len(os.Args) == 3 && os.Args[1] == "serve":
-		err = isolation.HostAgentServe(os.Args[2], isolation.HostAgentConfig{})
+		err = serve(os.Args[2])
 	case len(os.Args) == 3 && os.Args[1] == "dial":
 		err = isolation.HostAgentDial(os.Args[2], 10*time.Second)
 	default:
@@ -35,4 +39,19 @@ func main() {
 		fmt.Fprintln(os.Stderr, "box-agent:", err)
 		os.Exit(1)
 	}
+}
+
+// serve runs a host agent until a signal, then releases its boxes.
+func serve(path string) error {
+	ha, err := isolation.NewHostAgent(isolation.HostAgentConfig{})
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	serr := ha.Serve(ctx, path)
+	if cerr := ha.Close(); serr == nil {
+		serr = cerr
+	}
+	return serr
 }

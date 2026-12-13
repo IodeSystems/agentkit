@@ -16,5 +16,5 @@ func SecureIdentity(a securelink.Accepted, owner func(securelink.Accepted) bool)
 	if id == "" {
 		id = securelink.KeyID(a.Static)
 	}
-	return Identity{ID: id, Owner: owner != nil && owner(a)}
+	return Identity{ID: id, Owner: owner != nil && owner(a), Kind: SecureKey}
 }

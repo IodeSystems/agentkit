@@ -11,6 +11,7 @@ package isolation
 import (
 	"bufio"
 	"os"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -105,13 +106,36 @@ var kindCan = map[Kind][]Guarantee{
 	KindSeatbelt: {GFSWriteScoped, GFSGitRO, GCacheNoPoison, GEnvClean},
 }
 
+// Missing tokens (Probe.Missing, Hint.Missing, InstallStep.Missing). They
+// are a compatibility surface: adding a token is additive, renaming one is
+// breaking. Every driver's probe uses only these forms:
+//
+//	bin:<name>             a binary on PATH: bin:bwrap bin:pasta bin:nft
+//	                       bin:limactl bin:docker bin:postgres-17
+//	dev:<path>             a device: dev:/dev/net/tun
+//	sysctl:<key>           a sysctl to change:
+//	                       sysctl:kernel.apparmor_restrict_unprivileged_userns
+//	kernel:<feature>[>=N]  a kernel feature, optionally at a level:
+//	                       kernel:userns kernel:cgroup2 kernel:landlock
+//	                       kernel:landlock-abi>=4
+//	service:<name>         a running service: service:dockerd-rootless
+//	                       service:cgroup-delegation
+//	image:<role>           a pinned image the owner configures: image:nft-helper
+var missingToken = regexp.MustCompile(`^(bin:[A-Za-z0-9._+-]+|dev:/[A-Za-z0-9._/+-]+|sysctl:[a-z0-9_.]+|kernel:[a-z0-9_-]+(>=[0-9]+)?|service:[a-z0-9._-]+|image:[a-z0-9._-]+)$`)
+
+// ValidMissing reports whether tok is a well-formed Missing token.
+func ValidMissing(tok string) bool { return missingToken.MatchString(tok) }
+
 // InstallStep is one row: for Kind on distros matching When, these steps.
 type InstallStep struct {
 	Kind Kind `json:"kind"`
 	// When matches a distro: a family ("debian", "fedora", "arch",
 	// "darwin", "linux"), optionally with a minimum version
 	// ("ubuntu>=24.04").
-	When    string   `json:"when"`
+	When string `json:"when"`
+	// Missing, when set, is the token this row fixes: it is attached only
+	// when the probe lists that token. Empty: whenever Kind is hinted.
+	Missing string   `json:"missing,omitempty"`
 	Install []string `json:"install,omitempty"`
 	Notes   []string `json:"notes,omitempty"`
 	Check   string   `json:"check,omitempty"`
@@ -121,11 +145,14 @@ type InstallStep struct {
 // with no implementor's command names in it.
 var InstallSteps = []InstallStep{
 	{Kind: KindBwrap, When: "debian", Install: []string{"sudo apt install bubblewrap passt"}},
+	{Kind: KindBwrap, When: "debian", Missing: "bin:nft", Install: []string{"sudo apt install nftables"}},
 	{Kind: KindBwrap, When: "ubuntu>=24.04", Notes: []string{
 		"bwrap needs unprivileged user namespaces: an AppArmor profile for bwrap (recommended),",
 		"or sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0"}},
 	{Kind: KindBwrap, When: "fedora", Install: []string{"sudo dnf install bubblewrap passt"}},
+	{Kind: KindBwrap, When: "fedora", Missing: "bin:nft", Install: []string{"sudo dnf install nftables"}},
 	{Kind: KindBwrap, When: "arch", Install: []string{"sudo pacman -S bubblewrap passt"}},
+	{Kind: KindBwrap, When: "arch", Missing: "bin:nft", Install: []string{"sudo pacman -S nftables"}},
 	{Kind: KindLandlock, When: "linux", Notes: []string{"Landlock needs Linux 5.13+ with lsm=landlock enabled (net.tcp-ports: 6.7+, ABI 4)"}},
 	{Kind: KindDocker, When: "linux", Install: []string{"dockerd-rootless-setuptool.sh install"},
 		Notes: []string{"the docker socket must be rootless; never add yourself to the docker group"}},
@@ -197,7 +224,7 @@ func hintsFor(picked Kind, want []Guarantee, probes []Probe, d Distro, steps []I
 			h.Reason = p.Reason
 			h.Missing = slices.Clone(p.Missing)
 			for _, s := range steps {
-				if s.Kind == p.Kind && s.matches(d) {
+				if s.Kind == p.Kind && s.matches(d) && (s.Missing == "" || slices.Contains(p.Missing, s.Missing)) {
 					h.Install = append(h.Install, s.Install...)
 					h.Notes = append(h.Notes, s.Notes...)
 					if s.Check != "" {

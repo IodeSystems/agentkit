@@ -79,13 +79,11 @@ func withLink(ctx context.Context, id Identity) context.Context {
 	return context.WithValue(ctx, linkKey{}, id)
 }
 
-// linkFrom is withLink's identity, else IdentityFrom's (an in-process call
-// is its own link).
+// linkFrom is withLink's identity, else the zero Identity: an in-process
+// call has no transport (Kind InProcess).
 func linkFrom(ctx context.Context) Identity {
-	if id, ok := ctx.Value(linkKey{}).(Identity); ok {
-		return id
-	}
-	return IdentityFrom(ctx)
+	id, _ := ctx.Value(linkKey{}).(Identity)
+	return id
 }
 
 type linkKey struct{}

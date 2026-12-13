@@ -91,10 +91,9 @@ type Probe struct {
 	Implemented bool   `json:"implemented"`
 	Reason      string `json:"reason,omitempty"`
 	// Missing is what this host lacks for the provider to be available, or
-	// to deliver its full set, as names a host can map to its own install
-	// steps without parsing Reason: a binary ("bwrap", "pasta", "nft"), a
-	// device ("/dev/net/tun"), a kernel feature ("userns", "landlock",
-	// "cgroup2"), a sysctl ("sysctl:kernel.apparmor_restrict_unprivileged_userns").
+	// to deliver its full set, as stable tokens (hints.go's grammar: bin:,
+	// dev:, sysctl:, kernel:, service:, image:) a host maps to its own
+	// install words without parsing Reason.
 	Missing    []string    `json:"missing,omitempty"`
 	Version    string      `json:"version,omitempty"`
 	Guarantees []Guarantee `json:"guarantees,omitempty"`

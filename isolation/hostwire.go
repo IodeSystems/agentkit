@@ -60,7 +60,7 @@ func UnixPeerIdentity(c *net.UnixConn) (Identity, error) {
 	if cerr != nil {
 		return Identity{}, cerr
 	}
-	return Identity{ID: "unix:" + strconv.Itoa(uid), Owner: uid == os.Getuid()}, nil
+	return Identity{ID: "unix:" + strconv.Itoa(uid), Owner: uid == os.Getuid(), Kind: UnixPeer}, nil
 }
 
 // WithSession is ctx naming the session a RemoteHost call acts as.
@@ -134,7 +134,7 @@ func (s *hostServer) who(as string) (Identity, error) {
 	}
 	// Namespaced, so a session can never be mistaken for a link's
 	// identity ("unix:<uid>"), whatever it is called.
-	return Identity{ID: "session:" + as}, nil
+	return Identity{ID: "session:" + as, Kind: SessionOf}, nil
 }
 
 type hostParams struct {
@@ -184,6 +184,21 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 	}
 	hctx := withLink(WithIdentity(ctx, who), s.link)
 	switch method {
+	case "host.reprobe":
+		// The owner's only: it re-runs every probe, which starts throwaway
+		// processes (bwrap's user-namespace check).
+		if !who.Owner {
+			return nil, fmt.Errorf("%w: host.reprobe is the owner's", ErrDenied)
+		}
+		rp, ok := s.h.(interface{ Reprobe() []Probe })
+		if !ok {
+			return nil, fmt.Errorf("%w: host.reprobe", ErrNotImplemented)
+		}
+		ps := rp.Reprobe()
+		if lh, ok := s.h.(*LocalHost); ok {
+			lh.event(Event{Kind: "host.reprobe", Access: &Access{Who: who, Link: s.link, Op: "host.reprobe"}})
+		}
+		return ps, nil
 	case "host.capacity":
 		return s.h.Capacity(hctx)
 	case "host.health":
@@ -456,6 +471,13 @@ func (rh *RemoteHost) as(ctx context.Context) string {
 func (rh *RemoteHost) Capacity(ctx context.Context) (Capacity, error) {
 	var out Capacity
 	return out, rh.peer().Call(ctx, "host.capacity", hostParams{As: rh.as(ctx)}, &out)
+}
+
+// Reprobe asks the host to run every probe again (the owner's link only:
+// ErrDenied otherwise), for a doctor on a long-lived remote host agent.
+func (rh *RemoteHost) Reprobe(ctx context.Context) ([]Probe, error) {
+	var out []Probe
+	return out, rh.peer().Call(ctx, "host.reprobe", hostParams{As: rh.as(ctx)}, &out)
 }
 
 func (rh *RemoteHost) Health(ctx context.Context) (Health, error) {

@@ -73,7 +73,7 @@ func (bwrapDriver) probe(userns bool) Probe {
 	path, err := exec.LookPath("bwrap")
 	if err != nil {
 		p.Reason = "bwrap (bubblewrap) is not installed"
-		p.Missing = []string{"bwrap"}
+		p.Missing = []string{"bin:bwrap"}
 		return p
 	}
 	if v, err := bwrapVersion(path); err == nil {
@@ -83,7 +83,7 @@ func (bwrapDriver) probe(userns bool) Probe {
 		// checked by the box's own start
 	} else if out, err := exec.Command(path, "--unshare-user", "--ro-bind", "/", "/", "true").CombinedOutput(); err != nil {
 		p.Reason = "bwrap cannot make a user namespace here: " + strings.TrimSpace(string(out))
-		p.Missing = []string{"userns"}
+		p.Missing = []string{"kernel:userns"}
 		if b, _ := os.ReadFile("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"); strings.TrimSpace(string(b)) == "1" {
 			p.Reason += " (AppArmor restricts unprivileged user namespaces)"
 			p.Missing = append(p.Missing, "sysctl:kernel.apparmor_restrict_unprivileged_userns")
@@ -100,16 +100,16 @@ func (bwrapDriver) probe(userns bool) Probe {
 	_, perr := exec.LookPath("pasta")
 	_, terr := os.Stat("/dev/net/tun")
 	if perr != nil {
-		p.Missing = append(p.Missing, "pasta")
+		p.Missing = append(p.Missing, "bin:pasta")
 	}
 	if terr != nil {
-		p.Missing = append(p.Missing, "/dev/net/tun")
+		p.Missing = append(p.Missing, "dev:/dev/net/tun")
 	}
 	switch {
 	case perr != nil || terr != nil:
 		p.Detail = map[string]string{"net.policy": "needs pasta (passt) and /dev/net/tun"}
 	case findNft() == "":
-		p.Missing = append(p.Missing, "nft")
+		p.Missing = append(p.Missing, "bin:nft")
 		p.Detail = map[string]string{"net.policy": "needs nft (nftables): without it egress leaves the LAN reachable"}
 	default:
 		p.Guarantees = append(p.Guarantees, GNetPolicy)
@@ -118,7 +118,7 @@ func (bwrapDriver) probe(userns bool) Probe {
 	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err == nil {
 		p.Guarantees = append(p.Guarantees, GLimitsCgroup)
 	} else {
-		p.Missing = append(p.Missing, "cgroup2")
+		p.Missing = append(p.Missing, "kernel:cgroup2")
 	}
 	return p
 }

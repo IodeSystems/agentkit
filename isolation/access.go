@@ -14,6 +14,24 @@ import (
 	"time"
 )
 
+// IdentityKind says which transport established an Identity: code branches
+// on it, never on an ID's prefix (the prefixes, "unix:1000", "session:x",
+// stay as display and ledger keys).
+type IdentityKind string
+
+const (
+	// InProcess: no transport, a direct call on a LocalHost. An in-process
+	// call's Access.Link is the zero Identity.
+	InProcess IdentityKind = ""
+	// UnixPeer: UnixPeerIdentity, the socket peer's uid.
+	UnixPeer IdentityKind = "unix"
+	// SecureKey: SecureIdentity, a securelink static key.
+	SecureKey IdentityKind = "securelink"
+	// SessionOf: an owner's link acting as a session (WithSession,
+	// RemoteHostOptions.As).
+	SessionOf IdentityKind = "session"
+)
+
 // Identity is who is on a link, as the transport established it.
 type Identity struct {
 	// ID names the caller: "unix:1000", "ssh:SHA256:…", "dun:device/…".
@@ -22,6 +40,9 @@ type Identity struct {
 	// configuration (SetMCPServers) or reach the root box without the
 	// Authorizer's allow.
 	Owner bool `json:"owner,omitempty"`
+	// Kind is the transport that established it. A host's own transport
+	// sets its own value.
+	Kind IdentityKind `json:"kind,omitempty"`
 }
 
 // Access is one operation the Authorizer is asked about, with the whole
@@ -32,8 +53,9 @@ type Access struct {
 	// link's own.
 	Who Identity `json:"who"`
 	// Link is the transport's identity ("unix:<uid>", a securelink key):
-	// the same as Who for a call that names no session. A grant can tell
-	// a session on the owner's link from another uid's link only by it.
+	// the same as Who for a call that names no session, and the zero
+	// Identity (Kind InProcess) for a direct in-process call. A grant tells
+	// a session on the owner's link from another uid's link by it.
 	Link Identity `json:"link"`
 	// TargetLabels are the labels of the box the call reaches (for an
 	// acquire, the Spec's): a grant scoped to a project matches on them.

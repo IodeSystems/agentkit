@@ -8,13 +8,18 @@ package isolation
 // down with the link. The link is carried by HostAgentDial: stdio joined
 // to the socket, so `ssh host limactl shell vm -- box-agent dial <sock>`
 // is a link (aw4: its daemon runs on another machine). dun-agent keeps its
-// own main; this is the same shape, for a host that needs no more.
+// own accept loop or uses HostAgent; HostAgent is the same shape.
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
+	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -32,45 +37,98 @@ type HostAgentConfig struct {
 	Events func(Event) Event
 }
 
-// HostAgentServe serves a LocalHost on a unix socket at path (replacing a
-// stale one, mode 0600) until the listener fails. Each link's identity is
-// its peer's uid: the socket's owner, the VM's user, is Owner.
-func HostAgentServe(path string, cfg HostAgentConfig) error {
-	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSocket != 0 {
-		_ = os.Remove(path)
-	}
-	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
-	if err != nil {
-		return err
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		ln.Close()
-		return err
-	}
-	return serveHostAgent(context.Background(), ln, cfg)
+// HostAgent is a socket host agent as a value: its LocalHost is the
+// caller's (dun-agent's own in-process calls), Serve runs until its ctx
+// ends, and Close releases every box (dun: a signal must end the boxes, not
+// leave them to their orphan timers).
+type HostAgent struct {
+	cfg HostAgentConfig
+	h   *LocalHost
+
+	mu     sync.Mutex
+	lns    map[*net.UnixListener]bool
+	peers  map[*Peer]bool
+	closed bool
 }
 
-// serveHostAgent is HostAgentServe on ln until ctx ends or ln fails.
-func serveHostAgent(ctx context.Context, ln *net.UnixListener, cfg HostAgentConfig) error {
-	defer ln.Close()
+// NewHostAgent makes the LocalHost (an empty cfg.Host.AgentPath is this
+// executable).
+func NewHostAgent(cfg HostAgentConfig) (*HostAgent, error) {
 	if cfg.Host.AgentPath == "" {
 		self, err := os.Executable()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		cfg.Host.AgentPath = self
 	}
 	h, err := NewLocalHost(cfg.Host)
 	if err != nil {
+		return nil, err
+	}
+	return &HostAgent{cfg: cfg, h: h, lns: map[*net.UnixListener]bool{}, peers: map[*Peer]bool{}}, nil
+}
+
+// Host is the agent's LocalHost.
+func (a *HostAgent) Host() *LocalHost { return a.h }
+
+// Serve serves the host on a unix socket at path (mode 0600) until ctx ends
+// (nil) or the listener fails. A socket at path that ANSWERS is another
+// host agent's: Serve returns ErrBusy and removes nothing. Only a socket
+// that refuses (left by a dead agent) is replaced; anything at path that is
+// not a socket is an error. The parent directory is made 0700 when missing;
+// an existing one that group or others can write is refused (another uid
+// could swap the socket).
+func (a *HostAgent) Serve(ctx context.Context, path string) error {
+	if err := socketDir(filepath.Dir(path)); err != nil {
 		return err
 	}
-	defer h.Close()
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.Mode()&os.ModeSocket == 0 {
+			return fmt.Errorf("isolation: %s exists and is not a socket", path)
+		}
+		if c, err := net.Dial("unix", path); err == nil {
+			c.Close()
+			return fmt.Errorf("isolation: another host agent serves %s: %w", path, ErrBusy)
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+	}
+	if len(path) >= maxSocketPath {
+		return fmt.Errorf("isolation: socket path %s is %d bytes, at most %d", path, len(path), maxSocketPath-1)
+	}
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		return err
+	}
+	ln.SetUnlinkOnClose(true)
+	if err := os.Chmod(path, 0o600); err != nil {
+		ln.Close()
+		return err
+	}
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		ln.Close()
+		return ErrClosed
+	}
+	a.lns[ln] = true
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		delete(a.lns, ln)
+		a.mu.Unlock()
+		ln.Close()
+	}()
 	stop := context.AfterFunc(ctx, func() { ln.Close() })
 	defer stop()
 	for {
 		c, err := ln.AcceptUnix()
 		if err != nil {
-			if ctx.Err() != nil {
+			a.mu.Lock()
+			closed := a.closed
+			a.mu.Unlock()
+			if ctx.Err() != nil || closed {
 				return nil
 			}
 			return err
@@ -80,15 +138,73 @@ func serveHostAgent(ctx context.Context, ln *net.UnixListener, cfg HostAgentConf
 			c.Close()
 			continue
 		}
-		if cfg.Accept != nil {
-			if err := cfg.Accept(id); err != nil {
+		if a.cfg.Accept != nil {
+			if err := a.cfg.Accept(id); err != nil {
 				c.Close()
 				continue
 			}
 		}
-		p := ServeHost(c, id, h, ServeHostConfig{Events: cfg.Events})
-		context.AfterFunc(ctx, func() { p.Close() })
+		p := ServeHost(c, id, a.h, ServeHostConfig{Events: a.cfg.Events})
+		a.mu.Lock()
+		a.peers[p] = true
+		a.mu.Unlock()
+		go func() {
+			<-p.Done()
+			a.mu.Lock()
+			delete(a.peers, p)
+			a.mu.Unlock()
+		}()
 	}
+}
+
+// Close stops every Serve, closes every link and releases every box
+// (Discard).
+func (a *HostAgent) Close() error {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil
+	}
+	a.closed = true
+	lns := make([]*net.UnixListener, 0, len(a.lns))
+	for ln := range a.lns {
+		lns = append(lns, ln)
+	}
+	ps := make([]*Peer, 0, len(a.peers))
+	for p := range a.peers {
+		ps = append(ps, p)
+	}
+	a.mu.Unlock()
+	for _, ln := range lns {
+		ln.Close()
+	}
+	for _, p := range ps {
+		p.Close()
+	}
+	return a.h.Close()
+}
+
+// maxSocketPath is sun_path's size on macOS (104; Linux has 108): a longer
+// path is a bare EINVAL from bind, so it is refused with its length first.
+const maxSocketPath = 104
+
+// socketDir makes dir 0700 when it is missing, and refuses one that group
+// or others may write.
+func socketDir(dir string) error {
+	fi, err := os.Stat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return os.MkdirAll(dir, 0o700)
+	}
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("isolation: %s is not a directory", dir)
+	}
+	if fi.Mode().Perm()&0o022 != 0 && fi.Mode()&os.ModeSticky == 0 {
+		return fmt.Errorf("isolation: %s is writable by group or others: %w", dir, ErrDenied)
+	}
+	return nil
 }
 
 // HostAgentDial joins stdin and stdout to the host agent's socket at path
