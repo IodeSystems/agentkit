@@ -113,16 +113,14 @@ func TestARedactedReportKeepsCountsAndDropsWhatIsLeft(t *testing.T) {
 
 func TestEveryUnbuiltHostSettingIsRefused(t *testing.T) {
 	for field, cfg := range map[string]LocalHostConfig{
-		"Leases":           {Leases: []LeaseProvider{nil}},
-		"AllowWhenTainted": {AllowWhenTainted: true},
-		"Taints":           {Taints: taintStore{}},
-		"Docker":           {Docker: DockerConfig{NetHelper: "x@sha256:0"}},
-		"ResourceSample":   {ResourceSample: time.Second},
-		"Lima":             {Lima: LimaConfig{Instance: "default"}},
-		"Policy":           {Policy: HostPolicy{Floor: Policy{Require: []Guarantee{GProcReap}}}},
-		"Declared":         {Declared: &Declaration{By: "k8s"}},
-		"Secrets":          {Secrets: resolver{}},
-		"MCPAuth":          {MCPAuth: mcpAuth{}},
+		"Leases":         {Leases: []LeaseProvider{nil}},
+		"Docker":         {Docker: DockerConfig{NetHelper: "x@sha256:0"}},
+		"ResourceSample": {ResourceSample: time.Second},
+		"Lima":           {Lima: LimaConfig{Instance: "default"}},
+		"Policy":         {Policy: HostPolicy{Floor: Policy{Require: []Guarantee{GProcReap}}}},
+		"Declared":       {Declared: &Declaration{By: "k8s"}},
+		"Secrets":        {Secrets: resolver{}},
+		"MCPAuth":        {MCPAuth: mcpAuth{}},
 	} {
 		_, err := NewLocalHost(cfg)
 		if !errors.Is(err, ErrNotImplemented) || !strings.Contains(err.Error(), field) {
@@ -273,50 +271,6 @@ func TestHostUnavailableIsItsSentinel(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 }
-
-// A release reports, and until the checks are built it says it checked
-// nothing: never Clean, never ErrDirty.
-func TestAReleaseReportsItsChecksAsNotChecked(t *testing.T) {
-	h, evs := newTestHost(t, LocalHostConfig{})
-	b := acquire(t, h, Spec{})
-	rep, err := h.Release(WithIdentity(t.Context(), me), b.ID(), ReleaseOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rep.Box != b.ID() || rep.Clean || !slices.Equal(rep.NotChecked, AllChecks) {
-		t.Fatalf("report %+v", rep)
-	}
-	evs.mu.Lock()
-	defer evs.mu.Unlock()
-	if !slices.ContainsFunc(evs.evs, func(ev Event) bool { return ev.Kind == "box.release" && ev.Cleanup != nil && ev.Cleanup.Box == b.ID() }) {
-		t.Error("the box.release event has no report")
-	}
-}
-
-func TestAOneShotReleaseReportsNotChecked(t *testing.T) {
-	needBwrap(t, NetEgress)
-	one, err := Command(t.Context(), Spec{Kind: KindBwrap, Env: []string{"PATH=/usr/bin:/bin"}}, ExecSpec{Argv: []string{"true"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := one.Cmd.Run(); err != nil {
-		t.Fatal(err)
-	}
-	_, rep, err := one.Release()
-	if err != nil || rep.Clean || !slices.Equal(rep.NotChecked, AllChecks) {
-		t.Fatalf("report %+v, %v", rep, err)
-	}
-	for _, g := range one.Provided.Guarantees {
-		if one.Provided.Provenance[g] != Probed {
-			t.Errorf("%s delivered with provenance %q", g, one.Provided.Provenance[g])
-		}
-	}
-}
-
-type taintStore struct{}
-
-func (taintStore) Load(context.Context) ([]Taint, error) { return nil, nil }
-func (taintStore) Save(context.Context, []Taint) error   { return nil }
 
 type resolver struct{}
 

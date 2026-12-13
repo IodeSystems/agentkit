@@ -10,8 +10,13 @@ package isolation
 // "Not checked" is a third state, neither clean nor dirty: a driver (or a
 // remote, a Lima guest) that cannot run a check says so instead of
 // guessing. It never taints and never returns ErrDirty, and under a fleet it
-// never allows a wipe-reuse (only a Clean report does). Wave 1 returns it
-// from every Release: the checks themselves are wave 2's.
+// never allows a wipe-reuse (only a Clean report does).
+//
+// The bwrap driver runs every check (reap.go): processes left in what the
+// box owns (its process group, its pid and user namespaces, its own
+// cgroup), its scratch and cgroup directory still on disk, and what a
+// process left still listens on. A LocalHost taints itself on a dirty
+// report (host.go: Taints, ClearTaint, AllowWhenTainted, TaintStore).
 
 import (
 	"context"
@@ -22,7 +27,8 @@ import (
 
 // ErrDirty is a Release whose cleanup check RAN and failed: something the
 // box ran or made is still there. A report with checks NotChecked is never
-// ErrDirty.
+// ErrDirty. A tainted LocalHost's Acquire refusal wraps it too (a box here
+// did not clean up), naming the boxes; it crosses a link as itself.
 var ErrDirty = errors.New("isolation: the box did not clean up")
 
 // The checks a CleanupReport runs, as NotChecked names them.
@@ -47,8 +53,10 @@ type CleanupReport struct {
 	// which still holds the caller's own processes.
 	Reaped         bool `json:"reaped"`
 	ScratchRemoved bool `json:"scratch_removed"`
-	// CgroupRemoved is only for a cgroup the box owns; it is not part of
-	// Clean for a borrowed Spec.Cgroup.
+	// CgroupRemoved is only for a cgroup the box owns (made under a
+	// CgroupParent); it is not part of Clean for a borrowed Spec.Cgroup, or
+	// for a box with no cgroup, where it stays false. An owned cgroup that
+	// could not be removed is in PathsLeft.
 	CgroupRemoved bool `json:"cgroup_removed"`
 	// NotChecked names checks this report did not run (AllChecks' names).
 	NotChecked []string `json:"not_checked,omitempty"`

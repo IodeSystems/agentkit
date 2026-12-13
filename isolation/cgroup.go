@@ -178,8 +178,11 @@ func (c *boxCgroup) release(started bool) (Usage, error) {
 
 // kill ends every process in the cgroup (cgroup.kill, 5.14+: it reaches a
 // process that left its group with setsid) and waits until it is empty.
+//
+// Never for an adopted cgroup (Spec.Cgroup): it holds the caller's own
+// processes, and cgroup.kill would end them with the box.
 func (c *boxCgroup) kill() error {
-	if !c.populated() {
+	if c.adopted || !c.populated() {
 		return nil
 	}
 	if err := os.WriteFile(filepath.Join(c.dir, "cgroup.kill"), []byte("1"), 0); err != nil {

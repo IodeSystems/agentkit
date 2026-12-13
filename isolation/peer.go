@@ -363,6 +363,7 @@ var errKinds = []struct {
 }{
 	{"not_found", ErrNotFound}, {"not_implemented", ErrNotImplemented}, {"closed", ErrClosed},
 	{"denied", ErrDenied}, {"busy", ErrBusy}, {"cgroup_unused", ErrCgroupUnused},
+	{"dirty", ErrDirty},
 }
 
 func encodeErr(err error) *rpcError {

@@ -2,6 +2,8 @@ package isolation
 
 import (
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"testing"
 )
@@ -10,6 +12,19 @@ import (
 // `<agent> box`, and the tests pass os.Args[0] as the agent, so no binary
 // is built.
 func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == "listen" {
+		// A leftover for the cleanup tests: listen on loopback, say the
+		// port, live until stdin closes (the test, or the test binary,
+		// ending): it never outlives the run.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "listen:", err)
+			os.Exit(1)
+		}
+		fmt.Println(ln.Addr().(*net.TCPAddr).Port)
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(0)
+	}
 	if len(os.Args) == 2 && os.Args[1] == "box" {
 		if err := BoxAgentMain(); err != nil {
 			fmt.Fprintln(os.Stderr, "box agent:", err)
