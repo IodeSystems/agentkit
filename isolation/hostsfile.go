@@ -2,8 +2,16 @@ package isolation
 
 // A box resolves its own hostname, to loopback only.
 //
-// A bwrap box keeps the host's UTS name (--unshare-uts copies it), and a
-// docker box has the name its driver gave it. Tools look their own name
+// A bwrap box is named the host's hostname, set by bwrap's --hostname
+// (bwrapArgv), and a docker box has the name its driver gave it
+// (--hostname, the holder's when there is one). The bwrap name is SET, not
+// inherited: --unshare-uts copies its parent's name, and under pasta
+// (NetEgress, or any box with domain rules) that parent is pasta's own
+// namespace, which pasta names "pasta-<host>". Inherited, the box was
+// "pasta-<host>" while this file named "<host>", so the box's own name
+// went to DNS after all. One value (hostFacts.hostname) feeds both the
+// --hostname and this file. lima's guest runs the bwrap driver, so the
+// same holds there, with the guest's hostname. Tools look their own name
 // up and treat a failure as fatal (Java's InetAddress.getLocalHost, MPI,
 // `hostname -f`): measured (corrallm, a boxed GPU build) as a
 // net.dns-deny of the host's name from a domain-allowlist box, and in a
