@@ -67,10 +67,11 @@ func (p HostPolicy) IsZero() bool {
 		len(p.Floor.Accept) == 0 && len(p.Mounts) == 0 && p.Filter == nil && len(p.Resources) == 0
 }
 
-// NamedMount is one host directory (or docker volume prefix) a Spec reaches
-// by name.
+// NamedMount is one host directory a Spec reaches by name.
 type NamedMount struct {
-	// Src is a host directory (bwrap, lima) or volume name prefix (docker).
+	// Src is a host directory, for every kind: a docker box gets the keyed
+	// directory as a bind, like bwrap (no volume a release would have to
+	// find and remove).
 	Src string `json:"src"`
 	Dst string `json:"dst,omitempty"` // default Src
 	RW  bool   `json:"rw,omitempty"`

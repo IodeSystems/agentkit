@@ -118,6 +118,14 @@ type lookupRef struct {
 // parseLookupRef normalizes the forms a message spells a ref in. dir and
 // home resolve relative paths and "~".
 func parseLookupRef(ref, dir, home string) lookupRef {
+	return parseLookupRefAs(ref, dir, home, "")
+}
+
+// parseLookupRefAs is parseLookupRef for a scope whose hostname is
+// hostname ("" = this process's): a bare name:N is an address when the
+// name is the SCOPE's, which a server of a box with a name of its own
+// (docker) must not read off its own machine.
+func parseLookupRefAs(ref, dir, home, hostname string) lookupRef {
 	s := strings.TrimSpace(ref)
 	switch {
 	case strings.HasPrefix(s, "http://"), strings.HasPrefix(s, "https://"):
@@ -156,7 +164,7 @@ func parseLookupRef(ref, dir, home string) lookupRef {
 	// host would be "not a local address" anyway. Found.Kind says which way
 	// it was read (file or dir; tcp or http).
 	if h, p, err := net.SplitHostPort(s); err == nil && !strings.ContainsRune(h, '/') && h != "" &&
-		(net.ParseIP(h) != nil || localHost(h)) {
+		(net.ParseIP(h) != nil || localHostAs(h, hostname)) {
 		if n, err := strconv.Atoi(p); err == nil && n > 0 && n < 65536 {
 			return lookupRef{network: true, host: h, port: n}
 		}
@@ -193,7 +201,12 @@ func parseLookupRef(ref, dir, home string) lookupRef {
 }
 
 // localHost reports whether host names this scope's loopback.
-func localHost(host string) bool {
+func localHost(host string) bool { return localHostAs(host, "") }
+
+// localHostAs is localHost for a scope named hostname; "" is this
+// process's own name (os.Hostname), right for a scope in this process's
+// UTS namespace and for a box that shares the host's name (bwrap).
+func localHostAs(host, hostname string) bool {
 	switch strings.ToLower(host) {
 	case "localhost", "127.0.0.1", "::1", "0.0.0.0", "::":
 		return true
@@ -201,10 +214,10 @@ func localHost(host string) bool {
 	if ip := net.ParseIP(host); ip != nil {
 		return ip.IsLoopback()
 	}
-	if hn, err := os.Hostname(); err == nil && strings.EqualFold(host, hn) {
-		return true
+	if hostname == "" {
+		hostname, _ = os.Hostname()
 	}
-	return false
+	return hostname != "" && strings.EqualFold(host, hostname)
 }
 
 // listenersOf is what LocalScope.Listeners reads; a test replaces it to
@@ -515,8 +528,10 @@ func (s *server) lookup(ctx context.Context, p *Peer, in lookupParams) ([]Found,
 	var pass []string
 	var at []int
 	for i, r := range in.Refs {
-		lr := parseLookupRef(r, "/", "/")
-		if lr.network && localHost(lr.host) {
+		// The box's own name, not this process's: a docker box answers to
+		// its container's hostname (ServeConfig.Hostname).
+		lr := parseLookupRefAs(r, "/", "/", s.cfg.Hostname)
+		if lr.network && localHostAs(lr.host, s.cfg.Hostname) {
 			denied := false
 			for _, ip := range candidates(lr.host) {
 				addr := "tcp:" + net.JoinHostPort(ip.String(), strconv.Itoa(lr.port))

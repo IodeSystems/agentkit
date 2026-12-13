@@ -205,20 +205,25 @@ Start:
   1. a holder container (the NetHelper image, `sleep`), which owns the box's netns;
   2. the NetHelper loads the egress table in that netns, then READS IT BACK (`nft list table inet box`) and
      compares; a mismatch or failure stops the start, nothing runs;
-  3. the box joins it: `docker run -i --rm --init --network container:<holder> --cap-drop ALL
-     --security-opt no-new-privileges --label agentkit.isolation.host=<hostID> --label
-     agentkit.isolation.box=<boxID> --tmpfs /tmp --tmpfs /run/isolation ... <Image> /.isolation/box-agent
-     box`. The link is its stdio. The box is the container's userns root, which is the host user.
+  3. the box joins it: `docker create -i --rm --init --network container:<holder> --cap-drop ALL
+     --security-opt no-new-privileges --log-driver none --user 0:0 --label agentkit.isolation.host=<hostID> --label
+     agentkit.isolation.box=<boxID> --tmpfs /tmp --tmpfs /run/isolation ... --entrypoint /.isolation/box-agent
+     <Image> box`, then `docker start -a -i` (as built: create's errors are a refusal before anything ran). The
+     link is the attach's stdio. The box is the container's userns root, which is the host user.
 - Network: NetNone gives the holder `--network none`. NetEgress gives it the default bridge (rootlesskit or
   slirp) plus the table. The table is `egressTable(allow)` from bwrap.go, the same rules, with Rules allows
   ahead of the reject: the gateway (10.0.2.2), the host's own addresses and RFC 1918/ULA/link-local are refused
-  unless a Rule allows them. Nothing is published (no `-p`).
-- Mounts: The Tree is bind-mounted read-write, Mounts are bind-mounted, named mounts (§6) are docker volumes
-  `agentkit-<scopekey>-<name>`, and no other host path is.
-- Limits: `--memory` (MemoryMax), `--memory-reservation` (MemoryHigh), `--cpu-shares` (CPUWeight scaled),
-  `--pids-limit`. `Spec.Cgroup` is refused; `CgroupParent` maps to `--cgroup-parent` under the user slice.
-- Usage comes from `docker stats --no-stream` (cpu, mem), and memory.peak from the container's cgroup when it
-  can be read, else NotMeasured.
+  unless a Rule allows them. Nothing is published (no `-p`). As built: the container's resolvers (from the
+  resolv.conf docker writes, 10.0.2.3 here) are let through on port 53 only, in place of pasta's DNS address.
+- Mounts: The Tree is bind-mounted read-write, Mounts are bind-mounted, named mounts (§6) are binds of their keyed
+  host directories (as built, F1: the same keying as bwrap, and no volume a release must find), and no other host
+  path is. Overlays are refused (no capability to mount one).
+- Limits: `--memory` and `--memory-swap` (MemoryMax), `--cpu-shares` (CPUWeight, through runc's shares-to-weight
+  map), `--pids-limit`, each read back from the container's cgroup at start (a mismatch fails the start).
+  MemoryHigh is refused (as built: `--memory-reservation` is memory.low on cgroup v2, not memory.high).
+  `Spec.Cgroup` is refused; `CgroupParent` maps to `--cgroup-parent` under the user slice.
+- Usage comes from the container's cgroup (cpu.stat, memory.peak, memory.current, memory.stat) when it can be
+  read, else `docker stats --no-stream` for memory and the rest NotMeasured.
 - The reaper removes containers (and holders and sidecars) only of a host instance that is DEAD by real
   liveness. Each host instance holds an flock on `<state dir>/instance-<id>.lock` while it lives, and the lock
   file records pid plus start time. Dead means the lock can be taken, or the pid's start time differs. "Not my

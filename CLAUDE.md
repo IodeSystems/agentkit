@@ -43,7 +43,8 @@ cmd/toolfmt/     stdin→stdout CLI over agent/toolfmt (tightc's conformance tes
 ragnotify/       parses a retrieval MCP server's hits into []agent.DocHit (ParseHits).
 anthropicadmin/  an Anthropic org's real spend, by Admin key or `ant` login. Used by dun.
 isolation/       the shared isolation layer for dun and aw4: Driver (bwrap boxes:
-                 pasta + nft egress, cgroups, landlock), Scope (exec, fs, net,
+                 pasta + nft egress, cgroups, landlock; rootless docker
+                 containers of a pinned image, docker.go, via the CLI), Scope (exec, fs, net,
                  MCP) served over a link (ServeScope, ServeHost/RemoteHost),
                  Policy → Resolve, Probes. Boxes are Linux; the package and its
                  client side build and test on macOS too (sys_linux.go /

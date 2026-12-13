@@ -119,6 +119,49 @@ type hostRules struct {
 	floor    Policy
 	declared *Declaration
 	verified map[int]string
+	// drivers are the host's own drivers, by kind, in place of the
+	// registered ones: a driver configured per host (its docker, by
+	// LocalHostConfig.Docker) probes and starts with that host's config.
+	drivers map[Kind]Driver
+}
+
+// driver is k's driver for this pick: the host's own, else the registered.
+func (hr *hostRules) driver(k Kind) Driver {
+	if d := hr.drivers[k]; d != nil {
+		return d
+	}
+	return driverOf(k)
+}
+
+// probe is k's cached probe for this pick: a host driver keeps its own
+// cache (its config is the host's, not the process's).
+func (hr *hostRules) probe(k Kind) Probe {
+	if c, ok := hr.drivers[k].(cachedProber); ok {
+		p := c.cachedProbe()
+		p.Kind = k
+		return p
+	}
+	return probeKind(k)
+}
+
+// cachedProber is a host's own driver, which caches its probe itself.
+type cachedProber interface{ cachedProbe() Probe }
+
+// boxNarrower is a driver that narrows a probe further for one box, by
+// facts only it knows (docker: an Image is required, net.policy only for
+// the network mode its probe measured). narrow (narrow.go) runs first.
+type boxNarrower interface {
+	narrowBox(p Probe, spec Spec) Probe
+}
+
+// forBox is p as a box with spec gets it from d: the shared narrowing,
+// the image rule (Spec.Image is docker's alone), then d's own.
+func forBox(d Driver, p Probe, spec Spec, hr *hostRules) Probe {
+	p = imageRule(narrow(declare(p, hr.declared), spec, hr.verified), spec)
+	if bn, ok := d.(boxNarrower); ok {
+		p = bn.narrowBox(p, spec)
+	}
+	return p
 }
 
 // pick resolves spec's provider and re-probes it: what Create and Command
@@ -134,6 +177,13 @@ func pick(spec Spec, hr *hostRules) (Resolution, Probe, error) {
 	var me *UnmetError
 	if (errors.As(err, &ue) || errors.As(err, &me)) && autoReprobe() {
 		clearProbes()
+		if hr != nil {
+			for _, d := range hr.drivers {
+				if c, ok := d.(interface{ clearProbe() }); ok {
+					c.clearProbe()
+				}
+			}
+		}
 		return pickOnce(spec, hr)
 	}
 	return res, p, err
@@ -183,7 +233,7 @@ func pickOnce(spec Spec, hr *hostRules) (Resolution, Probe, error) {
 	}
 	providers := pol.Providers
 	if spec.Kind != "" {
-		if driverOf(spec.Kind) == nil {
+		if hr.driver(spec.Kind) == nil {
 			return Resolution{}, Probe{}, &UnavailableError{Kind: spec.Kind, Reason: "no such provider"}
 		}
 		// An explicit kind is the policy's only provider.
@@ -202,7 +252,7 @@ func pickOnce(spec Spec, hr *hostRules) (Resolution, Probe, error) {
 		}
 	}
 	if spec.Kind != "" {
-		if p := probeOf(spec.Kind); !p.Available {
+		if p := hr.probe(spec.Kind); !p.Available {
 			return Resolution{}, Probe{}, &UnavailableError{Kind: spec.Kind, Reason: p.Reason}
 		}
 	}
@@ -211,15 +261,27 @@ func pickOnce(spec Spec, hr *hostRules) (Resolution, Probe, error) {
 		prefer:    append(needsOf(pol.Prefer, pol.Accept, false), needsOf(hr.floor.Prefer, hr.floor.Accept, true)...),
 		providers: providers,
 	}
-	probes := probesFor(Policy{Providers: providers})
-	for i := range probes {
-		probes[i] = narrow(declare(probes[i], hr.declared), spec, hr.verified)
+	// Only the providers named, when they are (probesFor); each as the
+	// host's own driver probes it.
+	kinds := providers
+	if len(kinds) == 0 {
+		kinds = registeredKinds()
+	}
+	probes := make([]Probe, 0, len(kinds))
+	for _, k := range kinds {
+		p := forBox(hr.driver(k), hr.probe(k), spec, hr)
+		if k == spec.Kind && !p.Available {
+			// The kind is here, but not for this box (narrowBox, imageRule):
+			// say why, not "nothing meets the policy".
+			return Resolution{}, Probe{}, &UnavailableError{Kind: k, Reason: p.Reason}
+		}
+		probes = append(probes, p)
 	}
 	res, err := resolve(a, probes, hostDistro(), InstallSteps)
 	if err != nil {
 		return Resolution{}, Probe{}, err
 	}
-	d := driverOf(res.Kind)
+	d := hr.driver(res.Kind)
 	var fresh Probe
 	if r, ok := d.(Reprober); ok {
 		fresh = r.Reprobe()
@@ -227,7 +289,7 @@ func pickOnce(spec Spec, hr *hostRules) (Resolution, Probe, error) {
 		fresh = d.Probe()
 	}
 	fresh.Kind = res.Kind
-	fresh = narrow(declare(fresh, hr.declared), spec, hr.verified)
+	fresh = forBox(d, fresh, spec, hr)
 	if !fresh.Available {
 		return Resolution{}, Probe{}, &UnavailableError{Kind: res.Kind, Reason: fresh.Reason}
 	}

@@ -43,6 +43,11 @@ type ServeConfig struct {
 	// (Owner is ignored), so EVERY call from anyone else is Sideways, for
 	// the Authorizer; exec and fs ones as OpRootExec.
 	Root bool
+	// Hostname is the scope's own hostname, as Lookup inside it reads it
+	// (BoxInfo.Hostname: a docker box's container name); "" is this
+	// process's. The lookup gate decides which refs name the scope's
+	// loopback by it, so a ref the box takes as local is gated as a dial.
+	Hostname string
 	// Labels are the scope's box's labels (Access.TargetLabels).
 	Labels     map[string]string
 	Guarantees []Guarantee
