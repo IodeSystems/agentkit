@@ -37,7 +37,9 @@ func ServeBoxAgent(rw io.ReadWriteCloser, cfg LocalConfig) error {
 			if err := json.Unmarshal(raw, &c); err != nil {
 				return err
 			}
-			s.apply(c)
+			if err := s.apply(c); err != nil {
+				return err
+			}
 			wss.setScratch(c.Scratch)
 			return nil
 		}})
@@ -61,6 +63,14 @@ type BoxAgentConfig struct {
 	// the driver; "" keeps the box agent's own (LocalConfig.Scratch), and
 	// with neither a workspace is refused, never put in a shared /tmp.
 	Scratch string `json:"scratch,omitempty"`
+	// Secrets and SecretFiles are the box's own secrets, for its life
+	// (Spec.SecretRefs, resolved by the host at Acquire): Secrets KEY=VALUE
+	// on top of the scope's env for every exec, SecretFiles written 0400
+	// under SecretDir. Every value is masked in the box's output and
+	// record. Set by the host per box; a host's config that sets them puts
+	// them in every box.
+	Secrets     []string          `json:"secrets,omitempty"`
+	SecretFiles map[string]string `json:"secret_files,omitempty"`
 }
 
 // StdioLink is a process's stdin and stdout as one link: a custom box

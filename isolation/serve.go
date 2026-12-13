@@ -96,7 +96,7 @@ var recordedOps = map[string]bool{
 	"exec.start": true, "exec.job": true, "fs.write": true, "fs.remove": true, "fs.put": true,
 	"fs.get": true, "fs.edit": true, "tree.push": true, "tree.changes": true,
 	"net.dial": true, "net.expose": true, "mcp.open": true, "mcp.set": true,
-	"workspace.start": true, "workspace.end": true,
+	"workspace.start": true, "workspace.end": true, OpSecretUse: true,
 }
 
 // ownerOnly ops change configuration.
@@ -140,7 +140,11 @@ func (s *server) gate(ctx context.Context, p *Peer, op, target string, extra fun
 		err = authorize(ctx, s.cfg.Authorizer, s.cfg.Decisions, a)
 	}
 	if s.cfg.Events != nil && (recordedOps[op] || err != nil) {
-		ev := Event{Kind: "access", Access: &a, Unconfined: unconfined}
+		kind := "access"
+		if op == OpSecretUse {
+			kind = "secret.use" // by ref only: Target is the Ref
+		}
+		ev := Event{Kind: kind, Access: &a, Unconfined: unconfined}
 		if err != nil {
 			ev.Denied = err.Error()
 		}
@@ -221,6 +225,26 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 		if err := s.gate(ctx, p, method, in.Spec.Argv[0], nil); err != nil {
 			return nil, err
 		}
+		// Each SecretRef is its own decision (OpSecretUse, Target the
+		// Ref), recorded by ref only, before anything is resolved; the
+		// host that resolves them is told so and does not ask again. The
+		// exec's ctx carries who asked, for the host's own record.
+		execCtx := linkCtx(p)
+		if refs := in.Spec.SecretRefs; len(refs) > 0 {
+			if err := checkSecretRefs(refs); err != nil {
+				return nil, err
+			}
+			for _, r := range refs {
+				if err := s.gate(ctx, p, OpSecretUse, r.Ref, nil); err != nil {
+					return nil, err
+				}
+			}
+			id := p.Identity
+			if s.who != nil {
+				id = *s.who
+			}
+			execCtx = withSecretsGated(WithIdentity(withLink(execCtx, p.Identity), id))
+		}
 		spec := in.Spec
 		var outs []*Stream
 		var stdin *Stream
@@ -238,7 +262,7 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 		}
 		// The exec outlives this call (Wait is its own), so its ctx is the
 		// link's, not the call's.
-		proc, err := s.cfg.Scope.Exec(linkCtx(p), spec)
+		proc, err := s.cfg.Scope.Exec(execCtx, spec)
 		if err != nil {
 			return nil, err
 		}

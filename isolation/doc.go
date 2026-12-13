@@ -56,6 +56,28 @@
 // Locating and authenticating the far end (a unix socket, ssh, dun's relay)
 // is the implementor's job: this package never dials.
 //
+// # Secrets
+//
+// A secret reaches a box as a value (ExecSpec.Secrets, SecretFiles) or by
+// reference (Spec.SecretRefs, ExecSpec.SecretRefs: secret.go). A ref is
+// resolved at the LocalHost that owns the box (LocalHostConfig.Secrets,
+// isolation/secretstore for Env, File and 1Password backends), after an
+// OpSecretUse decision per ref, recorded by ref only, so the client of a
+// RemoteHost never holds a value. Values go in as env, or as 0400 files on
+// the box's own tmpfs under SecretDir, which fs.* refuses and which an
+// exec's files leave when it ends.
+//
+// Every delivered value is MASKED, on by default, in what flows back from
+// the box: an exec's stdout and stderr, a job's ring and its replay, and
+// the box's record ("***"; mask.go). It catches the value, its base64
+// (and the base64 of `echo "$S" | base64`) and its URL-escaped forms, even
+// split across writes. It does NOT catch any other encoding (hex, JSON or
+// shell escaping, compression, base64 wrapped across lines), nor base64 of
+// a larger blob that holds the value past its start (the alignment
+// differs), nor a value a process copies into a file that is then read by
+// fs.* or brought back by tree.changes. Masking is a backstop to egress
+// rules, not a wall: a box that holds a value can get it out.
+//
 // # Dependencies
 //
 // Standard library only, like the rest of agentkit (CLAUDE.md invariant 0).

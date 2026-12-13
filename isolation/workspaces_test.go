@@ -64,6 +64,9 @@ func (d procDriver) Start(ctx context.Context, spec Spec, agent string) (*Starte
 	if !d.noScratch {
 		cmd.Env = append(cmd.Env, testScratchEnv+"="+scratch)
 	}
+	if sd := os.Getenv(testSecretDirEnv); sd != "" {
+		cmd.Env = append(cmd.Env, testSecretDirEnv+"="+sd) // secret_test.go
+	}
 	cmd.Dir = scratch
 	if spec.Tree != "" {
 		cmd.Dir = spec.Tree
@@ -392,7 +395,7 @@ func TestAWorkspaceExecGetsTheBoxEnvThenItsOwnThenTheGrantsThenTheExecs(t *testi
 	}
 	p.Wait()
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 2 || lines[0] != "ws grant exec hunter2" {
+	if len(lines) != 2 || lines[0] != "ws grant exec ***" {
 		t.Fatalf("env: %q", out.String())
 	}
 	if !strings.Contains(lines[1], filepath.Join("ws-tmp", "w")) {

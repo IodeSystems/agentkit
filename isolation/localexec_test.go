@@ -75,7 +75,7 @@ func TestStdoutAndStderrStreamSeparatelyAndTheExitCodeIsTheCommands(t *testing.T
 
 func TestTheEnvStartsEmptyAndTheEnginesOwnIsNotInherited(t *testing.T) {
 	t.Setenv("ISOLATION_LEAK", "x")
-	st, out, _ := run(t, engine(), ExecSpec{Argv: []string{"env"}, Env: []string{"A=1"}, Secrets: []string{"S=2"}})
+	st, out, _ := run(t, engine(), ExecSpec{Argv: []string{"env"}, Env: []string{"A=1"}, Secrets: []string{"S=2"}, NoMask: true})
 	if st.Code != 0 || strings.Contains(out, "ISOLATION_LEAK") || !strings.Contains(out, "A=1") || !strings.Contains(out, "S=2") {
 		t.Errorf("%q", out)
 	}

@@ -15,6 +15,11 @@ import (
 const recordKeep = 4096
 
 type record struct {
+	// secrets is every value delivered in the box (mask.go): each event
+	// is masked with them before it is kept, so neither a replay nor a
+	// subscriber ever sees one.
+	secrets secretSet
+
 	mu   sync.Mutex
 	seq  int64
 	ring []Event
@@ -25,6 +30,7 @@ func newRecord() *record { return &record{subs: map[chan struct{}]struct{}{}} }
 
 // add numbers ev and keeps it.
 func (r *record) add(ev Event) Event {
+	ev = maskEvent(r.secrets.masker(), ev)
 	r.mu.Lock()
 	r.seq++
 	ev.Seq = r.seq
