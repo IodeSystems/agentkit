@@ -633,7 +633,18 @@ func (p *Peer) streamFrame(method string, raw json.RawMessage) {
 	p.smu.Lock()
 	s := p.streams[m.ID]
 	if s == nil {
-		if method != "stream.data" || !p.isFarID(m.ID) || p.farIDGone(m.ID) {
+		// A close is held as data is. It is often the FIRST frame on a
+		// stream: a sender refused before it flushed a byte (a tree the
+		// host's limiter stopped inside gzip's buffer, a source that
+		// failed) or an empty one (an empty Put, a bare CloseWrite), and
+		// the sender writes it the moment it has it, while the call that
+		// names the stream is still on its way or its handler not yet
+		// running. Dropped as late, the handler read a stream that never
+		// ended and the call hung. A reset (Close) is held too, and
+		// forgotten at once below, so AcceptStream finds it gone.
+		// Credit is not: it answers bytes this end sent, which only a
+		// named stream can have.
+		if method == "stream.credit" || !p.isFarID(m.ID) || p.farIDGone(m.ID) {
 			// One of ours we forgot, or a far stream already gone: late.
 			p.smu.Unlock()
 			return
@@ -643,7 +654,7 @@ func (p *Peer) streamFrame(method string, raw json.RawMessage) {
 			p.fail(fmt.Errorf("isolation: the far end opened over %d streams no call named", maxHeldStreams))
 			return
 		}
-		// Data can beat the call that names the stream: hold it.
+		// Data or a close can beat the call that names the stream: hold it.
 		s = &Stream{p: p, id: m.ID, credit: p.window()}
 		s.cond = sync.NewCond(&s.mu)
 		p.streams[m.ID] = s

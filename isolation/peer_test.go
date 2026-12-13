@@ -8,7 +8,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"testing"
+	"time"
 )
 
 // pair is a client and a server peer over an in-memory link.
@@ -217,5 +219,60 @@ func TestClosingTheLinkFailsPendingCalls(t *testing.T) {
 	s.Close()
 	if err := <-errc; !errors.Is(err, ErrClosed) {
 		t.Errorf("got %v", err)
+	}
+}
+
+// A sender's close can reach the far end before the call that names its
+// stream does: a refused tree (the host's limiter stops it before a frame
+// of the gzip buffer was flushed) is a stream.close and no data, sent
+// while tree.push to the box is still on its way, and an empty Put or
+// Apply is a bare CloseWrite. The close was dropped as late, so the
+// handler that named the stream read forever and the call never ended
+// (the TestATreeOverTheHostsLimitLeavesNothingInTheBox hang). The ping
+// makes the order certain: the far read loop has taken the close before
+// the call that names the stream runs.
+func TestACloseThatBeatsTheCallNamingItsStreamIsNotLost(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		close func(*Stream)
+		want  string
+	}{
+		{"refused", func(s *Stream) { s.CloseWithError(errors.New("over the limit")) }, "over the limit"},
+		{"empty", func(s *Stream) { s.CloseWrite() }, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cl, _ := pair(t, func(ctx context.Context, p *Peer, m string, params json.RawMessage) (any, error) {
+				if m == "ping" {
+					return "pong", nil
+				}
+				var in struct{ Stream uint64 }
+				json.Unmarshal(params, &in)
+				s := p.AcceptStream(in.Stream, false)
+				defer s.Close()
+				b, err := io.ReadAll(s)
+				if err != nil {
+					return nil, err
+				}
+				return len(b), nil
+			})
+			s := cl.OpenStream(false)
+			defer s.Close()
+			c.close(s)
+			if err := cl.Call(t.Context(), "ping", nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			var n int
+			err := cl.Call(ctx, "sink", map[string]uint64{"stream": s.ID()}, &n)
+			switch {
+			case errors.Is(err, context.DeadlineExceeded):
+				t.Fatal("the handler never saw the close: it read until the deadline")
+			case c.want == "" && (err != nil || n != 0):
+				t.Fatalf("an empty stream: %d bytes, %v", n, err)
+			case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
+				t.Fatalf("got %v, want the sender's error %q", err, c.want)
+			}
+		})
 	}
 }

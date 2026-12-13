@@ -241,9 +241,13 @@ func TestTheWindowIsTheSmallerOfTheTwoEnds(t *testing.T) {
 }
 
 // bigFile is a tar of a few small files and then one of size zeros,
-// written as it is read.
-func bigFileTar(size int64) io.Reader {
+// written as it is read. A push stopped at a limit stops reading it, so
+// the test's end closes the reader: else the writer stays blocked on its
+// next 1 MiB and leaks (it is what a hung run's goroutine dump showed in
+// io.(*pipe).write, a bystander, not the hang).
+func bigFileTar(t *testing.T, size int64) io.Reader {
 	pr, pw := io.Pipe()
+	t.Cleanup(func() { pr.Close() })
 	go func() {
 		tw := tar.NewWriter(pw)
 		for _, n := range []string{"a", "d/b"} {
@@ -278,7 +282,7 @@ func TestADecompressionBombStopsAtTheLimitAndLeavesNothing(t *testing.T) {
 		cli  peerConfig
 		tar  func(t *testing.T) io.Reader
 	}{
-		{"bytes, gzipped", newPeerConfig(LinkOptions{}), func(*testing.T) io.Reader { return bigFileTar(256 << 20) }},
+		{"bytes, gzipped", newPeerConfig(LinkOptions{}), func(t *testing.T) io.Reader { return bigFileTar(t, 256<<20) }},
 		{"files, gzipped", newPeerConfig(LinkOptions{}), func(t *testing.T) io.Reader { return manyFilesTar(t, 1000) }},
 		{"files, plain", legacyConfig(), func(t *testing.T) io.Reader { return manyFilesTar(t, 1000) }},
 	} {
@@ -412,5 +416,34 @@ func TestATreeOverTheHostsLimitLeavesNothingInTheBox(t *testing.T) {
 	}
 	if err := b.PushTree(t.Context(), dir, manyFilesTar(t, 40)); err != nil {
 		t.Errorf("a push under the limit: %v", err)
+	}
+}
+
+// failingReader fails its first Read: a source the sender stops on before
+// it wrote a byte.
+type failingReader struct{ err error }
+
+func (f failingReader) Read([]byte) (int, error) { return 0, f.err }
+
+// What a RemoteScope sends as a bare close, with no data before it, ends
+// the far end's call: an empty Put (its CloseWrite races the fs.put call
+// to the far end) and a push whose source fails at once (as the host's
+// limiter does to its push to the box when it stops a tree before gzip
+// flushed a frame). Each hung, at random, until the close was held for
+// the call that names its stream (TestACloseThatBeatsTheCallNamingItsStreamIsNotLost
+// is the deterministic one).
+func TestAnEmptyPutAndAPushStoppedBeforeItsFirstByteEnd(t *testing.T) {
+	l := newTreeLink(t, newPeerConfig(LinkOptions{}), newPeerConfig(LinkOptions{}))
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	for i := range 20 {
+		p := filepath.Join(l.dir, fmt.Sprintf("empty%d", i))
+		if sum, err := l.r.Put(ctx, p, bytes.NewReader(nil), 0o644); err != nil || sum.Size != 0 {
+			t.Fatalf("an empty put: %+v %v", sum, err)
+		}
+		stop := fmt.Errorf("%w: stopped at once", ErrTreeLimit)
+		if err := l.r.PushTree(ctx, filepath.Join(l.dir, fmt.Sprintf("t%d", i)), failingReader{stop}); err == nil || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a push stopped before its first byte: %v", err)
+		}
 	}
 }

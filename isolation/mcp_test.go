@@ -40,6 +40,7 @@ type corpMCP struct {
 	deletes   int
 	rejected  int
 	gets      int
+	paths     []string // every request's path, as the server read it
 }
 
 const corpChallenge = `Bearer resource_metadata="https://corp.example/.well-known/oauth-protected-resource", scope="mcp"`
@@ -81,6 +82,7 @@ func (f *corpMCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.Unmarshal(b, &msg)
 	f.mu.Lock()
+	f.paths = append(f.paths, r.URL.Path)
 	f.headers = append(f.headers, r.Header.Clone())
 	if r.Method == http.MethodPost {
 		f.attempts[msg.Method]++
@@ -443,16 +445,39 @@ func TestAnHTTPServerIsReachedOnlyThroughTheHostAgent(t *testing.T) {
 		t.Fatal("the server saw no connection: the call did not go through the relay")
 	}
 	// The raw dial a "dial" server offers is refused for it: never a
-	// fallback to connecting from the caller's side.
+	// fallback to connecting from the caller's side. A dial that reached
+	// the server would carry what its stream carries, so the stream
+	// carries a request of its own, to a path the relay never asks for
+	// (it posts to the server's URL, "/"). Counting connections cannot
+	// tell the two apart: the relay's notifications/initialized and its
+	// GET stream go out beside this, each free to open a connection, and
+	// Go's transport dials spares it may never use.
+	const probe = "/via-mcp-dial"
 	st := root.(*remoteBox).c().p.OpenStream(false)
 	defer st.Close()
+	if _, err := io.WriteString(st, "GET "+probe+" HTTP/1.1\r\nHost: corp\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err) // held at the far end until the call names the stream
+	}
 	err = root.(*remoteBox).call(t.Context(), "mcp.dial", map[string]any{"name": "corp", "stream": st.ID()}, nil)
 	if err == nil || !strings.Contains(err.Error(), "never dialed") {
 		t.Errorf("mcp.dial on an http server: %v", err)
 	}
+	if err == nil {
+		// It was dialed: the server's answer to the probe (Connection:
+		// close) ends the stream, so its path is in by then.
+		read := make(chan struct{})
+		go func() { io.Copy(io.Discard, st); close(read) }()
+		select {
+		case <-read:
+		case <-time.After(10 * time.Second):
+			t.Error("mcp.dial answered, and its stream carried nothing back")
+		}
+	}
 	c.f.mu.Lock()
-	if c.f.dials != dials {
-		t.Errorf("mcp.dial reached the server: %d connections, was %d", c.f.dials, dials)
+	for _, p := range c.f.paths {
+		if p != "/" {
+			t.Errorf("mcp.dial reached the server: it served %q", p)
+		}
 	}
 	c.f.mu.Unlock()
 
