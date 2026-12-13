@@ -1,0 +1,390 @@
+// Command boxrun runs one heavy command (go test ./..., a build) in an
+// agentkit isolation box, under a machine-wide budget of slots.
+//
+//	boxrun [flags] -- cmd args...
+//	boxrun -status
+//
+// Why it exists: on a shared dev machine many agent sessions each run
+// `go test ./...` at full parallelism at once, and the machine sat at load
+// 110 on 24 cores. Every run was slower than if they had taken turns.
+// boxrun makes them take turns (N slots, flock files every process on the
+// machine agrees on: slots.go) and makes each one fit its turn (a cgroup
+// capped at -cpus with GOMAXPROCS and -p to match: cgroup.go, env.go). It
+// is also agentkit dogfooding its own isolation layer: the command runs in
+// a bwrap box from isolation.LocalHost, with the current directory as the
+// writable tree, no network by default, and the Go caches mounted in.
+//
+// boxrun is its own box agent: isolation starts `<boxrun> box` as each
+// box's first process, so main serves that before anything else.
+//
+// Exit status: the command's own code (128+signal when a signal ended it).
+// 125 is boxrun's: it could not run the command (no slot dir, no box here,
+// the box never started it), the same "never ran" code as the isolation
+// exec contract.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/iodesystems/agentkit/isolation"
+)
+
+// exitNeverRan is boxrun's own failure: the command did not run.
+const exitNeverRan = isolation.ExitBootstrap
+
+func main() {
+	isolation.MaybeServeBoxAgent() // `boxrun box`: serve the box, exit
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "boxrun:", err)
+		os.Exit(exitNeverRan)
+	}
+	code := run(ctx, os.Args[1:], env{os.Getenv, os.Environ()}, cwd, os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
+}
+
+// env is the caller's environment, a parameter so tests set their own.
+type env struct {
+	get func(string) string
+	all []string
+}
+
+type stringsFlag []string
+
+func (s *stringsFlag) String() string     { return strings.Join(*s, ",") }
+func (s *stringsFlag) Set(v string) error { *s = append(*s, v); return nil }
+
+type options struct {
+	slots    int
+	slotDir  string
+	cpus     int
+	mem      int64
+	pids     int64
+	weight   int64
+	net      string
+	host     bool
+	status   bool
+	tree     string
+	verbose  bool
+	extraEnv stringsFlag
+	ro, rw   stringsFlag
+	argv     []string
+}
+
+func parse(args []string, e env, stderr io.Writer) (options, error) {
+	var o options
+	fs := flag.NewFlagSet("boxrun", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, "usage: boxrun [flags] -- cmd args...\n       boxrun -status")
+		fs.PrintDefaults()
+	}
+	defSlots := max(1, runtime.NumCPU()/4)
+	if v := e.get("BOXRUN_SLOTS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return o, fmt.Errorf("BOXRUN_SLOTS=%q: want a positive integer", v)
+		}
+		defSlots = n
+	}
+	fs.IntVar(&o.slots, "slots", defSlots, "machine-wide slots (env BOXRUN_SLOTS; default nproc/4)")
+	fs.StringVar(&o.slotDir, "slot-dir", defaultSlotDir(e.get), "directory of the slot files")
+	fs.IntVar(&o.cpus, "cpus", 4, "CPUs the command may use: cpu.max, GOMAXPROCS, go -p (0: no cap)")
+	mem := fs.String("mem", "8G", "memory.max of the box (bytes, or K/M/G/T; 0: none)")
+	fs.Int64Var(&o.pids, "pids", 4096, "pids.max of the box, threads included (0: none)")
+	fs.Int64Var(&o.weight, "weight", 50, "cpu.weight against the other sessions' cgroups (1..10000, kernel default 100)")
+	fs.StringVar(&o.net, "net", "none", "network: none, egress (internet, no LAN or host loopback) or full (the host's)")
+	fs.BoolVar(&o.host, "host", false, "run unboxed (no bwrap here), still under the slot budget and a cgroup")
+	fs.BoolVar(&o.status, "status", false, "list the slots' holders and exit")
+	fs.StringVar(&o.tree, "tree", "", "the box's writable tree (default: the current directory)")
+	fs.BoolVar(&o.verbose, "v", false, "say what the box got and what the run used")
+	fs.Var(&o.extraEnv, "env", "pass this variable through too (repeat)")
+	fs.Var(&o.ro, "ro", "bind this host path read-only (repeat)")
+	fs.Var(&o.rw, "rw", "bind this host path read-write (repeat)")
+	if err := fs.Parse(args); err != nil {
+		return o, err
+	}
+	n, err := parseSize(*mem)
+	if err != nil {
+		return o, fmt.Errorf("-mem: %w", err)
+	}
+	o.mem = n
+	o.argv = fs.Args()
+	if !o.status && len(o.argv) == 0 {
+		fs.Usage()
+		return o, errors.New("no command")
+	}
+	switch o.net {
+	case "none", "egress", "full":
+	default:
+		return o, fmt.Errorf("-net %q: want none, egress or full", o.net)
+	}
+	return o, nil
+}
+
+// run is boxrun, returning its exit code.
+func run(ctx context.Context, args []string, e env, cwd string, stdout, stderr io.Writer) int {
+	o, err := parse(args, e, stderr)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintln(stderr, "boxrun:", err)
+		return 2
+	}
+	slots := Slots{Dir: o.slotDir, N: o.slots}
+	if o.status {
+		if err := slots.check(); err != nil {
+			fmt.Fprintln(stderr, "boxrun:", err)
+			return 1
+		}
+		hs, err := slots.Status()
+		if err != nil {
+			fmt.Fprintln(stderr, "boxrun:", err)
+			return 1
+		}
+		writeStatus(stdout, slots, hs)
+		return 0
+	}
+	if o.tree == "" {
+		o.tree = cwd
+	}
+	slot, err := slots.Acquire(Holder{PID: os.Getpid(), Cwd: cwd, Argv: o.argv, Start: time.Now()}, stderr, ctx.Done())
+	if err != nil {
+		fmt.Fprintln(stderr, "boxrun:", err)
+		return exitNeverRan
+	}
+	defer slot.Release()
+
+	cg, err := newRunCgroup(o.cpus, o.weight)
+	if err != nil {
+		fmt.Fprintf(stderr, "boxrun: running WITHOUT cpu, memory or pids limits (the slot budget still applies): %v\n", err)
+	} else {
+		defer cg.remove()
+	}
+	argv := goArgv(o.argv, e.get("GOFLAGS"), o.cpus)
+	cmdEnv := boxEnv(e.all, o.extraEnv, o.cpus, o.net == "none" && !o.host)
+	if o.host {
+		return runHost(ctx, o, cg, argv, cmdEnv, cwd, stdout, stderr)
+	}
+	return runBox(ctx, o, cg, argv, cmdEnv, cwd, stdout, stderr)
+}
+
+// runBox runs argv in a bwrap box of an in-process isolation.LocalHost.
+func runBox(ctx context.Context, o options, cg *runCgroup, argv, cmdEnv []string, cwd string, stdout, stderr io.Writer) int {
+	self, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(stderr, "boxrun:", err)
+		return exitNeverRan
+	}
+	cfg := isolation.LocalHostConfig{AgentPath: self}
+	spec := isolation.Spec{
+		Kind:    isolation.KindBwrap,
+		Tree:    o.tree,
+		Network: isolation.Network(o.net),
+		Env:     cmdEnv,
+		Labels:  map[string]string{"boxrun.pid": strconv.Itoa(os.Getpid())},
+	}
+	if cg != nil {
+		cfg.CgroupParent = cg.dir
+		spec.Limits = isolation.Limits{MemoryMax: o.mem, Pids: o.pids}
+	}
+	spec.Mounts = mounts(goDirs(cmdEnv, stderr, o.verbose), o.tree, o.ro, o.rw)
+	h, err := isolation.NewLocalHost(cfg)
+	if err != nil {
+		fmt.Fprintln(stderr, "boxrun:", err)
+		return exitNeverRan
+	}
+	defer h.Close()
+	box, res, err := h.Acquire(ctx, spec)
+	if err != nil {
+		if errors.Is(err, isolation.ErrUnavailable) {
+			fmt.Fprintf(stderr, "boxrun: no bwrap box here: %v\nboxrun: rerun with -host to run unboxed (still under the slot budget)\n", err)
+		} else {
+			fmt.Fprintln(stderr, "boxrun:", err)
+		}
+		return exitNeverRan
+	}
+	if o.verbose {
+		fmt.Fprintf(stderr, "boxrun: box %s (%s), %d hints\n", box.ID(), res.Kind, len(res.Hints))
+	}
+	// The release must run whatever ended the command: a canceled ctx is
+	// the caller stopping the RUN, not asking to leak the box.
+	defer func() {
+		_ = box.Close()
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if rep, err := h.Release(rctx, box.ID(), isolation.ReleaseOptions{}); err != nil {
+			fmt.Fprintf(stderr, "boxrun: release: %v\n", err)
+		} else if o.verbose {
+			b, _ := json.Marshal(rep)
+			fmt.Fprintf(stderr, "boxrun: released: %s\n", b)
+		}
+	}()
+	p, err := box.Exec(ctx, isolation.ExecSpec{
+		Argv: argv, Dir: cwd, Stdout: stdout, Stderr: stderr,
+		// A Ctrl-C gives the command a moment to clean up (go test
+		// removes its temp dirs on SIGTERM) before the group is killed.
+		KillGrace: 3 * time.Second,
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, "boxrun:", err)
+		return exitNeverRan
+	}
+	st, err := p.Wait()
+	if err != nil {
+		fmt.Fprintln(stderr, "boxrun:", err)
+		return exitNeverRan
+	}
+	if st.Bootstrap {
+		fmt.Fprintf(stderr, "boxrun: the box never ran %s: %s\n", argv[0], st.Reason)
+	}
+	if o.verbose {
+		fmt.Fprintf(stderr, "boxrun: exit %d, cpu %v, peak memory %d MiB\n", st.Code, time.Duration(st.Usage.CPUMS)*time.Millisecond, st.Usage.MemoryPeak>>20)
+	}
+	return st.Code
+}
+
+// runHost runs argv as a plain child: no box, but the slot is held and,
+// when a delegated cgroup was had, the child is cloned straight into a
+// leaf of the run's cgroup with the memory and pids limits. isolation's
+// KindHost is not used: it refuses Limits and cgroups outright (it has
+// "no walls", and a cgroup counts as one), and a budget without them is
+// half a budget.
+func runHost(ctx context.Context, o options, cg *runCgroup, argv, cmdEnv []string, cwd string, stdout, stderr io.Writer) int {
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr, cmd.Stdin = cwd, cmdEnv, stdout, stderr, nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if lp, err := exec.LookPath(argv[0]); err == nil {
+		cmd.Path = lp
+	}
+	if cg != nil {
+		fd, err := cg.leaf(o.mem, o.pids)
+		if err != nil {
+			fmt.Fprintf(stderr, "boxrun: -host: no memory or pids limits (cpu still capped): %v\n", err)
+		} else {
+			defer syscall.Close(fd)
+			cmd.SysProcAttr.UseCgroupFD, cmd.SysProcAttr.CgroupFD = true, fd
+		}
+		defer cg.kill()
+	}
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintln(stderr, "boxrun:", err)
+		return exitNeverRan
+	}
+	waited := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+			select {
+			case <-waited:
+			case <-time.After(3 * time.Second):
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+		case <-waited:
+		}
+	}()
+	err := cmd.Wait()
+	close(waited)
+	if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return 128 + int(ws.Signal())
+	}
+	var ee *exec.ExitError
+	if err != nil && !errors.As(err, &ee) {
+		fmt.Fprintln(stderr, "boxrun:", err)
+		return exitNeverRan
+	}
+	return cmd.ProcessState.ExitCode()
+}
+
+// goDirs asks the go on the box's PATH where its directories are. No go
+// (the command is not a Go one): none, and nothing is mounted for it.
+func goDirs(cmdEnv []string, stderr io.Writer, verbose bool) goPaths {
+	path, err := exec.LookPath("go")
+	if err != nil {
+		return goPaths{}
+	}
+	c := exec.Command(path, "env", "-json", "GOROOT", "GOMODCACHE", "GOCACHE")
+	c.Env = cmdEnv
+	out, err := c.Output()
+	if err != nil {
+		if verbose {
+			fmt.Fprintf(stderr, "boxrun: go env: %v (no Go directories mounted)\n", err)
+		}
+		return goPaths{}
+	}
+	var v struct{ GOROOT, GOMODCACHE, GOCACHE string }
+	if json.Unmarshal(out, &v) != nil {
+		return goPaths{}
+	}
+	return goPaths{root: v.GOROOT, modCache: v.GOMODCACHE, cache: v.GOCACHE}
+}
+
+// mounts are the box's binds: the Go directories (made first where a
+// fresh machine has none yet: a missing Src fails the box), then -ro and
+// -rw. A directory inside the tree is skipped: the tree is already
+// mounted read-write at its path.
+func mounts(g goPaths, tree string, ro, rw []string) []isolation.Mount {
+	var out []isolation.Mount
+	add := func(p string, w bool) {
+		if p == "" || within(p, tree) {
+			return
+		}
+		if _, err := os.Stat(p); err != nil {
+			if !w || os.MkdirAll(p, 0o755) != nil {
+				return
+			}
+		}
+		out = append(out, isolation.Mount{Src: p, RW: w})
+	}
+	add(g.root, false)
+	add(g.modCache, false)
+	add(g.cache, true)
+	for _, p := range ro {
+		add(p, false)
+	}
+	for _, p := range rw {
+		add(p, true)
+	}
+	return out
+}
+
+func within(p, dir string) bool {
+	return p == dir || strings.HasPrefix(p, strings.TrimSuffix(dir, "/")+"/")
+}
+
+// parseSize reads "8G", "512M", "1073741824".
+func parseSize(s string) (int64, error) {
+	mult := int64(1)
+	switch {
+	case strings.HasSuffix(s, "K"):
+		mult, s = 1<<10, strings.TrimSuffix(s, "K")
+	case strings.HasSuffix(s, "M"):
+		mult, s = 1<<20, strings.TrimSuffix(s, "M")
+	case strings.HasSuffix(s, "G"):
+		mult, s = 1<<30, strings.TrimSuffix(s, "G")
+	case strings.HasSuffix(s, "T"):
+		mult, s = 1<<40, strings.TrimSuffix(s, "T")
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%q is not a size", s)
+	}
+	return n * mult, nil
+}

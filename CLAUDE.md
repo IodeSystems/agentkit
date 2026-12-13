@@ -54,6 +54,9 @@ securelink/      Noise_IK_25519_AESGCM_SHA256 on the stdlib, wire-compatible wit
                  resumable Session (ResumeServer/ResumeClient). No internal deps.
 cmd/box-agent/   isolation's agent binary: `box-agent box`, the first process in a
                  box, serving its Scope on stdio.
+cmd/boxrun/      `boxrun -- go test ./...`: a heavy command in a bwrap box (isolation.LocalHost,
+                 its own box agent) under a machine-wide flock slot budget
+                 ($XDG_RUNTIME_DIR/boxrun), cpu.max/weight, GOMAXPROCS + -p. docs/boxrun.md.
 examples/agentkit-demo/  runnable CLI, one subcommand per feature.
 plan/     living plan. plan.md = current state + active work + decisions;
           done.md = archive of finished work; icebox.md = deferred, opt-in

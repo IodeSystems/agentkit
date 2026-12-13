@@ -1,0 +1,94 @@
+# boxrun: heavy commands in a box, under a machine-wide budget
+
+On a shared dev machine every agent session (agentkit's own fix agents,
+aw4, dun) runs `go test ./...` at full parallelism, all at once. On 24 cores
+that put the load at 110, and every run was slower than it would have been
+had they taken turns. `boxrun` makes them take turns, and runs each one in
+an agentkit isolation box: dogfooding the layer dun and aw4 build on.
+
+```
+go install github.com/iodesystems/agentkit/cmd/boxrun@latest   # or go build ./cmd/boxrun
+
+boxrun -- go test ./...
+boxrun -cpus 8 -mem 16G -- go test -race ./isolation/...
+boxrun -net egress -- go mod download
+boxrun -status
+```
+
+Agents and sessions: put `boxrun --` in front of any command that would
+use the whole machine (tests, builds, linters). Nothing else changes: the
+output streams as it would, and boxrun exits with the command's code.
+
+## What it does
+
+1. **Takes a slot.** There are N slots per machine (default `nproc/4`;
+   `BOXRUN_SLOTS` or `-slots`), one `flock` each on
+   `$XDG_RUNTIME_DIR/boxrun/slot-<i>`. Every boxrun of the user, in any
+   session, shares them. With all taken it prints once
+   `boxrun: waiting for a slot (k running)` and waits. A slot frees when its
+   holder exits, however it exits: the kernel drops the lock (SIGKILL, OOM
+   and a closed terminal included). Processes that pass a different N use
+   slots 0..N-1 of the same files.
+2. **Makes a cgroup.** `boxrun-<pid>`, beside its own cgroup (else in the
+   user manager's `app.slice`), with `cpu.max` = `-cpus` (default 4) and
+   `cpu.weight` = `-weight` (default 50, half the kernel's default). The
+   weight is work-conserving: on an idle machine a box gets every CPU up
+   to its cap; under contention it yields to interactive sessions. The
+   box's own cgroup inside it gets `memory.max` (`-mem`, default 8G) and
+   `pids.max` (`-pids`, default 4096: threads count).
+   With no delegated cgroup v2 it says so and runs without limits; the
+   slot still applies.
+3. **Runs the command in a bwrap box** (`isolation.LocalHost`,
+   `KindBwrap`): the current directory (or `-tree`) is the writable tree,
+   GOROOT and GOMODCACHE are bound read-only, GOCACHE read-write (a warm
+   build cache is the point), `/tmp` is the box's own, `$HOME` is empty but
+   for those binds. `-ro`/`-rw` add binds. The network is `-net none` by
+   default (a loopback of its own: httptest works, the internet does not),
+   which is enough for tests with a warm module cache; `GOPROXY=off` is set
+   so a missing module fails by name. `-net egress` reaches the internet but
+   not the LAN or the host's loopback; `-net full` is the host's network.
+4. **Fits Go to the slot.** `GOMAXPROCS=-cpus` in the box (Go reads CPU
+   affinity, not `cpu.max`, and would otherwise run 24 threads into a
+   4-CPU quota), and `go test` / `go build` get `-p=-cpus` unless the
+   command line or `GOFLAGS` already has `-p`.
+
+The environment is an allowlist (PATH, HOME, USER, locale, TERM, CC/CXX,
+every `GO*` and `CGO_*`), not the caller's whole environment: a session's
+API keys stay out. `-env NAME` passes another variable.
+
+Exit codes: the command's (128+signal when a signal ended it); 125 when
+boxrun could not run it (no box here, the box never started it); 2 for a
+usage error. SIGINT/SIGTERM: the command gets SIGTERM, then SIGKILL after
+3 s, and the box is released either way.
+
+## No bwrap
+
+`-host` runs the command unboxed: same slot, same `cpu.max`/`cpu.weight`,
+and `memory.max`/`pids.max` on a leaf the child is cloned into. Without
+`-host` a machine that cannot make a bwrap box (no bwrap, user namespaces
+refused) fails with 125 and says to use `-host`; it never falls back by
+itself.
+
+## Cost
+
+About 0.5 s per run at load 150 (bwrap + pasta start, `go env`, release).
+`boxrun -- go test -count=1 ./llm/...` took 16.5 s wall at load 106.
+
+## What isolation lacked (the dogfooding findings)
+
+- `Limits` has `cpu.weight` but no `cpu.max`, and puts the weight on the
+  box's own cgroup, a leaf with no siblings under its parent, where a
+  weight does nothing. boxrun writes both on a cgroup of its own between
+  the delegated parent and the box.
+- No helper finds or makes a delegated `CgroupParent`: every host
+  re-derives it from `/proc/self/cgroup` (isolation's tests and docker.go
+  each have their own).
+- `KindHost` refuses `Limits` and cgroups, so `-host` cannot go through
+  isolation at all and is a plain `os/exec` with `CgroupFD`.
+- A named mount cannot be the user's existing build cache, shared and
+  writable: shared RW is refused, and an owner-scoped one is a fresh
+  subdirectory (a cold cache). GOCACHE is a plain RW `Mount`, outside the
+  cache budget and trimmer.
+- There is no machine-wide admission across processes: a `LocalHost` is
+  one process's, and `Health`'s pressure numbers are advice. The slot
+  budget is boxrun's own.
