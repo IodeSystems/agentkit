@@ -509,3 +509,56 @@ func TestPastaPublishesNothingInbound(t *testing.T) {
 		}
 	}
 }
+
+// A box that fails to start (here: a working directory missing in the box)
+// is distinguishable after Run from the command failing, with no stderr
+// parsing: aw4 must read it as the sandbox unavailable, not a failed check.
+func TestAFailedBoxStartIsABootstrapErrorNotTheCommandFailing(t *testing.T) {
+	needBwrap(t, NetEgress)
+	for _, c := range []struct {
+		name      string
+		ex        ExecSpec
+		bootstrap bool
+	}{
+		{"the command exits 1", ExecSpec{Argv: []string{"sh", "-c", "exit 1"}}, false},
+		{"the command exits 0", ExecSpec{Argv: []string{"true"}}, false},
+		{"no such cwd in the box", ExecSpec{Argv: []string{"true"}, Dir: "/nonexistent-isolation-dir"}, true},
+		{"no such command in the box", ExecSpec{Argv: []string{"/nonexistent-isolation-bin"}}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			one, err := Command(t.Context(), Spec{}, c.ex)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer one.Release()
+			_ = one.Cmd.Run()
+			err = one.Bootstrap()
+			if got := errors.Is(err, ErrBootstrap); got != c.bootstrap {
+				t.Errorf("Bootstrap() = %v, want bootstrap failure %v (exit %d)", err, c.bootstrap, one.Cmd.ProcessState.ExitCode())
+			}
+		})
+	}
+}
+
+// A box the caller kills (ctx cancel) ended by the caller's hand, not by a
+// failed start.
+func TestACanceledBoxIsNotABootstrapFailure(t *testing.T) {
+	needBwrap(t, NetEgress)
+	ctx, cancel := context.WithCancel(t.Context())
+	one, err := Command(ctx, Spec{}, ExecSpec{Argv: []string{"sh", "-c", "echo up; exec sleep 600"}, Env: []string{"PATH=" + os.Getenv("PATH")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer one.Release()
+	out, _ := one.Cmd.StdoutPipe()
+	if err := one.Cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 3)
+	out.Read(buf)
+	cancel()
+	_ = one.Cmd.Wait()
+	if err := one.Bootstrap(); err != nil {
+		t.Errorf("a canceled box read as %v", err)
+	}
+}

@@ -15,6 +15,15 @@ type OneShot struct {
 	// Prefer miss would need. Provided is what the box delivers.
 	Resolution Resolution
 	Provided   Provided
+	// Bootstrap, read after Cmd has exited, is nil when the box ran the
+	// command, and a *BootstrapError when the box itself failed to start
+	// (bwrap or pasta exiting before the command ran: a user namespace
+	// refused after a kernel upgrade, a mount, a missing cwd or binary in the
+	// box). That nonzero exit is an ENVIRONMENT GAP, not the command
+	// failing: aw4 maps it to sandbox.Unavailable, never to a failed check.
+	// No stderr parsing: bwrap reports the command's own exit on a status
+	// fd only once it ran.
+	Bootstrap func() error
 	// Release reads the usage of the box's cgroup (when Limits or
 	// CgroupParent made one), kills anything left in it (cgroup.kill: a
 	// process that escaped the group with setsid), removes it and the box's

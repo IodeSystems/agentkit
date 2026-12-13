@@ -353,3 +353,22 @@ type UnavailableError struct {
 func (e *UnavailableError) Error() string {
 	return fmt.Sprintf("isolation: %s cannot run here: %s", e.Kind, e.Reason)
 }
+
+// BootstrapError is a box that failed to start its command: an environment
+// gap (the provider could not set the box up), never the command's own
+// failure. Exit is the provider's exit code, which the command never
+// produced. errors.Is(err, ErrBootstrap) matches it.
+type BootstrapError struct {
+	Kind   Kind
+	Exit   int
+	Reason string
+}
+
+func (e *BootstrapError) Error() string {
+	return fmt.Sprintf("isolation: the %s box did not start the command (exit %d): %s", e.Kind, e.Exit, e.Reason)
+}
+
+func (e *BootstrapError) Is(target error) bool { return target == ErrBootstrap }
+
+// ErrBootstrap matches a *BootstrapError.
+var ErrBootstrap = errors.New("isolation: the box did not start the command")

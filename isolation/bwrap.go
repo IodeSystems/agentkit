@@ -223,7 +223,43 @@ func (d bwrapDriver) Command(ctx context.Context, spec Spec, ex ExecSpec) (*OneS
 		})
 		return use, rerr
 	}
-	return &OneShot{Cmd: cmd, Release: release}, nil
+	one := &OneShot{Cmd: cmd}
+	var bootOnce sync.Once
+	var bootErr error
+	one.Bootstrap = func() error {
+		if cmd.ProcessState == nil {
+			return errors.New("isolation: Bootstrap is read after the command has exited")
+		}
+		bootOnce.Do(func() { bootErr = bootstrapOf(cmd.ProcessState, filepath.Join(scratch, "status")) })
+		return bootErr
+	}
+	one.Release = func() (Usage, error) {
+		if cmd.ProcessState != nil {
+			_ = one.Bootstrap() // read the status before the scratch goes
+		}
+		return release()
+	}
+	return one, nil
+}
+
+// bootstrapOf says whether a one-shot box ran its command: nil when it did,
+// a *BootstrapError when the process exited on its own (not killed) and
+// bwrap never reported the command's exit. A box killed by the caller (a
+// cancel, a timeout's group kill) is the caller's ending, not a bootstrap
+// failure.
+func bootstrapOf(ps *os.ProcessState, statusPath string) error {
+	if ws, ok := ps.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return nil
+	}
+	b, _ := os.ReadFile(statusPath)
+	if strings.Contains(string(b), `"exit-code"`) {
+		return nil
+	}
+	reason := "pasta or bwrap failed before the command ran (no user namespace, a mount, the working directory, or the command not found in the box); their stderr says which"
+	if !strings.Contains(string(b), `"child-pid"`) {
+		reason = "the box was never set up (pasta, or bwrap's user namespace, failed); their stderr says why"
+	}
+	return &BootstrapError{Kind: KindBwrap, Exit: ps.ExitCode(), Reason: reason}
 }
 
 var bwrapVersions sync.Map // path → version
@@ -336,7 +372,14 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 			"--dns-forward", dnsAddr,
 			"--")
 	}
+	// The status file: bwrap reports {"exit-code": N} only once the command
+	// itself ran and exited, so its absence after a normal exit is a box
+	// that never started the command (OneShot.Bootstrap). pasta closes
+	// inherited fds above 2, so a one-line shell opens fd 3 for bwrap,
+	// then execs it: no extra process remains.
+	a = append(a, "/bin/sh", "-c", `exec 3>"$1"; shift; exec "$@"`, "sh", filepath.Join(scratch, "status"))
 	a = append(a, h.bwrap,
+		"--json-status-fd", "3",
 		"--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
 		"--uid", strconv.Itoa(h.uid), "--gid", strconv.Itoa(h.gid),
 		"--die-with-parent", "--new-session",
