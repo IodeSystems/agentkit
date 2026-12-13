@@ -69,7 +69,9 @@ func effectiveSyscalls(p *SyscallPolicy, spec Spec) (*SyscallPolicy, error) {
 
 // EffectiveSyscalls is the policy a box acquired with spec runs (Explain
 // it to see what the box gets), nil when spec has none.
-func EffectiveSyscalls(spec Spec) (*SyscallPolicy, error) { return effectiveSyscalls(spec.Syscalls, spec) }
+func EffectiveSyscalls(spec Spec) (*SyscallPolicy, error) {
+	return effectiveSyscalls(spec.Syscalls, spec)
+}
 
 // checkSpecSyscalls is Acquire's check of Spec.Syscalls: a policy that is
 // not one is the caller's error, said before anything is probed.

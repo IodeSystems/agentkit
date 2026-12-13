@@ -25,8 +25,8 @@ import (
 type SyscallProposal struct {
 	// Policy is the observed policy with Layer on top, in enforce: what to
 	// run next. Layer is nil when the runs needed nothing beyond it.
-	Policy SyscallPolicy  `json:"policy"`
-	Layer  *SyscallLayer  `json:"layer,omitempty"`
+	Policy SyscallPolicy `json:"policy"`
+	Layer  *SyscallLayer `json:"layer,omitempty"`
 	// Entries is Layer's entries as Check classifies them.
 	Entries []SyscallEntry `json:"entries,omitempty"`
 	// Changes is the current policy against Policy, call by call, each
