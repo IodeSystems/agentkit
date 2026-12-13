@@ -48,7 +48,8 @@ var errKinds = []struct {
 }{
 	{ErrInvalid, "invalid", 400}, {ErrWidening, "widening", 400}, {ErrNeedReason, "need_reason", 400},
 	{ErrUnknown, "unknown", 401}, {ErrForbidden, "forbidden", 403}, {ErrNotFound, "not_found", 404},
-	{ErrConflict, "conflict", 409}, {ErrExpired, "expired", 410}, {ErrLocked, "locked", 423}, {ErrTooMany, "too_many", 429},
+	{ErrClaimed, "claimed", 409}, {ErrNotYet, "not_yet", 425},
+	{ErrConflict, "conflict", 409}, {ErrExpired, "expired", 410}, {ErrGone, "gone", 410}, {ErrLocked, "locked", 423}, {ErrTooMany, "too_many", 429},
 	{ErrNeedFresh, "need_fresh", 401}, {ErrBadCode, "bad_code", 401}, {ErrCodeReplayed, "code_replayed", 401},
 	{ErrLockedOut, "locked_out", 429}, {ErrBadPassphrase, "bad_passphrase", 401},
 }

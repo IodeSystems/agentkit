@@ -480,7 +480,7 @@ func (ag *Agent) Serve(ctx context.Context, ln net.Listener, interval time.Durat
 			case <-t.C:
 				if !ag.CheckIdle() {
 					if a, err := ag.authority(); err == nil {
-						_ = a.Sweep(ctx)
+						_ = a.Sweep(ctx, DefaultRetention)
 					}
 				}
 			}

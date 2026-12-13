@@ -74,10 +74,10 @@ func TestAVouchedRunIsClaimedOnceWhicheverPathComesSecond(t *testing.T) {
 	if _, err := w.a.ClaimRunVouched(t.Context(), "hz", nil, how, r.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.a.ClaimRunVouched(t.Context(), "hz", nil, how, r.ID); !errors.Is(err, ErrConflict) {
+	if _, err := w.a.ClaimRunVouched(t.Context(), "hz", nil, how, r.ID); !errors.Is(err, ErrClaimed) {
 		t.Fatalf("a second vouched claim: %v", err)
 	}
-	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID); !errors.Is(err, ErrConflict) {
+	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID); !errors.Is(err, ErrClaimed) {
 		t.Fatalf("a securelink claim after a vouched one: %v", err)
 	}
 }
@@ -239,7 +239,7 @@ func TestAVouchedSecondClaimOnAStaleReadIsStillRefusedByTheUpdate(t *testing.T) 
 	if _, err := a.ClaimRunVouched(t.Context(), "hz", nil, how, r.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.ClaimRunVouched(t.Context(), "hz", nil, how, r.ID); !errors.Is(err, ErrConflict) {
+	if _, err := a.ClaimRunVouched(t.Context(), "hz", nil, how, r.ID); !errors.Is(err, ErrClaimed) {
 		t.Fatalf("a second claim that read the run as still approved: %v", err)
 	}
 }

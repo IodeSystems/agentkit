@@ -336,7 +336,7 @@ func TestAPolicyFileNeverStandsForEnrollmentAndRefusesFirst(t *testing.T) {
 	if _, ok := p.Standing(t.Context(), Request{Kind: KindSecret, Ref: "GITHUB/token", Requester: hz}); !ok {
 		t.Fatal("the standing rule did not match")
 	}
-	if _, ok := p.Standing(t.Context(), Request{Kind: KindSecret, Ref: "GITHUB/token", Requester: TokenRequester("1", "hz")}); ok {
+	if _, ok := p.Standing(t.Context(), Request{Kind: KindSecret, Ref: "GITHUB/token", Requester: TokenRequester("", "1", "hz")}); ok {
 		t.Fatal("a token named hz matched a host rule")
 	}
 	if err := p.Askable(t.Context(), Request{Kind: KindRun, Run: &RunSpec{RunAs: "root"}}); err == nil || err.Error() != "not here" {

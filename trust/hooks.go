@@ -36,6 +36,34 @@ type Hooks struct {
 	// Authority refuses (at NewAuthority and before every signature) a
 	// Signer that is another key, naming both key IDs.
 	SigningPub ed25519.PublicKey
+	// PendingTTL is how long a request waits for a person (0: PendingTTL).
+	PendingTTL time.Duration
+	// GrantTTL is how long an approved run's grant is valid (0: GrantTTL).
+	GrantTTL time.Duration
+	// MaxWait is the longest one Wait blocks (0: MaxWait). An embedder
+	// whose own transport waits longer (a socket with a 60s wait) or
+	// shorter (a proxy that cuts at 30s) sets it just under that bound,
+	// so one Wait is one round trip of its transport: the waiter loops at
+	// its own level, once per window, never inside a wait the transport
+	// already cut.
+	MaxWait time.Duration
+	// RunSecretsOutOfBand, when set, chooses per run and per secret name
+	// how a run's secret travels: true, it is NOT fetched from Secrets and
+	// not sent with the claim (RunClaim.OutOfBand names it; the target
+	// reads it itself, as the old exec reads its secrets_dir); false, it
+	// is fetched at claim time and sent inside the link (the default for
+	// every name when nil). An embedder with no SecretStore of its own
+	// (Secrets refuses everything) answers true and still serves claims
+	// over the link.
+	RunSecretsOutOfBand func(ctx context.Context, r Request, name string) bool
+}
+
+// WaitingLimiter is an optional Policy method: how many requests may wait
+// at once from who (0: MaxWaitingPerHost). One unix socket can serve every
+// local user, each a requester of its own; an embedder gives each the
+// slots it should have, rather than one number for all.
+type WaitingLimiter interface {
+	MaxWaiting(ctx context.Context, who Requester) int
 }
 
 // Keys holds trust's two keys. Neither private half need leave it.
@@ -164,6 +192,10 @@ type Store interface {
 	// Get-then-Put would let two claims both win.
 	Update(ctx context.Context, id string, f func(*Request) error) error
 	List(ctx context.Context, f Filter) ([]Request, error)
+	// Delete removes request id (ErrNotFound when absent). Only
+	// Authority.Sweep calls it, for final requests past the retention
+	// window that nothing waiting refers to.
+	Delete(ctx context.Context, id string) error
 }
 
 // Policy decides what needs no person, and what may not be asked at all.

@@ -178,6 +178,10 @@ var (
 	ErrNeedReason = errors.New("trust: a resubmit needs a reason")
 	ErrWidening   = errors.New("trust: a narrowing that widens the ask")
 	ErrNeedFresh  = errors.New("trust: approving this needs fresh proof of the person")
+	// The three answers to a claim that cannot be made (claimStateErr).
+	ErrNotYet  = errors.New("trust: not claimable yet")        // 425
+	ErrClaimed = errors.New("trust: claimed already")          // 409
+	ErrGone    = errors.New("trust: finished, denied or gone") // 410
 )
 
 // Domain constants: what each signature is over begins with one, so a
@@ -366,6 +370,9 @@ type Requester struct {
 	Name string `json:"name"` // a host's enrolled name; a token's name
 	// Host is the host's record (RequesterHost only).
 	Host *HostRecord `json:"host,omitempty"`
+	// Via is what kind of token a RequesterToken is, as a page shows it
+	// ("socket", "session"): "" is "proposer", iodesystems/trust's.
+	Via string `json:"via,omitempty"`
 }
 
 // HostRequester is host h as a requester.
@@ -375,14 +382,27 @@ func HostRequester(h HostRecord) Requester {
 }
 
 // TokenRequester is a token the embedder authenticated, as a requester.
-func TokenRequester(id, name string) Requester {
-	return Requester{Kind: RequesterToken, ID: "token:" + id, Name: name}
+// via says what kind of token it is, as the page labels it: "" (or
+// "proposer") is a proposer token, "socket" a local socket's caller
+// ("socket: carl"), so the page never says "proposer: socket". via must
+// be lowercase letters, digits and dashes (else it is shown as
+// "proposer"); it is a label, not part of the identity (ID).
+func TokenRequester(via, id, name string) Requester {
+	if !ctxKindRE.MatchString(via) || via == "host" {
+		via = ""
+	}
+	return Requester{Kind: RequesterToken, ID: "token:" + id, Name: name, Via: via}
 }
 
-// Label is the requester as a page shows it: "host: hz", "proposer: name".
+// Label is the requester as a page shows it: "host: hz", "proposer: name",
+// "socket: carl".
 func (r Requester) Label() string {
 	if r.Kind == RequesterToken {
-		return "proposer: " + r.Name
+		via := r.Via
+		if via == "" {
+			via = "proposer"
+		}
+		return via + ": " + r.Name
 	}
 	return "host: " + r.Name
 }

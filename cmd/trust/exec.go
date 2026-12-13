@@ -45,6 +45,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/user"
@@ -278,33 +279,54 @@ func (v verifier) verify(id string, c trust.RunClaim) (trust.RunGrant, *user.Use
 	return g, u, nil
 }
 
-// claimSecrets is the run's secrets: the claim's, whose names must be the
-// grant's exactly; or, with none in the claim and secrets_dir configured,
-// the old files.
+// claimSecrets is the run's secrets: the claim's values, plus the names
+// trust sent out of band (RunClaim.OutOfBand, or all of them with
+// SecretsOutOfBand, or the old cut-over claim with none and secrets_dir
+// set) read from secrets_dir. The two together must be the grant's names
+// exactly, and disjoint: a server cannot add an environment variable,
+// nor make exec read a file the grant does not name.
 func claimSecrets(g trust.RunGrant, c trust.RunClaim, secretsDir string) (map[string]string, error) {
-	if len(c.Secrets) == 0 && secretsDir != "" {
-		out := map[string]string{}
-		src := dirSecrets(secretsDir)
-		for _, n := range g.Secrets {
-			val, err := src(n)
-			if err != nil {
-				return nil, err
-			}
-			out[n] = val
-		}
-		return out, nil
+	oob := slices.Clone(c.OutOfBand)
+	if c.SecretsOutOfBand && len(c.Secrets) == 0 && len(oob) == 0 {
+		oob = slices.Clone(g.Secrets)
 	}
-	names := make([]string, 0, len(c.Secrets))
+	if len(c.Secrets) == 0 && len(oob) == 0 && secretsDir != "" {
+		oob = slices.Clone(g.Secrets) // the old claim, with no values: secrets_dir
+	}
+	names := make([]string, 0, len(c.Secrets)+len(oob))
 	for n := range c.Secrets {
 		names = append(names, n)
 	}
+	for _, n := range oob {
+		if _, dup := c.Secrets[n]; dup {
+			return nil, fmt.Errorf("trust sent secret %s both with the claim and out of band", n)
+		}
+	}
+	names = append(names, oob...)
 	sort.Strings(names)
 	want := slices.Clone(g.Secrets)
 	sort.Strings(want)
 	if !slices.Equal(names, want) {
 		return nil, fmt.Errorf("trust sent secrets %v; the grant names %v: exactly the grant's are set", names, want)
 	}
-	return c.Secrets, nil
+	out := maps.Clone(c.Secrets)
+	if out == nil {
+		out = map[string]string{}
+	}
+	if len(oob) > 0 {
+		if secretsDir == "" {
+			return nil, fmt.Errorf("secrets %v come out of band, and this host has no secrets_dir", oob)
+		}
+		src := dirSecrets(secretsDir)
+		for _, n := range oob {
+			val, err := src(n)
+			if err != nil {
+				return nil, err
+			}
+			out[n] = val
+		}
+	}
+	return out, nil
 }
 
 // ── the used record ──

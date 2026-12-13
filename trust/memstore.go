@@ -87,6 +87,16 @@ func (m *MemStore) Update(_ context.Context, id string, f func(*Request) error) 
 	return nil
 }
 
+func (m *MemStore) Delete(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.rs[id]; !ok {
+		return ErrNotFound
+	}
+	delete(m.rs, id)
+	return nil
+}
+
 func (m *MemStore) List(_ context.Context, f Filter) ([]Request, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

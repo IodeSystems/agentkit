@@ -243,6 +243,54 @@ file.
 - A network attacker: sees a WebSocket upgrade, then Noise. A proxy that
   blocks the upgrade is reported as such.
 
+## Embedding the Authority
+
+What an embedder (iodesystems/trust is the first) can rely on and set:
+
+- **No hook runs under the Store's lock.** Decide reads the request,
+  runs every hook it needs (Policy.NeedsFresh, the Signer, Hosts for an
+  enrollment) outside `Store.Update`, then applies the result in an
+  Update that checks the request is still that `Version` (else it reads
+  and checks again, a few times, then ErrConflict). So a Hosts or Policy
+  that reads the Store, under one database lock, cannot deadlock a
+  decision. `Hosts.Put` is a compare-and-swap: it runs `PutConflict`
+  under its own lock (a key, name or alias held by another host,
+  case-insensitively, or a replacement whose `Previous` is stale), and an
+  enrollment it refuses ends `error`, not `claimed`.
+- **Lifetimes and limits.** `Hooks.PendingTTL`, `Hooks.GrantTTL` and
+  `Hooks.MaxWait` (0: the package's 30m, 10m, 25s). Set MaxWait just under
+  the transport's own wait (a socket's 60s, a proxy's cut), so one Wait is
+  one round trip and the caller loops once per window. A Policy that is a
+  `WaitingLimiter` sets each requester's waiting limit (one unix socket
+  serves every local user).
+- **Run secrets by link or out of band.** `Hooks.RunSecretsOutOfBand(ctx,
+  run, name)`: true, that secret is neither fetched nor sent, and the
+  claim names it in `RunClaim.OutOfBand` (exec reads it from its
+  secrets_dir); an embedder with no SecretStore still serves claims over
+  the link.
+- **Claim errors** say what to do: `ErrNotYet` (pending), `ErrClaimed`
+  (running or claimed: someone has it), `ErrGone` (finished, denied, or
+  expired, which is also `ErrExpired`).
+- **resubmit_of** names a request of the same requester denied with
+  Resubmit ("refine and resubmit"), never a plain Deny: a no stays a no.
+- **Merging.** `RequestRunMerged` says whether the ask joined a waiting
+  run (`View.Merged` on the link); `View.AskerContexts` keeps each
+  asker's own context, not only the first's.
+- **The approver's read.** `Authority.Get(id)` has no requester check, for
+  the approval page; the embedder authenticates the person first.
+  Requesters use `Status`.
+- **Decisions are checked like contexts**: `Reason` (`CheckReason`) and
+  `By` (one line, at most 200 bytes) refuse control and bidi characters.
+- **Retention.** `Sweep(ctx, keep)` settles deadlines and deletes final
+  requests that ended more than keep ago (`Store.Delete`), never one that
+  is not final, nor a denial a waiting resubmission names. The local agent
+  keeps 24h (`DefaultRetention`). A result's `Error` is capped at 4 KiB
+  (`MaxResultError`), as its streams are at 64 KiB.
+- **Labels.** `TokenRequester(via, id, name)`: via "socket" shows as
+  "socket: carl", "" as "proposer: name". `View.HostKeyed` is true only
+  for a run whose claim rests on the host's own key: claimed over
+  securelink, or unclaimed with an enrolled host answering to its name.
+
 ## The hz cut-over
 
 hz's trust (iodesystems/trust) claims grants over HTTPS today; agentkit's
