@@ -95,11 +95,11 @@ type Manager struct {
 	cfg      Config
 	instance string
 	ctx      context.Context
-	stop  context.CancelFunc
-	srv   *securelink.ResumeServer
-	pools map[string]*pool
-	order []string // pool names, as configured
-	wg    sync.WaitGroup
+	stop     context.CancelFunc
+	srv      *securelink.ResumeServer
+	pools    map[string]*pool
+	order    []string // pool names, as configured
+	wg       sync.WaitGroup
 
 	mu      sync.Mutex
 	members map[string]*member
@@ -158,6 +158,7 @@ type member struct {
 	inflight int // Acquires in flight to the member
 	acquires int // Acquires started, ever: a sweep that saw it move skips
 	goneAt   time.Time
+	replaced bool // a newer session took its place (member.replace)
 }
 
 type placed struct {
@@ -591,15 +592,28 @@ func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHell
 	m.mu.Lock()
 	old := m.members[mb.id]
 	m.mu.Unlock()
+	replaced := false
 	if old != nil && old != mb && !old.gone {
 		if m.ping(ctx, old) == nil {
 			return memberWelcome{}, errLiveSession
 		}
-	} else {
-		old = nil
+		// The same machine on a new session, the old one silent: it is
+		// done, decided HERE, before the member hears of this session (it
+		// closes its end of the old one at member.welcome).
+		m.mu.Lock()
+		if m.members[mb.id] == old {
+			old.gone, old.goneAt, old.replaced = true, clock(), true
+			delete(m.members, mb.id)
+			replaced = true
+		}
+		m.mu.Unlock()
+		if replaced {
+			go func() { old.rh.Close(); old.sess.Close(errors.New("fleet: replaced by the member's new session")) }()
+		}
 	}
 	w := memberWelcome{Member: mb.id, Pool: mb.pool, Instance: m.instance}
-	if err := mb.rh.Peer().Call(ctx, "member.welcome", w, nil); err != nil {
+	var wd memberWelcomed
+	if err := mb.rh.Peer().Call(ctx, "member.welcome", w, &wd); err != nil {
 		return memberWelcome{}, fmt.Errorf("fleet: member.welcome: %w", err)
 	}
 	octx := own(ctx)
@@ -614,7 +628,7 @@ func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHell
 		m.mu.Unlock()
 		return memberWelcome{}, isolation.ErrClosed
 	}
-	if cur := m.members[mb.id]; cur != nil && cur != old && cur != mb && !cur.gone {
+	if cur := m.members[mb.id]; cur != nil && cur != mb && !cur.gone {
 		m.mu.Unlock()
 		return memberWelcome{}, errLiveSession // another session won meanwhile
 	}
@@ -648,14 +662,6 @@ func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHell
 		}
 	}
 	m.records[mb.id] = &next
-	replaced := false
-	if old != nil && m.members[mb.id] == old {
-		// The same machine on a new session, the old one silent: it is
-		// done.
-		old.gone, old.goneAt = true, clock()
-		replaced = true
-		go func() { old.rh.Close(); old.sess.Close(errors.New("fleet: replaced by the member's new session")) }()
-	}
 	m.seq++
 	mb.seq = m.seq
 	mb.idle = clock()
@@ -675,7 +681,13 @@ func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHell
 		if p.Ephemeral || bi.Provided.Kind == isolation.KindHost {
 			after = isolation.AfterDestroy
 		}
-		m.boxes[id] = &placed{id: id, m: mb, inner: bi.ID, owner: bi.Owner, labels: maps.Clone(bi.Spec.Labels), after: after}
+		// A box this Manager acquired for no caller is the link's at the
+		// member, and nobody's (owner "") here, as Acquire placed it.
+		boxOwner := bi.Owner
+		if boxOwner == wd.Link {
+			boxOwner = ""
+		}
+		m.boxes[id] = &placed{id: id, m: mb, inner: bi.ID, owner: boxOwner, labels: maps.Clone(bi.Spec.Labels), after: after}
 		mb.used++
 	}
 	// A placed box it no longer lists ended while it was away: its
@@ -777,8 +789,11 @@ func (m *Manager) dropped(mb *member) {
 		m.tellStaticLocked(mb.pool)
 		m.notifyLocked()
 	}
+	replaced := mb.replaced
 	m.mu.Unlock()
-	m.event(Event{Kind: "member.drop", Pool: mb.pool, Member: mb.id})
+	if !replaced { // a replaced session's end is member.replace
+		m.event(Event{Kind: "member.drop", Pool: mb.pool, Member: mb.id})
+	}
 }
 
 // boxEndedAt is a member's report of a box that ended there.

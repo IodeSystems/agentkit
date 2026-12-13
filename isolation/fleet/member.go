@@ -151,6 +151,11 @@ func ManagerDecides(context.Context, isolation.Access) (isolation.Decision, erro
 	return isolation.Decision{Verdict: isolation.Allow, Reason: "decided by the fleet manager"}, nil
 }
 
+// memberWelcomed is member.welcome's answer.
+type memberWelcomed struct {
+	Link string `json:"link"`
+}
+
 // owner is the session scope a box belongs to: the manager link's key
 // and the manager instance that acquired it.
 type owner struct {
@@ -173,8 +178,8 @@ type msession struct {
 	// instance is set by member.welcome, once; until then the session
 	// scopes to no box.
 	instance string
-	draining bool // this session's drain (a non-admin's host.drain)
-	drained  bool // host.drained was sent for it
+	draining bool          // this session's drain (a non-admin's host.drain)
+	drained  bool          // host.drained was sent for it
 	live     bool          // in Member.sessions
 	load     chan struct{} // member.load wanted (cap 1)
 	flush    chan struct{} // box ends to send (cap 1)
@@ -192,7 +197,7 @@ type Member struct {
 	mu       sync.Mutex
 	host     isolation.Host
 	runCtx   context.Context
-	sessions []*msession     // welcomed sessions, oldest first
+	sessions []*msession      // welcomed sessions, oldest first
 	owners   map[string]owner // a live box's session scope, by member box id
 	// tainted keeps a released box's scope while its report was dirty,
 	// so its taint stays its manager's to read and clear.
@@ -204,7 +209,7 @@ type Member struct {
 	// preempted is the interruption deadline once one was announced: the
 	// member takes no box after it, and tells each new session again.
 	preempted time.Time
-	ready     chan struct{} // closed at each welcomed session (tests wait on it)
+	ready     chan struct{} // closed at each session change (tests wait on it)
 	// pingHold, when set (tests), holds every member.ping until closed: a
 	// silent link.
 	pingHold chan struct{}
@@ -919,7 +924,12 @@ func (m *Member) calls(ms *msession) map[string]func(context.Context, json.RawMe
 			if err := json.Unmarshal(raw, &w); err != nil {
 				return nil, err
 			}
-			return nil, m.welcome(ms, w)
+			if err := m.welcome(ms, w); err != nil {
+				return nil, err
+			}
+			// The identity this link's own calls act as here: a box the
+			// manager acquired for no forwarded caller is owned by it.
+			return memberWelcomed{Link: ms.l.id.ID}, nil
 		},
 		"member.ping": func(ctx context.Context, _ json.RawMessage) (any, error) {
 			m.mu.Lock()
@@ -1048,6 +1058,8 @@ func (m *Member) end(ms *msession) {
 		m.adminDrain = nil
 	}
 	others := slices.Clone(m.sessions)
+	close(m.ready)
+	m.ready = make(chan struct{})
 	m.mu.Unlock()
 	for _, o := range others {
 		signal(o.load) // its boxes stop holding their slots

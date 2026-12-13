@@ -127,3 +127,53 @@ func TestAForwardedNonOwnerCannotDrain(t *testing.T) {
 		t.Errorf("drain on a LocalHost: %v", err)
 	}
 }
+
+// A link that drops under a RemoteHost makes EVERY host call a
+// *HostUnavailableError naming the host, not a bare ErrClosed: a caller
+// tells "the host is unreachable" from "that box closed" the same way on
+// every path, not only MCP's (aw4: a fleet Release came back as a bare
+// "isolation: closed").
+func TestEveryRemoteHostCallNamesTheHostWhenTheLinkDrops(t *testing.T) {
+	h, err := NewLocalHost(LocalHostConfig{AgentPath: "/nonexistent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	var srv io.Closer
+	dial := func(context.Context) (io.ReadWriteCloser, error) {
+		a, b := net.Pipe()
+		srv = b
+		ServeHost(b, Identity{ID: "unix:1", Owner: true, Kind: UnixPeer}, h, ServeHostConfig{})
+		return a, nil
+	}
+	rh, err := NewRemoteHost(t.Context(), dial, RemoteHostOptions{NoRedial: true, Name: "laptop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rh.Close()
+	srv.Close()
+	<-rh.Peer().Done()
+	ctx := t.Context()
+	calls := map[string]func() error{
+		"capacity":    func() error { _, err := rh.Capacity(ctx); return err },
+		"health":      func() error { _, err := rh.Health(ctx); return err },
+		"endpoints":   func() error { _, err := rh.Endpoints(ctx); return err },
+		"resolve":     func() error { _, err := rh.Resolve(ctx, Spec{Kind: KindHost}); return err },
+		"acquire":     func() error { _, _, err := rh.Acquire(ctx, Spec{Kind: KindHost}); return err },
+		"open":        func() error { _, err := rh.Open(ctx, "b"); return err },
+		"root":        func() error { _, err := rh.Root(ctx); return err },
+		"list":        func() error { _, err := rh.List(ctx, ListOptions{}); return err },
+		"release":     func() error { _, err := rh.Release(ctx, "b", ReleaseOptions{Discard: true}); return err },
+		"taints":      func() error { _, err := rh.Taints(ctx); return err },
+		"clear-taint": func() error { return rh.ClearTaint(ctx, "b") },
+		"drain":       func() error { return rh.Drain(ctx) },
+		"reprobe":     func() error { _, err := rh.Reprobe(ctx); return err },
+	}
+	for name, call := range calls {
+		err := call()
+		var hu *HostUnavailableError
+		if !errors.As(err, &hu) || hu.Host != "laptop" || !errors.Is(err, ErrClosed) {
+			t.Errorf("%s on a dropped link: %v, want a HostUnavailableError naming laptop", name, err)
+		}
+	}
+}

@@ -60,11 +60,11 @@ import (
 type connectOptions struct {
 	Managers []fleet.ManagerLink
 	KeyPath  string
-	Pool       string
-	Slots      int
-	Declared   *isolation.Declaration
-	Evidence   []string // argv
-	Preempt    []string // argv
+	Pool     string
+	Slots    int
+	Declared *isolation.Declaration
+	Evidence []string // argv
+	Preempt  []string // argv
 }
 
 // parseConnect reads connect's flags. Every one but the optional three is
