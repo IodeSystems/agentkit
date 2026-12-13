@@ -413,7 +413,7 @@ func TestAPeerSendingPastItsCreditFailsTheLink(t *testing.T) {
 	}
 	defer cl.Close()
 	chunk := base64.StdEncoding.EncodeToString(make([]byte, 32<<10))
-	for range 4 { // 128 KiB against a 64 KiB window, nothing read
+	for range cl.window()/(32<<10) + 2 { // 64 KiB past the window, nothing read
 		if cl.Notify("stream.data", streamMsg{ID: 1, Data: chunk}) != nil {
 			break
 		}

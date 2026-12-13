@@ -78,8 +78,9 @@ type ServeHostConfig struct {
 	// Events is the record the served scopes' access events are kept in
 	// (ServeConfig.Events; nil: none kept).
 	Events func(Event) Event
-	// Link is this end's link limits (link.go). Not built yet (design §1):
-	// a non-zero value makes every call on the link ErrNotImplemented.
+	// Link is this end's link limits (link.go): its stream window and the
+	// most a tree pushed to it may unpack. An invalid value makes every
+	// call on the link fail with its error (ServeHost cannot fail).
 	Link LinkOptions
 }
 
@@ -96,14 +97,15 @@ func ServeHost(rw io.ReadWriteCloser, link Identity, h Host, cfg ServeHostConfig
 		s.az, s.ds = a.authorizer()
 	}
 	handler := s.handle
-	if !cfg.Link.IsZero() {
-		// ServeHost cannot fail, so an unbuilt option fails every call
-		// instead of serving with limits it does not apply.
+	if err := cfg.Link.check(); err != nil {
+		// ServeHost cannot fail, so an invalid option fails every call
+		// instead of serving with limits other than the ones asked for.
+		cfg.Link = LinkOptions{}
 		handler = func(context.Context, *Peer, string, json.RawMessage) (any, error) {
-			return nil, fmt.Errorf("isolation: ServeHostConfig.Link: %w (design §1)", ErrNotImplemented)
+			return nil, fmt.Errorf("ServeHostConfig.Link: %w", err)
 		}
 	}
-	p := Accept(rw, "host", link, handler)
+	p := acceptPeer(rw, "host", link, handler, newPeerConfig(cfg.Link))
 	go func() {
 		<-p.Done()
 		s.mu.Lock()
@@ -388,8 +390,9 @@ type RemoteHostOptions struct {
 	// error. The boxes themselves live on at the host, per their orphan
 	// timers, for a NEW RemoteHost to Open.
 	NoRedial bool
-	// Link is this end's link limits (link.go). Not built yet (design §1):
-	// a non-zero value is ErrNotImplemented at NewRemoteHost.
+	// Link is this end's link limits (link.go): its stream window and the
+	// most a tree it fetches (Changes) may unpack. An invalid value is an
+	// error at NewRemoteHost, before any dial.
 	Link LinkOptions
 	// Name is the host as errors name it (HostUnavailableError.Host).
 	Name string
@@ -413,8 +416,8 @@ type RemoteHost struct {
 
 // NewRemoteHost dials and handshakes; later drops are redialed.
 func NewRemoteHost(ctx context.Context, dial func(context.Context) (io.ReadWriteCloser, error), opts RemoteHostOptions) (*RemoteHost, error) {
-	if !opts.Link.IsZero() {
-		return nil, fmt.Errorf("isolation: RemoteHostOptions.Link: %w (design §1)", ErrNotImplemented)
+	if err := opts.Link.check(); err != nil {
+		return nil, fmt.Errorf("RemoteHostOptions.Link: %w", err)
 	}
 	hctx, stop := context.WithCancel(context.Background())
 	rh := &RemoteHost{dial: dial, opts: opts, ctx: hctx, stop: stop, mux: newClientMux(),
@@ -434,7 +437,7 @@ func (rh *RemoteHost) connect(ctx context.Context) (*Peer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return Dial(ctx, rw, rh.handle)
+	return dialPeer(ctx, rw, rh.handle, newPeerConfig(rh.opts.Link))
 }
 
 // handle serves the host's callbacks: an exposure's connection, an Apply.

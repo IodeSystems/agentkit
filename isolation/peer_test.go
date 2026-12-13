@@ -75,7 +75,7 @@ func TestADifferentMajorVersionIsRefusedAtTheHandshake(t *testing.T) {
 	a, b := net.Pipe()
 	srv := Accept(b, "box", Identity{}, nil)
 	defer srv.Close()
-	cl := newPeer(a, true, "client", Identity{}, nil)
+	cl := newPeer(a, true, "client", Identity{}, nil, newPeerConfig(LinkOptions{}))
 	defer cl.Close()
 	err := cl.Call(t.Context(), "isolation.hello", Hello{Version: "9.0"}, nil)
 	if err == nil {
@@ -87,7 +87,7 @@ func TestACallBeforeTheHandshakeIsDenied(t *testing.T) {
 	a, b := net.Pipe()
 	srv := Accept(b, "box", Identity{}, func(context.Context, *Peer, string, json.RawMessage) (any, error) { return "ran", nil })
 	defer srv.Close()
-	cl := newPeer(a, true, "client", Identity{}, nil)
+	cl := newPeer(a, true, "client", Identity{}, nil, newPeerConfig(LinkOptions{}))
 	defer cl.Close()
 	if err := cl.Call(t.Context(), "fs.read", nil, nil); !errors.Is(err, ErrDenied) {
 		t.Errorf("got %v", err)
@@ -143,7 +143,7 @@ func TestAStalledStreamDoesNotBlockTheLink(t *testing.T) {
 	defer cancel()
 	go c.Call(ctx, "stall", map[string]uint64{"stream": s.ID()}, nil)
 	wrote := make(chan struct{})
-	go func() { s.Write(make([]byte, 4*streamWindow)); close(wrote) }()
+	go func() { s.Write(make([]byte, 4*c.window())); close(wrote) }()
 	var out string
 	if err := c.Call(t.Context(), "ping", nil, &out); err != nil || out != "pong" {
 		t.Fatalf("ping behind a stalled stream: %q %v", out, err)

@@ -5,10 +5,13 @@ package isolation
 // Expose connection).
 //
 // Handshake: the first message each side sends is the request
-// "isolation.hello" {version, role, features}; the answer carries the far
-// side's. Versions are "MAJOR.MINOR": a different MAJOR closes the link with
-// an error naming both, a lower MINOR on either side disables features the
-// other lacks (features lists them: "pty", "jobs", "watch", "expose", "mcp").
+// "isolation.hello" {version, role, features, window}; the answer carries
+// the far side's. window is that side's receive credit per stream (absent
+// on a 1.0 side: 64 KiB); a stream uses the smaller of the two. Versions
+// are "MAJOR.MINOR": a different MAJOR closes the link with an error naming
+// both, a lower MINOR on either side disables features the other lacks
+// (features lists them: "pty", "jobs", "watch", "expose", "mcp",
+// "tree.gzip" since 1.1).
 //
 // Methods. Every box-level call carries "box" when spoken to a host agent
 // (which multiplexes its boxes on one link) and "ws" when aimed at a
@@ -27,7 +30,8 @@ package isolation
 //	exec.jobs  exec.signal  exec.resize  exec.background {name}  exec.detach
 //	fs.read  fs.write  fs.stat  fs.readdir  fs.remove  fs.edit  fs.watch
 //	fs.put {path, perm, stream} → sum   fs.get {path, stream} → sum
-//	tree.push {dir, stream}  tree.changes {dir, stream} → deleted
+//	tree.push {dir, stream, encoding}  tree.changes {dir, stream, encoding} → deleted
+//	  (encoding "gzip" only when both sides list "tree.gzip"; "" = a plain tar)
 //	net.dial {network, addr, stream}  net.expose {network, addr}
 //	  → (agent calls) net.accept {expose, stream}
 //	net.listeners
@@ -42,8 +46,8 @@ package isolation
 // the server side, so neither needs to ask). A byte stream (exec stdio, a
 // file, a tar, a tcp connection, MCP stdio) is ordered bytes; a DATAGRAM
 // stream (udp) keeps each stream.data as one datagram. A sender may have at
-// most the credit its peer granted in flight (64 KiB initially, re-granted
-// as the peer's reader consumes), so one stalled stream (a reader not
+// most the credit its peer granted in flight (the link's window initially,
+// re-granted as the peer's reader consumes), so one stalled stream (a reader not
 // draining a tar) never blocks the link's other streams or its RPCs; a
 // datagram that does not fit the credit is dropped, as udp would. A byte
 // stream sent past its credit fails the link (the far end is broken).
@@ -58,7 +62,7 @@ package isolation
 // errors.Is and errors.As work on the far side.
 
 // ProtocolVersion is this package's wire version.
-const ProtocolVersion = "1.0"
+const ProtocolVersion = "1.1"
 
 // MaxRead caps one fs.read answer; ReadFile pages beyond it.
 const MaxRead = 16 << 20

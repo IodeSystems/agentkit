@@ -386,13 +386,54 @@ func (f *localFS) Watch(ctx context.Context, path string, fn func(FileEvent)) er
 
 // PushTree unpacks a tar at dir and records the manifest Changes compares
 // against. Entries may not escape dir, by path or through a symlink an
-// earlier entry made.
-func (f *localFS) PushTree(ctx context.Context, dir string, r io.Reader) error {
-	dir, err := f.check(dir, true, true)
+// earlier entry made. A push that fails (a tree over the link's limit, a
+// sender gone, a bad entry) removes every path it created, so a stopped
+// push leaves nothing; a path that was there before it is left as it is,
+// even one it had already overwritten: it cannot be put back, and deleting
+// someone's file is worse than leaving the newer one.
+func (f *localFS) PushTree(ctx context.Context, dir string, r io.Reader) (err error) {
+	dir, err = f.check(dir, true, true)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	var made []string // in creation order: parents before children
+	defer func() {
+		if err != nil {
+			for i := len(made) - 1; i >= 0; i-- {
+				_ = os.Remove(made[i])
+			}
+		}
+	}()
+	mkdirs := func(path string, perm fs.FileMode) error {
+		var missing []string
+		for p := path; ; p = filepath.Dir(p) {
+			if _, serr := os.Stat(p); serr == nil {
+				break
+			} else if !errors.Is(serr, fs.ErrNotExist) {
+				return serr
+			}
+			missing = append(missing, p)
+			if filepath.Dir(p) == p {
+				break
+			}
+		}
+		for i := len(missing) - 1; i >= 0; i-- {
+			mode := fs.FileMode(0o755)
+			if i == 0 {
+				mode = perm
+			}
+			merr := os.Mkdir(missing[i], mode)
+			if errors.Is(merr, fs.ErrExist) {
+				continue // made meanwhile, by someone else: not ours to remove
+			}
+			if merr != nil {
+				return merr
+			}
+			made = append(made, missing[i])
+		}
+		return nil
+	}
+	if err := mkdirs(dir, 0o755); err != nil {
 		return err
 	}
 	tr := tar.NewReader(ctxReader{ctx, r})
@@ -418,17 +459,21 @@ func (f *localFS) PushTree(ctx context.Context, dir string, r io.Reader) error {
 		mode := fs.FileMode(h.Mode).Perm()
 		switch h.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, mode|0o700); err != nil {
+			if err := mkdirs(target, mode|0o700); err != nil {
 				return err
 			}
 		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			if err := mkdirs(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
+			existed := exists(target)
 			_ = os.Remove(target)
 			out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, mode)
 			if err != nil {
 				return err
+			}
+			if !existed {
+				made = append(made, target)
 			}
 			_, err = io.Copy(out, tr)
 			if cerr := out.Close(); err == nil {
@@ -439,12 +484,16 @@ func (f *localFS) PushTree(ctx context.Context, dir string, r io.Reader) error {
 			}
 			_ = os.Chtimes(target, h.ModTime, h.ModTime)
 		case tar.TypeSymlink:
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			if err := mkdirs(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
+			existed := exists(target)
 			_ = os.Remove(target)
 			if err := os.Symlink(h.Linkname, target); err != nil {
 				return err
+			}
+			if !existed {
+				made = append(made, target)
 			}
 		default:
 			// devices, fifos, hard links: not carried.
@@ -461,6 +510,12 @@ func (f *localFS) PushTree(ctx context.Context, dir string, r io.Reader) error {
 	f.manifests[dir] = m
 	f.mu.Unlock()
 	return nil
+}
+
+// exists is true when path is there (a dangling symlink included).
+func exists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
 }
 
 // noSymlinkParents refuses a path whose parent directories under dir
