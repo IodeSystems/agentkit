@@ -256,7 +256,8 @@ type Event struct {
 	// "endpoint.gone", "endpoint.ferry" (who, which box, which endpoint,
 	// bytes in and out; on both host agents), "box.release" (with
 	// Cleanup), and, as v0.50 builds them, "box.preempted" (Deadline),
-	// "host.taint-cleared", "resource.usage", "secret.use",
+	// "host.taint-cleared", "resource.usage" (and the other resource.*
+	// events, resource.go: ResourceNotice), "secret.use",
 	// "mcp.auth-needed" and "mcp.auth-done" (MCPAuth).
 	Kind   string  `json:"kind"`
 	Access *Access `json:"access,omitempty"`
@@ -277,6 +278,9 @@ type Event struct {
 	Deadline time.Time `json:"deadline,omitzero"`
 	// MCPAuth is an mcp.auth-needed or mcp.auth-done's subject.
 	MCPAuth *MCPAuthNotice `json:"mcp_auth,omitempty"`
+	// Resource is a resource.* event's subject (resource.go): which
+	// resource, its usage, its place in a queue, an expiry. Never a secret.
+	Resource *ResourceNotice `json:"resource,omitempty"`
 }
 
 // Conn is a proxied connection: a net.Conn whose addresses are the box

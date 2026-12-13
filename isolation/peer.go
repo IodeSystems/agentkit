@@ -437,7 +437,10 @@ func encodeErr(err error) *rpcError {
 	var me *UnmetError
 	var ce *ConflictError
 	var be *BootstrapError
+	var ac *AtCapacityError
 	switch {
+	case errors.As(err, &ac):
+		e.Data.Kind, e.Data.Fields = "at_capacity", mustJSON(ac)
 	case errors.As(err, &ue):
 		e.Data.Kind, e.Data.Fields = "unavailable", mustJSON(ue)
 	case errors.As(err, &me):
@@ -487,6 +490,11 @@ func decodeErr(e *rpcError) error {
 			}
 		case "bootstrap":
 			var v BootstrapError
+			if json.Unmarshal(e.Data.Fields, &v) == nil {
+				return &v
+			}
+		case "at_capacity":
+			var v AtCapacityError
 			if json.Unmarshal(e.Data.Fields, &v) == nil {
 				return &v
 			}

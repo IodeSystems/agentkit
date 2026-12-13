@@ -16,6 +16,7 @@ package isolation
 import (
 	"bufio"
 	"context"
+	crand "crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -86,13 +87,20 @@ type LocalHostConfig struct {
 	// Docker configures KindDocker (design §4).
 	Docker DockerConfig
 	// ResourceSample is the box resources' usage sample period; 0 = 60 s
-	// (design §4b).
+	// (design §4b). Each sample is a resource.usage event; one is always
+	// taken at a resource's release.
 	ResourceSample time.Duration
+	// StateDir is where this host agent keeps what must outlive it (design
+	// §4b): each host-side resource's handle (<StateDir>/resources/), and
+	// this instance's lock (<StateDir>/instance-<id>.lock), so the next run
+	// tells a dead instance from a live one and destroys what the dead one
+	// left. Required with Policy.Resources; "" otherwise keeps nothing.
+	StateDir string
 	// Lima configures KindLima (design §5).
 	Lima LimaConfig
 	// Policy is the host owner's rules for every Acquire (design §6,
-	// policy.go): the Floor, named mounts, the Filter. Checked at
-	// NewLocalHost; its Resources (§4b) are not built yet.
+	// policy.go): the Floor, named mounts, the Filter, and the registered
+	// resource providers (§4b, resource.go). Checked at NewLocalHost.
 	Policy HostPolicy
 	// Declared is what KindHost claims beyond what it measures, and who
 	// stands behind it (design §7): each guarantee Declared, its Basis
@@ -142,8 +150,8 @@ func unbuiltConfig(cfg LocalHostConfig) error {
 	switch {
 	case cfg.Docker != DockerConfig{}:
 		return set("Docker", "§4")
-	case cfg.ResourceSample != 0:
-		return set("ResourceSample", "§4b")
+	case cfg.ResourceSample < 0:
+		return errors.New("isolation: LocalHostConfig.ResourceSample is 0 (60 s) or positive")
 	case cfg.Lima != LimaConfig{}:
 		return set("Lima", "§5")
 	}
@@ -161,8 +169,6 @@ func unbuiltSpec(spec Spec) error {
 	switch {
 	case spec.Image != "":
 		return set("Image", "§4")
-	case len(spec.Resources) > 0:
-		return set("Resources", "§4b")
 	case spec.Reattach:
 		return set("Reattach", "§8")
 	case spec.Target != "":
@@ -257,6 +263,15 @@ type LocalHost struct {
 	// so two out of order would lose one.
 	tmu    sync.Mutex
 	taints []Taint
+
+	// Box resources (resourcehost.go): this run's instance id (random), the
+	// persisted handles (nil without a StateDir), the clock TTLs run on,
+	// and each registration's queue at capacity.
+	instance string
+	state    *resState
+	clk      resClock
+	rqMu     sync.Mutex
+	rq       map[string]*resQueue
 }
 
 // NewLocalHost makes a host. With a TaintStore it loads the taints a
@@ -267,6 +282,14 @@ func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
 	}
 	if err := checkHostPolicy(cfg.Policy); err != nil {
 		return nil, err
+	}
+	if err := checkRegistrations(cfg.Policy.Resources, cfg.StateDir); err != nil {
+		return nil, err
+	}
+	for name, r := range cfg.Policy.Resources {
+		if mp, ok := r.Provider.(interface{ manifestErr() error }); ok && mp.manifestErr() != nil {
+			return nil, fmt.Errorf("isolation: LocalHostConfig.Policy.Resources[%s]: %w", name, mp.manifestErr())
+		}
 	}
 	if err := checkDeclaration(cfg.Declared); err != nil {
 		return nil, err
@@ -291,7 +314,16 @@ func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
 	// The root box relays its "http" MCP servers with the host's MCPAuth
 	// (mcp.go): it is the person's, and its servers are the person's.
 	root.relay = newMCPRelayHost(cfg.MCPAuth, root.rec)
-	return &LocalHost{cfg: cfg, root: root, leases: leases, boxes: map[string]*localBox{}, taints: taints}, nil
+	h := &LocalHost{cfg: cfg, root: root, leases: leases, boxes: map[string]*localBox{}, taints: taints,
+		instance: crand.Text()[:16], clk: realClock{}, rq: map[string]*resQueue{}}
+	if cfg.StateDir != "" {
+		if h.state, err = openResState(cfg.StateDir, h.instance); err != nil {
+			return nil, err
+		}
+		// What a dead run left, before this one takes a box.
+		h.reapResources(context.Background())
+	}
+	return h, nil
 }
 
 func rootProvided() Provided { return Provided{Kind: KindHost, Arch: runtime.GOARCH} }
@@ -310,6 +342,7 @@ func (h *LocalHost) initBox(ctx context.Context, sc *RemoteScope, pv Provided, s
 		maps.Copy(c.SecretFiles, files)
 	}
 	c.Scratch = boxScratchOf(pv.Kind) // where its workspaces live
+	c.Resources = true                // its facts directory (resourceagent.go)
 	return sc.Peer().Call(ctx, "box.init", c, nil)
 }
 
@@ -351,6 +384,8 @@ type localBox struct {
 	ws        map[string]*hostWorkspace
 	wsOrder   []*hostWorkspace
 	wsPending map[string]bool
+	// res is the box's resources (resourcehost.go).
+	res *boxResHost
 }
 
 func (h *LocalHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) {
@@ -358,6 +393,9 @@ func (h *LocalHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) 
 		return Resolution{}, err
 	}
 	if err := h.checkSpecSecrets(spec); err != nil {
+		return Resolution{}, err
+	}
+	if err := checkResources(spec, h.cfg.Policy.Resources); err != nil {
 		return Resolution{}, err
 	}
 	if spec.CgroupParent == "" && spec.Cgroup == "" {
@@ -388,6 +426,9 @@ func (h *LocalHost) applyPolicy(ctx context.Context, who Identity, spec Spec, cr
 		if err := unbuiltSpec(spec); err != nil {
 			return Spec{}, Spec{}, nil, err
 		}
+		if err := checkResources(spec, pol.Resources); err != nil {
+			return Spec{}, Spec{}, nil, err
+		}
 		if spec.Workspace != nil {
 			if err := checkWorkspaceSpec(*spec.Workspace); err != nil {
 				return Spec{}, Spec{}, nil, err
@@ -415,6 +456,9 @@ func cloneForFilter(s Spec) Spec {
 	s.Expose = slices.Clone(s.Expose)
 	s.Uses = slices.Clone(s.Uses)
 	s.Resources = slices.Clone(s.Resources)
+	for i := range s.Resources {
+		s.Resources[i].Params = maps.Clone(s.Resources[i].Params)
+	}
 	s.SecretRefs = slices.Clone(s.SecretRefs)
 	if s.Labels != nil {
 		l := make(map[string]string, len(s.Labels))
@@ -442,6 +486,9 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 		return nil, Resolution{}, err
 	}
 	if err := h.checkSpecSecrets(spec); err != nil {
+		return nil, Resolution{}, err
+	}
+	if err := checkResources(spec, h.cfg.Policy.Resources); err != nil {
 		return nil, Resolution{}, err
 	}
 	if spec.Workspace != nil {
@@ -488,6 +535,35 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	secEnv, secFiles, err := h.boxSecrets(ctx, id, spec)
 	if err != nil {
 		return nil, Resolution{}, err
+	}
+
+	// Box resources (resourcehost.go): every registration the Spec names
+	// gated before anything runs; the prestart ones made before the box
+	// starts, their mounts the box's binds, picked again so they narrow
+	// what it claims. Every failure from here destroys them, after the box
+	// is gone; once the box holds them, its release does.
+	rt := resTarget{id: id, owner: who.ID, labels: spec.Labels, hostPorts: spec.HostPorts}
+	if err := h.gateSpecResources(ctx, rt, spec); err != nil {
+		return nil, Resolution{}, err
+	}
+	pre, preMounts, perr := h.acquirePrestart(ctx, rt, spec)
+	adopted := false
+	defer func() {
+		if !adopted && len(pre) > 0 {
+			if derr := h.destroyPrestart(rt, pre); derr != nil {
+				err = errors.Join(err, derr)
+			}
+		}
+	}()
+	if perr != nil {
+		return nil, Resolution{}, perr
+	}
+	if len(preMounts) > 0 {
+		bound.Mounts = append(slices.Clone(bound.Mounts), preMounts...)
+		if res, fresh, err = pick(bound, hr); err != nil {
+			return nil, Resolution{}, err
+		}
+		spec.Kind, bound.Kind = res.Kind, res.Kind
 	}
 
 	// The initial workspace's leases come FIRST, all or none: their
@@ -544,7 +620,10 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	}
 	b := &localBox{h: h, id: id, spec: spec, pv: pv, owner: who.ID, created: time.Now(),
 		st: st, scope: scope, pushed: map[TreeRef]bool{}, handles: 1,
-		ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}}
+		ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}, res: newBoxResHost()}
+	// From here the box's release gives the prestart resources back.
+	h.adoptPrestart(b, pre)
+	adopted = true
 	if spec.Tree != "" {
 		// Resolved by the box agent, in the box's namespace, once.
 		if fs, err := scope.Lookup(ctx, []string{spec.Tree}, LookupOptions{}); err == nil && len(fs) == 1 && fs[0].Kind == FoundDir {
@@ -569,6 +648,12 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	h.boxes[id] = b
 	h.mu.Unlock()
 	h.event(Event{Kind: "box.acquire", Access: &Access{Who: who, Op: OpAcquire, Box: id}})
+	// The runtime resources, in Spec order, before the box is handed out
+	// (so before its Main): all or none, the box with them.
+	if err := h.acquireSpecRuntime(ctx, b); err != nil {
+		_, _ = h.release(context.Background(), b, ReleaseOptions{Discard: true}, "resource failed")
+		return nil, Resolution{}, err
+	}
 	if held != nil {
 		if _, err := b.startWorkspace(ctx, *spec.Workspace, held); err != nil {
 			// All or none: the box goes too (its grants, by the defer).
@@ -774,6 +859,11 @@ func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts 
 			return CleanupReport{}, errors.Join(errs...)
 		}
 	}
+	// The runtime resources first, while the box agent can still take
+	// them back (each forced: its execs killed first) and run a box
+	// manifest's verbs; newest first.
+	b.closeResources()
+	resRel, resLeft := h.releaseBoxResources(b, PhaseRuntime)
 	b.stop()
 	// Kill before the link closes: closing it ends the box on its own,
 	// and the check must learn the box's namespaces from its processes
@@ -784,7 +874,18 @@ func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts 
 	// Its workspaces' leases, once nothing in the box can use them, and
 	// before the check: a lease's own cleanup is not a box leftover.
 	wsErr := b.endWorkspaces()
-	rep, err := h.checked(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels}, b.st)
+	rep, err := h.checkedWith(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels}, b.st, func(rep *CleanupReport) {
+		// The prestart resources only now: the box is gone and its mounts
+		// with it (st.Release), so none is released while mounted.
+		preRel, preLeft := h.releaseBoxResources(b, PhasePrestart)
+		rep.Resources = append(append(rep.Resources, resRel...), preRel...)
+		rep.ResourcesLeft = append(append(rep.ResourcesLeft, resLeft...), preLeft...)
+		for _, rr := range rep.Resources {
+			if !rr.OK {
+				rep.Clean = false
+			}
+		}
+	})
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -807,9 +908,19 @@ func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts 
 //
 // of names the box (Box, Owner, Labels: the Taint a dirty report becomes).
 func (h *LocalHost) checked(of Taint, st *Started) (CleanupReport, error) {
+	return h.checkedWith(of, st, nil)
+}
+
+// checkedWith is checked with after run between the driver's release and
+// the dirty check, so what it adds to the report (the box's prestart
+// resources) taints like the rest.
+func (h *LocalHost) checkedWith(of Taint, st *Started, after func(*CleanupReport)) (CleanupReport, error) {
 	box := of.Box
 	rep, err := st.Release()
 	rep.Box = box
+	if after != nil {
+		after(&rep)
+	}
 	rep = rep.counted() // whatever the driver filled in: Left is the lists'
 	if errors.Is(err, ErrCgroupUnused) && !errors.Is(err, ErrDirty) {
 		err = nil
@@ -956,6 +1067,9 @@ func (h *LocalHost) Close() error {
 		}
 	}
 	_ = h.root.Close()
+	// Its instance lock last: every handle this run persisted is gone, or
+	// marked Left for the next run's ClearTaint.
+	h.state.close()
 	return errors.Join(errs...)
 }
 
@@ -996,20 +1110,12 @@ func (x *boxHandle) PushTree(ctx context.Context, dir string, tar io.Reader) err
 
 func (x *boxHandle) SetLimits(ctx context.Context, l Limits) error { return x.b.st.SetLimits(l) }
 
-func (x *boxHandle) Usage(ctx context.Context) (Usage, error) { return x.b.info().Usage, nil }
-
-func (x *boxHandle) AcquireResource(ctx context.Context, name string, params map[string]string) (ResourceFacts, error) {
-	return ResourceFacts{}, errResources("acquire " + name)
+// Usage is the box's, with each resource's now (Usage.Resources).
+func (x *boxHandle) Usage(ctx context.Context) (Usage, error) {
+	u := x.b.info().Usage
+	u.Resources = x.b.h.resourceUsage(ctx, x.b)
+	return u, nil
 }
-func (x *boxHandle) ReleaseResource(ctx context.Context, name string, opts ResourceReleaseOptions) error {
-	return errResources("release " + name)
-}
-func (x *boxHandle) CleanResource(ctx context.Context, name string) error {
-	return errResources("clean " + name)
-}
-
-// Resources is none: a Spec with Resources is refused, so no box holds one.
-func (x *boxHandle) Resources(ctx context.Context) ([]HeldResource, error) { return nil, nil }
 
 // Close detaches this handle; the box lives on (its orphan timer starts
 // when it was the last).
@@ -1045,16 +1151,6 @@ func (r *rootBox) SetLimits(ctx context.Context, l Limits) error {
 	return &UnavailableError{Kind: KindHost, Reason: "the root box is the host: no limits"}
 }
 func (r *rootBox) Usage(ctx context.Context) (Usage, error) { return Usage{}, nil }
-func (r *rootBox) AcquireResource(ctx context.Context, name string, params map[string]string) (ResourceFacts, error) {
-	return ResourceFacts{}, errResources("acquire " + name)
-}
-func (r *rootBox) ReleaseResource(ctx context.Context, name string, opts ResourceReleaseOptions) error {
-	return errResources("release " + name)
-}
-func (r *rootBox) CleanResource(ctx context.Context, name string) error {
-	return errResources("clean " + name)
-}
-func (r *rootBox) Resources(ctx context.Context) ([]HeldResource, error) { return nil, nil }
 
 // Close of a root handle is nothing: the root box lives with the host.
 func (r *rootBox) Close() error { return nil }
@@ -1084,6 +1180,12 @@ func (h *LocalHost) ClearTaint(ctx context.Context, box string) error {
 	if i < 0 {
 		h.tmu.Unlock()
 		return fmt.Errorf("isolation: taint %s: %w", box, ErrNotFound)
+	}
+	// What the box's resources left (a Destroy that failed) is destroyed
+	// first: a clear whose Destroy fails stays tainted (design §4b).
+	if err := h.destroyLeft(ctx, box); err != nil {
+		h.tmu.Unlock()
+		return err
 	}
 	next := slices.Delete(slices.Clone(h.taints), i, i+1)
 	if h.cfg.Taints != nil {

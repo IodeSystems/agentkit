@@ -427,6 +427,9 @@ func (a *agentWorkspaces) wsStart(ctx context.Context, in wsStartParams) (info W
 	sc.exec = newExecEngine(env, rdir, func(ev Event) { ev.Workspace = spec.Name; box.rec.add(ev) })
 	sc.exec.ring, sc.exec.provided = ring, pv
 	sc.exec.secrets, sc.exec.secretDir, sc.exec.record = secrets, box.exec.secretDir, &box.rec.secrets
+	// The box's resources reach the workspace's execs too, and count them
+	// as users (resourceagent.go).
+	box.resources().attach(sc.exec)
 	w := &agentWorkspace{LocalScope: sc, a: a, spec: spec, dir: rdir, tmp: tmp, files: files, grants: grants, created: time.Now()}
 	a.mu.Lock()
 	a.ws[spec.Name] = w

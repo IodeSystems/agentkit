@@ -64,6 +64,10 @@ type ServeConfig struct {
 	ws workspaceSource
 	// wsName is set on a workspace's own server (ws.call): Access names it.
 	wsName string
+	// agent is set by ServeBoxAgent only: the box agent's own scope, for
+	// the host agent's res.* calls (resourceagent.go). A host's handle
+	// server never has one, so a client cannot reach them.
+	agent *LocalScope
 }
 
 // ServeScope answers a link's calls from cfg.Scope. It returns at once; the
@@ -583,6 +587,18 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 		go pipe(c, p.AcceptStream(in.Stream, false))
 		return nil, nil
 
+	case "res.set", "res.unset", "res.record":
+		// The host agent's, on its own link (the box agent's only link):
+		// no gate, as box.init has none.
+		var r *boxResources
+		if s.cfg.agent != nil {
+			r = s.cfg.agent.resources()
+		}
+		if r == nil {
+			return nil, fmt.Errorf("%w: %s", ErrNotImplemented, method)
+		}
+		return r.handle(ctx, method, raw)
+
 	case "ws.start", "ws.list", "ws.info", "ws.leases", "ws.port", "ws.close", "ws.call":
 		return s.handleWS(ctx, p, method, raw)
 
@@ -704,7 +720,8 @@ func (s *server) wsServer(ctx context.Context, name string) (*server, error) {
 		return sub, nil
 	}
 	cfg := s.cfg
-	cfg.Scope, cfg.Tree, cfg.ws, cfg.Init, cfg.wsName = w, w, nil, nil, name
+	// No res.* in a workspace: the agent's own calls are the box's.
+	cfg.Scope, cfg.Tree, cfg.ws, cfg.Init, cfg.wsName, cfg.agent = w, w, nil, nil, name, nil
 	sub := newServer(cfg, s.who)
 	s.wss[name] = sub
 	return sub, nil

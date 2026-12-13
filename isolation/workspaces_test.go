@@ -67,6 +67,9 @@ func (d procDriver) Start(ctx context.Context, spec Spec, agent string) (*Starte
 	if sd := os.Getenv(testSecretDirEnv); sd != "" {
 		cmd.Env = append(cmd.Env, testSecretDirEnv+"="+sd) // secret_test.go
 	}
+	if rd := os.Getenv(testResourcesDirEnv); rd != "" {
+		cmd.Env = append(cmd.Env, testResourcesDirEnv+"="+rd) // resource_test.go
+	}
 	cmd.Dir = scratch
 	if spec.Tree != "" {
 		cmd.Dir = spec.Tree

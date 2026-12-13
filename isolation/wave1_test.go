@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestAGuaranteeWithNoProvenanceIsNotMet(t *testing.T) {
@@ -121,10 +120,8 @@ func TestARedactedReportKeepsCountsAndDropsWhatIsLeft(t *testing.T) {
 
 func TestEveryUnbuiltHostSettingIsRefused(t *testing.T) {
 	for field, cfg := range map[string]LocalHostConfig{
-		"Docker":           {Docker: DockerConfig{NetHelper: "x@sha256:0"}},
-		"ResourceSample":   {ResourceSample: time.Second},
-		"Lima":             {Lima: LimaConfig{Instance: "default"}},
-		"Policy.Resources": {Policy: HostPolicy{Resources: map[string]ResourceRegistration{"pg": {}}}},
+		"Docker": {Docker: DockerConfig{NetHelper: "x@sha256:0"}},
+		"Lima":   {Lima: LimaConfig{Instance: "default"}},
 	} {
 		_, err := NewLocalHost(cfg)
 		if !errors.Is(err, ErrNotImplemented) || !strings.Contains(err.Error(), field) {
@@ -140,10 +137,9 @@ func TestEveryUnbuiltSpecFieldIsRefusedBeforeAProbe(t *testing.T) {
 	}
 	defer h.Close()
 	for field, spec := range map[string]Spec{
-		"Image":     {Image: "x@sha256:0"},
-		"Resources": {Resources: []Resource{{Name: "db"}}},
-		"Reattach":  {Reattach: true},
-		"Target":    {Target: "pool:gpu"},
+		"Image":    {Image: "x@sha256:0"},
+		"Reattach": {Reattach: true},
+		"Target":   {Target: "pool:gpu"},
 	} {
 		spec.Kind = Kind("no-such-kind") // a probe would fail differently
 		if _, err := h.Resolve(t.Context(), spec); !errors.Is(err, ErrNotImplemented) || !strings.Contains(err.Error(), field) {
@@ -220,25 +216,25 @@ func TestAnInvalidLinkOptionIsRefusedBeforeAnyDial(t *testing.T) {
 	}
 }
 
-func TestABoxResourceCallIsNotImplemented(t *testing.T) {
+func TestTheRootBoxHoldsNoResourceAndIsTheOwnersToAsk(t *testing.T) {
 	h, err := NewLocalHost(LocalHostConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer h.Close()
-	b, err := h.Root(WithIdentity(t.Context(), Identity{ID: "me", Owner: true}))
+	owner := WithIdentity(t.Context(), Identity{ID: "me", Owner: true})
+	b, err := h.Root(owner)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.AcquireResource(t.Context(), "db", nil); !errors.Is(err, ErrNotImplemented) {
+	if _, err := b.AcquireResource(owner, "db", nil); !errors.Is(err, ErrNotImplemented) {
 		t.Errorf("acquire: %v", err)
 	}
-	if err := b.ReleaseResource(t.Context(), "db", ResourceReleaseOptions{Force: true}); !errors.Is(err, ErrNotImplemented) {
+	if err := b.ReleaseResource(owner, "db", ResourceReleaseOptions{Force: true}); !errors.Is(err, ErrNotImplemented) {
 		t.Errorf("release: %v", err)
 	}
-	p := NewManifestProvider("db", Manifest{Where: "box"})
-	if _, _, err := p.Acquire(t.Context(), ResourceRequest{}); !errors.Is(err, ErrNotImplemented) {
-		t.Errorf("manifest acquire: %v", err)
+	if _, err := b.AcquireResource(WithIdentity(t.Context(), Identity{ID: "s"}), "db", nil); !errors.Is(err, ErrDenied) {
+		t.Errorf("a session's acquire on the root box: %v", err)
 	}
 }
 

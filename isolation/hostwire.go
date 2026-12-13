@@ -202,6 +202,15 @@ type hostParams struct {
 	Apply   string       `json:"apply,omitempty"` // the client's token for host.apply
 	Limits  Limits       `json:"limits,omitzero"`
 	List    *ListOptions `json:"list,omitempty"`
+	// The box.resource-* calls' (resourcehost.go): the resource's name, the
+	// caller's params, a release's force, an acquire's TTL and NoWait, an
+	// extension.
+	Name   string            `json:"name,omitempty"`
+	Params map[string]string `json:"params,omitempty"`
+	Force  bool              `json:"force,omitempty"`
+	TTL    time.Duration     `json:"ttl,omitempty"`
+	NoWait bool              `json:"no_wait,omitempty"`
+	Extend time.Duration     `json:"extend,omitempty"`
 }
 
 type openResult struct {
@@ -379,6 +388,37 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 			out.Error = encodeErr(err)
 		}
 		return out, nil
+	case "host.resources":
+		ih, ok := s.h.(ResourceInventoryHost)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", ErrNotImplemented, method)
+		}
+		return ih.ResourceInventory(hctx)
+	case "box.resource-acquire", "box.resource-release", "box.resource-clean", "box.resources",
+		"box.resource-extend", "box.resource-heartbeat":
+		hh := s.handleOf(in.Handle)
+		if hh == nil {
+			return nil, fmt.Errorf("isolation: handle %s: %w", in.Handle, ErrNotFound)
+		}
+		// Decided as the handle's opener, as its scope's calls are; the
+		// host gates each (OpHostResource).
+		rctx := withLink(WithIdentity(ctx, hh.who), s.link)
+		switch method {
+		case "box.resource-acquire":
+			rctx = WithResourceOptions(rctx, ResourceOptions{TTL: in.TTL, NoWait: in.NoWait})
+			return hh.box.AcquireResource(rctx, in.Name, in.Params)
+		case "box.resource-release":
+			return nil, hh.box.ReleaseResource(rctx, in.Name, ResourceReleaseOptions{Force: in.Force})
+		case "box.resource-clean":
+			return nil, hh.box.CleanResource(rctx, in.Name)
+		case "box.resources":
+			return hh.box.Resources(rctx)
+		case "box.resource-extend":
+			at, err := hh.box.ExtendResource(rctx, in.Name, in.Extend)
+			return map[string]time.Time{"expires": at}, err
+		default:
+			return nil, hh.box.HeartbeatResources(rctx)
+		}
 	case "box.info", "box.close", "box.setlimits", "box.usage":
 		hh := s.handleOf(in.Handle)
 		if hh == nil {
@@ -609,6 +649,13 @@ func (rh *RemoteHost) Capacity(ctx context.Context) (Capacity, error) {
 func (rh *RemoteHost) Reprobe(ctx context.Context) ([]Probe, error) {
 	var out []Probe
 	return out, rh.peer().Call(ctx, "host.reprobe", hostParams{As: rh.as(ctx)}, &out)
+}
+
+// ResourceInventory is host.resources: each registration's slots at the
+// host.
+func (rh *RemoteHost) ResourceInventory(ctx context.Context) ([]ResourceInventory, error) {
+	var out []ResourceInventory
+	return out, rh.peer().Call(ctx, "host.resources", hostParams{As: rh.as(ctx)}, &out)
 }
 
 func (rh *RemoteHost) Health(ctx context.Context) (Health, error) {
@@ -866,16 +913,33 @@ func (b *remoteBox) SetLimits(ctx context.Context, l Limits) error {
 	return b.hostCall(ctx, "box.setlimits", hostParams{Limits: l}, nil)
 }
 
+// AcquireResource is box.resource-acquire: the facts come back without
+// Secrets (they never cross a link to a client).
 func (b *remoteBox) AcquireResource(ctx context.Context, name string, params map[string]string) (ResourceFacts, error) {
-	return ResourceFacts{}, errResources("acquire " + name)
+	o := resourceOptionsFrom(ctx)
+	var out ResourceFacts
+	return out, b.hostCall(ctx, "box.resource-acquire", hostParams{Name: name, Params: params, TTL: o.TTL, NoWait: o.NoWait}, &out)
 }
 func (b *remoteBox) ReleaseResource(ctx context.Context, name string, opts ResourceReleaseOptions) error {
-	return errResources("release " + name)
+	return b.hostCall(ctx, "box.resource-release", hostParams{Name: name, Force: opts.Force}, nil)
 }
 func (b *remoteBox) CleanResource(ctx context.Context, name string) error {
-	return errResources("clean " + name)
+	return b.hostCall(ctx, "box.resource-clean", hostParams{Name: name}, nil)
 }
-func (b *remoteBox) Resources(ctx context.Context) ([]HeldResource, error) { return nil, nil }
+func (b *remoteBox) Resources(ctx context.Context) ([]HeldResource, error) {
+	var out []HeldResource
+	return out, b.hostCall(ctx, "box.resources", hostParams{}, &out)
+}
+func (b *remoteBox) ExtendResource(ctx context.Context, name string, d time.Duration) (time.Time, error) {
+	var out struct {
+		Expires time.Time `json:"expires"`
+	}
+	err := b.hostCall(ctx, "box.resource-extend", hostParams{Name: name, Extend: d}, &out)
+	return out.Expires, err
+}
+func (b *remoteBox) HeartbeatResources(ctx context.Context) error {
+	return b.hostCall(ctx, "box.resource-heartbeat", hostParams{}, nil)
+}
 
 func (b *remoteBox) Publish(ctx context.Context, p Publish) (Endpoint, error) {
 	return Endpoint{}, fmt.Errorf("isolation: publish: %w", ErrNotImplemented)
