@@ -250,7 +250,7 @@ renamed `LeaseProvider` (pre-release, no shim), and §3's `LocalHostConfig.Resou
 type ResourceProvider interface { // NEW (resource.go)
 	Name() string
 	// Acquire is idempotent per (box, name): a second call returns the same facts. The handle is persisted
-	// at the host (<state dir>/resources/<box>.json) BEFORE the facts are returned, so the reaper can Destroy
+	// at the host (<state dir>/resources/<instance>-<box>.json: box ids restart with each host instance) BEFORE the facts are returned, so the reaper can Destroy
 	// after a crash.
 	Acquire(ctx context.Context, req ResourceRequest) (ResourceHandle, ResourceFacts, error)
 	Check(ctx context.Context, h ResourceHandle) (ready bool, reason string, err error)

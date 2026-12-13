@@ -47,6 +47,9 @@ type LocalConfig struct {
 	// secretDir is where SecretDir's files are in this namespace: SecretDir
 	// itself in a box; a test's own tmpfs in a box with no /run of its own.
 	secretDir string
+	// resourcesParent, when set, is where a test-proc box makes its own
+	// facts directory (resourceagent.go); "" = ResourcesDir.
+	resourcesParent string
 }
 
 // LocalScope implements Scope on local processes and files, plus the
@@ -64,6 +67,11 @@ type LocalScope struct {
 	// relay is set on a host agent's root box only (NewLocalHost): nil
 	// refuses every "http" server (errHTTPNotHere).
 	relay *mcpRelayHost
+	// res is the box's delivered resources, made at box.init when the host
+	// says the box takes them (BoxAgentConfig.Resources); resParent is
+	// LocalConfig.resourcesParent.
+	res       *boxResources
+	resParent string
 }
 
 // NewLocalScope makes a scope.
@@ -72,7 +80,7 @@ func NewLocalScope(cfg LocalConfig) *LocalScope {
 	if sd == "" {
 		sd = SecretDir
 	}
-	s := &LocalScope{localFS: &localFS{allow: cfg.Allow, secretDir: sd}, rec: newRecord(), mcp: cfg.MCP}
+	s := &LocalScope{localFS: &localFS{allow: cfg.Allow, secretDir: sd}, rec: newRecord(), mcp: cfg.MCP, resParent: cfg.resourcesParent}
 	s.exec = newExecEngine(cfg.Env, cfg.Dir, func(ev Event) { s.rec.add(ev) })
 	s.exec.secretDir, s.exec.record = sd, &s.rec.secrets
 	_ = s.apply(BoxAgentConfig{RingSize: cfg.RingSize, Provided: cfg.Provided})
@@ -94,9 +102,25 @@ func (s *LocalScope) apply(c BoxAgentConfig) error {
 	s.rec.secrets.add(values...)
 	s.mu.Lock()
 	s.secretFiles = append(s.secretFiles, files...)
+	var resDir string
+	if c.Resources && s.res == nil {
+		// The facts directory, fixed for the box's life: every exec gets
+		// its path, so one already running can read a later acquire's.
+		r := newBoxResources(s.rec)
+		r.dir = factsDir(s.resParent)
+		resDir = r.dir
+		if resDir != "" {
+			s.localFS.resDir.Store(&resDir)
+		}
+		s.res = r
+		r.attach(s.exec)
+	}
 	s.mu.Unlock()
 	s.exec.mu.Lock()
 	defer s.exec.mu.Unlock()
+	if resDir != "" {
+		s.exec.env = append(s.exec.env, ResourcesEnv+"="+resDir)
+	}
 	if c.RingSize > 0 {
 		s.exec.ring = c.RingSize
 	}
@@ -297,9 +321,21 @@ func (s *LocalScope) Close() error {
 	s.mu.Lock()
 	files := s.secretFiles
 	s.secretFiles = nil
+	res := s.res
 	s.mu.Unlock()
 	removeSecretFiles(files)
+	if res != nil {
+		res.close()
+	}
 	return nil
+}
+
+// resources is the box's delivered resources, nil before box.init made
+// them.
+func (s *LocalScope) resources() *boxResources {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.res
 }
 
 var _ Scope = (*LocalScope)(nil)

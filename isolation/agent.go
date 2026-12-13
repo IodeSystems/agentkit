@@ -34,7 +34,7 @@ func ServeBoxAgent(rw io.ReadWriteCloser, cfg LocalConfig) error {
 	defer s.Close()
 	wss := newAgentWorkspaces(s, cfg.Scratch)
 	defer wss.closeAll()
-	p := ServeScope(rw, "box", Identity{}, ServeConfig{Scope: s, Tree: s, Events: s.Record, ws: wss,
+	p := ServeScope(rw, "box", Identity{}, ServeConfig{Scope: s, Tree: s, Events: s.Record, ws: wss, agent: s,
 		Init: func(ctx context.Context, raw json.RawMessage) error {
 			var c BoxAgentConfig
 			if err := json.Unmarshal(raw, &c); err != nil {
@@ -74,6 +74,11 @@ type BoxAgentConfig struct {
 	// them in every box.
 	Secrets     []string          `json:"secrets,omitempty"`
 	SecretFiles map[string]string `json:"secret_files,omitempty"`
+	// Resources: the box takes box resources (design §4b): the agent makes
+	// its facts directory (ResourcesDir, on the box's tmpfs, 0700) and puts
+	// it in every exec's env as ISOLATION_RESOURCES, and serves the host's
+	// res.* calls. Set by a LocalHost for every box.
+	Resources bool `json:"resources,omitempty"`
 }
 
 // StdioLink is a process's stdin and stdout as one link: a custom box

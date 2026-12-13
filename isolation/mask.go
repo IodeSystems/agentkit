@@ -247,5 +247,10 @@ func maskEvent(m *masker, ev Event) Event {
 		}
 		ev.Job = &j
 	}
+	if ev.Resource != nil {
+		n := *ev.Resource
+		n.Error, n.Reason = m.String(n.Error), m.String(n.Reason)
+		ev.Resource = &n
+	}
 	return ev
 }

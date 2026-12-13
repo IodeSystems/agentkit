@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -32,6 +33,10 @@ type localFS struct {
 	// fs call, whatever allow says. A file secret is for the box's own
 	// processes; over the link it would hand the value to the client.
 	secretDir string
+	// resDir is the box's facts directory (resourceagent.go), refused the
+	// same way: it holds each resource's secrets file. Set once, at
+	// box.init.
+	resDir atomic.Pointer[string]
 
 	mu        sync.Mutex
 	manifests map[string]map[string]fileStamp
@@ -80,16 +85,22 @@ func (f *localFS) check(path string, write, follow bool) (string, error) {
 // link), and a write over one of its ancestors (a recursive remove, a tree
 // pushed over it).
 func (f *localFS) refuseSecrets(path string, write bool) error {
-	if f.secretDir == "" {
-		return nil
+	var named []string
+	if f.secretDir != "" {
+		named = append(named, f.secretDir)
 	}
-	dirs := []string{f.secretDir}
-	if r, err := filepath.EvalSymlinks(f.secretDir); err == nil && r != f.secretDir {
-		dirs = append(dirs, r)
+	if d := f.resDir.Load(); d != nil && *d != "" {
+		named = append(named, *d)
 	}
-	for _, d := range dirs {
-		if within(path, d) || (write && within(d, path)) {
-			return fmt.Errorf("isolation: %s holds the box's secrets: %w", f.secretDir, ErrDenied)
+	for _, n := range named {
+		dirs := []string{n}
+		if r, err := filepath.EvalSymlinks(n); err == nil && r != n {
+			dirs = append(dirs, r)
+		}
+		for _, d := range dirs {
+			if within(path, d) || (write && within(d, path)) {
+				return fmt.Errorf("isolation: %s holds the box's secrets: %w", n, ErrDenied)
+			}
 		}
 	}
 	return nil

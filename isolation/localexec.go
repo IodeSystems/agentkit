@@ -60,6 +60,10 @@ type execEngine struct {
 	// set every delivered value joins (nil: no record to mask).
 	secretDir string
 	record    *secretSet
+	// res is the box's delivered resources (resourceagent.go), shared with
+	// every workspace's engine; nil takes none (the root box, a test's
+	// scope).
+	res *boxResources
 
 	mu    sync.Mutex
 	procs map[string]*localProc
@@ -138,6 +142,9 @@ type outSink struct {
 	// stream; nil when the exec has no secret to mask. Each holds its
 	// stream's carry-over, so they run under mu, in the order written.
 	masks [3]*maskStream
+	// maskVals is what masks were compiled from, so a resource delivered
+	// while the exec runs can be added (extendMask).
+	maskVals []string
 }
 
 func (s *outSink) setMasker(m *masker) {
@@ -145,6 +152,48 @@ func (s *outSink) setMasker(m *masker) {
 		return
 	}
 	s.masks[1], s.masks[2] = &maskStream{m: m}, &maskStream{m: m}
+}
+
+// extendMask adds values to the sink's masking, its carry-over kept: a
+// resource delivered while the exec runs (a job that reads the facts file
+// and prints it) is masked from then on.
+func (s *outSink) extendMask(values []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.maskVals = append(s.maskVals, values...)
+	m := newMasker(s.maskVals)
+	if m == nil {
+		return
+	}
+	for _, i := range []int{1, 2} {
+		if s.masks[i] == nil {
+			s.masks[i] = &maskStream{m: m}
+		} else {
+			s.masks[i].m = m
+		}
+	}
+}
+
+// extendMasks is extendMask on every running exec of e.
+func (e *execEngine) extendMasks(values []string) {
+	e.mu.Lock()
+	ps := make([]*localProc, 0, len(e.procs))
+	for _, p := range e.procs {
+		ps = append(ps, p)
+	}
+	e.mu.Unlock()
+	seen := map[*outSink]bool{}
+	for _, p := range ps {
+		p.outMu.Lock()
+		sink := p.out
+		p.outMu.Unlock()
+		for _, s := range []*outSink{p.sink, sink} {
+			if s != nil && !seen[s] {
+				seen[s] = true
+				s.extendMask(values)
+			}
+		}
+	}
 }
 
 // write keeps b and hands it on. Nothing is written under s.mu: a writer
@@ -365,6 +414,13 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 			return nil, err
 		}
 	}
+	if e.res != nil {
+		// Held until the exec runs (or fails to): a resource's release
+		// never decides who uses it while an exec is between taking its
+		// facts and starting (resourceagent.go).
+		e.res.start.RLock()
+		defer e.res.start.RUnlock()
+	}
 	e.mu.Lock()
 	if spec.Main && e.main != nil && e.main.status == nil {
 		e.mu.Unlock()
@@ -390,12 +446,19 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 	if p.background {
 		p.sink.ring = []byte{}
 	}
+	// The box's resources (resourceagent.go): after the box's env, before
+	// the exec's own; their secrets masked whatever NoMask says (they are
+	// the box's, not the exec's).
+	resEnv, resSecrets, resValues := e.res.take(p)
+	mask = append(mask, resValues...)
+	p.sink.maskVals = mask
 	p.sink.setMasker(newMasker(mask))
 	files, err := writeSecretFiles(e.secretDir, spec.SecretFiles)
 	if err != nil {
 		return nil, err
 	}
-	env := append(append(append([]string(nil), e.env...), spec.Env...), spec.Secrets...)
+	env := append(append([]string(nil), e.env...), resEnv...)
+	env = append(append(append(env, resSecrets...), spec.Env...), spec.Secrets...)
 	dir := spec.Dir
 	if dir == "" {
 		dir = e.dir

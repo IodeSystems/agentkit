@@ -24,7 +24,8 @@ package isolation
 // mount, a shared writable one) fails NewLocalHost: a rule accepted and
 // then ignored would be a silent loosening.
 //
-// Resources (design §4b) is not built yet: setting it is ErrNotImplemented.
+// Resources (design §4b) are checked by checkRegistrations (resource.go):
+// a registration that would not mean what it says fails NewLocalHost too.
 
 import (
 	"context"
@@ -152,9 +153,6 @@ func (p Policy) binds() bool { return len(p.Require) > 0 || len(p.Providers) > 0
 func checkHostPolicy(p HostPolicy) error {
 	bad := func(format string, a ...any) error {
 		return fmt.Errorf("isolation: LocalHostConfig.Policy.%s", fmt.Sprintf(format, a...))
-	}
-	if len(p.Resources) > 0 {
-		return fmt.Errorf("isolation: LocalHostConfig.Policy.Resources: %w (design §4b)", ErrNotImplemented)
 	}
 	if err := checkPolicy(p.Floor); err != nil {
 		return bad("Floor: %v", err)

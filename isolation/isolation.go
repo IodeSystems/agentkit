@@ -138,10 +138,11 @@ type Spec struct {
 	// arch: there is no emulation.
 	Image string `json:"image,omitempty"`
 	// Resources are box-scoped services from providers (a database, a
-	// cache), acquired after the box starts and removed at Release
-	// (resource.go). Not built yet (design §4b): a Spec with any is
-	// ErrNotImplemented, and Command refuses them for good (a one-shot has
-	// no box agent to run or remove one).
+	// cache), acquired with the box (a prestart one before it starts, its
+	// mounts the box's) and removed at Release (resource.go,
+	// resourcehost.go). A host provider is only NAMED (HostPolicy.
+	// Resources); a box manifest may be defined here. Command refuses them
+	// (a one-shot has no box agent to run or remove one).
 	Resources []Resource `json:"resources,omitempty"`
 	// Named are mounts by NAME from the host owner's HostPolicy.Mounts,
 	// never by path: the owner decides what a name reaches and how it is
@@ -469,19 +470,30 @@ type Box interface {
 	// AcquireResource acquires a host-registered resource (HostPolicy.
 	// Resources, by name) on the running box, idempotent per name: a
 	// second call returns the same facts. Its Env and Secrets reach execs
-	// started AFTER it (ResourceFacts.AppliesTo). Gated as OpHostResource.
-	// Not built yet (design §4b): ErrNotImplemented.
+	// started AFTER it (ResourceFacts.AppliesTo), and its facts file
+	// ($ISOLATION_RESOURCES) the ones already running. Gated as
+	// OpHostResource (the owner or the box's holder). At capacity it
+	// queues until ctx ends; WithResourceOptions sets a TTL or NoWait. The
+	// returned facts never carry Secrets.
 	AcquireResource(ctx context.Context, name string, params map[string]string) (ResourceFacts, error)
 	// ReleaseResource gives one back before the box ends. An exec that got
 	// its Env or Secrets and still runs makes it ErrBusy, naming the exec,
 	// unless opts.Force (those execs are killed and reaped first). A
-	// failed release taints the box, as at Release.
+	// failed release taints the box, as at Release, and Destroy runs at
+	// once.
 	ReleaseResource(ctx context.Context, name string, opts ResourceReleaseOptions) error
 	// CleanResource runs the resource's Clean then Check: back to its known
 	// state between uses (a database re-cloned).
 	CleanResource(ctx context.Context, name string) error
-	// Resources is what the box holds now, Secrets always empty.
+	// Resources is what the box holds now, Secrets always empty, and what
+	// it waits for (State "pending", with its place and estimate).
 	Resources(ctx context.Context) ([]HeldResource, error)
+	// ExtendResource moves a TTL resource's expiry by d, capped at now +
+	// the registration's MaxTTL, and returns the new one.
+	ExtendResource(ctx context.Context, name string, d time.Duration) (expires time.Time, err error)
+	// HeartbeatResources renews every held TTL resource to now + its TTL,
+	// capped the same way.
+	HeartbeatResources(ctx context.Context) error
 
 	// Close drops this handle; the box keeps running (subject to its
 	// orphan timer). Host.Release ends it.

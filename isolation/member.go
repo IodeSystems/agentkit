@@ -12,8 +12,6 @@ package isolation
 // Forwarded (the member's end honours a call's via), RemoteHostOptions.
 // Forward and Calls (the manager's end), and host.drain.
 
-import "time"
-
 // MemberHello is a member's first call to its manager.
 type MemberHello struct {
 	Pool     string   `json:"pool"`
@@ -26,16 +24,4 @@ type MemberHello struct {
 	// the IMDSv2 identity document and its signature). The root module
 	// never parses a cloud's format.
 	Evidence []byte `json:"evidence,omitempty"`
-}
-
-// ResourceInventory is one resource registration's state on a host
-// (design §4b): under a fleet, per member (fleet.MemberInfo.Resources), as
-// the member reports it. Free and InUse are -1 when the provider has no
-// capacity verb.
-type ResourceInventory struct {
-	Name       string        `json:"name"`
-	Free       int           `json:"free"`
-	InUse      int           `json:"in_use"`
-	Queued     int           `json:"queued"`
-	OldestWait time.Duration `json:"oldest_wait,omitempty"`
 }

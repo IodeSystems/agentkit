@@ -262,6 +262,7 @@ func (e *execEngine) adoptStrays(p *localProc, groups map[int]map[int]uint64, dr
 	p.outMu.Lock()
 	p.sink.mu.Lock()
 	so.sink.masks, p.sink.masks = p.sink.masks, [3]*maskStream{}
+	so.sink.maskVals = p.sink.maskVals
 	p.sink.mu.Unlock()
 	p.out = so.sink
 	p.outMu.Unlock()
@@ -275,6 +276,9 @@ func (e *execEngine) adoptStrays(p *localProc, groups map[int]map[int]uint64, dr
 		e.strayPoke = make(chan struct{}, 1)
 	}
 	e.strayMu.Unlock()
+	// They hold their exec's environment, so its resources' facts: a
+	// resource's release waits for them too (resourceagent.go).
+	e.res.inherit(p, jobs)
 	for _, sp := range jobs {
 		e.register(sp)
 	}
