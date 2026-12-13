@@ -27,6 +27,8 @@ package isolation
 //	  (the root box's servers alone, gated as mcp.open: no root handle)
 //	mcp.servers  mcp.set {servers} (owner)  mcp.open {name, stream}
 //	box.info  box.limits  box.usage  box.events {from}
+//	box.quiesce {stop} (host agent to box agent: every other box process
+//	  stopped or continued, around Release's read of a pushed tree)
 //	ws.start {spec} (host agent to box agent: + grants, dir, roots)
 //	ws.list  ws.info {ws}  ws.leases {ws}  ws.port {ws, name}  ws.close {ws}
 //	ws.call {ws, method, params}: any Scope or tree method, in the workspace

@@ -17,7 +17,20 @@ type linuxDir struct {
 	f   *os.File
 	fd  int
 	dev uint64
+	// depth is how far below the root this is: a walk holds an fd per
+	// level, and a box makes chains with no PATH_MAX in the way, so child
+	// refuses past cacheMaxDepth (errTooDeep) rather than spend the host
+	// agent's fds on one.
+	depth int
 }
+
+// cacheMaxDepth is the deepest child opens: a cache's real layout is a few
+// levels (go-build ab/x-d, a module tree a few dozen); past it, what is
+// below is neither counted nor trimmed, and the trim reports the error.
+const cacheMaxDepth = 256
+
+// errTooDeep is a directory below cacheMaxDepth.
+var errTooDeep = errors.New("isolation: a directory chain deeper than the walk's bound")
 
 const dirFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
 
@@ -82,6 +95,9 @@ func (d *linuxDir) stat(name string) (fsEntry, error) {
 }
 
 func (d *linuxDir) child(name string) (cacheDir, error) {
+	if d.depth >= cacheMaxDepth {
+		return nil, errTooDeep
+	}
 	fd, err := syscall.Openat(d.fd, name, dirFlags, 0)
 	if err != nil {
 		return nil, &fs.PathError{Op: "openat", Path: name, Err: err}
@@ -95,7 +111,7 @@ func (d *linuxDir) child(name string) (cacheDir, error) {
 		syscall.Close(fd)
 		return nil, errCrossDevice
 	}
-	return &linuxDir{f: os.NewFile(uintptr(fd), name), fd: fd, dev: d.dev}, nil
+	return &linuxDir{f: os.NewFile(uintptr(fd), name), fd: fd, dev: d.dev, depth: d.depth + 1}, nil
 }
 
 // atRemoveDir is AT_REMOVEDIR: unlinkat as rmdir. syscall.Unlinkat takes

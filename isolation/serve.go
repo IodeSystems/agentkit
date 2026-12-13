@@ -611,6 +611,20 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 		go pipe(c, p.AcceptStream(in.Stream, false))
 		return nil, nil
 
+	case "box.quiesce":
+		// The host agent's, before it reads a pushed tree at Release
+		// (quiesce.go): the box agent's own link only, as res.* are.
+		if s.cfg.agent == nil {
+			return nil, fmt.Errorf("%w: %s", ErrNotImplemented, method)
+		}
+		var in struct {
+			Stop bool `json:"stop"`
+		}
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		return nil, quiesceBox(in.Stop)
+
 	case "res.set", "res.unset", "res.record":
 		// The host agent's, on its own link (the box agent's only link):
 		// no gate, as box.init has none.

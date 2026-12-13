@@ -510,6 +510,12 @@ func (r *RemoteScope) Changes(ctx context.Context, dir string, tar io.Writer) ([
 	return out.Deleted, nil
 }
 
+// quiesce asks the box agent to stop (stop) or continue every other
+// process in the box (quiesce.go). ErrNotImplemented: it cannot here.
+func (r *RemoteScope) quiesce(ctx context.Context, stop bool) error {
+	return r.call(ctx, "box.quiesce", map[string]bool{"stop": stop}, nil)
+}
+
 func (r *RemoteScope) Dial(ctx context.Context, network, addr string) (Conn, error) {
 	st := r.c().p.OpenStream(network == "udp")
 	if err := r.call(ctx, "net.dial", netParams{Network: network, Addr: addr, Stream: st.ID()}, nil); err != nil {

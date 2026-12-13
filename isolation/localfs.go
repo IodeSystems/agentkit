@@ -40,6 +40,22 @@ type localFS struct {
 
 	mu        sync.Mutex
 	manifests map[string]map[string]fileStamp
+	// rendered is every file the agent itself wrote into a tree for the
+	// host (a workspace grant's files), by absolute path: never in a
+	// Changes, changed or deleted.
+	rendered map[string]bool
+}
+
+// addRendered marks paths as the host's (rendered).
+func (f *localFS) addRendered(paths ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.rendered == nil {
+		f.rendered = map[string]bool{}
+	}
+	for _, p := range paths {
+		f.rendered[p] = true
+	}
 }
 
 type fileStamp struct {
@@ -434,6 +450,27 @@ func (f *localFS) PushTree(ctx context.Context, dir string, r io.Reader) (err er
 	if err != nil {
 		return err
 	}
+	if err := unpack(ctx, dir, r, nil); err != nil {
+		return err
+	}
+	m, _, err := stampTree(dir)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	if f.manifests == nil {
+		f.manifests = map[string]map[string]fileStamp{}
+	}
+	f.manifests[dir] = m
+	f.mu.Unlock()
+	return nil
+}
+
+// unpack is PushTree's unpacking. refuse, when set (ApplyChanges), is
+// asked about each entry first: a reason skips it, and a path that leaves
+// dir is a refusal too (refuse is told, with a nil header), not the whole
+// unpack's error.
+func unpack(ctx context.Context, dir string, r io.Reader, refuse func(h *tar.Header, rel, why string) string) (err error) {
 	var made []string // in creation order: parents before children
 	defer func() {
 		if err != nil {
@@ -487,13 +524,24 @@ func (f *localFS) PushTree(ctx context.Context, dir string, r io.Reader) (err er
 		if rel == "." {
 			continue
 		}
+		var perr error
 		if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, "../") {
-			return fmt.Errorf("isolation: tar entry %q leaves the tree: %w", h.Name, ErrDenied)
+			perr = fmt.Errorf("isolation: tar entry %q leaves the tree: %w", h.Name, ErrDenied)
+		} else {
+			perr = noSymlinkParents(dir, rel)
+		}
+		if refuse != nil {
+			why := ""
+			if perr != nil {
+				why = perr.Error()
+			}
+			if refuse(h, rel, why) != "" {
+				continue
+			}
+		} else if perr != nil {
+			return perr
 		}
 		target := filepath.Join(dir, rel)
-		if err := noSymlinkParents(dir, rel); err != nil {
-			return err
-		}
 		mode := fs.FileMode(h.Mode).Perm()
 		switch h.Typeflag {
 		case tar.TypeDir:
@@ -537,16 +585,6 @@ func (f *localFS) PushTree(ctx context.Context, dir string, r io.Reader) (err er
 			// devices, fifos, hard links: not carried.
 		}
 	}
-	m, err := stampTree(dir)
-	if err != nil {
-		return err
-	}
-	f.mu.Lock()
-	if f.manifests == nil {
-		f.manifests = map[string]map[string]fileStamp{}
-	}
-	f.manifests[dir] = m
-	f.mu.Unlock()
 	return nil
 }
 
@@ -577,27 +615,85 @@ func noSymlinkParents(dir, rel string) error {
 	return nil
 }
 
-func stampTree(dir string) (map[string]fileStamp, error) {
+// stampTree is every non-directory under dir, as lstat sees it. A box
+// process writes the tree while it is read, and anything it can make the
+// reader block on is a Release that never returns (the review's FIFO swap):
+// each directory is opened O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK, so one
+// swapped for a FIFO or a link is an error, not an open that waits for a
+// writer. A directory that cannot be read (a box's chmod 000) is listed in
+// unreadable and skipped, never the whole walk's failure: what is under it
+// is neither changed nor deleted (Changes). Names are read whole and the
+// directory closed before its children are walked, so the walk holds one
+// fd whatever the depth (a chain thousands deep).
+func stampTree(dir string) (map[string]fileStamp, []string, error) {
 	m := map[string]fileStamp{}
-	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+	var unreadable []string
+	var walk func(rel string) error
+	walk = func(rel string) error {
+		names, err := readDirNoFollow(filepath.Join(dir, rel))
 		if err != nil {
-			return err
-		}
-		if d.IsDir() {
+			if rel == "." {
+				return err
+			}
+			unreadable = append(unreadable, rel)
 			return nil
 		}
-		fi, err := d.Info()
-		if err != nil {
-			return nil
+		for _, n := range names {
+			r := filepath.Join(rel, n)
+			fi, err := os.Lstat(filepath.Join(dir, r))
+			if err != nil {
+				continue // gone meanwhile
+			}
+			if fi.IsDir() {
+				if err := walk(r); err != nil {
+					return err
+				}
+				continue
+			}
+			m[r] = fileStamp{size: fi.Size(), mtime: fi.ModTime().UnixNano(), mode: fi.Mode()}
 		}
-		rel, _ := filepath.Rel(dir, p)
-		m[rel] = fileStamp{size: fi.Size(), mtime: fi.ModTime().UnixNano(), mode: fi.Mode()}
 		return nil
-	})
-	return m, err
+	}
+	if err := walk("."); err != nil {
+		return nil, nil, err
+	}
+	return m, unreadable, nil
 }
 
-// Changes writes a tar of what differs from the last PushTree to dir.
+// readDirNoFollow is path's entry names, read through an fd that never
+// waits (O_NONBLOCK) and is never a link's target (O_NOFOLLOW).
+func readDirNoFollow(path string) ([]string, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	names, err := f.Readdirnames(-1)
+	sort.Strings(names)
+	return names, err
+}
+
+// underRel is whether rel (relative) is one of dirs or inside one.
+func underRel(rel string, dirs []string) bool {
+	for _, d := range dirs {
+		if rel == d || strings.HasPrefix(rel, d+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+// Changes writes a tar of what differs from the last PushTree to dir,
+// leaving out what the agent itself rendered there (addRendered: a
+// workspace's lease files). Everything in
+// the tar is box-written and read while the box may still be writing: a
+// changed file is opened O_NOFOLLOW|O_NONBLOCK and carried only when the
+// fd is still the regular file lstat saw (same dev and inode), at the size
+// fstat gives when opened, cut or zero-padded to it (a file that grows or
+// shrinks during the copy cannot break the tar); anything else (a FIFO, a
+// link, a device swapped in) is left out, as a non-regular file always
+// was. Nothing the box does to a file fails the whole call.
 func (f *localFS) Changes(ctx context.Context, dir string, w io.Writer) ([]string, error) {
 	dir, err := f.check(dir, false, true)
 	if err != nil {
@@ -605,19 +701,25 @@ func (f *localFS) Changes(ctx context.Context, dir string, w io.Writer) ([]strin
 	}
 	f.mu.Lock()
 	base := f.manifests[dir]
+	skip := map[string]bool{}
+	for p := range f.rendered {
+		if rel, err := filepath.Rel(dir, p); err == nil && !strings.HasPrefix(rel, "..") {
+			skip[rel] = true
+		}
+	}
 	f.mu.Unlock()
-	now, err := stampTree(dir)
+	now, unreadable, err := stampTree(dir)
 	if err != nil {
 		return nil, notFound(err)
 	}
 	var changed, deleted []string
 	for rel, st := range now {
-		if old, ok := base[rel]; !ok || old != st {
+		if old, ok := base[rel]; (!ok || old != st) && !skip[rel] {
 			changed = append(changed, rel)
 		}
 	}
 	for rel := range base {
-		if _, ok := now[rel]; !ok {
+		if _, ok := now[rel]; !ok && !skip[rel] && !underRel(rel, unreadable) {
 			deleted = append(deleted, rel)
 		}
 	}
@@ -628,59 +730,204 @@ func (f *localFS) Changes(ctx context.Context, dir string, w io.Writer) ([]strin
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		full := filepath.Join(dir, rel)
-		fi, err := os.Lstat(full)
-		if err != nil {
-			continue
-		}
-		link := ""
-		if fi.Mode()&fs.ModeSymlink != 0 {
-			link, _ = os.Readlink(full)
-		} else if !fi.Mode().IsRegular() {
-			continue
-		}
-		h, err := tar.FileInfoHeader(fi, link)
-		if err != nil {
+		if err := addChanged(tw, dir, rel); err != nil {
 			return nil, err
-		}
-		h.Name = filepath.ToSlash(rel)
-		if err := tw.WriteHeader(h); err != nil {
-			return nil, err
-		}
-		if fi.Mode().IsRegular() {
-			fh, err := os.Open(full)
-			if err != nil {
-				return nil, err
-			}
-			_, err = io.Copy(tw, fh)
-			fh.Close()
-			if err != nil {
-				return nil, err
-			}
 		}
 	}
 	return deleted, tw.Close()
 }
 
-// ApplyChanges writes a Changes tar and its deletions into a local dir: the
-// usual ReleaseOptions.Apply for a session's worktree. Entries are confined
-// to dir as PushTree's are.
+// addChanged writes rel's entry to tw, or nothing when it is no longer a
+// regular file or a link. Its error is the tar's (the writer's) only.
+func addChanged(tw *tar.Writer, dir, rel string) error {
+	fi, err := os.Lstat(filepath.Join(dir, rel))
+	if err != nil {
+		return nil
+	}
+	return addChangedStat(tw, dir, rel, fi)
+}
+
+// addChangedStat is addChanged with rel's lstat taken: whatever is at rel
+// by the time it is opened is checked against fi.
+func addChangedStat(tw *tar.Writer, dir, rel string, fi fs.FileInfo) error {
+	full := filepath.Join(dir, rel)
+	if fi.Mode()&fs.ModeSymlink != 0 {
+		link, err := os.Readlink(full)
+		if err != nil {
+			return nil
+		}
+		h, err := tar.FileInfoHeader(fi, link)
+		if err != nil {
+			return nil
+		}
+		h.Name = filepath.ToSlash(rel)
+		return tw.WriteHeader(h)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil
+	}
+	fd, err := syscall.Open(full, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil
+	}
+	fh := os.NewFile(uintptr(fd), full)
+	defer fh.Close()
+	ofi, err := fh.Stat()
+	if err != nil || !ofi.Mode().IsRegular() || !os.SameFile(fi, ofi) {
+		return nil // swapped between the lstat and the open
+	}
+	h, err := tar.FileInfoHeader(ofi, "")
+	if err != nil {
+		return nil
+	}
+	h.Name = filepath.ToSlash(rel)
+	if err := tw.WriteHeader(h); err != nil {
+		return err
+	}
+	// A read error mid-file, or a file that shrank: the header is
+	// written, so the entry is finished with zeros. A tar write error
+	// fails the padding too, and is returned.
+	n, _ := io.CopyN(tw, fh, h.Size)
+	if n < h.Size {
+		_, err = io.CopyN(tw, zeroReader{}, h.Size-n)
+		return err
+	}
+	return nil
+}
+
+// zeroReader reads zeros: the rest of an entry whose file shrank.
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+// ApplyOptions are ApplyChangesWith's.
+type ApplyOptions struct {
+	// Git lets entries in a .git (any path with a component named .git,
+	// any case: the tree's repository, a nested one, a submodule's gitfile)
+	// land, and be deleted. Off, they are refused: a box that writes
+	// .git/hooks/pre-commit or .git/config, or a nested repository's
+	// config, names code the host's git runs next (gitro.go). An engine
+	// that pushed a whole repository, .git included, and wants the box's
+	// commits back sets it, and takes on what it lets in.
+	Git bool
+	// OnRefused, when set, is told each refused entry (its path, why) and
+	// the apply goes on with no error for it. Unset, the refusals are
+	// returned as one *RefusedChangesError once everything else landed.
+	OnRefused func(path, why string)
+}
+
+// RefusedChange is one entry ApplyChangesWith did not write.
+type RefusedChange struct {
+	Path string `json:"path"`
+	Why  string `json:"why"`
+}
+
+// RefusedChangesError is every entry an apply refused; the rest landed.
+// errors.Is(err, ErrDenied) holds.
+type RefusedChangesError struct{ Refused []RefusedChange }
+
+func (e *RefusedChangesError) Error() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "isolation: %d change(s) refused", len(e.Refused))
+	for i, r := range e.Refused {
+		if i == 8 {
+			fmt.Fprintf(&b, "; and %d more", len(e.Refused)-i)
+			break
+		}
+		fmt.Fprintf(&b, "; %s: %s", r.Path, r.Why)
+	}
+	return b.String()
+}
+
+func (e *RefusedChangesError) Unwrap() error { return ErrDenied }
+
+// gitComponent is whether rel has a path component named .git (any case:
+// macOS's file system folds it, and git refuses .GIT for that reason).
+func gitComponent(rel string) bool {
+	for _, c := range strings.Split(filepath.ToSlash(rel), "/") {
+		if strings.EqualFold(c, ".git") {
+			return true
+		}
+	}
+	return false
+}
+
+// ApplyChanges is ApplyChangesWith with no options: .git entries refused,
+// refusals returned as an error after the rest landed.
 func ApplyChanges(dir string, tarStream io.Reader, deleted []string) error {
-	f := &localFS{}
-	if err := f.PushTree(context.Background(), dir, tarStream); err != nil {
+	return ApplyChangesWith(dir, tarStream, deleted, ApplyOptions{})
+}
+
+// ApplyChangesWith writes a Changes tar and its deletions into a local dir:
+// the usual ReleaseOptions.Apply for a session's worktree. Everything in
+// them is BOX-AUTHORED: what a process in the box chose to leave in its
+// tree, landing on the host as the owner. So, beyond PushTree's confinement
+// (no entry outside dir, none through a symlink), it refuses: a symlink
+// whose target is absolute or leaves dir (bin/app -> ~/.bashrc made the
+// next write to bin/app the owner's shell rc) or points into a .git; any
+// entry or deletion in a .git unless opts.Git; and a deletion of dir
+// itself ("."). A refusal skips that entry only; the rest land.
+func ApplyChangesWith(dir string, tarStream io.Reader, deleted []string, opts ApplyOptions) error {
+	var refused []RefusedChange
+	refuse := func(path, why string) {
+		if opts.OnRefused != nil {
+			opts.OnRefused(path, why)
+			return
+		}
+		refused = append(refused, RefusedChange{Path: path, Why: why})
+	}
+	check := func(h *tar.Header, rel, why string) string {
+		switch {
+		case why != "":
+		case !opts.Git && gitComponent(rel):
+			why = "an entry in a .git (ApplyOptions.Git lets it in)"
+		case h.Typeflag == tar.TypeSymlink:
+			t := h.Linkname
+			if filepath.IsAbs(t) {
+				why = "a symlink to an absolute path (" + t + ")"
+				break
+			}
+			to := filepath.Join(filepath.Dir(rel), t)
+			if to == ".." || strings.HasPrefix(to, "../") {
+				why = "a symlink out of the tree (" + t + ")"
+			} else if !opts.Git && gitComponent(to) {
+				why = "a symlink into a .git (" + t + ")"
+			}
+		}
+		if why != "" {
+			refuse(h.Name, why)
+		}
+		return why
+	}
+	if err := unpack(context.Background(), dir, tarStream, check); err != nil {
 		return err
 	}
 	for _, rel := range deleted {
 		rel = filepath.Clean(rel)
-		if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, "../") {
-			return fmt.Errorf("isolation: deleted path %q leaves the tree: %w", rel, ErrDenied)
+		switch {
+		case rel == "." || rel == "" || rel == string(filepath.Separator):
+			refuse(rel, "a deletion of the tree itself")
+			continue
+		case filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, "../"):
+			refuse(rel, "a deleted path that leaves the tree")
+			continue
+		case !opts.Git && gitComponent(rel):
+			refuse(rel, "a deletion in a .git (ApplyOptions.Git lets it in)")
+			continue
 		}
 		if err := noSymlinkParents(dir, rel); err != nil {
-			return err
+			refuse(rel, err.Error())
+			continue
 		}
 		if err := os.Remove(filepath.Join(dir, rel)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
+	}
+	if len(refused) > 0 {
+		return &RefusedChangesError{Refused: refused}
 	}
 	return nil
 }

@@ -553,8 +553,23 @@ type ReleaseOptions struct {
 	// box can hold several (one per directory, or a workspace's). Unset
 	// with Discard unset on a pushed tree: Release refuses, so work is
 	// never lost by omission. Not on the wire: the client side runs it.
+	//
+	// What Apply gets is BOX-AUTHORED: whatever a process in the box left
+	// in the tree (ApplyChangesWith says what it refuses). An Apply that
+	// fails keeps the box, for a retry or a Discard; changes that cannot
+	// be READ out of the box (ApplyTimeout spent, the box broke the read)
+	// release it anyway, named in CleanupReport.ChangesLost.
 	Apply func(where TreeRef, tar io.Reader, deleted []string) error `json:"-"`
+	// ApplyTimeout bounds reading the pushed trees' changes out of the
+	// box, all of them, before Apply: 0 = defaultApplyTimeout (10 min),
+	// negative = none. A box can stop its own agent (same uid), and a read
+	// with no deadline was a Release that never returned.
+	ApplyTimeout time.Duration `json:"apply_timeout,omitempty"`
 }
+
+// defaultApplyTimeout is ReleaseOptions.ApplyTimeout's 0: the changes of a
+// tree at the link's limit, over a slow link, with room to spare.
+const defaultApplyTimeout = 10 * time.Minute
 
 // TreeRef names one pushed tree of a box: the directory it was pushed to,
 // and the workspace it was pushed into ("" = the box's own, Box.PushTree).

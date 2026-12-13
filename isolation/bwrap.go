@@ -480,7 +480,7 @@ func (b *prepared) release(started bool) (Usage, CleanupReport, error) {
 			_ = b.ctlf.Close()
 		}
 		scratchBytes := dirBytes(b.scratch)
-		if err := removeScratch(b.scratch); err != nil {
+		if err := removeScratchLeft(b.scratch, len(left) > 0); err != nil {
 			errs = append(errs, err)
 		}
 		if b.lock != nil {
