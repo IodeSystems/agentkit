@@ -18,7 +18,7 @@ package isolation
 //   - Spec.Mounts, then Spec.Overlays (a read-only lower, a tmpfs upper of
 //     the box's own: overlayfs makes two mounts sharing an upper undefined,
 //     and a box per command runs many at once), then the tree read-write,
-//     then its git protections (gitBinds);
+//     then its git protections (gitBinds, gitro.go);
 //   - the environment cleared, then Spec.Env, ExecSpec.Env, ExecSpec.Secrets.
 //
 // Inbound forwarding is OFF in both directions (-t none -u none): pasta's
@@ -1112,110 +1112,6 @@ func orderedBindsIn(spec Spec, scratch string) []string {
 		a = append(a, b.args...)
 	}
 	return a
-}
-
-// gitBinds keeps what in a tree's git runs code, or moves work, unwritable:
-// the common directory (hooks, config, refs) is mounted read-only. What a
-// build legitimately writes stays writable: the object store (content
-// addressed data; a build that runs git add writes a blob) and a worktree's
-// own gitdir (its index and HEAD). Ported from aw4's sandbox.gitBinds.
-//
-// A .git directory (a project worked in place) is read-only but for its
-// objects: its index is renamed into place in .git itself, so a command that
-// writes the index there fails.
-func gitBinds(tree string) []string {
-	dotgit := filepath.Join(tree, ".git")
-	fi, err := os.Lstat(dotgit)
-	if err != nil {
-		return nil
-	}
-	if fi.IsDir() {
-		return append([]string{"--ro-bind", dotgit, dotgit}, writableIfDir(filepath.Join(dotgit, "objects"))...)
-	}
-	gitdir, common, ok := linkedWorktree(tree)
-	if !ok {
-		return nil
-	}
-	out := []string{"--ro-bind", common, common}
-	out = append(out, writableIfDir(filepath.Join(common, "objects"))...)
-	return append(out, writableIfDir(gitdir)...)
-}
-
-// linkedWorktree reads a worktree's ".git" file, which the PREVIOUS box
-// could write: it names the directories this box gets read-write, so taken
-// at its word it is a way to bind any host path (gitdir: /home/user). It is
-// believed only when git's own records outside the tree agree: the gitdir
-// is <common>/worktrees/<name>, holds a "gitdir" file pointing back at this
-// tree's .git, and common is a repository (HEAD, objects). A box can write
-// none of those (they are outside its tree, and the common dir is bound
-// read-only), so it cannot forge the agreement. Anything else gets no git
-// binds: git inside the box then fails on the worktree, which is the safe
-// failure.
-func linkedWorktree(tree string) (gitdir, common string, ok bool) {
-	dotgit := filepath.Join(tree, ".git")
-	fi, err := os.Lstat(dotgit)
-	if err != nil || !fi.Mode().IsRegular() {
-		return "", "", false
-	}
-	b, err := os.ReadFile(dotgit)
-	if err != nil {
-		return "", "", false
-	}
-	gitdir, found := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir:")
-	if !found {
-		return "", "", false
-	}
-	gitdir = strings.TrimSpace(gitdir)
-	if !filepath.IsAbs(gitdir) {
-		gitdir = filepath.Join(tree, gitdir)
-	}
-	if gitdir, err = filepath.EvalSymlinks(gitdir); err != nil {
-		return "", "", false
-	}
-	rtree, err := filepath.EvalSymlinks(tree)
-	if err != nil {
-		return "", "", false
-	}
-	if within(gitdir, rtree) {
-		return "", "", false // inside the tree: writable already, nothing to bind
-	}
-	back, err := os.ReadFile(filepath.Join(gitdir, "gitdir"))
-	if err != nil {
-		return "", "", false
-	}
-	backPath := strings.TrimSpace(string(back))
-	if !filepath.IsAbs(backPath) {
-		backPath = filepath.Join(gitdir, backPath)
-	}
-	if rb, err := filepath.EvalSymlinks(backPath); err != nil || rb != filepath.Join(rtree, ".git") {
-		return "", "", false
-	}
-	common = gitdir
-	if c, err := os.ReadFile(filepath.Join(gitdir, "commondir")); err == nil {
-		common = strings.TrimSpace(string(c))
-		if !filepath.IsAbs(common) {
-			common = filepath.Join(gitdir, common)
-		}
-	}
-	if common, err = filepath.EvalSymlinks(common); err != nil {
-		return "", "", false
-	}
-	if filepath.Dir(gitdir) != filepath.Join(common, "worktrees") {
-		return "", "", false
-	}
-	for _, need := range []string{"HEAD", "objects"} {
-		if _, err := os.Stat(filepath.Join(common, need)); err != nil {
-			return "", "", false
-		}
-	}
-	return gitdir, common, true
-}
-
-func writableIfDir(d string) []string {
-	if fi, err := os.Stat(d); err == nil && fi.IsDir() {
-		return []string{"--bind", d, d}
-	}
-	return nil
 }
 
 func within(p, dir string) bool {

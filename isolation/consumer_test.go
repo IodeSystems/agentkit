@@ -185,7 +185,8 @@ func TestAMountOnTmpReplacesTheBoxsScratchTmp(t *testing.T) {
 }
 
 // A .git file naming a gitdir whose records do not point back (forged by an
-// earlier box) gets no binds: nothing outside the tree is opened.
+// earlier box) gets no binds but the file's own, read-only: nothing outside
+// the tree is opened.
 func TestAForgedDotGitFileGetsNoBinds(t *testing.T) {
 	victim := t.TempDir() // a real-looking repository elsewhere
 	for _, d := range []string{"objects", "worktrees/x"} {
@@ -195,7 +196,7 @@ func TestAForgedDotGitFileGetsNoBinds(t *testing.T) {
 	os.WriteFile(filepath.Join(victim, "worktrees", "x", "commondir"), []byte("../..\n"), 0o644)
 	tree := t.TempDir()
 	os.WriteFile(filepath.Join(tree, ".git"), []byte("gitdir: "+filepath.Join(victim, "worktrees", "x")+"\n"), 0o644)
-	if b := gitBinds(tree); b != nil {
+	if b := gitBinds(tree); !onlyItsGitFile(tree, b) {
 		t.Errorf("a forged .git file got binds: %v", b)
 	}
 }

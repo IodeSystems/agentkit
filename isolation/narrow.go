@@ -27,8 +27,10 @@ package isolation
 //     read-write Mount of a directory the caller named is a write path the
 //     caller leased.
 //   - fs.git-ro: a read-write Mount reaching the tree's read-only git
-//     (hooks, config, refs) from either side: its destination inside it,
-//     or its source holding, held by or equal to it.
+//     (hooks, config, refs, the files that redirect git: gitro.go) from
+//     either side: its destination inside it, or its source holding, held
+//     by or equal to it; and a tree whose git cannot be held (gitLayout's
+//     weak: a symlinked .git, hooks or config in the tree).
 //
 // Narrowing is the same for every provenance: it only ever removes a
 // claim, so a declared or attested guarantee the Spec gives away is dropped
@@ -82,7 +84,10 @@ func narrow(p Probe, spec Spec, verified map[int]string) Probe {
 			hidden = append(hidden, real(d))
 		}
 	}
-	gitRO := gitReadOnly(spec.Tree)
+	gitRO, gitWeak := gitReadOnly(spec.Tree)
+	if gitWeak {
+		drop[GFSGitRO] = true
+	}
 	exposes := func(src string) bool {
 		for _, d := range hidden {
 			if under(d, src) {
@@ -214,20 +219,20 @@ func cachePaths(home string) []string {
 	return out
 }
 
-// gitReadOnly is what gitBinds makes read-only in tree's git (the
-// directories, not the writable objects/gitdir beneath them).
-func gitReadOnly(tree string) []string {
+// gitReadOnly is what must stay read-only in tree's git (gitLayout.guard:
+// the read-only binds, not the writable objects/gitdir beneath them, and
+// the config files and hooks the host's git reads), and whether the tree's
+// git cannot be held at all (weak).
+func gitReadOnly(tree string) ([]string, bool) {
 	if tree == "" {
-		return nil
+		return nil, false
 	}
-	g := gitBinds(tree)
-	var out []string
-	for i := 0; i+2 < len(g); i += 3 {
-		if g[i] == "--ro-bind" {
-			out = append(out, real(g[i+2]))
-		}
+	l := gitLayoutOf(tree)
+	out := make([]string, len(l.guard))
+	for i, g := range l.guard {
+		out[i] = real(g)
 	}
-	return out
+	return out, l.weak != ""
 }
 
 // under reports whether p is dir or inside it; unlike within, dir may be

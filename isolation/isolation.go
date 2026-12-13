@@ -88,9 +88,11 @@ type Spec struct {
 
 	// Tree is the directory the box works in, read-write at the same path.
 	// When it holds .git (a directory, or a worktree's gitdir file),
-	// fs.git-ro applies: hooks, config and refs read-only; the object store
-	// and a worktree's own gitdir (index, HEAD) read-write. Which directory
-	// is the tree is the caller's choice.
+	// fs.git-ro applies: hooks, config, refs and the files that redirect
+	// git (.git, commondir, gitdir, config.worktree) read-only; the object
+	// store and a worktree's own gitdir (index, HEAD) read-write (gitro.go,
+	// which also says what a host's git must not trust in a tree a box
+	// wrote). Which directory is the tree is the caller's choice.
 	Tree string `json:"tree,omitempty"`
 	// Mounts are extra binds, read-only unless RW.
 	Mounts []Mount `json:"mounts,omitempty"`

@@ -145,7 +145,7 @@ func TestAGitFileTheBoxWroteCannotBindAHostDirectory(t *testing.T) {
 	tree := t.TempDir()
 	for _, gitdir := range []string{victim, filepath.Join(victim, "worktrees", "w"), "../" + filepath.Base(victim)} {
 		os.WriteFile(filepath.Join(tree, ".git"), []byte("gitdir: "+gitdir+"\n"), 0o644)
-		if a := gitBinds(tree); len(a) != 0 {
+		if a := gitBinds(tree); !onlyItsGitFile(tree, a) {
 			t.Errorf("gitdir %s: binds %v", gitdir, a)
 		}
 	}
@@ -154,12 +154,12 @@ func TestAGitFileTheBoxWroteCannotBindAHostDirectory(t *testing.T) {
 	os.WriteFile(filepath.Join(victim, "worktrees", "w", "gitdir"), []byte(filepath.Join(other, ".git")+"\n"), 0o644)
 	os.WriteFile(filepath.Join(victim, "worktrees", "w", "commondir"), []byte("../..\n"), 0o644)
 	os.WriteFile(filepath.Join(tree, ".git"), []byte("gitdir: "+filepath.Join(victim, "worktrees", "w")+"\n"), 0o644)
-	if a := gitBinds(tree); len(a) != 0 {
+	if a := gitBinds(tree); !onlyItsGitFile(tree, a) {
 		t.Errorf("another tree's worktree: binds %v", a)
 	}
 	// With the back-link it is this tree's worktree: bound.
 	os.WriteFile(filepath.Join(victim, "worktrees", "w", "gitdir"), []byte(filepath.Join(tree, ".git")+"\n"), 0o644)
-	if a := gitBinds(tree); len(a) == 0 {
+	if a := gitBinds(tree); onlyItsGitFile(tree, a) {
 		t.Error("a vouched-for worktree got no binds")
 	}
 	// A symlinked .git is not a worktree file.
