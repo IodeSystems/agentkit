@@ -96,7 +96,10 @@ type LocalHostConfig struct {
 	// tells a dead instance from a live one and destroys what the dead one
 	// left. Required with Policy.Resources; "" otherwise keeps nothing.
 	StateDir string
-	// Lima configures KindLima (design §5).
+	// Lima configures KindLima (design §5, lima.go): an adopted instance
+	// on a macOS host. The zero value adopts none (KindLima unavailable).
+	// Checked at NewLocalHost. A Spec's CgroupParent and Cgroup name the
+	// GUEST's cgroup tree in a lima box.
 	Lima LimaConfig
 	// Policy is the host owner's rules for every Acquire (design §6,
 	// policy.go): the Floor, named mounts, the Filter, and the registered
@@ -148,16 +151,11 @@ type LimaConfig struct {
 	Manage bool
 }
 
-// unbuiltConfig is the first v0.50 field cfg sets that is not built yet.
+// unbuiltConfig is the first v0.50 field cfg sets that is not built yet
+// (every one is built now), or a value that is not one.
 func unbuiltConfig(cfg LocalHostConfig) error {
-	set := func(field, section string) error {
-		return fmt.Errorf("isolation: LocalHostConfig.%s: %w (design %s)", field, ErrNotImplemented, section)
-	}
-	switch {
-	case cfg.ResourceSample < 0:
+	if cfg.ResourceSample < 0 {
 		return errors.New("isolation: LocalHostConfig.ResourceSample is 0 (60 s) or positive")
-	case cfg.Lima != LimaConfig{}:
-		return set("Lima", "§5")
 	}
 	return nil
 }
@@ -236,6 +234,7 @@ func (h *LocalHost) Decisions() *Decisions { return h.cfg.Decisions }
 func (h *LocalHost) Reprobe() []Probe {
 	clearProbes()
 	h.docker.clearProbe()
+	h.lima.clearProbe()
 	return h.probes()
 }
 
@@ -244,9 +243,13 @@ func (h *LocalHost) Reprobe() []Probe {
 func (h *LocalHost) probes() []Probe {
 	ps := Probes()
 	for i := range ps {
-		if ps[i].Kind == KindDocker {
+		switch ps[i].Kind {
+		case KindDocker:
 			ps[i] = h.docker.cachedProbe() // this host's config, not the process's
 			ps[i].Kind = KindDocker
+		case KindLima:
+			ps[i] = h.lima.cachedProbe() // this host's instance
+			ps[i].Kind = KindLima
 		}
 		ps[i] = declare(ps[i], h.cfg.Declared)
 	}
@@ -266,6 +269,9 @@ type LocalHost struct {
 	// probe cache, its instance lock and the reaper of dead instances'
 	// containers.
 	docker *dockerDriver
+	// lima is this host's lima driver (lima.go): its adopted instance and
+	// its probe cache.
+	lima *limaDriver
 
 	mu     sync.Mutex
 	boxes  map[string]*localBox
@@ -306,6 +312,9 @@ func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
 	if err := checkDockerConfig(cfg.Docker); err != nil {
 		return nil, err
 	}
+	if err := checkLimaConfig(cfg.Lima); err != nil {
+		return nil, err
+	}
 	if err := checkHostPolicy(cfg.Policy); err != nil {
 		return nil, err
 	}
@@ -341,7 +350,7 @@ func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
 	// (mcp.go): it is the person's, and its servers are the person's.
 	root.relay = newMCPRelayHost(cfg.MCPAuth, root.rec)
 	h := &LocalHost{cfg: cfg, root: root, leases: leases, boxes: map[string]*localBox{}, taints: taints,
-		docker:   newDockerDriver(cfg.Docker, cfg.AgentPath),
+		docker: newDockerDriver(cfg.Docker, cfg.AgentPath), lima: newLimaDriver(cfg.Lima),
 		instance: crand.Text()[:16], clk: realClock{}, rq: map[string]*resQueue{}}
 	if cfg.StateDir != "" {
 		if h.state, err = openResState(cfg.StateDir, h.instance); err != nil {
@@ -354,8 +363,11 @@ func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
 }
 
 // drivers is the host's own drivers (hostRules.drivers): its docker, which
-// probes and starts with this host's DockerConfig and instance.
-func (h *LocalHost) drivers() map[Kind]Driver { return map[Kind]Driver{KindDocker: h.docker} }
+// probes and starts with this host's DockerConfig and instance, and its
+// lima, with this host's adopted instance.
+func (h *LocalHost) drivers() map[Kind]Driver {
+	return map[Kind]Driver{KindDocker: h.docker, KindLima: h.lima}
+}
 
 func rootProvided() Provided { return Provided{Kind: KindHost, Arch: runtime.GOARCH} }
 
@@ -645,6 +657,9 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	// What THIS box gets (forSpec), not the driver's probe-wide claim.
 	pv := provided(fresh)
 	pv.Image = st.Provided.Image // the digest that ran (docker)
+	if st.Provided.Arch != "" {
+		pv.Arch = st.Provided.Arch // the box's machine (a lima guest's), not the host agent's
+	}
 	if err := h.initBox(ctx, scope, pv, secEnv, secFiles); err != nil {
 		_ = scope.Close()
 		_ = st.Kill()

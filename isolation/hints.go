@@ -119,7 +119,9 @@ var kindCan = map[Kind][]Guarantee{
 //	                       kernel:userns kernel:cgroup2 kernel:landlock
 //	                       kernel:landlock-abi>=4
 //	service:<name>         a running service: service:dockerd-rootless
-//	                       service:cgroup-delegation
+//	                       service:cgroup-delegation, service:lima (an
+//	                       adopted instance, Running), service:lima-guest
+//	                       (its guest provisioned: Detail[guest.missing])
 //	image:<role>           a pinned image the owner configures: image:nft-helper
 var missingToken = regexp.MustCompile(`^(bin:[A-Za-z0-9._+-]+|dev:/[A-Za-z0-9._/+-]+|sysctl:[a-z0-9_.]+|kernel:[a-z0-9_-]+(>=[0-9]+)?|service:[a-z0-9._-]+|image:[a-z0-9._-]+)$`)
 
@@ -165,7 +167,11 @@ var InstallSteps = []InstallStep{
 		Notes: []string{"log out and in (or restart user@$(id -u).service) for the delegation to apply"}},
 	{Kind: KindDocker, When: "linux", Missing: "image:nft-helper",
 		Notes: []string{"set LocalHostConfig.Docker.NetHelper to a pinned image (name@sha256:<digest>) with nft and sleep: NetEgress and net.policy need it"}},
-	{Kind: KindLima, When: "darwin", Install: []string{"brew install lima"}},
+	{Kind: KindLima, When: "darwin", Missing: "bin:limactl", Install: []string{"brew install lima"}},
+	{Kind: KindLima, When: "darwin", Missing: "service:lima",
+		Notes: []string{"adopt a running lima instance: LocalHostConfig.Lima{Instance, AgentPath} (docs/isolation-lima.md); a Stopped one needs limactl start <instance>, or Lima.Manage"}},
+	{Kind: KindLima, When: "darwin", Missing: "service:lima-guest",
+		Notes: []string{"provision the guest (bwrap, passt, nft, unprivileged user namespaces, the linux box-agent at Lima.AgentPath): docs/isolation-lima.md; the probe's Detail[guest.missing] names what it lacks"}},
 }
 
 func (s InstallStep) matches(d Distro) bool {
