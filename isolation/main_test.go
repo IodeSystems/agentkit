@@ -49,6 +49,9 @@ func TestMain(m *testing.M) {
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		os.Exit(0)
 	}
+	if len(os.Args) >= 2 && os.Args[1] == "dns" {
+		DNSGuardMain(os.Args[2:]) // the box resolver (dnsguard.go)
+	}
 	if len(os.Args) == 2 && os.Args[1] == "box" {
 		var err error
 		if sc := os.Getenv(testScratchEnv); sc != "" {

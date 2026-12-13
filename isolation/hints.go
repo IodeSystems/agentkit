@@ -100,8 +100,8 @@ func runsOn(k Kind, d Distro) bool {
 // hint may promise. A probe says what it delivers HERE.
 var kindCan = map[Kind][]Guarantee{
 	KindLandlock: {GFSWriteScoped, GFSGitRO, GCacheNoPoison, GNetTCPPorts, GLimitsCgroup, GEnvClean, GLinuxSame},
-	KindBwrap:    {GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GLimitsCgroup, GEnvClean, GLinuxSame},
-	KindDocker:   {GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GLimitsCgroup, GEnvClean, GLinuxSame},
+	KindBwrap:    {GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GNetDomains, GLimitsCgroup, GEnvClean, GLinuxSame},
+	KindDocker:   {GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GNetDomains, GLimitsCgroup, GEnvClean, GLinuxSame},
 	KindLima:     {GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GLimitsCgroup, GEnvClean, GLinuxSame},
 	KindSeatbelt: {GFSWriteScoped, GFSGitRO, GCacheNoPoison, GEnvClean},
 }

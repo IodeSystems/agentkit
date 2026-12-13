@@ -51,6 +51,15 @@ const (
 	// GNetPolicy: network rules are enforced for every protocol (Spec.Network,
 	// Spec.Rules).
 	GNetPolicy Guarantee = "net.policy"
+	// GNetDomains: domain Rules ("github.com", "*.golang.org") are enforced:
+	// the box resolves through a filtering resolver of its own and reaches
+	// no other; a NEW connect goes only to an address an allowed name
+	// resolved to (on the rule's ports, for the record's TTL, floored and
+	// capped), never to a private range through one. Probed only where a
+	// real box measured it (dnsprobe.go). A name filter, not TLS
+	// inspection: an address shared by many names (a CDN's) admits them
+	// all (dnsrules.go has the limits).
+	GNetDomains Guarantee = "net.domains"
 	// GNetTCPPorts: TCP connect and bind are confined to the ports the rules
 	// name (landlock ABI 4+). Not net.policy: no address rules, no UDP.
 	GNetTCPPorts Guarantee = "net.tcp-ports"
@@ -100,7 +109,7 @@ func accepts(accept []Provenance, pv Provenance) bool {
 }
 
 // AllGuarantees is the vocabulary, in the model's table order.
-var AllGuarantees = []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GNetTCPPorts, GLimitsCgroup, GEnvClean, GLinuxSame}
+var AllGuarantees = []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GNetDomains, GNetTCPPorts, GLimitsCgroup, GEnvClean, GLinuxSame}
 
 // Policy is what a project asks of the box its code runs in (dun.json,
 // .dun/isolation.json, aw4's config).
@@ -176,6 +185,9 @@ type Resolution struct {
 	// Hints say which other provider would meet some of Missed, and how to
 	// get it. Empty when none would.
 	Hints []Hint `json:"hints,omitempty"`
+	// Warnings are the Spec's legal-but-likely-unmeant rules (RuleWarnings:
+	// a wildcard over a zone where anyone can make a name). Never a refusal.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // UnmetError is Resolve's error when no available provider meets Require.

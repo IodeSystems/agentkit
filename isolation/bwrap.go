@@ -139,6 +139,15 @@ type hostFacts struct {
 	// resolv is where /etc/resolv.conf really is.
 	resolv string
 	hidden []string
+	// dnsConf, when set, makes a box with domain rules: pasta whatever the
+	// preset, and the box resolver (the agent's dns mode, with this config
+	// file) between the table's load and bwrap (dnsguard.go).
+	dnsConf string
+	// mapLoopback is pasta's --map-host-loopback: a NON-private address
+	// that is the host's loopback, for the net.domains measurement and the
+	// tests (a listener the box can reach that no private-range reject
+	// stands in front of). "" in every real box.
+	mapLoopback string
 }
 
 func readHostFacts(net Network) (hostFacts, error) {
@@ -221,6 +230,9 @@ func nftAllow(rules []Rule) ([]string, error) {
 		if r.Dir != "egress" || r.Action != "allow" {
 			return nil, fmt.Errorf("only egress allow rules are enforced, not %s %s", r.Dir, r.Action)
 		}
+		if len(r.QTypes) > 0 {
+			return nil, fmt.Errorf("rule %s: QTypes are a domain rule's", r.To)
+		}
 		var ipn *net.IPNet
 		if _, n, err := net.ParseCIDR(r.To); err == nil {
 			ipn = n
@@ -237,32 +249,11 @@ func nftAllow(rules []Rule) ([]string, error) {
 		if ipn.IP.To4() != nil {
 			fam = "ip"
 		}
-		line := fam + " daddr " + ipn.String()
-		var ports []string
-		for _, pr := range r.Ports {
-			if pr.From < 1 || pr.From > 65535 || pr.To != 0 && (pr.To < pr.From || pr.To > 65535) {
-				return nil, fmt.Errorf("rule port range %d-%d is not within 1-65535", pr.From, pr.To)
-			}
-			if pr.To == 0 || pr.To == pr.From {
-				ports = append(ports, strconv.Itoa(pr.From))
-			} else {
-				ports = append(ports, strconv.Itoa(pr.From)+"-"+strconv.Itoa(pr.To))
-			}
+		ports, err := portMatch(r)
+		if err != nil {
+			return nil, err
 		}
-		switch r.Proto {
-		case "tcp", "udp":
-			if len(ports) > 0 {
-				line += " " + r.Proto + " dport { " + strings.Join(ports, ", ") + " }"
-			} else {
-				line += " meta l4proto " + r.Proto
-			}
-		case "":
-			if len(ports) > 0 {
-				line += " meta l4proto { tcp, udp } th dport { " + strings.Join(ports, ", ") + " }"
-			}
-		default:
-			return nil, fmt.Errorf("rule proto %q is not tcp, udp or empty", r.Proto)
-		}
+		line := fam + " daddr " + ipn.String() + ports
 		out = append(out, line+" accept")
 	}
 	return out, nil
@@ -360,6 +351,13 @@ type prepared struct {
 	scratch string
 	cg      *boxCgroup
 	marks   *boxMarks
+	// events is the box resolver's event FIFO ("" without domain rules),
+	// evf the host's end of it, held open read-write from before the box
+	// starts (so the resolver's open never waits, and a read never sees
+	// EOF while the box lives); closed at release.
+	events string
+	evf    *os.File
+	ev     netEvents
 
 	killOnce sync.Once
 	killed   int
@@ -447,6 +445,9 @@ func (b *prepared) release(started bool) (Usage, CleanupReport, error) {
 			}
 		}
 		left := b.marks.settle()
+		if b.evf != nil {
+			_ = b.evf.Close()
+		}
 		if err := os.RemoveAll(b.scratch); err != nil {
 			errs = append(errs, err)
 		}
@@ -487,30 +488,76 @@ func (b *prepared) release(started bool) (Usage, CleanupReport, error) {
 // prepare validates spec, makes the scratch and cgroup, and builds the
 // argv; agent, when set, is bound into the box at agentInBox.
 func (d bwrapDriver) prepare(spec Spec, ex ExecSpec, agent string) (*prepared, error) {
+	return d.prepareWith(spec, ex, agent, bwrapNetOpts{})
+}
+
+// bwrapNetOpts are a box's network knobs no Spec has: the net.domains
+// measurement's and the tests'. The zero value is every real box.
+type bwrapNetOpts struct {
+	// upstream is the box resolver's upstream, ip:port ("" = pasta's DNS
+	// forward, dnsAddr:53).
+	upstream string
+	// mapLoopback is hostFacts.mapLoopback.
+	mapLoopback string
+}
+
+// prepareWith is prepare with o. A box with domain rules (dnsrules.go)
+// needs the agent (the resolver is its dns mode: the one-shot Command path
+// has none and refuses them), pasta and nft whatever its preset.
+func (d bwrapDriver) prepareWith(spec Spec, ex ExecSpec, agent string, o bwrapNetOpts) (*prepared, error) {
 	spec.Network = netOf(spec)
 	if err := validate(spec, ex); err != nil {
 		return nil, err
 	}
-	allow, err := nftAllow(spec.Rules)
+	no := func(why string) error { return &UnavailableError{Kind: KindBwrap, Reason: why} }
+	ipRules, domRules := splitRules(spec.Rules)
+	allow, err := nftAllow(ipRules)
 	if err != nil {
-		return nil, &UnavailableError{Kind: KindBwrap, Reason: err.Error()}
+		return nil, no(err.Error())
 	}
-	if len(allow) > 0 && spec.Network != NetEgress {
-		return nil, &UnavailableError{Kind: KindBwrap, Reason: "network rules apply to the egress preset only (none has no route; full has no firewall)"}
+	dp, err := planDomains(domRules, ipRules, spec.Network)
+	if err != nil {
+		return nil, no(err.Error())
 	}
-	h, err := readHostFacts(spec.Network)
+	if dp == nil && len(allow) > 0 && spec.Network != NetEgress {
+		return nil, no("network rules apply to the egress preset only (none has no route; full has no firewall)")
+	}
+	if dp != nil && agent == "" {
+		return nil, no("domain rules need the box agent (its resolver): Start or Acquire a box; the one-shot Command path has none")
+	}
+	factsNet := spec.Network
+	if dp != nil {
+		factsNet = NetEgress // pasta and nft, whatever the preset
+	}
+	h, err := readHostFacts(factsNet)
 	if err != nil {
 		return nil, err
 	}
-	if len(allow) > 0 && h.nft == "" {
-		return nil, &UnavailableError{Kind: KindBwrap, Reason: "network rules need nft to enforce them, and nft is not installed"}
+	if (len(allow) > 0 || dp != nil) && h.nft == "" {
+		return nil, no("network rules need nft to enforce them, and nft is not installed")
 	}
 	h.agent = agent
-	scratch, err := newScratch(egressTable(allow))
+	h.mapLoopback = o.mapLoopback
+	table := egressTable(allow)
+	upstream := o.upstream
+	if upstream == "" {
+		upstream = dnsAddr + ":53"
+	}
+	if dp != nil {
+		table = domainTable([]string{upstream}, allow, dp)
+	}
+	scratch, err := newScratch(table)
 	if err != nil {
 		return nil, fmt.Errorf("isolation: box scratch: %w", err)
 	}
 	b := &prepared{scratch: scratch, marks: newBoxMarks()}
+	if dp != nil {
+		if b.events, err = writeGuardScratch(scratch, dp, upstream, h.nft); err != nil {
+			_ = os.RemoveAll(scratch)
+			return nil, fmt.Errorf("isolation: box resolver: %w", err)
+		}
+		h.dnsConf = filepath.Join(scratch, "dns.json")
+	}
 	switch {
 	case spec.Cgroup != "":
 		if spec.CgroupParent != "" || !spec.Limits.IsZero() {
@@ -551,12 +598,23 @@ func (d bwrapDriver) prepare(spec Spec, ex ExecSpec, agent string) (*prepared, e
 // follows). The process is NOT bound to ctx: a box outlives the call that
 // started it.
 func (d bwrapDriver) Start(ctx context.Context, spec Spec, agentPath string) (*Started, error) {
+	return d.startWith(ctx, spec, agentPath, bwrapNetOpts{})
+}
+
+func (d bwrapDriver) startWith(ctx context.Context, spec Spec, agentPath string, o bwrapNetOpts) (*Started, error) {
 	if agentPath == "" || !filepath.IsAbs(agentPath) {
 		return nil, fmt.Errorf("isolation: the box agent path %q is not absolute", agentPath)
 	}
-	b, err := d.prepare(spec, ExecSpec{Argv: []string{agentInBox, "box"}}, agentPath)
+	b, err := d.prepareWith(spec, ExecSpec{Argv: []string{agentInBox, "box"}}, agentPath, o)
 	if err != nil {
 		return nil, err
+	}
+	if b.events != "" {
+		if b.evf, err = os.OpenFile(b.events, os.O_RDWR, 0); err != nil {
+			_, _, _ = b.release(false)
+			return nil, fmt.Errorf("isolation: the box resolver's events: %w", err)
+		}
+		go b.ev.read(b.evf)
 	}
 	cmd := exec.Command(b.argv[0], b.argv[1:]...)
 	b.setup(cmd)
@@ -618,6 +676,9 @@ func (d bwrapDriver) Start(ctx context.Context, spec Spec, agentPath string) (*S
 		},
 	}
 	st.Stderr = stderr.String
+	if b.evf != nil {
+		st.OnNetEvent = b.ev.set
+	}
 	st.Bootstrap = func() error {
 		<-waited
 		return bootstrapOf(cmd.ProcessState, b.status())
@@ -780,8 +841,8 @@ func validate(spec Spec, ex ExecSpec) error {
 // bwrapArgv is the whole argv: pasta (egress only), bwrap, the command.
 func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, error) {
 	var a []string
-	switch spec.Network {
-	case NetEgress:
+	pastaNet := spec.Network == NetEgress || h.dnsConf != ""
+	if pastaNet {
 		ports := "none"
 		if len(spec.HostPorts) > 0 {
 			s := make([]string, len(spec.HostPorts))
@@ -790,8 +851,15 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 			}
 			ports = strings.Join(s, ",")
 		}
-		a = append(a, h.pasta,
-			"--config-net", "--no-map-gw", "--quiet",
+		gw := []string{"--no-map-gw"}
+		if h.mapLoopback != "" {
+			// In place of the gateway (pasta's default), and only it: a
+			// --no-map-gw beside it maps nothing.
+			gw = []string{"--map-host-loopback", h.mapLoopback}
+		}
+		a = append(a, h.pasta, "--config-net")
+		a = append(a, gw...)
+		a = append(a, "--quiet",
 			"-t", "none", "-u", "none",
 			"-T", ports, "-U", "none",
 			"--dns-forward", dnsAddr,
@@ -810,11 +878,18 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 	// cannot flush the table. A load that fails exits 125 before bwrap
 	// runs: no status, a bootstrap failure, the command never ran unfenced.
 	status := filepath.Join(scratch, "status")
-	if spec.Network == NetEgress && h.nft != "" {
+	if pastaNet && h.nft != "" {
 		a = append(a, "/bin/sh", "-c", `exec 3>"$1"; "$2" -f "$3" || exit 125; shift 3; exec "$@"`,
 			"sh", status, h.nft, filepath.Join(scratch, "egress.nft"))
 	} else {
 		a = append(a, "/bin/sh", "-c", `exec 3>"$1"; shift; exec "$@"`, "sh", status)
+	}
+	// With domain rules the resolver runs next, still root of pasta's user
+	// namespace (CAP_NET_ADMIN over the netns: it writes the sets), and
+	// starts bwrap as its child once it serves: the box's first query has
+	// an answer. It exits 125 before bwrap if it cannot serve.
+	if h.dnsConf != "" {
+		a = append(a, h.agent, "dns", h.dnsConf, "--")
 	}
 	a = append(a, h.bwrap,
 		"--json-status-fd", "3",
@@ -823,7 +898,7 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 		"--die-with-parent", "--new-session",
 		"--ro-bind", "/", "/",
 		"--dev", "/dev", "--proc", "/proc")
-	if spec.Network == NetNone {
+	if spec.Network == NetNone && h.dnsConf == "" {
 		a = append(a, "--unshare-net")
 	}
 	for _, d := range h.hidden {
@@ -836,10 +911,10 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 	if within(h.resolv, "/run") || within(h.resolv, "/tmp") {
 		a = append(a, "--dir", filepath.Dir(h.resolv))
 	}
-	switch spec.Network {
-	case NetEgress:
+	switch {
+	case pastaNet:
 		a = append(a, "--ro-bind", filepath.Join(scratch, "resolv.conf"), h.resolv)
-	case NetFull:
+	case spec.Network == NetFull:
 		a = append(a, "--ro-bind", h.resolv, h.resolv)
 	}
 	a = append(a, "--bind", filepath.Join(scratch, "tmp"), "/tmp")
