@@ -371,8 +371,12 @@ type Host interface {
 	// releases its leases in reverse, and removes it: nothing a box ran
 	// survives it. For a box whose tree is not the engine's own (remote,
 	// pushed), it first brings the changes back through opts.Apply, unless
-	// opts.Discard. A box that is gone is not an error (and its report is
-	// zero). The CleanupReport says what the cleanup checked and found
+	// opts.Discard. A box's release runs once: a Release that finds it
+	// started (by another caller, the main job's exit, the orphan timer)
+	// waits for it, up to ctx (ctx.Err(), no report, when ctx ends first),
+	// and gets its report with an error matching ErrGone, for as long as
+	// the host remembers the box. A box the host does not know is
+	// ErrNotFound. The CleanupReport says what the cleanup checked and found
 	// (cleanup.go); the error wraps ErrDirty when a check RAN and failed.
 	// A report whose checks did not run (NotChecked) is neither clean nor
 	// dirty, and is not an error.
