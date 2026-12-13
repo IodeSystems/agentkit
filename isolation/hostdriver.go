@@ -168,7 +168,7 @@ func (d hostDriver) Start(ctx context.Context, spec Spec, agentPath string) (*St
 			return nil, fmt.Errorf("isolation: tree %q is not a directory", spec.Tree)
 		}
 	}
-	cmd, err := hostCmd(nil, []string{agentPath, "box"}, spec.Env, hostDir("", spec.Tree))
+	cmd, err := hostCmd(nil, boxAgentArgv(agentPath), spec.Env, hostDir("", spec.Tree))
 	if err != nil {
 		return nil, err
 	}

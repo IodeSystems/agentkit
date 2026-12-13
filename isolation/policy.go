@@ -79,7 +79,10 @@ type NamedMount struct {
 	// Scope is REQUIRED: there is no default, and an empty Scope is a
 	// config error. A shared mount is never writable (shared RW is an
 	// error); a label scope is also split by owner, so a writable cache is
-	// never shared across owners (dun).
+	// never shared across owners (dun). A label- or owner-scoped mount
+	// keys on the caller's identity, so it refuses an in-process caller
+	// with none: in-process callers: isolation.WithIdentity (on the ctx
+	// given to Host.Acquire).
 	Scope MountScope `json:"scope"`
 	// Overlay mounts a READ-ONLY lower with a per-box upper (Spec.Overlays'
 	// mechanism): the box writes, the shared lower never changes.
@@ -89,7 +92,7 @@ type NamedMount struct {
 	// basis for cache.no-poison, never Probed: a box's env can turn
 	// content verification off.
 	Verified string `json:"verified,omitempty"`
-	// Cache budgets the mount's directory (design §14, disk.go): the sweep
+	// Cache budgets the mount's directory (design §15, disk.go): the sweep
 	// trims it by its Kind's rule, and under a disk floor. Its Src is
 	// checked at NewLocalHost (absolute, clean, this uid's directory, not
 	// /, $HOME or the scratch or state dir). nil: never trimmed, and a

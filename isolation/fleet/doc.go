@@ -6,8 +6,10 @@
 //
 // The Manager is an isolation.Host, so an engine drives a fleet exactly as
 // it drives one machine. Scheduling stays above it (aw4): a Spec.Target of
-// "pool:<name>" or "member:<id>" bypasses placement, and Members and Pools
-// are the inventory a scheduler reads.
+// "pool:<name>" or "member:<id>" skips Config.Place (the choice among
+// members), never the rules: taint, slots, pool limits, reuse and the
+// after-policy still apply to the target, and one that fails them is an
+// error. Members and Pools are the inventory a scheduler reads.
 //
 // Placement applies the Spec's Reuse and After (isolation's reuse.go)
 // against each member's MachineHistory, kept in the host's Store so it
@@ -26,7 +28,14 @@
 // a command (MemberConfig.Evidence, --evidence-cmd), so no cloud format is
 // parsed here.
 //
+// One member serves several managers (a daemon handover): a session per
+// (manager key, Manager instance), each seeing only its own boxes
+// (member.go). Manager.Handover closes the listener and asks every member
+// to dial a successor on the same address.
+//
 // Files: manager.go (enrollment, the member links, inventory, taints),
-// place.go (placement, reuse, after-policy, scaling), box.go (a placed box
-// as handed out), member.go (the agent end), static.go (Static, Paired).
+// place.go (placement, reuse, after-policy, scaling), liveness.go
+// (fan-out bounds, member.ping, the reconcile sweep, Handover), box.go (a
+// placed box as handed out), member.go (the agent end), static.go
+// (Static, Paired).
 package fleet

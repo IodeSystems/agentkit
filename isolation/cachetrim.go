@@ -1,7 +1,7 @@
 package isolation
 
 // What a cache's kind lets the trimmer delete, and how it measures one
-// (design §14). Every walk goes through cachefs.go's fd-relative
+// (design §15). Every walk goes through cachefs.go's fd-relative
 // directories, so no symlink in a cache redirects a delete and no file
 // system inside one is crossed.
 //
@@ -39,7 +39,7 @@ import (
 	"time"
 )
 
-// CacheKind says how a cache may be trimmed (design §14).
+// CacheKind says how a cache may be trimmed (design §15).
 type CacheKind string
 
 const (
@@ -57,7 +57,7 @@ const (
 )
 
 // wholeKind is a kind cleared whole, never per entry.
-func (k CacheKind) wholeKind() bool { return false }
+func (k CacheKind) wholeKind() bool { return k == CacheGoMod || k == CachePnpmStore }
 
 // knownKind is one of the four.
 func (k CacheKind) known() bool {

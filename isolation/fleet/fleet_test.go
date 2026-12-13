@@ -290,11 +290,11 @@ func TestADirtyWipeTaintsTheMemberUntilCleared(t *testing.T) {
 	}
 	nb.Close()
 	f.m.Release(t.Context(), nb.ID(), isolation.ReleaseOptions{Discard: true})
-	ts, _ := f.m.Taints(t.Context())
+	ts, _ := f.m.Taints(ownerCtx(t))
 	if len(ts) != 1 || ts[0].Box != b.ID() {
 		t.Errorf("taints: %+v", ts)
 	}
-	if err := f.m.Clear(t.Context(), "dirty-1"); err != nil {
+	if err := f.m.Clear(ownerCtx(t), "dirty-1"); err != nil {
 		t.Fatal(err)
 	}
 	b, _, err = f.m.Acquire(t.Context(), spec("member:dirty-1"))
@@ -339,14 +339,14 @@ func TestAMemberTaintedOnItsOwnTakesNoBox(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "tainted by c-1/box-7") {
 		t.Fatalf("a member tainted on its own took a box: %v", err)
 	}
-	ts, _ := f.m.Taints(t.Context())
+	ts, _ := f.m.Taints(ownerCtx(t))
 	if len(ts) != 1 || ts[0].Box != "c-1/box-7" || ts[0].Owner != "alice" {
 		t.Errorf("taints: %+v", ts)
 	}
-	if h, _ := f.m.Health(t.Context()); !slices.Contains(h.Tainted, "c-1/box-7") {
+	if h, _ := f.m.Health(ownerCtx(t)); !slices.Contains(h.Tainted, "c-1/box-7") {
 		t.Errorf("health: %+v", h)
 	}
-	if err := f.m.ClearTaint(t.Context(), "c-1/box-7"); err != nil {
+	if err := f.m.ClearTaint(ownerCtx(t), "c-1/box-7"); err != nil {
 		t.Fatal(err)
 	}
 	if left, _ := tm.host.Taints(t.Context()); len(left) != 0 {
@@ -511,9 +511,7 @@ func TestScaleToZeroDrainsFirst(t *testing.T) {
 	drainedFirst := make(chan bool, 1)
 	var tm *testMember
 	prov.onTerm = func(id string) {
-		tm.mem.mu.Lock()
-		drainedFirst <- tm.mem.draining
-		tm.mem.mu.Unlock()
+		drainedFirst <- tm.draining()
 	}
 	prov.launch("i-7")
 	tm = f.enroll(att, "i-7", memberOpt{pool: "cloud"})

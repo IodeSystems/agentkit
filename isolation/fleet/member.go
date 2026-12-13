@@ -1,30 +1,75 @@
 package fleet
 
 // The agent end of a fleet (design §10a): what `box-agent connect` runs. A
-// Member dials OUT to its manager (pull-based: the manager never needs to
-// reach the machine), over TCP and securelink with the manager's key
-// pinned, says member.hello, and serves its Host to the manager with
+// Member dials OUT to its managers (pull-based: a manager never needs to
+// reach the machine), over TCP and securelink with each manager's key
+// pinned, says member.hello, and serves its Host to each with
 // isolation.ServeHost, Forwarded: every call names its original caller,
 // so the member's host decides secrets and records under the real Who
-// and Link, never the manager's.
+// and Link, never the manager's, with the manager's link as Access.Via.
+//
+// One member, several managers (aw4's daemon handover). MemberConfig.
+// Managers lists every pinned manager link; the member holds one session
+// per (link key, manager INSTANCE): a Manager process names its instance
+// (Config.Instance) when it welcomes the member, so an old and a new
+// daemon that share one static key and one address are still two
+// sessions, never one replacing the other. Each session is its own
+// ServeHost over the SAME Host, and owns exactly the boxes it acquired:
+// List, Open and Release on a session see only that (key, instance)'s
+// boxes, so one manager never sees, opens or releases another's (and so
+// no Job or Lookup on them either: those go through a handle Open gives).
+// There is no box transfer between managers. A manager restarted with
+// the SAME Instance (dun persists one) gets its boxes back: they are its
+// instance's, for as long as the host's orphan bound keeps them.
+//
+// Host-wide acts are a per-link grant, ManagerLink.HostAdmin: draining the
+// whole machine, reading and clearing every taint, re-running probes, the
+// root box. Without it a manager drains only its own session (it takes no
+// new box there), reads and clears only its own boxes' taints, and is
+// told (MemberHello.HostAdmin) so it never destroys a machine other
+// managers share.
+//
+// The slots a member's other sessions hold are told to each session
+// (MemberHello.Held at hello, member.load after every change), so the
+// manager counts them as used: a box whose manager is gone stops counting
+// once it is released (that manager's Close: member.bye) or reaped by the
+// host's orphan bound (a drop).
 //
 // A transport that drops resumes the securelink session underneath; a
 // session that ends (Linger ran out, the manager restarted) is a new one:
-// a new hello, and the manager finds the boxes still running (Host.List).
-// What the manager could not be told while it was away (a box ended: its
-// cleanup report) is queued and sent on the next link.
+// a new hello, and the manager finds its instance's boxes still running
+// (Host.List). What the manager could not be told while it was away (a
+// box ended: its cleanup report) is queued per (key, instance) and sent on
+// that instance's next session. member.redial (the old manager's
+// Handover) dials the link's address again WITHOUT dropping the session it
+// came on: a new instance there is a second session; the same instance is
+// refused by that manager as a duplicate of a live session, and dropped.
 //
 // The member's host decides nothing the manager already decided: give its
-// LocalHost ManagerDecides as its Authorizer (box-agent connect does). The
-// only link the member serves is its manager's, which proved the pinned
-// key.
+// LocalHost ManagerDecides as its Authorizer (box-agent connect does).
+// MemberConfig.Ceiling is the member's own cap on top: a deny-only check
+// of every call, whatever the manager decided.
+//
+// Wire (manager → member, beside every host.* call; ServeHostConfig.Calls):
+//
+//	member.welcome  {"member", "pool", "instance"}: before the hello's reply,
+//	                so the session's box scope is known before its first List
+//	member.ping     {} → {}: the manager's liveness check (Config.PingInterval)
+//	member.redial   {}: dial this link's address again, keeping this session
+//	member.bye      {}: the manager closes: release this instance's boxes
+//	member.undrain  {}: take boxes again after a drain
+//
+// (member → manager: member.hello, member.box-ended, member.load {"held"},
+// host.drained, host.preempt; manager.go.)
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -32,18 +77,37 @@ import (
 	"github.com/iodesystems/agentkit/securelink"
 )
 
+// ManagerLink is one manager a member serves.
+type ManagerLink struct {
+	// Addr is where the manager listens (`--manager host:port`), given to
+	// MemberConfig.Dial.
+	Addr string
+	// Key is the manager's static public key, pinned: no other completes
+	// the handshake on this link.
+	Key []byte
+	// Name names the link in the member's records and to the Ceiling
+	// (Access.Via.ID); "" is securelink.KeyID(Key).
+	Name string
+	// HostAdmin grants this manager the member's host-wide acts: a
+	// member-wide drain, every taint (read and clear), Reprobe, and the
+	// root box (still capped by the Ceiling, and asked only by a
+	// SingleOwner pool's Manager). Without it a manager acts on its own
+	// boxes only and never destroys the machine.
+	HostAdmin bool
+}
+
 // MemberConfig is the agent end's.
 type MemberConfig struct {
-	// Dial reaches the manager (TCP, `--manager host:port`). Required.
-	Dial func(ctx context.Context) (net.Conn, error)
-	// ManagerKey is the manager's static public key, pinned: no other
-	// completes the handshake.
-	ManagerKey []byte
-	// Key is this member's static key: what the pool's Attestor knows it
+	// Managers is every manager this member serves, each on its own
+	// session(s). At least one.
+	Managers []ManagerLink
+	// Dial reaches a manager's Addr; nil is TCP.
+	Dial func(ctx context.Context, addr string) (net.Conn, error)
+	// Key is this member's static key: what each pool's Attestor knows it
 	// by (a pairing).
 	Key securelink.Keypair
 	// Pool is the recorded pool it asks to join; Slots how many boxes it
-	// runs at once (the pool may cap it).
+	// runs at once, across every manager (the pool may cap it).
 	Pool  string
 	Slots int
 	// Declared is the declaration it presents (`--declare`): refused
@@ -58,10 +122,22 @@ type MemberConfig struct {
 	// returns the deadline when one is announced, and is called again
 	// after. nil: never.
 	Preempt func(ctx context.Context) (time.Time, error)
-	// Link is the member's end of the link (isolation.LinkOptions).
+	// Ceiling is the member's own cap (dun): asked after the manager's
+	// decision (ManagerDecides) on EVERY call to the member's Host and
+	// every call on a box handle a manager opened, it may only deny (a
+	// non-nil error refuses the call, as ErrDenied); it is synchronous and
+	// never Pending. nil: no cap.
+	//
+	// It must decide on Op, Kind, Spec and Via, NEVER on Who: Via (the
+	// authenticated manager link, its Name or KeyID) is the one identity
+	// the member proved; a forwarded Who and Link are only the manager's
+	// claim about its caller. To forbid the root box, deny OpRootExec (the
+	// Root call itself is asked as OpRootExec).
+	Ceiling func(ctx context.Context, a isolation.Access) error
+	// Link is the member's end of each link (isolation.LinkOptions).
 	Link isolation.LinkOptions
-	// Logf reports what the member does (dial errors, a refusal); nil
-	// is silent.
+	// Logf reports what the member does (dial errors, a refusal, a
+	// replaced session); nil is silent.
 	Logf func(format string, args ...any)
 }
 
@@ -69,39 +145,104 @@ type MemberConfig struct {
 // member through its manager, which decided it with the fleet's
 // Authorizer (Config.Authorizer) before forwarding, so the member allows
 // it. Set it on the member's LocalHost and nowhere else: on a host any
-// other link reaches it is no gate at all.
+// other link reaches it is no gate at all. MemberConfig.Ceiling is the
+// member's own cap on top of it.
 func ManagerDecides(context.Context, isolation.Access) (isolation.Decision, error) {
 	return isolation.Decision{Verdict: isolation.Allow, Reason: "decided by the fleet manager"}, nil
 }
 
+// memberWelcomed is member.welcome's answer.
+type memberWelcomed struct {
+	Link string `json:"link"`
+}
+
+// owner is the session scope a box belongs to: the manager link's key
+// and the manager instance that acquired it.
+type owner struct {
+	key      string // securelink.KeyID of the link's key
+	instance string
+}
+
+// mlink is one configured manager link.
+type mlink struct {
+	cfg ManagerLink
+	key string             // KeyID(cfg.Key)
+	id  isolation.Identity // the link's identity on every call (Access.Via)
+}
+
+// msession is one session to one manager instance.
+type msession struct {
+	l    *mlink
+	s    *securelink.Session
+	peer *isolation.Peer
+	// instance is set by member.welcome, once; until then the session
+	// scopes to no box.
+	instance string
+	draining bool          // this session's drain (a non-admin's host.drain)
+	drained  bool          // host.drained was sent for it
+	live     bool          // in Member.sessions
+	load     chan struct{} // member.load wanted (cap 1)
+	flush    chan struct{} // box ends to send (cap 1)
+	cl       *securelink.ResumeClient
+	detach   chan struct{} // a transport dropped (cap 1)
+}
+
+func (ms *msession) owner() owner { return owner{key: ms.l.key, instance: ms.instance} }
+
 // Member is a fleet member's agent end.
 type Member struct {
-	cfg MemberConfig
+	cfg   MemberConfig
+	links []*mlink
 
 	mu       sync.Mutex
 	host     isolation.Host
-	peer     *isolation.Peer // the current session's link, after its hello
-	pending  []boxEnded      // box ends the manager has not been told
-	draining bool            // host.drain on this session: a new session starts undrained
-	drained  bool            // host.drained was sent for this drain
+	runCtx   context.Context
+	sessions []*msession      // welcomed sessions, oldest first
+	owners   map[string]owner // a live box's session scope, by member box id
+	// tainted keeps a released box's scope while its report was dirty,
+	// so its taint stays its manager's to read and clear.
+	tainted map[string]owner
+	pending map[owner][]boxEnded // box ends that instance was not told yet
+	// adminDrain is an admin's host.drain: no session takes a box. It is
+	// the session's that asked, and ends with it.
+	adminDrain *msession
 	// preempted is the interruption deadline once one was announced: the
 	// member takes no box after it, and tells each new session again.
 	preempted time.Time
-	sess      *securelink.Session
-	ready     chan struct{} // closed at each accepted hello (tests wait on it)
+	ready     chan struct{} // closed at each session change (tests wait on it)
+	// pingHold, when set (tests), holds every member.ping until closed: a
+	// silent link.
+	pingHold chan struct{}
 }
 
 // NewMember checks cfg. Run starts it, with the Host it serves.
 func NewMember(cfg MemberConfig) (*Member, error) {
-	switch {
-	case cfg.Dial == nil:
-		return nil, errors.New("fleet: MemberConfig.Dial is required")
-	case len(cfg.ManagerKey) != 32:
-		return nil, errors.New("fleet: MemberConfig.ManagerKey must be the manager's 32-byte static key")
-	case cfg.Pool == "":
+	if len(cfg.Managers) == 0 {
+		return nil, errors.New("fleet: MemberConfig.Managers needs at least one manager")
+	}
+	if cfg.Pool == "" {
 		return nil, errors.New("fleet: MemberConfig.Pool is required")
 	}
-	return &Member{cfg: cfg, ready: make(chan struct{})}, nil
+	m := &Member{cfg: cfg, ready: make(chan struct{}), owners: map[string]owner{}, tainted: map[string]owner{},
+		pending: map[owner][]boxEnded{}}
+	seen := map[string]bool{}
+	for i, l := range cfg.Managers {
+		if len(l.Key) != 32 {
+			return nil, fmt.Errorf("fleet: MemberConfig.Managers[%d].Key must be the manager's 32-byte static key", i)
+		}
+		if l.Addr == "" {
+			return nil, fmt.Errorf("fleet: MemberConfig.Managers[%d].Addr is required", i)
+		}
+		ml := &mlink{cfg: l, key: securelink.KeyID(l.Key)}
+		ml.cfg.Key = slices.Clone(l.Key)
+		ml.id = isolation.SecureIdentity(securelink.Accepted{ID: l.Name, Static: ml.cfg.Key}, func(securelink.Accepted) bool { return true })
+		if seen[ml.id.ID] {
+			return nil, fmt.Errorf("fleet: MemberConfig.Managers[%d]: a second link named %s (a link's Name, or its key, names it to the Ceiling)", i, ml.id.ID)
+		}
+		seen[ml.id.ID] = true
+		m.links = append(m.links, ml)
+	}
+	return m, nil
 }
 
 func (m *Member) logf(format string, args ...any) {
@@ -111,114 +252,370 @@ func (m *Member) logf(format string, args ...any) {
 }
 
 // HostEvent is the member host's event hook (LocalHostConfig.OnEvent):
-// every box.release (its cleanup report) is queued for the manager, which
-// applies the box's after-policy from it, whoever ended the box.
+// every box.release (its cleanup report) is queued for the instance that
+// owned the box, which applies the box's after-policy from it, whoever
+// ended the box; the slot it held is free for every other session.
 func (m *Member) HostEvent(ev isolation.Event) {
 	if ev.Kind != "box.release" || ev.Access == nil || ev.Cleanup == nil {
 		return
 	}
+	id := ev.Access.Box
 	m.mu.Lock()
-	m.pending = append(m.pending, boxEnded{Box: ev.Access.Box, Why: ev.Access.Target, Report: *ev.Cleanup})
-	p := m.peer
+	o, ok := m.owners[id]
+	if ok {
+		delete(m.owners, id)
+		if ev.Cleanup.Dirty() {
+			m.tainted[id] = o
+		}
+		q := m.pending[o]
+		if len(q) >= maxPendingEnds {
+			q = q[1:] // the oldest goes: an instance that never returns must not grow this
+		}
+		m.pending[o] = append(q, boxEnded{Box: id, Why: ev.Access.Target, Report: *ev.Cleanup})
+	}
+	ss := slices.Clone(m.sessions)
 	m.mu.Unlock()
-	if p != nil {
-		go m.flush(p)
+	for _, ms := range ss {
+		if ok && ms.owner() == o {
+			signal(ms.flush)
+		}
+		signal(ms.load)
 	}
 }
 
-// flush sends the queued box ends on p, then host.drained when a drain
-// left no box.
-func (m *Member) flush(p *isolation.Peer) {
+// maxPendingEnds bounds one instance's queue of untold box ends.
+const maxPendingEnds = 1024
+
+func signal(c chan struct{}) {
+	select {
+	case c <- struct{}{}:
+	default:
+	}
+}
+
+// sender is a session's one goroutine for its own calls to the manager,
+// in order: queued box ends, its load, its drained.
+func (m *Member) sender(ms *msession) {
+	for {
+		select {
+		case <-ms.peer.Done():
+			return
+		case <-ms.flush:
+			m.flushEnds(ms)
+		case <-ms.load:
+			m.sendLoad(ms)
+		}
+		m.checkDrained(ms)
+	}
+}
+
+// flushEnds sends the box ends queued for ms's instance.
+func (m *Member) flushEnds(ms *msession) {
+	o := ms.owner()
 	for {
 		m.mu.Lock()
-		if m.peer != p || len(m.pending) == 0 {
+		q := m.pending[o]
+		if !ms.live || len(q) == 0 {
 			m.mu.Unlock()
-			break
+			return
 		}
-		next := m.pending[0]
+		next := q[0]
 		m.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err := p.Call(ctx, "member.box-ended", next, nil)
+		err := ms.peer.Call(ctx, "member.box-ended", next, nil)
 		cancel()
 		if err != nil {
-			return // the next link sends it
+			return // the next session of this instance sends it
 		}
 		m.mu.Lock()
-		if len(m.pending) > 0 && m.pending[0].Box == next.Box {
-			m.pending = m.pending[1:]
+		if q := m.pending[o]; len(q) > 0 && q[0].Box == next.Box {
+			if len(q) == 1 {
+				delete(m.pending, o)
+			} else {
+				m.pending[o] = q[1:]
+			}
 		}
 		m.mu.Unlock()
 	}
-	m.checkDrained(p)
 }
 
-// checkDrained says host.drained once a drain has no box left.
-func (m *Member) checkDrained(p *isolation.Peer) {
-	m.mu.Lock()
-	if !m.draining || m.drained || m.host == nil || m.peer != p {
-		m.mu.Unlock()
-		return
+// heldOthersLocked is the boxes held for OTHER scopes than o that have a
+// live session here: what o's manager must count as used. A box whose
+// manager has no session (a crash; it is the host's orphan bound's now)
+// does not count: no live manager can release it, and a successor must
+// not lose the slot to it. It counts again if its instance comes back (a
+// restart with the same Instance), so a member can run over its Slots for
+// that window. m.mu is held.
+func (m *Member) heldOthersLocked(o owner) int {
+	live := map[owner]bool{}
+	for _, ms := range m.sessions {
+		live[ms.owner()] = true
 	}
-	h := m.host
+	n := 0
+	for _, x := range m.owners {
+		if x != o && live[x] {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *Member) sendLoad(ms *msession) {
+	m.mu.Lock()
+	held := m.heldOthersLocked(ms.owner())
 	m.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	bs, err := h.List(ctx, isolation.ListOptions{})
-	if err != nil || len(bs) > 0 {
-		return
-	}
+	_ = ms.peer.Call(ctx, "member.load", memberLoad{Held: held}, nil)
+}
+
+// checkDrained says host.drained once a drain has no box left: the
+// session's own boxes, or every box for an admin's member-wide drain.
+func (m *Member) checkDrained(ms *msession) {
 	m.mu.Lock()
-	if m.drained {
+	if !ms.live || !ms.draining || ms.drained {
 		m.mu.Unlock()
 		return
 	}
-	m.drained = true
+	n := 0
+	for _, o := range m.owners {
+		if m.adminDrain == ms || o == ms.owner() {
+			n++
+		}
+	}
+	if n > 0 {
+		m.mu.Unlock()
+		return
+	}
+	ms.drained = true
 	m.mu.Unlock()
-	if err := p.Call(ctx, "host.drained", struct{}{}, nil); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := ms.peer.Call(ctx, "host.drained", struct{}{}, nil); err != nil {
 		m.mu.Lock()
-		m.drained = false
+		ms.drained = false
 		m.mu.Unlock()
 	}
 }
 
-// memberHost is the Host the member serves: its host, refusing Acquire
-// while draining, and answering host.drain.
-type memberHost struct {
-	isolation.Host
-	m *Member
+// sessionHost is the Host one session serves: the member's host, scoped
+// to the session's boxes, refusing Acquire while draining, with the
+// Ceiling on every call and the host-wide acts gated by HostAdmin.
+type sessionHost struct {
+	m  *Member
+	ms *msession
 }
 
-func (h memberHost) Acquire(ctx context.Context, spec isolation.Spec) (isolation.Box, isolation.Resolution, error) {
-	h.m.mu.Lock()
-	d := h.m.draining || !h.m.preempted.IsZero()
-	h.m.mu.Unlock()
-	if d {
-		return nil, isolation.Resolution{}, fmt.Errorf("fleet: member: %w", isolation.ErrDraining)
+var errNotAdmin = errors.New("this manager link is not the member's host admin (ManagerLink.HostAdmin)")
+
+// ceil asks the Ceiling about a, with Via the session's link when the
+// call did not name it (it always does on a served link).
+func (h sessionHost) ceil(ctx context.Context, a isolation.Access) error {
+	if h.m.cfg.Ceiling == nil {
+		return nil
 	}
-	return h.Host.Acquire(ctx, spec)
-}
-
-// Drain is host.drain: no new box; host.drained when the last is released.
-func (h memberHost) Drain(ctx context.Context) error {
-	h.m.mu.Lock()
-	h.m.draining = true
-	p := h.m.peer
-	h.m.mu.Unlock()
-	if p != nil {
-		go h.m.checkDrained(p)
+	a.Who, a.Link = isolation.IdentityFrom(ctx), isolation.LinkFrom(ctx)
+	if a.Via = isolation.ViaFrom(ctx); a.Via == (isolation.Identity{}) {
+		a.Via = h.ms.l.id
+	}
+	if err := h.m.cfg.Ceiling(ctx, a); err != nil {
+		return fmt.Errorf("%w: %s refused by the member's Ceiling: %v", isolation.ErrDenied, a.Op, err)
 	}
 	return nil
 }
 
-func (h memberHost) Authorizer() isolation.Authorizer {
-	if a, ok := h.Host.(isolation.AuthorizerSource); ok {
-		return a.Authorizer()
-	}
-	return ManagerDecides
+// mine reports whether box id is this session's.
+func (h sessionHost) mine(id string) bool {
+	h.m.mu.Lock()
+	defer h.m.mu.Unlock()
+	o, ok := h.m.owners[id]
+	return ok && h.ms.instance != "" && o == h.ms.owner()
 }
 
-func (h memberHost) Decisions() *isolation.Decisions {
-	if d, ok := h.Host.(isolation.DecisionsSource); ok {
+func notFound(id string) error {
+	return fmt.Errorf("fleet: member: box %s: %w", id, isolation.ErrNotFound)
+}
+
+func (h sessionHost) Capacity(ctx context.Context) (isolation.Capacity, error) {
+	if err := h.ceil(ctx, isolation.Access{Op: "host.capacity"}); err != nil {
+		return isolation.Capacity{}, err
+	}
+	c, err := h.m.host.Capacity(ctx)
+	if err != nil {
+		return c, err
+	}
+	// Held is the boxes: only this session's are its to see.
+	c.Held = slices.DeleteFunc(c.Held, func(b isolation.BoxInfo) bool { return !h.mine(b.ID) })
+	return c, nil
+}
+
+func (h sessionHost) Health(ctx context.Context) (isolation.Health, error) {
+	if err := h.ceil(ctx, isolation.Access{Op: "host.health"}); err != nil {
+		return isolation.Health{}, err
+	}
+	return h.m.host.Health(ctx)
+}
+
+func (h sessionHost) Endpoints(ctx context.Context) ([]isolation.EndpointInfo, error) {
+	if err := h.ceil(ctx, isolation.Access{Op: "host.endpoints"}); err != nil {
+		return nil, err
+	}
+	es, err := h.m.host.Endpoints(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(es, func(e isolation.EndpointInfo) bool { return e.Box != "" && e.Box != "root" && !h.mine(e.Box) }), nil
+}
+
+func (h sessionHost) Resolve(ctx context.Context, spec isolation.Spec) (isolation.Resolution, error) {
+	asked := spec.Redacted()
+	if err := h.ceil(ctx, isolation.Access{Op: "host.resolve", Spec: &asked, Policy: spec.Policy, TargetLabels: spec.Labels}); err != nil {
+		return isolation.Resolution{}, err
+	}
+	return h.m.host.Resolve(ctx, spec)
+}
+
+func (h sessionHost) Acquire(ctx context.Context, spec isolation.Spec) (isolation.Box, isolation.Resolution, error) {
+	h.m.mu.Lock()
+	d := h.ms.draining || h.m.adminDrain != nil || !h.m.preempted.IsZero()
+	scoped := h.ms.instance != ""
+	h.m.mu.Unlock()
+	if d {
+		return nil, isolation.Resolution{}, fmt.Errorf("fleet: member: %w", isolation.ErrDraining)
+	}
+	if !scoped {
+		return nil, isolation.Resolution{}, fmt.Errorf("fleet: member: an acquire before member.welcome: %w", isolation.ErrDenied)
+	}
+	asked := spec.Redacted()
+	if err := h.ceil(ctx, isolation.Access{Op: isolation.OpAcquire, Spec: &asked, Policy: spec.Policy, TargetLabels: spec.Labels}); err != nil {
+		return nil, isolation.Resolution{}, err
+	}
+	b, res, err := h.m.host.Acquire(ctx, spec)
+	if err != nil {
+		return nil, res, err
+	}
+	h.m.mu.Lock()
+	h.m.owners[b.ID()] = h.ms.owner()
+	ss := slices.Clone(h.m.sessions)
+	h.m.mu.Unlock()
+	for _, ms := range ss {
+		if ms != h.ms {
+			signal(ms.load)
+		}
+	}
+	return b, res, nil
+}
+
+func (h sessionHost) List(ctx context.Context, opts isolation.ListOptions) ([]isolation.BoxInfo, error) {
+	if err := h.ceil(ctx, isolation.Access{Op: "host.list"}); err != nil {
+		return nil, err
+	}
+	all, err := h.m.host.List(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(all, func(b isolation.BoxInfo) bool { return !h.mine(b.ID) }), nil
+}
+
+func (h sessionHost) Open(ctx context.Context, id string) (isolation.Box, error) {
+	if !h.mine(id) {
+		return nil, notFound(id)
+	}
+	if err := h.ceil(ctx, isolation.Access{Op: "host.open", Box: id, Target: id}); err != nil {
+		return nil, err
+	}
+	return h.m.host.Open(ctx, id)
+}
+
+func (h sessionHost) Release(ctx context.Context, id string, opts isolation.ReleaseOptions) (isolation.CleanupReport, error) {
+	if !h.mine(id) {
+		return isolation.CleanupReport{}, notFound(id)
+	}
+	if err := h.ceil(ctx, isolation.Access{Op: "host.release", Box: id, Target: id}); err != nil {
+		return isolation.CleanupReport{}, err
+	}
+	return h.m.host.Release(ctx, id, opts)
+}
+
+// Root is the member's root box: a host admin's only, asked of the
+// Ceiling as OpRootExec.
+func (h sessionHost) Root(ctx context.Context) (isolation.Box, error) {
+	if !h.ms.l.cfg.HostAdmin {
+		return nil, fmt.Errorf("fleet: member: the root box: %v: %w", errNotAdmin, isolation.ErrDenied)
+	}
+	if err := h.ceil(ctx, isolation.Access{Op: isolation.OpRootExec, Box: "root", Sideways: true}); err != nil {
+		return nil, err
+	}
+	return h.m.host.Root(ctx)
+}
+
+func (h sessionHost) MCP(ctx context.Context, name string) (isolation.MCPConn, error) {
+	if err := h.ceil(ctx, isolation.Access{Op: "mcp.open", Box: "root", Target: name}); err != nil {
+		return isolation.MCPConn{}, err
+	}
+	return h.m.host.MCP(ctx, name)
+}
+
+func (h sessionHost) MCPList(ctx context.Context) ([]isolation.MCPEntry, error) {
+	if err := h.ceil(ctx, isolation.Access{Op: "host.mcp-list"}); err != nil {
+		return nil, err
+	}
+	return h.m.host.MCPList(ctx)
+}
+
+// Drain is host.drain: an admin's drains the member (no session takes a
+// box), anyone else's only this session; host.drained when the drained
+// scope has no box.
+func (h sessionHost) Drain(ctx context.Context) error {
+	if err := h.ceil(ctx, isolation.Access{Op: "host.drain"}); err != nil {
+		return err
+	}
+	h.m.mu.Lock()
+	h.ms.draining, h.ms.drained = true, false
+	if h.ms.l.cfg.HostAdmin {
+		h.m.adminDrain = h.ms
+	}
+	h.m.mu.Unlock()
+	signal(h.ms.load) // wakes the sender, which checks drained
+	return nil
+}
+
+// undrain is member.undrain: the session (and an admin's member-wide
+// drain) takes boxes again.
+func (m *Member) undrain(ms *msession) {
+	m.mu.Lock()
+	ms.draining, ms.drained = false, false
+	if m.adminDrain == ms {
+		m.adminDrain = nil
+	}
+	m.mu.Unlock()
+}
+
+func (h sessionHost) Authorizer() isolation.Authorizer {
+	inner := ManagerDecides
+	if a, ok := h.m.host.(isolation.AuthorizerSource); ok && a.Authorizer() != nil {
+		inner = a.Authorizer()
+	}
+	if h.m.cfg.Ceiling == nil {
+		return inner
+	}
+	return func(ctx context.Context, a isolation.Access) (isolation.Decision, error) {
+		dec, err := inner(ctx, a)
+		if err != nil || dec.Verdict == isolation.Deny {
+			return dec, err
+		}
+		if a.Via == (isolation.Identity{}) {
+			a.Via = h.ms.l.id
+		}
+		if cerr := h.m.cfg.Ceiling(ctx, a); cerr != nil {
+			return isolation.Decision{Verdict: isolation.Deny, Reason: "the member's Ceiling: " + cerr.Error()}, nil
+		}
+		return dec, nil
+	}
+}
+
+func (h sessionHost) Decisions() *isolation.Decisions {
+	if d, ok := h.m.host.(isolation.DecisionsSource); ok {
 		return d.Decisions()
 	}
 	return nil
@@ -229,116 +626,222 @@ type taints interface {
 	ClearTaint(context.Context, string) error
 }
 
-func (h memberHost) Taints(ctx context.Context) ([]isolation.Taint, error) {
-	if t, ok := h.Host.(taints); ok {
-		return t.Taints(ctx)
+// scopeOf is box id's session scope: its live box's, or a released one's
+// that left a taint.
+func (m *Member) scopeOf(id string) (owner, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if o, ok := m.owners[id]; ok {
+		return o, true
 	}
-	return nil, nil
+	o, ok := m.tainted[id]
+	return o, ok
 }
 
-func (h memberHost) ClearTaint(ctx context.Context, box string) error {
-	if t, ok := h.Host.(taints); ok {
-		return t.ClearTaint(ctx, box)
+// Taints is a host admin's every taint; anyone else's, its own boxes'.
+func (h sessionHost) Taints(ctx context.Context) ([]isolation.Taint, error) {
+	if err := h.ceil(ctx, isolation.Access{Op: isolation.OpTaintRead, Target: isolation.TaintReadAll}); err != nil {
+		return nil, err
 	}
-	return fmt.Errorf("fleet: taint %s: %w", box, isolation.ErrNotFound)
+	t, ok := h.m.host.(taints)
+	if !ok {
+		return nil, nil
+	}
+	all, err := t.Taints(ctx)
+	if err != nil || h.ms.l.cfg.HostAdmin {
+		return all, err
+	}
+	return slices.DeleteFunc(all, func(x isolation.Taint) bool {
+		o, ok := h.m.scopeOf(x.Box)
+		return !ok || o != h.ms.owner()
+	}), nil
 }
 
-func (h memberHost) Reprobe() []isolation.Probe {
-	if r, ok := h.Host.(interface{ Reprobe() []isolation.Probe }); ok {
+// ClearTaint is a host admin's on any box; anyone else's on its own.
+func (h sessionHost) ClearTaint(ctx context.Context, box string) error {
+	if !h.ms.l.cfg.HostAdmin {
+		if o, ok := h.m.scopeOf(box); !ok || o != h.ms.owner() {
+			return fmt.Errorf("fleet: member: taint %s: %w", box, isolation.ErrNotFound)
+		}
+	}
+	if err := h.ceil(ctx, isolation.Access{Op: isolation.OpTaintClear, Box: box, Target: box}); err != nil {
+		return err
+	}
+	t, ok := h.m.host.(taints)
+	if !ok {
+		return fmt.Errorf("fleet: taint %s: %w", box, isolation.ErrNotFound)
+	}
+	if err := t.ClearTaint(ctx, box); err != nil {
+		return err
+	}
+	h.m.mu.Lock()
+	delete(h.m.tainted, box)
+	h.m.mu.Unlock()
+	return nil
+}
+
+// Reprobe is a host admin's: it starts throwaway processes on the machine.
+func (h sessionHost) Reprobe() []isolation.Probe {
+	if !h.ms.l.cfg.HostAdmin {
+		return nil
+	}
+	if r, ok := h.m.host.(interface{ Reprobe() []isolation.Probe }); ok {
 		return r.Reprobe()
 	}
 	return nil
 }
 
-// Run serves h to the manager until ctx ends: it dials, resumes or starts
-// a session, says hello on each new one, and dials again (jittered
-// backoff, up to 30 s) after a drop or a refusal. It returns ctx's error.
+// Close is nothing: the member's host outlives every session (Run's
+// caller closes it).
+func (h sessionHost) Close() error { return nil }
+
+var _ isolation.Host = sessionHost{}
+
+// Run serves h to every manager until ctx ends: per link it dials, starts
+// a session, says hello, keeps it (resuming its transport), and dials
+// again (jittered backoff, up to 30 s) once the link has no session left.
+// It returns ctx's error.
 func (m *Member) Run(ctx context.Context, h isolation.Host) error {
 	m.mu.Lock()
-	m.host = h
+	m.host, m.runCtx = h, ctx
 	m.mu.Unlock()
 	if m.cfg.Preempt != nil {
 		go m.watchPreempt(ctx)
 	}
-	type sessionUp struct {
-		s      *securelink.Session
-		stream io.ReadWriteCloser
-		detach chan struct{}
+	var wg sync.WaitGroup
+	for _, l := range m.links {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m.runner(ctx, l, false)
+		}()
 	}
-	var cur *sessionUp
-	cl := &securelink.ResumeClient{Prologue: Prologue, Static: m.cfg.Key, PeerStatic: m.cfg.ManagerKey,
-		OnSession: func(s *securelink.Session) {
-			cur = &sessionUp{s: s, stream: s.Stream(), detach: make(chan struct{}, 1)}
-			d := cur.detach
-			s.OnDetach = func(error) {
-				select {
-				case d <- struct{}{}:
-				default:
-				}
-			}
-		}}
-	delay := 100 * time.Millisecond
-	backoff := func(why string, err error) error {
-		m.logf("fleet member: %s: %v (again in %s)", why, err, delay)
-		t := time.NewTimer(delay + jitter(delay))
-		defer t.Stop()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-t.C:
-		}
-		delay = min(delay*2, 30*time.Second)
-		return nil
+	<-ctx.Done()
+	m.mu.Lock()
+	ss := slices.Clone(m.sessions)
+	m.mu.Unlock()
+	for _, ms := range ss {
+		ms.s.Close(errors.New("fleet: the member stopped"))
 	}
-	var served *sessionUp
-	for ctx.Err() == nil {
-		c, err := m.cfg.Dial(ctx)
-		if err != nil {
-			if berr := backoff("dial the manager", err); berr != nil {
-				return berr
-			}
-			continue
-		}
-		hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		_, resumed, err := cl.Connect(hctx, securelink.FrameConn(c))
-		cancel()
-		if err != nil {
-			_ = c.Close()
-			if berr := backoff("handshake with the manager", err); berr != nil {
-				return berr
-			}
-			continue
-		}
-		su := cur
-		if !resumed || served != su {
-			served = su
-			if err := m.serve(ctx, su.s, su.stream); err != nil {
-				su.s.Close(err)
-				if berr := backoff("member.hello", err); berr != nil {
-					return berr
-				}
-				continue
-			}
-		}
-		delay = 100 * time.Millisecond
-		select {
-		case <-ctx.Done():
-			su.s.Close(errors.New("fleet: the member stopped"))
-			return ctx.Err()
-		case <-su.detach:
-		case <-su.s.Done():
-		}
-	}
+	wg.Wait()
 	return ctx.Err()
 }
 
-// serve starts ServeHost on a new session and says hello on it.
-func (m *Member) serve(ctx context.Context, s *securelink.Session, stream io.ReadWriteCloser) error {
-	mgr := isolation.SecureIdentity(securelink.Accepted{Static: m.cfg.ManagerKey}, func(securelink.Accepted) bool { return true })
-	p := isolation.ServeHost(stream, mgr, memberHost{Host: m.host, m: m}, isolation.ServeHostConfig{Forwarded: true, Link: m.cfg.Link})
+// errDuplicate is a hello the manager answered as a duplicate of a live
+// session to the same instance: the new session is dropped.
+var errDuplicate = errors.New("fleet: the manager has a live session of this member already")
+
+// redialTries bounds a member.redial's attempts: the session it came on
+// still serves, so a successor that never binds costs nothing but these.
+const redialTries = 8
+
+// runner keeps sessions on l: it opens one, keeps it until it ends, and
+// opens another only when l has no live session left. extra is a
+// member.redial's runner: it gives up after redialTries failures, and
+// stops at a duplicate.
+func (m *Member) runner(ctx context.Context, l *mlink, extra bool) {
+	delay := 100 * time.Millisecond
+	tries := 0
+	for ctx.Err() == nil {
+		ms, err := m.open(ctx, l)
+		if err != nil {
+			if errors.Is(err, errDuplicate) && m.liveOn(l) > 0 {
+				m.logf("fleet member: %s: %v: dropped the new session", l.id.ID, err)
+				return
+			}
+			tries++
+			if extra && tries >= redialTries {
+				m.logf("fleet member: %s: member.redial: %v (gave up)", l.id.ID, err)
+				return
+			}
+			m.logf("fleet member: %s: %v (again in %s)", l.id.ID, err, delay)
+			t := time.NewTimer(delay + jitter(delay))
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+			delay = min(delay*2, 30*time.Second)
+			continue
+		}
+		delay, tries, extra = 100*time.Millisecond, 0, false
+		m.keep(ctx, ms)
+		m.end(ms)
+		if m.liveOn(l) > 0 {
+			return // another session (a handover's successor) serves l
+		}
+	}
+}
+
+// liveOn is l's welcomed sessions.
+func (m *Member) liveOn(l *mlink) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, ms := range m.sessions {
+		if ms.l == l {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *Member) dial(ctx context.Context, addr string) (net.Conn, error) {
+	if m.cfg.Dial != nil {
+		return m.cfg.Dial(ctx, addr)
+	}
+	var d net.Dialer
+	return d.DialContext(ctx, "tcp", addr)
+}
+
+// open dials l, starts a new session on it and says hello.
+func (m *Member) open(ctx context.Context, l *mlink) (*msession, error) {
+	c, err := m.dial(ctx, l.cfg.Addr)
+	if err != nil {
+		return nil, fmt.Errorf("dial the manager: %w", err)
+	}
+	ms := &msession{l: l, load: make(chan struct{}, 1), flush: make(chan struct{}, 1), detach: make(chan struct{}, 1)}
+	var stream io.ReadWriteCloser
+	cl := &securelink.ResumeClient{Prologue: Prologue, Static: m.cfg.Key, PeerStatic: l.cfg.Key,
+		OnSession: func(s *securelink.Session) {
+			// Before the session reads: no drop goes unseen.
+			stream = s.Stream()
+			s.OnDetach = func(error) { signal(ms.detach) }
+		}}
+	ms.cl = cl
+	hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	s, _, err := cl.Connect(hctx, securelink.FrameConn(c))
+	cancel()
+	if err != nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("handshake with the manager: %w", err)
+	}
+	ms.s = s
+	ms.peer = isolation.ServeHost(stream, l.id, sessionHost{m: m, ms: ms},
+		isolation.ServeHostConfig{Forwarded: true, Link: m.cfg.Link, Calls: m.calls(ms)})
+	if err := m.hello(ctx, ms); err != nil {
+		s.Close(err)
+		m.end(ms)
+		return nil, err
+	}
+	m.mu.Lock()
+	dl := m.preempted
+	m.mu.Unlock()
+	if !dl.IsZero() {
+		go m.tellPreempt(ms, dl)
+	}
+	go m.sender(ms)
+	signal(ms.flush)
+	return ms, nil
+}
+
+// hello says member.hello on ms; the manager's member.welcome, before the
+// reply, names the instance (calls).
+func (m *Member) hello(ctx context.Context, ms *msession) error {
 	hctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	hello := isolation.MemberHello{Pool: m.cfg.Pool, Slots: m.cfg.Slots, Declared: m.cfg.Declared}
+	hello := isolation.MemberHello{Pool: m.cfg.Pool, Slots: m.cfg.Slots, Declared: m.cfg.Declared, HostAdmin: ms.l.cfg.HostAdmin}
 	caps, err := m.host.Capacity(hctx)
 	if err != nil {
 		return fmt.Errorf("fleet: the member's capacity: %w", err)
@@ -350,29 +853,221 @@ func (m *Member) serve(ctx context.Context, s *securelink.Session, stream io.Rea
 			return fmt.Errorf("fleet: evidence: %w", err)
 		}
 	}
-	var w memberWelcome
-	if err := p.Call(hctx, "member.hello", hello, &w); err != nil {
-		return fmt.Errorf("fleet: the manager refused member.hello: %w", err)
-	}
-	m.logf("fleet member: enrolled as %s in pool %s", w.Member, w.Pool)
+	// Held is counted for an instance that is not known yet: every live
+	// scope's box is another's until member.welcome; member.load corrects
+	// it after.
 	m.mu.Lock()
-	// The manager decides afresh on a new session: an old drain was that
-	// session's (a recreate drains, then the machine comes back clean).
-	m.peer, m.sess = p, s
-	m.draining, m.drained = false, false
-	dl := m.preempted
-	close(m.ready)
-	m.ready = make(chan struct{})
+	hello.Held = m.heldOthersLocked(owner{key: ms.l.key})
 	m.mu.Unlock()
-	if !dl.IsZero() {
-		go m.tellPreempt(p, dl)
+	var w memberWelcome
+	if err := ms.peer.Call(hctx, "member.hello", hello, &w); err != nil {
+		return fmt.Errorf("the manager refused member.hello: %w", err)
 	}
-	go m.flush(p)
+	if w.Duplicate {
+		return errDuplicate
+	}
+	m.mu.Lock()
+	ok := ms.instance != "" && ms.instance == w.Instance
+	m.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("fleet: the manager's hello reply names instance %q, its member.welcome %q", w.Instance, ms.instance)
+	}
+	m.logf("fleet member: enrolled as %s in pool %s on %s (instance %s)", w.Member, w.Pool, ms.l.id.ID, w.Instance)
+	signal(ms.load)
 	return nil
 }
 
-// watchPreempt tells the manager each interruption notice: host.preempt
-// with its deadline, on the current link.
+// welcome is member.welcome: ms's instance, once. A live session to the
+// same (key, instance) is the one this replaces: the manager has no live
+// session for it (a restarted manager with the same Instance, or a
+// session it found dead), so it is closed, and its boxes are this one's.
+func (m *Member) welcome(ms *msession, w memberWelcome) error {
+	if w.Instance == "" {
+		return errors.New("fleet: member.welcome names no instance")
+	}
+	m.mu.Lock()
+	if ms.instance != "" {
+		m.mu.Unlock()
+		if ms.instance == w.Instance {
+			return nil
+		}
+		return fmt.Errorf("%w: member.welcome again, for another instance", isolation.ErrDenied)
+	}
+	ms.instance = w.Instance
+	var old []*msession
+	for _, o := range m.sessions {
+		if o.l.key == ms.l.key && o.instance == ms.instance {
+			old = append(old, o)
+		}
+	}
+	ms.live = true
+	m.sessions = append(m.sessions, ms)
+	close(m.ready)
+	m.ready = make(chan struct{})
+	others := slices.Clone(m.sessions)
+	m.mu.Unlock()
+	for _, o := range others {
+		signal(o.load) // this scope's boxes hold slots for them again
+	}
+	for _, o := range old {
+		m.logf("fleet member: member.replace: a new session to %s instance %s replaces a dead one", ms.l.id.ID, ms.instance)
+		o.s.Close(errors.New("fleet: replaced by a new session to the same manager instance"))
+	}
+	return nil
+}
+
+// calls is the manager's fleet calls on ms (ServeHostConfig.Calls).
+func (m *Member) calls(ms *msession) map[string]func(context.Context, json.RawMessage) (any, error) {
+	return map[string]func(context.Context, json.RawMessage) (any, error){
+		"member.welcome": func(_ context.Context, raw json.RawMessage) (any, error) {
+			var w memberWelcome
+			if err := json.Unmarshal(raw, &w); err != nil {
+				return nil, err
+			}
+			if err := m.welcome(ms, w); err != nil {
+				return nil, err
+			}
+			// The identity this link's own calls act as here: a box the
+			// manager acquired for no forwarded caller is owned by it.
+			return memberWelcomed{Link: ms.l.id.ID}, nil
+		},
+		"member.ping": func(ctx context.Context, _ json.RawMessage) (any, error) {
+			m.mu.Lock()
+			hold := m.pingHold
+			m.mu.Unlock()
+			if hold != nil {
+				select {
+				case <-hold:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return struct{}{}, nil
+		},
+		"member.redial": func(context.Context, json.RawMessage) (any, error) {
+			m.mu.Lock()
+			ctx := m.runCtx
+			m.mu.Unlock()
+			if ctx == nil || ctx.Err() != nil {
+				return nil, isolation.ErrClosed
+			}
+			go m.runner(ctx, ms.l, true)
+			return nil, nil
+		},
+		"member.bye": func(ctx context.Context, _ json.RawMessage) (any, error) {
+			return nil, m.bye(ctx, ms)
+		},
+		"member.undrain": func(context.Context, json.RawMessage) (any, error) {
+			m.undrain(ms)
+			return nil, nil
+		},
+	}
+}
+
+// bye is member.bye: the manager is closing, so nobody can Apply this
+// instance's pushed trees or Release its boxes any more: each is released
+// here (Discard), and its slot is free for the other sessions.
+func (m *Member) bye(ctx context.Context, ms *msession) error {
+	m.mu.Lock()
+	var ids []string
+	for id, o := range m.owners {
+		if ms.instance != "" && o == ms.owner() {
+			ids = append(ids, id)
+		}
+	}
+	h := m.host
+	m.mu.Unlock()
+	octx := isolation.WithIdentity(ctx, ms.l.id)
+	var errs []error
+	for _, id := range ids {
+		if _, err := h.Release(octx, id, isolation.ReleaseOptions{Discard: true}); err != nil && !errors.Is(err, isolation.ErrNotFound) {
+			errs = append(errs, fmt.Errorf("release %s: %w", id, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// keep holds ms until its session ends or ctx does: it redials ms's link
+// after each transport drop and resumes the session (securelink). A
+// redial that reaches a manager that does not know the session (a
+// successor on the same address) gets a new session from securelink,
+// which closes this one: the runner then opens a session with a hello of
+// its own.
+func (m *Member) keep(ctx context.Context, ms *msession) {
+	delay := 100 * time.Millisecond
+	for {
+		select {
+		case <-ctx.Done():
+			ms.s.Close(errors.New("fleet: the member stopped"))
+			return
+		case <-ms.s.Done():
+			return
+		case <-ms.peer.Done():
+			ms.s.Close(errors.New("fleet: the member's link ended"))
+			return
+		case <-ms.detach:
+		}
+		for !ms.s.Attached() {
+			if closed, _ := ms.s.Closed(); closed || ctx.Err() != nil {
+				break
+			}
+			c, err := m.dial(ctx, ms.l.cfg.Addr)
+			if err == nil {
+				hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				var s *securelink.Session
+				var resumed bool
+				s, resumed, err = ms.cl.Connect(hctx, securelink.FrameConn(c))
+				cancel()
+				if err == nil && !resumed {
+					// Not ours: a new session securelink made (and the old
+					// one it closed). It is never served; the runner opens
+					// one with a hello.
+					s.Close(errors.New("fleet: the manager lost the session"))
+					return
+				}
+				if err != nil {
+					_ = c.Close()
+				}
+			}
+			if err == nil {
+				delay = 100 * time.Millisecond
+				break
+			}
+			m.logf("fleet member: %s: resume: %v (again in %s)", ms.l.id.ID, err, delay)
+			t := time.NewTimer(delay + jitter(delay))
+			select {
+			case <-ctx.Done():
+				t.Stop()
+			case <-ms.s.Done():
+				t.Stop()
+			case <-t.C:
+			}
+			delay = min(delay*2, 30*time.Second)
+		}
+	}
+}
+
+// end takes a session out: its scope's boxes stay (the host's orphan
+// bound decides them), and its drains end with it.
+func (m *Member) end(ms *msession) {
+	ms.s.Close(errors.New("fleet: the session ended"))
+	m.mu.Lock()
+	ms.live = false
+	m.sessions = slices.DeleteFunc(m.sessions, func(x *msession) bool { return x == ms })
+	if m.adminDrain == ms {
+		m.adminDrain = nil
+	}
+	others := slices.Clone(m.sessions)
+	close(m.ready)
+	m.ready = make(chan struct{})
+	m.mu.Unlock()
+	for _, o := range others {
+		signal(o.load) // its boxes stop holding their slots
+	}
+}
+
+// watchPreempt tells the managers each interruption notice: host.preempt
+// with its deadline, on every session.
 func (m *Member) watchPreempt(ctx context.Context) {
 	for ctx.Err() == nil {
 		dl, err := m.cfg.Preempt(ctx)
@@ -392,19 +1087,19 @@ func (m *Member) watchPreempt(ctx context.Context) {
 		}
 		m.mu.Lock()
 		m.preempted = dl
-		p := m.peer
+		ss := slices.Clone(m.sessions)
 		m.mu.Unlock()
-		if p != nil {
-			m.tellPreempt(p, dl)
+		for _, ms := range ss {
+			m.tellPreempt(ms, dl)
 		}
 	}
 }
 
-// tellPreempt is host.preempt on p.
-func (m *Member) tellPreempt(p *isolation.Peer, dl time.Time) {
+// tellPreempt is host.preempt on ms.
+func (m *Member) tellPreempt(ms *msession, dl time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := p.Call(ctx, "host.preempt", preemptNotice{Deadline: dl}, nil); err != nil {
+	if err := ms.peer.Call(ctx, "host.preempt", preemptNotice{Deadline: dl}, nil); err != nil {
 		m.logf("fleet member: host.preempt: %v", err)
 	}
 }

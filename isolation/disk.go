@@ -1,6 +1,6 @@
 package isolation
 
-// Disk budgets (design §14): isolation owns the disk build-up its boxes
+// Disk budgets (design §15): isolation owns the disk build-up its boxes
 // cause (Carl, v0.50.0). Measured on a consumer's desktop: the Go build
 // caches mounted into boxes had grown to ~800 GB (the shared go-build cache
 // alone 555 GB), remote hosts held 16-19 GB of untrimmed caches, and box

@@ -176,6 +176,11 @@ type fixture struct {
 	key   securelink.Keypair
 	store *memStore
 	ev    *events
+	cfg   Config // as New was given it, for restart
+
+	// dialMu guards ln for the members' dials: restart swaps it, as a
+	// manager that comes back on the same address does.
+	dialMu sync.Mutex
 
 	mu      sync.Mutex
 	members map[string]*testMember // by machine id
@@ -192,13 +197,70 @@ func newFixture(t *testing.T, pools []Pool, mod func(*Config)) *fixture {
 	if mod != nil {
 		mod(&cfg)
 	}
+	f.cfg = cfg
 	m, err := New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.m = m
-	t.Cleanup(func() { m.Close() })
+	t.Cleanup(func() { f.manager().Close() })
 	return f
+}
+
+func (f *fixture) manager() *Manager {
+	f.dialMu.Lock()
+	defer f.dialMu.Unlock()
+	return f.m
+}
+
+// dial is a member's dial: to the fixture's listener now.
+func (f *fixture) dial(ctx context.Context, _ string) (net.Conn, error) {
+	f.dialMu.Lock()
+	ln := f.ln
+	f.dialMu.Unlock()
+	return ln.dial(ctx)
+}
+
+// restart is the Manager dying (no Close: crash) and a new one starting
+// with the same key, store and pools, and instance as its Instance, on a
+// new listener the members' dials now reach.
+func (f *fixture) restart(instance string) *Manager {
+	f.t.Helper()
+	f.manager().crash()
+	cfg := f.cfg
+	ln := newPipeListener()
+	cfg.Listen, cfg.Instance = ln, instance
+	m, err := New(f.t.Context(), cfg)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.dialMu.Lock()
+	f.ln, f.m = ln, m
+	f.dialMu.Unlock()
+	return m
+}
+
+// crash ends the Manager as a process that died would: every link drops,
+// nothing is said to the members, nothing is released.
+func (m *Manager) crash() {
+	m.mu.Lock()
+	m.closed = true
+	ms := m.liveLocked()
+	m.notifyLocked()
+	m.mu.Unlock()
+	_ = m.cfg.Listen.Close()
+	m.stop()
+	for _, mb := range ms {
+		_ = mb.rh.Close()
+		mb.sess.Close(errors.New("fleet: the manager died"))
+	}
+	m.wg.Wait()
+}
+
+// ownerCtx is the fleet's owner calling in process: a person's acts
+// (Clear, ClearTaint, Taints) pass without the Authorizer.
+func ownerCtx(t *testing.T) context.Context {
+	return isolation.WithIdentity(t.Context(), isolation.Identity{ID: "person", Owner: true})
 }
 
 // keyed is an Attestor over a fixed key → machine map (a test pairing
@@ -256,6 +318,13 @@ type memberOpt struct {
 	// wrap, when set, is what the member serves in place of each box its
 	// host hands out (a box that records the calls that reach it).
 	wrap func(isolation.Box) isolation.Box
+	// links replaces the member's one manager link (HostAdmin) to f.
+	links []ManagerLink
+	// dial replaces the member's dial (f.dial).
+	dial    func(ctx context.Context, addr string) (net.Conn, error)
+	ceiling func(ctx context.Context, a isolation.Access) error
+	// served wraps the member's served host (a test's fault).
+	served func(isolation.Host) isolation.Host
 }
 
 // testMember is one running member.
@@ -276,15 +345,33 @@ func (tm *testMember) hostEvents() []isolation.Event {
 	return slices.Clone(tm.hostEv)
 }
 
-// dropSession ends the member's session: what a recreate, or a link that
+// dropSession ends the member's sessions: what a recreate, or a link that
 // never came back, looks like to the Manager. The member dials again.
 func (tm *testMember) dropSession() {
 	tm.mem.mu.Lock()
-	s := tm.mem.sess
+	ss := slices.Clone(tm.mem.sessions)
 	tm.mem.mu.Unlock()
-	if s != nil {
-		s.Close(errors.New("test: the session dropped"))
+	for _, ms := range ss {
+		ms.s.Close(errors.New("test: the session dropped"))
 	}
+}
+
+// sessions is the member's welcomed sessions' instances, oldest first.
+func (tm *testMember) sessions() []string {
+	tm.mem.mu.Lock()
+	defer tm.mem.mu.Unlock()
+	var out []string
+	for _, ms := range tm.mem.sessions {
+		out = append(out, ms.instance)
+	}
+	return out
+}
+
+// draining reports a member-wide (an admin's) drain.
+func (tm *testMember) draining() bool {
+	tm.mem.mu.Lock()
+	defer tm.mem.mu.Unlock()
+	return tm.mem.adminDrain != nil
 }
 
 func dirtied(rep isolation.CleanupReport) isolation.CleanupReport {
@@ -374,8 +461,16 @@ func (f *fixture) startMember(o memberOpt) *testMember {
 	if o.slots == 0 {
 		o.slots = 2
 	}
-	mem, err := NewMember(MemberConfig{Dial: f.ln.dial, ManagerKey: f.key.Public, Key: tm.key, Pool: o.pool,
-		Slots: o.slots, Declared: o.declared, Preempt: o.preempt})
+	links := o.links
+	if links == nil {
+		links = []ManagerLink{{Addr: "pipe", Key: f.key.Public, HostAdmin: true}}
+	}
+	dial := o.dial
+	if dial == nil {
+		dial = f.dial
+	}
+	mem, err := NewMember(MemberConfig{Managers: links, Dial: dial, Key: tm.key, Pool: o.pool,
+		Slots: o.slots, Declared: o.declared, Preempt: o.preempt, Ceiling: o.ceiling})
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -386,6 +481,9 @@ func (f *fixture) startMember(o memberOpt) *testMember {
 	}
 	h, err := isolation.NewLocalHost(isolation.LocalHostConfig{AgentPath: self, Authorizer: ManagerDecides,
 		Declared: o.declared, Secrets: o.secrets, Taints: o.taints, Disk: o.disk,
+		// The member's scratch (and its reaper and disk floor) is the
+		// test's, never the user's real cache dir.
+		ScratchDir: f.t.TempDir(),
 		OnEvent: func(ev isolation.Event) {
 			tm.mu.Lock()
 			tm.hostEv = append(tm.hostEv, ev)
@@ -406,6 +504,9 @@ func (f *fixture) startMember(o memberOpt) *testMember {
 	var served isolation.Host = h
 	if o.fake != "" || o.dirty || o.wrap != nil {
 		served = testHost{LocalHost: h, o: o}
+	}
+	if o.served != nil {
+		served = o.served(served)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	tm.cancel = cancel

@@ -3,7 +3,7 @@ package fleet
 // The Manager: enrollment, the member links, and the Host methods that are
 // not placement (place.go) or a box's (box.go).
 //
-// One link per member. The member dials out over TCP and securelink
+// One link per member, per Manager instance. The member dials out over TCP and securelink
 // (ResumeClient, the manager's key pinned); the Manager is the
 // ResumeServer, so a transport that drops for a moment resumes under the
 // isolation link without either end noticing. On the session the member
@@ -18,20 +18,36 @@ package fleet
 // hello's evidence. Nothing is trusted on first use: a refused member is
 // told why (member.refuse) and its session is closed.
 //
+// A machine has one session per Manager instance (Config.Instance). A
+// second session for a member this Manager has a session for already is
+// a REPLACEMENT only when the old one does not answer member.ping: a live
+// one is kept and the new one is answered as a duplicate (member.refuse);
+// a dead one is closed (member.replace). A member's own boxes are what it
+// lists to this instance: they are adopted at hello, whatever the session.
+//
+// Admission before hello is bounded (Config.MaxPending, and per source
+// address MaxPendingPerSource), and a Paired pool's key is checked in the
+// handshake, so a stranger's connections cannot hold the Manager's hello
+// slots.
+//
 // Wire (member → manager, on the member's link):
 //
-//	member.hello      isolation.MemberHello → {"member": id, "pool": name}
+//	member.hello      isolation.MemberHello → {"member": id, "pool": name,
+//	                  "instance": id, "duplicate": bool}
 //	member.box-ended  {"box", "why", "report"}: a box ended at the member
 //	                  (released, orphaned, its main job exited), queued by
 //	                  the member until a link takes it
+//	member.load       {"held"}: the slots the member's other sessions hold
 //	host.drained      {}: the member's last box is released after a drain
 //	host.preempt      {"deadline"}: the machine goes away at deadline
 //
-// (manager → member: every host.* call of isolation's, with "via", and
-// host.drain.)
+// (manager → member: every host.* call of isolation's, with "via",
+// host.drain, and the member.* calls of member.go: welcome, ping, redial,
+// bye, undrain.)
 
 import (
 	"context"
+	crand "crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,8 +68,16 @@ import (
 const Prologue = "agentkit-fleet/1"
 
 type memberWelcome struct {
-	Member string `json:"member"`
-	Pool   string `json:"pool"`
+	Member   string `json:"member"`
+	Pool     string `json:"pool"`
+	Instance string `json:"instance"`
+	// Duplicate: this Manager has a live session for the member already;
+	// the new one is not used.
+	Duplicate bool `json:"duplicate,omitempty"`
+}
+
+type memberLoad struct {
+	Held int `json:"held"`
 }
 
 type boxEnded struct {
@@ -68,13 +92,14 @@ type preemptNotice struct {
 
 // Manager is a fleet as an isolation.Host.
 type Manager struct {
-	cfg   Config
-	ctx   context.Context
-	stop  context.CancelFunc
-	srv   *securelink.ResumeServer
-	pools map[string]*pool
-	order []string // pool names, as configured
-	wg    sync.WaitGroup
+	cfg      Config
+	instance string
+	ctx      context.Context
+	stop     context.CancelFunc
+	srv      *securelink.ResumeServer
+	pools    map[string]*pool
+	order    []string // pool names, as configured
+	wg       sync.WaitGroup
 
 	mu      sync.Mutex
 	members map[string]*member
@@ -83,6 +108,14 @@ type Manager struct {
 	boxes   map[string]*placed
 	changed chan struct{} // closed and replaced at every change a waiter may want
 	closed  bool
+	// handover: Handover ran; no new Acquire, the boxes run on.
+	handover bool
+	// pending counts connections before their hello, in all and by source.
+	pending  int
+	bySource map[string]int
+	prehello map[*securelink.Session]chan struct{} // closed when its hello is decided
+	// afterSweep, when set (tests), is called after each reconcile sweep.
+	afterSweep func()
 }
 
 type pool struct {
@@ -112,8 +145,23 @@ type member struct {
 	idle          time.Time // when used last fell to 0
 	// diskFull: the member refused an Acquire below a disk floor
 	// (isolation's *AtCapacityError "disk:<path>"); no placement until.
-	diskFull time.Time
-	subs     map[*func(time.Time)]bool
+	diskFull  time.Time
+	subs      map[*func(time.Time)]bool
+	hostAdmin bool // the member grants this Manager its host-wide acts
+	held      int  // slots the member's other sessions hold (member.load)
+	// adopted is the member's boxes this instance found at hello: never
+	// released by the reconcile sweep (a restarted Manager's boxes).
+	adopted map[string]bool
+	// unknown is the boxes the last sweep found that the Manager does not
+	// know; a second sighting releases them.
+	unknown map[string]bool
+	// missing is the placed boxes the last sweep did not find at the
+	// member; a second miss ends them (their end was never reported).
+	missing  map[string]bool
+	inflight int // Acquires in flight to the member
+	acquires int // Acquires started, ever: a sweep that saw it move skips
+	goneAt   time.Time
+	replaced bool // a newer session took its place (member.replace)
 }
 
 type placed struct {
@@ -124,6 +172,11 @@ type placed struct {
 	labels map[string]string
 	after  isolation.AfterPolicy // effective: Ephemeral and KindHost force destroy
 	ended  bool
+	// releasing: a Release through the Manager is in flight; a
+	// member.box-ended meanwhile is kept in endRep and applied by it, so
+	// the after-policy never closes the link under the Release's reply.
+	releasing int
+	endRep    *boxEnded
 }
 
 // New starts a Manager: it loads the Store, sets each pool's desired count
@@ -137,7 +190,11 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 		return nil, errors.New("fleet: Config.Store is required: machine history and taints must survive a restart")
 	}
 	m := &Manager{cfg: cfg, pools: map[string]*pool{}, members: map[string]*member{},
-		records: map[string]*MachineRecord{}, boxes: map[string]*placed{}, changed: make(chan struct{})}
+		records: map[string]*MachineRecord{}, boxes: map[string]*placed{}, changed: make(chan struct{}),
+		instance: cfg.Instance, bySource: map[string]int{}, prehello: map[*securelink.Session]chan struct{}{}}
+	if m.instance == "" {
+		m.instance = crand.Text()
+	}
 	for _, p := range cfg.Pools {
 		switch {
 		case p.Name == "":
@@ -150,6 +207,8 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 			return nil, fmt.Errorf("fleet: pool %s has no Provider (Static for machines that only dial in)", p.Name)
 		case p.Min < 0 || p.Max < p.Min:
 			return nil, fmt.Errorf("fleet: pool %s: Min %d, Max %d", p.Name, p.Min, p.Max)
+		case p.SingleOwner && (staticOf(p.Provider) == nil || !isPaired(p.Attestor)):
+			return nil, fmt.Errorf("fleet: pool %s: SingleOwner needs a Static provider and a Paired attestor (one person's own machines)", p.Name)
 		}
 		m.pools[p.Name] = &pool{Pool: p}
 		m.order = append(m.order, p.Name)
@@ -181,18 +240,53 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 	}
 	m.ctx, m.stop = context.WithCancel(context.Background())
 	m.srv = &securelink.ResumeServer{Prologue: Prologue, Static: cfg.Key,
-		// Every key completes the handshake: who it is, and whether it is
-		// a member, is the pool's Attestor's at member.hello, with the
-		// evidence the hello carries. The key is proven by the handshake.
-		Verify:    func(securelink.Hello) (securelink.Accepted, error) { return securelink.Accepted{}, nil },
+		// Who a key is, and whether it is a member, is the pool's
+		// Attestor's at member.hello, with the evidence the hello carries.
+		// Only when every pool can tell a key alone (Paired) is a key no
+		// pool knows refused here, before it holds a hello slot.
+		Verify: func(h securelink.Hello) (securelink.Accepted, error) {
+			if !m.mayBeMember(h.Static) {
+				err := fmt.Errorf("fleet: key %s is not a paired member of any pool (refused in the handshake)", securelink.KeyID(h.Static))
+				m.event(Event{Kind: "member.refuse", Reason: err.Error()})
+				return securelink.Accepted{}, err
+			}
+			return securelink.Accepted{}, nil
+		},
 		OnSession: m.onSession}
 	m.wg.Add(1)
 	go m.accept()
 	m.wg.Add(1)
 	go m.scaler()
+	m.wg.Add(1)
+	go m.reconciler()
 	return m, nil
 }
 
+// Instance is this Manager's instance id (Config.Instance, or the random
+// one it made): what its members scope its boxes by.
+func (m *Manager) Instance() string { return m.instance }
+
+// mayBeMember is false only when every pool's Attestor knows its keys
+// (Paired) and none knows key.
+func (m *Manager) mayBeMember(key []byte) bool {
+	for _, name := range m.order {
+		pa, ok := m.pools[name].Attestor.(pairedAttestor)
+		if !ok {
+			return true
+		}
+		if pa.lookup != nil {
+			if _, ok := pa.lookup(key); ok {
+				return true
+			}
+		}
+	}
+	return len(m.order) == 0
+}
+
+// accept takes members' connections. Each holds an admission slot from
+// its accept until its hello is decided (a resumed transport, until its
+// handshake): over Config.MaxPending, or MaxPendingPerSource from one
+// address, a connection is closed at once.
 func (m *Manager) accept() {
 	defer m.wg.Done()
 	for {
@@ -200,11 +294,73 @@ func (m *Manager) accept() {
 		if err != nil {
 			return
 		}
+		src := sourceOf(c.RemoteAddr())
+		if !m.admit(src) {
+			_ = c.Close()
+			m.event(Event{Kind: "member.refuse", Reason: "too many connections before member.hello (from " + src + ")"})
+			continue
+		}
 		go func() {
+			defer m.unadmit(src)
 			ctx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
-			defer cancel()
-			_, _, _ = m.srv.Serve(ctx, securelink.FrameConn(c))
+			s, resumed, err := m.srv.Serve(ctx, securelink.FrameConn(c))
+			cancel()
+			if err != nil || resumed || s == nil {
+				return
+			}
+			m.mu.Lock()
+			decided := m.prehello[s]
+			m.mu.Unlock()
+			if decided == nil {
+				return
+			}
+			select {
+			case <-decided:
+			case <-s.Done():
+			}
+			m.mu.Lock()
+			delete(m.prehello, s)
+			m.mu.Unlock()
 		}()
+	}
+}
+
+// sourceOf is a connection's source for admission: its IP, without the
+// port (one machine's connections share it).
+func sourceOf(a net.Addr) string {
+	if a == nil {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(a.String()); err == nil {
+		return h
+	}
+	return a.String()
+}
+
+func (m *Manager) admit(src string) bool {
+	total, per := m.cfg.MaxPending, m.cfg.MaxPendingPerSource
+	if total == 0 {
+		total = 32
+	}
+	if per == 0 {
+		per = 8
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if (total > 0 && m.pending >= total) || (per > 0 && m.bySource[src] >= per) {
+		return false
+	}
+	m.pending++
+	m.bySource[src]++
+	return true
+}
+
+func (m *Manager) unadmit(src string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pending--
+	if m.bySource[src]--; m.bySource[src] <= 0 {
+		delete(m.bySource, src)
 	}
 }
 
@@ -227,7 +383,11 @@ func (m *Manager) notifyLocked() {
 // onSession is a new securelink session: a member's, once it says hello.
 func (m *Manager) onSession(s *securelink.Session, acc securelink.Accepted) {
 	stream := s.Stream()
-	go m.serveMember(s, stream, acc.Static)
+	decided := make(chan struct{})
+	m.mu.Lock()
+	m.prehello[s] = decided
+	m.mu.Unlock()
+	go m.serveMember(s, stream, acc.Static, decided)
 }
 
 type helloReq struct {
@@ -242,8 +402,12 @@ type helloReply struct {
 
 // serveMember runs one session: the hello, the enrollment, then the link
 // until it drops.
-func (m *Manager) serveMember(s *securelink.Session, stream io.ReadWriteCloser, key []byte) {
-	mb := &member{key: key, sess: s, subs: map[*func(time.Time)]bool{}}
+func (m *Manager) serveMember(s *securelink.Session, stream io.ReadWriteCloser, key []byte, decided chan struct{}) {
+	var once sync.Once
+	decide := func() { once.Do(func() { close(decided) }) }
+	defer decide()
+	mb := &member{key: key, sess: s, subs: map[*func(time.Time)]bool{}, adopted: map[string]bool{}, unknown: map[string]bool{},
+		missing: map[string]bool{}}
 	hellos := make(chan helloReq, 1)
 	enrolled := make(chan struct{})
 	calls := map[string]func(context.Context, json.RawMessage) (any, error){
@@ -294,6 +458,17 @@ func (m *Manager) serveMember(s *securelink.Session, stream io.ReadWriteCloser, 
 			m.preemptAt(mb, in.Deadline)
 			return nil, nil
 		},
+		"member.load": func(ctx context.Context, raw json.RawMessage) (any, error) {
+			if !isClosed(enrolled) {
+				return nil, fmt.Errorf("fleet: member.load before member.hello: %w", isolation.ErrDenied)
+			}
+			var in memberLoad
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			m.loadAt(mb, in.Held)
+			return nil, nil
+		},
 	}
 	used := false
 	dial := func(context.Context) (io.ReadWriteCloser, error) {
@@ -324,6 +499,15 @@ func (m *Manager) serveMember(s *securelink.Session, stream io.ReadWriteCloser, 
 		return
 	}
 	w, err := m.enroll(hctx, mb, req.hello)
+	decide()
+	if errors.Is(err, errLiveSession) {
+		// Answered, not refused: the member drops this session and keeps
+		// the live one.
+		m.event(Event{Kind: "member.refuse", Pool: req.hello.Pool, Member: mb.id, Reason: err.Error()})
+		req.reply <- helloReply{welcome: memberWelcome{Member: mb.id, Pool: req.hello.Pool, Instance: m.instance, Duplicate: true}}
+		time.AfterFunc(time.Second, func() { rh.Close(); s.Close(err) })
+		return
+	}
 	req.reply <- helloReply{welcome: w, err: err}
 	if err != nil {
 		m.event(Event{Kind: "member.refuse", Pool: req.hello.Pool, Member: mb.id, Reason: err.Error()})
@@ -332,6 +516,7 @@ func (m *Manager) serveMember(s *securelink.Session, stream io.ReadWriteCloser, 
 		return
 	}
 	close(enrolled)
+	go m.pinger(mb)
 	<-rh.Peer().Done()
 	m.dropped(mb)
 	s.Close(errors.New("fleet: the member link ended"))
@@ -353,9 +538,16 @@ func (m *Manager) helloTimeout() time.Duration {
 	return 30 * time.Second
 }
 
+// errLiveSession is a hello for a member whose session here still answers
+// member.ping: the new session is a duplicate, not a replacement.
+var errLiveSession = errors.New("fleet: the member has a live session here (it answers member.ping)")
+
 // enroll decides a hello: a recorded pool, its Attestor's yes, a recorded
-// declaration. Then the machine's record (history, taints) and the boxes
-// it still runs (a manager restart, a member's new session).
+// declaration, a provider pool's own instance. A member with a session
+// here already is replaced only when that session does not answer a ping.
+// Then the member is told this instance (member.welcome), and its record
+// (history, taints) and the boxes it runs for this instance (a manager
+// restart with the same Instance, a member's new session) are taken.
 func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHello) (memberWelcome, error) {
 	p := m.pools[h.Pool]
 	if p == nil {
@@ -381,7 +573,10 @@ func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHell
 	if mb.slots <= 0 {
 		mb.slots = 1
 	}
-	// Made by the provider (listed with its launch): a complete history.
+	mb.hostAdmin, mb.held = h.HostAdmin, max(h.Held, 0)
+	// A provider pool's member must be one of its instances: a machine
+	// the provider terminated (or never made) that dials back is refused,
+	// and one it lists has a complete history from its launch.
 	var launched *Instance
 	if staticOf(p.Provider) == nil {
 		ins, err := p.Provider.Instances(ctx)
@@ -393,17 +588,52 @@ func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHell
 				launched = &ins[i]
 			}
 		}
+		if launched == nil {
+			return memberWelcome{}, fmt.Errorf("fleet: machine %s is not one of pool %s's instances (terminated, or never made by its provider): %w", mb.id, h.Pool, isolation.ErrDenied)
+		}
 	}
-	live, _ := mb.rh.Taints(ctx)
-	held, err := mb.rh.List(ctx, isolation.ListOptions{})
+	m.mu.Lock()
+	old := m.members[mb.id]
+	m.mu.Unlock()
+	replaced := false
+	if old != nil && old != mb && !old.gone {
+		if m.ping(ctx, old) == nil {
+			return memberWelcome{}, errLiveSession
+		}
+		// The same machine on a new session, the old one silent: it is
+		// done, decided HERE, before the member hears of this session (it
+		// closes its end of the old one at member.welcome).
+		m.mu.Lock()
+		if m.members[mb.id] == old {
+			old.gone, old.goneAt, old.replaced = true, clock(), true
+			delete(m.members, mb.id)
+			replaced = true
+		}
+		m.mu.Unlock()
+		if replaced {
+			go func() { old.rh.Close(); old.sess.Close(errors.New("fleet: replaced by the member's new session")) }()
+		}
+	}
+	w := memberWelcome{Member: mb.id, Pool: mb.pool, Instance: m.instance}
+	var wd memberWelcomed
+	if err := mb.rh.Peer().Call(ctx, "member.welcome", w, &wd); err != nil {
+		return memberWelcome{}, fmt.Errorf("fleet: member.welcome: %w", err)
+	}
+	octx := own(ctx)
+	live, _ := mb.rh.Taints(octx)
+	held, err := mb.rh.List(octx, isolation.ListOptions{})
 	if err != nil {
 		return memberWelcome{}, fmt.Errorf("fleet: list the member's boxes: %w", err)
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed {
+		m.mu.Unlock()
 		return memberWelcome{}, isolation.ErrClosed
+	}
+	if cur := m.members[mb.id]; cur != nil && cur != mb && !cur.gone {
+		m.mu.Unlock()
+		return memberWelcome{}, errLiveSession // another session won meanwhile
 	}
 	rec := m.records[mb.id]
 	fresh := rec == nil
@@ -417,30 +647,33 @@ func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHell
 			}
 		}
 	} else if rec.Pool != mb.pool {
+		m.mu.Unlock()
 		return memberWelcome{}, fmt.Errorf("fleet: machine %s is recorded in pool %s, not %s: %w", mb.id, rec.Pool, mb.pool, isolation.ErrDenied)
 	}
 	next := cloneRecord(*rec)
 	for _, t := range live {
-		if id := mb.id + "/" + t.Box; !slices.Contains(next.Tainted, id) {
-			next.Tainted = append(next.Tainted, id)
+		id := mb.id + "/" + t.Box
+		if !slices.ContainsFunc(next.Tainted, func(x isolation.Taint) bool { return x.Box == id }) {
+			t.Box, t.Report = id, isolation.CleanupReport{Box: id}
+			next.Tainted = append(next.Tainted, t)
 		}
 	}
-	if fresh || !slices.Equal(next.Tainted, rec.Tainted) {
+	if fresh || len(next.Tainted) != len(rec.Tainted) {
 		if err := m.cfg.Store.SaveMachine(ctx, next); err != nil {
+			m.mu.Unlock()
 			return memberWelcome{}, fmt.Errorf("fleet: save machine %s: %w", mb.id, err)
 		}
 	}
 	m.records[mb.id] = &next
-	if old := m.members[mb.id]; old != nil && old != mb {
-		// The same machine on a new session: the old link is done.
-		old.gone = true
-		go old.rh.Close()
-	}
 	m.seq++
 	mb.seq = m.seq
 	mb.idle = clock()
 	m.members[mb.id] = mb
 	for _, bi := range held {
+		if strings.Contains(bi.ID, "/") {
+			continue // not a box id the Manager can name ("<member>/<box>")
+		}
+		mb.adopted[bi.ID] = true
 		id := mb.id + "/" + bi.ID
 		if pb := m.boxes[id]; pb != nil && !pb.ended {
 			pb.m = mb
@@ -451,13 +684,26 @@ func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHell
 		if p.Ephemeral || bi.Provided.Kind == isolation.KindHost {
 			after = isolation.AfterDestroy
 		}
-		m.boxes[id] = &placed{id: id, m: mb, inner: bi.ID, owner: bi.Owner, labels: maps.Clone(bi.Spec.Labels), after: after}
+		// A box this Manager acquired for no caller is the link's at the
+		// member, and nobody's (owner "") here, as Acquire placed it.
+		boxOwner := bi.Owner
+		if boxOwner == wd.Link {
+			boxOwner = ""
+		}
+		m.boxes[id] = &placed{id: id, m: mb, inner: bi.ID, owner: boxOwner, labels: maps.Clone(bi.Spec.Labels), after: after}
 		mb.used++
 	}
+	// A placed box it no longer lists ended while it was away: its
+	// member.box-ended (queued for this instance) follows this hello and
+	// ends it with its report; the sweep ends one never reported.
 	m.tellStaticLocked(mb.pool)
 	m.notifyLocked()
+	m.mu.Unlock()
+	if replaced {
+		m.event(Event{Kind: "member.replace", Pool: mb.pool, Member: mb.id, Reason: "its old session did not answer member.ping"})
+	}
 	m.event(Event{Kind: "member.enroll", Pool: mb.pool, Member: mb.id})
-	return memberWelcome{Member: mb.id, Pool: mb.pool}, nil
+	return w, nil
 }
 
 // tellStaticLocked gives a static pool's provider its enrolled members.
@@ -522,6 +768,9 @@ func sanitize(c isolation.Capacity, decl *isolation.Declaration) isolation.Capac
 
 func cloneRecord(r MachineRecord) MachineRecord {
 	r.Tainted = slices.Clone(r.Tainted)
+	for i := range r.Tainted {
+		r.Tainted[i].Labels = maps.Clone(r.Tainted[i].Labels)
+	}
 	r.Tenants = slices.Clone(r.Tenants)
 	for i := range r.Tenants {
 		r.Tenants[i].Labels = maps.Clone(r.Tenants[i].Labels)
@@ -534,27 +783,59 @@ func cloneRecord(r MachineRecord) MachineRecord {
 // when it is back), and it takes no box until it enrolls again.
 func (m *Manager) dropped(mb *member) {
 	m.mu.Lock()
+	if !mb.gone {
+		mb.goneAt = clock()
+	}
 	if m.members[mb.id] == mb {
 		delete(m.members, mb.id)
 		mb.gone = true
 		m.tellStaticLocked(mb.pool)
 		m.notifyLocked()
 	}
+	replaced := mb.replaced
 	m.mu.Unlock()
-	m.event(Event{Kind: "member.drop", Pool: mb.pool, Member: mb.id})
+	if !replaced { // a replaced session's end is member.replace
+		m.event(Event{Kind: "member.drop", Pool: mb.pool, Member: mb.id})
+	}
 }
 
 // boxEndedAt is a member's report of a box that ended there.
 func (m *Manager) boxEndedAt(mb *member, in boxEnded) {
 	id := mb.id + "/" + in.Box
+	in.Report.Box = id
 	m.mu.Lock()
 	pb := m.boxes[id]
-	m.mu.Unlock()
-	if pb == nil {
+	if pb == nil || pb.ended {
+		m.mu.Unlock()
 		return // released through the Manager already, or never placed by it
 	}
-	in.Report.Box = id
+	// The member that reports it is the box's now: the after-policy runs
+	// on the session that is up, not the one the box was placed on (a box
+	// that ended while its member was away).
+	if pb.m != mb && pb.m.id == mb.id {
+		pb.m.used--
+		mb.used++
+		pb.m = mb
+	}
+	if pb.releasing > 0 {
+		// A Release through the Manager is waiting on its reply: it
+		// applies the end, so the after-policy (a retire that closes the
+		// link) never runs under that reply.
+		pb.endRep = &in
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
 	m.ended(pb, in.Report, in.Why)
+}
+
+// loadAt is a member's member.load: the slots its other sessions hold.
+func (m *Manager) loadAt(mb *member, held int) {
+	m.mu.Lock()
+	mb.held = max(held, 0)
+	m.notifyLocked()
+	m.mu.Unlock()
+	m.event(Event{Kind: "member.load", Pool: mb.pool, Member: mb.id, Reason: fmt.Sprintf("%d slots held by its other sessions", held)})
 }
 
 func (m *Manager) drainedAt(mb *member) {
@@ -600,7 +881,10 @@ func (m *Manager) onPreempt(mb *member, f func(time.Time)) func() {
 	}
 }
 
-// Members is every enrolled member.
+// Members is every enrolled member, with its live Health and Resources
+// asked of each member at once, each bounded by Config.MemberTimeout: a
+// member that does not answer is listed with Unavailable set, never
+// waited on.
 func (m *Manager) Members(ctx context.Context) ([]MemberInfo, error) {
 	m.mu.Lock()
 	ms := m.liveLocked()
@@ -609,8 +893,19 @@ func (m *Manager) Members(ctx context.Context) ([]MemberInfo, error) {
 		out = append(out, m.infoLocked(mb))
 	}
 	m.mu.Unlock()
-	for i, mb := range ms {
+	errs := m.each(ctx, ms, func(ctx context.Context, i int, mb *member) error {
+		hl, err := mb.rh.Health(own(ctx))
+		if err != nil {
+			return err
+		}
+		out[i].Health = hl
 		out[i].Resources = resourcesOf(ctx, mb.rh)
+		return nil
+	})
+	for i, err := range errs {
+		if err != nil {
+			out[i].Unavailable = err.Error()
+		}
 	}
 	return out, nil
 }
@@ -647,8 +942,11 @@ func (m *Manager) infoLocked(mb *member) MemberInfo {
 	p := m.pools[mb.pool]
 	pi := p.Provider.Info()
 	rec := m.records[mb.id]
-	mi := MemberInfo{ID: mb.id, Pool: mb.pool, Arch: mb.caps.Arch, Slots: mb.slots, Free: max(mb.slots-mb.used, 0),
-		Provided: bestProvided(mb), ColdStart: pi.ColdStart, CostPerHour: pi.CostPerHour, Preempted: mb.preempt}
+	caps := mb.caps
+	caps.Kinds = overlaid(mb)
+	mi := MemberInfo{ID: mb.id, Pool: mb.pool, Arch: mb.caps.Arch, Slots: mb.slots, Free: max(mb.slots-mb.used-mb.held, 0),
+		Held: mb.held, Provided: bestProvided(mb), ColdStart: pi.ColdStart, CostPerHour: pi.CostPerHour, Preempted: mb.preempt,
+		Capacity: caps, HostAdmin: mb.hostAdmin}
 	if rec != nil {
 		mi.History = rec.History
 	}
@@ -712,12 +1010,42 @@ func (m *Manager) Drain(ctx context.Context, member string) error {
 	m.notifyLocked()
 	m.mu.Unlock()
 	m.event(Event{Kind: "member.drain", Pool: mb.pool, Member: mb.id})
-	return mb.rh.Drain(ctx)
+	return mb.rh.Drain(own(ctx))
+}
+
+// Undrain undoes Drain: member takes boxes again, here and at the member
+// (member.undrain). A member retiring (its after-policy) or preempted
+// stays drained: neither is undone by a person's word.
+func (m *Manager) Undrain(ctx context.Context, member string) error {
+	m.mu.Lock()
+	mb := m.members[member]
+	if mb == nil || mb.gone {
+		m.mu.Unlock()
+		return fmt.Errorf("fleet: member %s: %w", member, isolation.ErrNotFound)
+	}
+	if mb.retiring || !mb.preempt.IsZero() {
+		m.mu.Unlock()
+		return fmt.Errorf("fleet: member %s is retiring or preempted: it is not undrained", member)
+	}
+	m.mu.Unlock()
+	if err := mb.rh.Peer().Call(ctx, "member.undrain", struct{}{}, nil); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	mb.draining, mb.drained = false, false
+	m.notifyLocked()
+	m.mu.Unlock()
+	m.event(Event{Kind: "member.undrain", Pool: mb.pool, Member: mb.id})
+	return nil
 }
 
 // Clear is a person's act: every taint of member is cleared, the
 // member's own (its LocalHost's) and the Manager's record, and it takes
-// boxes again.
+// boxes again. The fleet's owner (Identity.Owner) is never asked; anyone
+// else needs the Manager's Authorizer to grant OpTaintClear on EVERY one
+// of the member's taints (each asked with its box's Owner and labels, as
+// isolation asks), or nothing is cleared. An ownerless taint is the
+// owner's only.
 func (m *Manager) Clear(ctx context.Context, member string) error {
 	m.mu.Lock()
 	mb := m.members[member]
@@ -726,15 +1054,31 @@ func (m *Manager) Clear(ctx context.Context, member string) error {
 	if rec == nil {
 		return fmt.Errorf("fleet: member %s: %w", member, isolation.ErrNotFound)
 	}
+	var live []isolation.Taint
 	if mb != nil && !mb.gone {
-		live, err := mb.rh.Taints(ctx)
-		if err != nil {
+		var err error
+		if live, err = mb.rh.Taints(own(ctx)); err != nil {
 			return err
 		}
+	}
+	if !isolation.IdentityFrom(ctx).Owner {
+		all := slices.Clone(rec.Tainted)
 		for _, t := range live {
-			if err := mb.rh.ClearTaint(ctx, t.Box); err != nil && !errors.Is(err, isolation.ErrNotFound) {
+			t.Box = member + "/" + t.Box
+			all = append(all, t)
+		}
+		if len(all) == 0 {
+			all = append(all, isolation.Taint{Box: member + "/"})
+		}
+		for _, t := range all {
+			if err := authorize(ctx, m.cfg.Authorizer, m.cfg.Decisions, taintAccess(ctx, isolation.OpTaintClear, t)); err != nil {
 				return err
 			}
+		}
+	}
+	for _, t := range live {
+		if err := mb.rh.ClearTaint(own(ctx), t.Box); err != nil && !errors.Is(err, isolation.ErrNotFound) {
+			return err
 		}
 	}
 	m.mu.Lock()
@@ -750,11 +1094,25 @@ func (m *Manager) Clear(ctx context.Context, member string) error {
 	return nil
 }
 
-// Taints is every member's tainted boxes, ids the Manager's
-// ("<member>/<box>"): the member's own (with their reports) and the ones
-// only the Manager recorded (a wipe whose cleanup did not check, a member
-// that is not connected now), with no report.
-func (m *Manager) Taints(ctx context.Context) ([]isolation.Taint, error) {
+// taintAccess is op's Access on taint t for ctx's caller, as isolation's
+// taintaccess.go builds it: Sideways for a non-owner, Box, Owner and
+// labels the tainted box's, Target "*" for a read.
+func taintAccess(ctx context.Context, op string, t isolation.Taint) isolation.Access {
+	who := isolation.IdentityFrom(ctx)
+	a := isolation.Access{Who: who, Link: isolation.LinkFrom(ctx), Op: op, Box: t.Box, Target: t.Box,
+		Owner: t.Owner, TargetLabels: t.Labels, Sideways: !who.Owner}
+	if op == isolation.OpTaintRead {
+		a.Target = isolation.TaintReadAll
+	}
+	return a
+}
+
+// allTaints is every taint the fleet knows, ids the Manager's
+// ("<member>/<box>"): each connected member's own (with their reports,
+// asked at once, each bounded by Config.MemberTimeout) and the ones only
+// the Manager recorded (a wipe whose cleanup did not check, a member not
+// connected now), with no report.
+func (m *Manager) allTaints(ctx context.Context) []isolation.Taint {
 	m.mu.Lock()
 	ms := m.liveLocked()
 	recs := make([]MachineRecord, 0, len(m.records))
@@ -762,37 +1120,84 @@ func (m *Manager) Taints(ctx context.Context) ([]isolation.Taint, error) {
 		recs = append(recs, cloneRecord(*r))
 	}
 	m.mu.Unlock()
+	lives := make([][]isolation.Taint, len(ms))
+	m.each(ctx, ms, func(ctx context.Context, i int, mb *member) error {
+		live, err := mb.rh.Taints(own(ctx))
+		for j := range live {
+			live[j].Box = mb.id + "/" + live[j].Box
+			live[j].Report.Box = live[j].Box
+		}
+		lives[i] = live
+		return err
+	})
 	out := []isolation.Taint{}
 	seen := map[string]bool{}
-	for _, mb := range ms {
-		live, err := mb.rh.Taints(ctx)
-		if err != nil {
-			continue
-		}
+	for _, live := range lives {
 		for _, t := range live {
-			t.Box = mb.id + "/" + t.Box
-			t.Report.Box = t.Box
 			seen[t.Box] = true
 			out = append(out, t)
 		}
 	}
 	for _, r := range recs {
-		for _, id := range r.Tainted {
-			if !seen[id] {
-				out = append(out, isolation.Taint{Box: id, Report: isolation.CleanupReport{Box: id}})
+		for _, t := range r.Tainted {
+			if !seen[t.Box] {
+				t.Report = isolation.CleanupReport{Box: t.Box}
+				out = append(out, t)
 			}
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Box < out[j].Box })
+	return out
+}
+
+// Taints is every member's tainted boxes the caller may read, by
+// isolation's rules (taintaccess.go): the fleet's owner (Identity.Owner)
+// reads every one whole and is never asked; anyone else, per taint, the
+// ones the Manager's Authorizer grants OpTaintClear whole and the ones it
+// grants OpTaintRead Redacted. With none listed the read is asked once
+// unscoped: [] or its refusal. An ownerless taint is the owner's only.
+func (m *Manager) Taints(ctx context.Context) ([]isolation.Taint, error) {
+	all := m.allTaints(ctx)
+	if isolation.IdentityFrom(ctx).Owner {
+		return all, nil
+	}
+	out := []isolation.Taint{}
+	for _, t := range all {
+		if peek(ctx, m.cfg.Authorizer, taintAccess(ctx, isolation.OpTaintClear, t)) == isolation.Allow {
+			out = append(out, t)
+		} else if peek(ctx, m.cfg.Authorizer, taintAccess(ctx, isolation.OpTaintRead, t)) == isolation.Allow {
+			t.Report = t.Report.Redacted()
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		if err := authorize(ctx, m.cfg.Authorizer, m.cfg.Decisions, taintAccess(ctx, isolation.OpTaintRead, isolation.Taint{})); err != nil {
+			return nil, err
+		}
+	}
 	return out, nil
 }
 
 // ClearTaint clears one box's taint ("<member>/<box>"), at the member and
-// in the Manager's record. ErrNotFound when neither has it.
+// in the Manager's record: the fleet owner's, or a caller the Manager's
+// Authorizer grants OpTaintClear on that taint (its Owner and labels; an
+// untainted box is asked with none, so a refusal looks the same).
+// ErrNotFound when neither has it.
 func (m *Manager) ClearTaint(ctx context.Context, box string) error {
 	member, inner, ok := splitID(box)
 	if !ok {
 		return fmt.Errorf("fleet: taint %s: %w", box, isolation.ErrNotFound)
+	}
+	if !isolation.IdentityFrom(ctx).Owner {
+		t := isolation.Taint{Box: box}
+		for _, x := range m.allTaints(ctx) {
+			if x.Box == box {
+				t = x
+			}
+		}
+		if err := authorize(ctx, m.cfg.Authorizer, m.cfg.Decisions, taintAccess(ctx, isolation.OpTaintClear, t)); err != nil {
+			return err
+		}
 	}
 	m.mu.Lock()
 	mb := m.members[member]
@@ -800,7 +1205,7 @@ func (m *Manager) ClearTaint(ctx context.Context, box string) error {
 	m.mu.Unlock()
 	found := false
 	if mb != nil && !mb.gone {
-		err := mb.rh.ClearTaint(ctx, inner)
+		err := mb.rh.ClearTaint(own(ctx), inner)
 		switch {
 		case err == nil:
 			found = true
@@ -817,7 +1222,7 @@ func (m *Manager) ClearTaint(ctx context.Context, box string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	next := cloneRecord(*m.records[member])
-	i := slices.Index(next.Tainted, box)
+	i := slices.IndexFunc(next.Tainted, func(t isolation.Taint) bool { return t.Box == box })
 	if i < 0 {
 		if found {
 			m.notifyLocked()
@@ -835,13 +1240,15 @@ func (m *Manager) ClearTaint(ctx context.Context, box string) error {
 	return nil
 }
 
-// splitID is a Manager box id's member and the member's own box id.
+// splitID is a Manager id's member and the member's own name: neither
+// has a "/" (a member id never does, and a box id or MCP server name with
+// one is refused), so "<member>/<a>/<b>" names nothing.
 func splitID(id string) (member, inner string, ok bool) {
-	i := strings.LastIndex(id, "/")
-	if i <= 0 || i == len(id)-1 {
+	member, inner, ok = strings.Cut(id, "/")
+	if !ok || member == "" || inner == "" || strings.Contains(inner, "/") {
 		return "", "", false
 	}
-	return id[:i], id[i+1:], true
+	return member, inner, true
 }
 
 // Authorizer is Config.Authorizer (isolation.AuthorizerSource): ServeHost
@@ -898,16 +1305,23 @@ func (m *Manager) Capacity(ctx context.Context) (isolation.Capacity, error) {
 }
 
 // Health is the fleet's: load and boxes summed, memory available summed,
-// pressure the worst member's, Tainted every taint's box id.
+// pressure the worst member's, Tainted every taint's box id the caller
+// may read. Each member is asked at once, bounded by Config.MemberTimeout;
+// one that does not answer is left out.
 func (m *Manager) Health(ctx context.Context) (isolation.Health, error) {
 	m.mu.Lock()
 	ms := m.liveLocked()
 	m.mu.Unlock()
+	hs := make([]isolation.Health, len(ms))
+	errs := m.each(ctx, ms, func(ctx context.Context, i int, mb *member) error {
+		var err error
+		hs[i], err = mb.rh.Health(own(ctx))
+		return err
+	})
 	var h isolation.Health
 	h.MemPressure, h.CPUPressure = -1, -1
-	for _, mb := range ms {
-		mh, err := mb.rh.Health(ctx)
-		if err != nil {
+	for i, mh := range hs {
+		if errs[i] != nil {
 			continue
 		}
 		h.Load1 += mh.Load1
@@ -917,11 +1331,11 @@ func (m *Manager) Health(ctx context.Context) (isolation.Health, error) {
 		h.Boxes += mh.Boxes
 		// Each member's disks and warnings, named for it.
 		for _, du := range mh.Disk {
-			du.Path = mb.id + ":" + du.Path
+			du.Path = ms[i].id + ":" + du.Path
 			h.Disk = append(h.Disk, du)
 		}
 		for _, w := range mh.Warnings {
-			h.Warnings = append(h.Warnings, mb.id+": "+w)
+			h.Warnings = append(h.Warnings, ms[i].id+": "+w)
 		}
 	}
 	ts, _ := m.Taints(ctx)
@@ -931,40 +1345,47 @@ func (m *Manager) Health(ctx context.Context) (isolation.Health, error) {
 	return h, nil
 }
 
-// Endpoints is every member's.
+// Endpoints is every member's, asked at once (Config.MemberTimeout each).
 func (m *Manager) Endpoints(ctx context.Context) ([]isolation.EndpointInfo, error) {
 	m.mu.Lock()
 	ms := m.liveLocked()
 	m.mu.Unlock()
+	per := make([][]isolation.EndpointInfo, len(ms))
+	m.each(ctx, ms, func(ctx context.Context, i int, mb *member) error {
+		var err error
+		per[i], err = mb.rh.Endpoints(ctx)
+		return err
+	})
 	var out []isolation.EndpointInfo
-	for _, mb := range ms {
-		es, err := mb.rh.Endpoints(ctx)
-		if err != nil {
-			continue
-		}
+	for _, es := range per {
 		out = append(out, es...)
 	}
 	return out, nil
 }
 
-// List is every member's boxes, ids the Manager's, each with its machine's
-// history. It is asked of each member as the Manager (its owner), so
-// ServeHost's own filter (a session sees its own boxes) decides who sees
-// which.
+// List is every member's boxes this Manager placed (its instance's), ids
+// the Manager's, each with its machine's history. It is asked of each
+// member at once (Config.MemberTimeout each; one that does not answer is
+// left out) as the Manager (its owner), so ServeHost's own filter (a
+// session sees its own boxes) decides who sees which.
 func (m *Manager) List(ctx context.Context, opts isolation.ListOptions) ([]isolation.BoxInfo, error) {
 	m.mu.Lock()
 	ms := m.liveLocked()
 	m.mu.Unlock()
 	mctx := own(ctx)
-	var out []isolation.BoxInfo
-	for _, mb := range ms {
-		bs, err := mb.rh.List(mctx, opts)
-		if err != nil {
-			continue
-		}
+	per := make([][]isolation.BoxInfo, len(ms))
+	m.each(mctx, ms, func(ctx context.Context, i int, mb *member) error {
+		bs, err := mb.rh.List(ctx, opts)
 		for _, bi := range bs {
-			out = append(out, m.boxInfo(mb, bi))
+			if !strings.Contains(bi.ID, "/") {
+				per[i] = append(per[i], m.boxInfo(mb, bi))
+			}
 		}
+		return err
+	})
+	var out []isolation.BoxInfo
+	for _, bs := range per {
+		out = append(out, bs...)
 	}
 	return out, nil
 }
@@ -988,13 +1409,60 @@ func own(ctx context.Context) context.Context {
 	return isolation.WithIdentity(ctx, isolation.Identity{})
 }
 
-// Root is refused: a fleet has no machine of its own to be, and a member's
-// root box is unconfined exec on a machine other owners' boxes share,
-// which is what Reuse exists to keep apart. A member's MCP servers are
-// reached through MCP, by "<member>/<server>".
+// Root is the root box of the fleet's one SingleOwner member: a person's
+// own machines (Pool.SingleOwner: Static + Paired) have no other owner for
+// unconfined exec to cross into. It is gated as OpRootExec by the
+// Manager's Authorizer (the fleet's owner is never asked), opened at the
+// member as the caller, and capped there by the member's Ceiling and its
+// HostAdmin grant. Anywhere else it is refused (ErrNotImplemented): a
+// member's root box is unconfined exec on a machine other owners' boxes
+// share, which is what Reuse exists to keep apart. A member's MCP servers
+// are reached through MCP, by "<member>/<server>".
 func (m *Manager) Root(ctx context.Context) (isolation.Box, error) {
-	return nil, fmt.Errorf("fleet: a fleet has no root box (a member's MCP servers are MCP(\"<member>/<server>\")): %w", isolation.ErrNotImplemented)
+	m.mu.Lock()
+	var only []*member
+	for _, mb := range m.liveLocked() {
+		if m.pools[mb.pool].SingleOwner {
+			only = append(only, mb)
+		}
+	}
+	m.mu.Unlock()
+	if len(only) != 1 {
+		return nil, fmt.Errorf("fleet: a fleet's root box is its one SingleOwner member's (%d are up; RootOf names one) (a member's MCP servers are MCP(\"<member>/<server>\")): %w", len(only), isolation.ErrNotImplemented)
+	}
+	return m.RootOf(ctx, only[0].id)
 }
+
+// RootOf is member's root box: only a SingleOwner pool's (Root's rules).
+func (m *Manager) RootOf(ctx context.Context, member string) (isolation.Box, error) {
+	mb := m.member(member)
+	if mb == nil {
+		return nil, fmt.Errorf("fleet: member %s: %w", member, isolation.ErrNotFound)
+	}
+	if !m.pools[mb.pool].SingleOwner {
+		return nil, fmt.Errorf("fleet: member %s's pool %s is not SingleOwner: its root box is unconfined exec on a shared machine: %w", member, mb.pool, isolation.ErrNotImplemented)
+	}
+	who := isolation.IdentityFrom(ctx)
+	if !who.Owner {
+		if err := authorize(ctx, m.cfg.Authorizer, m.cfg.Decisions, isolation.Access{Who: who, Link: isolation.LinkFrom(ctx),
+			Op: isolation.OpRootExec, Box: member + "/root", Sideways: true}); err != nil {
+			return nil, err
+		}
+	}
+	b, err := mb.rh.Root(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &rootBox{Box: b, id: member + "/root"}, nil
+}
+
+// rootBox is a member's root box under the Manager's name for it.
+type rootBox struct {
+	isolation.Box
+	id string
+}
+
+func (b *rootBox) ID() string { return b.id }
 
 // mcpAccess is mcp.open's Access for server on member's root box, as a
 // LocalHost builds it: Sideways for every identity but the owner.
@@ -1010,7 +1478,7 @@ func mcpAccess(ctx context.Context, member, server string) isolation.Access {
 func (m *Manager) MCP(ctx context.Context, name string) (isolation.MCPConn, error) {
 	member, server, ok := splitID(name)
 	if !ok {
-		return isolation.MCPConn{}, fmt.Errorf("fleet: MCP server %q: a fleet's are named <member>/<server>: %w", name, isolation.ErrNotFound)
+		return isolation.MCPConn{}, fmt.Errorf("fleet: MCP server %q: a fleet's are named <member>/<server> (no / in either): %w", name, isolation.ErrNotFound)
 	}
 	if err := authorize(ctx, m.cfg.Authorizer, m.cfg.Decisions, mcpAccess(ctx, member, server)); err != nil {
 		return isolation.MCPConn{}, err
@@ -1024,18 +1492,26 @@ func (m *Manager) MCP(ctx context.Context, name string) (isolation.MCPConn, erro
 
 // MCPList is every member's root box servers the caller may open, named
 // "<member>/<server>", each asked of the Manager's gate (a Pending is
-// listed Askable; nobody is asked).
+// listed Askable; nobody is asked). Members are asked at once
+// (Config.MemberTimeout each); a server name with a "/" is left out (it
+// could not be opened by name).
 func (m *Manager) MCPList(ctx context.Context) ([]isolation.MCPEntry, error) {
 	m.mu.Lock()
 	ms := m.liveLocked()
 	m.mu.Unlock()
+	per := make([][]isolation.MCPEntry, len(ms))
+	m.each(ctx, ms, func(ctx context.Context, i int, mb *member) error {
+		var err error
+		per[i], err = mb.rh.MCPList(own(ctx))
+		return err
+	})
 	out := []isolation.MCPEntry{}
-	for _, mb := range ms {
-		list, err := mb.rh.MCPList(own(ctx))
-		if err != nil {
-			continue
-		}
+	for i, list := range per {
+		mb := ms[i]
 		for _, e := range list {
+			if strings.Contains(e.Name, "/") {
+				continue
+			}
 			switch peek(ctx, m.cfg.Authorizer, mcpAccess(ctx, mb.id, e.Name)) {
 			case isolation.Allow:
 				e.Name, e.Askable = mb.id+"/"+e.Name, false
@@ -1059,10 +1535,13 @@ func (m *Manager) member(id string) *member {
 	return mb
 }
 
-// Close stops accepting members and ends every member link. The members'
-// boxes are not released: each member keeps them, per their orphan
-// timers, and a Manager started again (the same Store) finds them when
-// the members dial back.
+// Close stops accepting members, tells each member this instance is done
+// (member.bye: the member releases this instance's boxes, discarding any
+// pushed tree, and their slots are free for its other sessions), and ends
+// every member link. A box's after-policy does not run for a Close: this
+// Manager is going away. A Manager that must get its boxes back after a
+// restart (the same Instance) is stopped without Close: its links drop,
+// and each member keeps the boxes per the host's orphan bound.
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	if m.closed {
@@ -1073,11 +1552,22 @@ func (m *Manager) Close() error {
 	ms := m.liveLocked()
 	m.notifyLocked()
 	m.mu.Unlock()
-	m.stop()
 	err := m.cfg.Listen.Close()
 	if errors.Is(err, net.ErrClosed) {
 		err = nil
 	}
+	byeCtx, cancel := context.WithTimeout(context.Background(), max(m.memberTimeout(), byeTimeout))
+	var wg sync.WaitGroup
+	for _, mb := range ms {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = mb.rh.Peer().Call(byeCtx, "member.bye", struct{}{}, nil)
+		}()
+	}
+	wg.Wait()
+	cancel()
+	m.stop()
 	for _, mb := range ms {
 		_ = mb.rh.Close()
 		mb.sess.Close(errors.New("fleet: the manager closed"))
@@ -1085,6 +1575,9 @@ func (m *Manager) Close() error {
 	m.wg.Wait()
 	return err
 }
+
+// byeTimeout bounds Close's member.bye: a member releases boxes in it.
+const byeTimeout = 30 * time.Second
 
 var _ isolation.Host = (*Manager)(nil)
 var _ isolation.AuthorizerSource = (*Manager)(nil)

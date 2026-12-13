@@ -1,6 +1,6 @@
 package isolation
 
-// Docker's disk (design §14): DockerConfig.Prune removes the driver's OWN
+// Docker's disk (design §15): DockerConfig.Prune removes the driver's OWN
 // objects, never anything else on the daemon. A rootless daemon is the
 // user's: it holds their other containers (45 exited harbor containers on
 // the host this was built on) and volumes that must survive. So every list

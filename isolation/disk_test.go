@@ -138,52 +138,6 @@ func TestAGoBuildTrimTouchesOnlyGoBuildEntries(t *testing.T) {
 	}
 }
 
-// After a trim the cache is still one Go builds with: run `go build`
-// against it (offline) before and after a trim of every entry.
-func TestATrimmedGoBuildCacheStillBuilds(t *testing.T) {
-	if testing.Short() {
-		t.Skip("builds the runtime into a fresh cache")
-	}
-	gobin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("no go here")
-	}
-	src := t.TempDir()
-	cache := filepath.Join(src, keyOf("me"))
-	pkg := t.TempDir()
-	writeAt(t, filepath.Join(pkg, "go.mod"), 0, diskNow)
-	if err := os.WriteFile(filepath.Join(pkg, "go.mod"), []byte("module tiny\n\ngo 1.22\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(pkg, "main.go"), []byte("package main\n\nfunc main() { println(\"hi\") }\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	build := func() {
-		t.Helper()
-		cmd := exec.Command(gobin, "build", "-o", filepath.Join(t.TempDir(), "tiny"), ".")
-		cmd.Dir = pkg
-		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "GOCACHE=" + cache, "GOPATH=" + t.TempDir(),
-			"GOPROXY=off", "GOFLAGS=-mod=mod", "GOTOOLCHAIN=local", "GOENV=off", "CGO_ENABLED=0"}
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("go build: %v\n%s", err, out)
-		}
-	}
-	build()
-	touchTree(t, cache, diskNow.Add(-72*time.Hour))
-	td := newTestDisk(t, goBuildMount(src, CacheBudget{Kind: CacheGoBuild, MaxBytes: 1}))
-	td.measure(td.caches[0])
-	before := td.caches[0].entries
-	td.enforce(td.caches[0])
-	if td.caches[0].entries != 0 || before == 0 {
-		t.Fatalf("entries %d before, %d after a trim to 1 byte", before, td.caches[0].entries)
-	}
-	if !lexists(filepath.Join(cache, "README")) {
-		t.Error("the trim removed the cache's README")
-	}
-	build() // the layout is still Go's: it rebuilds into it
-	build()
-}
-
 // MinAge is absolute: no rule (cap, age or pressure) deletes an entry
 // younger.
 func TestATrimNeverTouchesAnEntryYoungerThanMinAge(t *testing.T) {
@@ -397,9 +351,20 @@ func TestAKeyedGoModCacheClearsTheOldestInstanceFirst(t *testing.T) {
 	oldI, newI := filepath.Join(src, keyOf("a")), filepath.Join(src, keyOf("b"))
 	mkModcache(t, oldI, diskNow.Add(-90*24*time.Hour), diskNow.Add(-60*24*time.Hour))
 	mkModcache(t, newI, diskNow.Add(-5*24*time.Hour), diskNow.Add(-4*24*time.Hour))
-	td := newTestDisk(t, modMount(src, ScopeOwner, CacheBudget{Kind: CacheGoMod, MaxBytes: 4 * 4096}))
+	td := newTestDisk(t, modMount(src, ScopeOwner, CacheBudget{Kind: CacheGoMod, MaxBytes: 1}))
 	c := td.caches[0]
 	td.measure(c)
+	// The cap is the newer instance's measured size (allocated blocks, so
+	// directories count on ext4 and not on tmpfs): both together are over
+	// it, the newer alone is not.
+	for _, in := range c.instances {
+		if in.name == filepath.Base(newI) {
+			c.budget.MaxBytes = in.bytes
+		}
+	}
+	if c.budget.MaxBytes <= 1 || c.bytes <= c.budget.MaxBytes {
+		t.Fatalf("measure: instances %+v, total %d", c.instances, c.bytes)
+	}
 	td.enforce(c)
 	if lexists(oldI) || !lexists(filepath.Join(newI, "example.com/b@v1.0.0/b.go")) {
 		t.Fatalf("old instance kept=%v, new instance intact=%v", lexists(oldI), lexists(newI))

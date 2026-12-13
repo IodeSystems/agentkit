@@ -1,6 +1,6 @@
 package isolation
 
-// A box's scratch, and its tmpfs sizes (design §14).
+// A box's scratch, and its tmpfs sizes (design §15).
 //
 // Where a bwrap box's paths live:
 //   - /tmp is ON DISK: <ScratchDir>/box-*/tmp (default ScratchDir:

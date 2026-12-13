@@ -56,6 +56,9 @@ type taintHost interface {
 func (s *hostServer) taintAccess(who Identity, op string, t Taint) Access {
 	a := Access{Who: who, Link: s.link, Op: op, Target: t.Box, Box: t.Box,
 		Owner: t.Owner, TargetLabels: t.Labels, Sideways: !who.Owner}
+	if s.forwarding() {
+		a.Via = s.link
+	}
 	if op == OpTaintRead {
 		a.Target = TaintReadAll
 	}

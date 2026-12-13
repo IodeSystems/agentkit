@@ -37,6 +37,23 @@ func TestConnectRefusesToStartUnpinned(t *testing.T) {
 	if err != nil || o.Slots != 3 || o.Declared == nil || o.Declared.By != "k8s/x" || len(o.Evidence) != 2 {
 		t.Fatalf("%+v %v", o, err)
 	}
+	// A lone manager is the host admin unless told otherwise; with two,
+	// only the named key is.
+	if len(o.Managers) != 1 || !o.Managers[0].HostAdmin {
+		t.Errorf("a lone manager: %+v", o.Managers)
+	}
+	if o, _ := parseConnect([]string{"--manager", "h:1", "--manager-key", key, "--no-host-admin", "--key", "k", "--pool", "p"}, io.Discard); o.Managers[0].HostAdmin {
+		t.Error("--no-host-admin left the lone manager admin")
+	}
+	key2 := base64.StdEncoding.EncodeToString(append(make([]byte, 31), 1))
+	o, err = parseConnect([]string{"--manager", "h:1", "--manager-key", key, "--manager", "h:2", "--manager-key", key2,
+		"--admin-key", key2, "--key", "k", "--pool", "p"}, io.Discard)
+	if err != nil || len(o.Managers) != 2 || o.Managers[0].HostAdmin || !o.Managers[1].HostAdmin || o.Managers[1].Addr != "h:2" {
+		t.Fatalf("two managers: %+v %v", o.Managers, err)
+	}
+	if _, err := parseConnect([]string{"--manager", "h:1", "--manager", "h:2", "--manager-key", key, "--key", "k", "--pool", "p"}, io.Discard); err == nil {
+		t.Error("two managers with one key were taken")
+	}
 	os.WriteFile(decl, []byte(`{"guarantees":[],"by":"x","extra":1}`), 0o600)
 	if _, err := parseConnect([]string{"--manager", "h:1", "--manager-key", key, "--key", "k", "--pool", "p", "--declare", decl}, io.Discard); err == nil {
 		t.Error("a declaration with an unknown field was taken")

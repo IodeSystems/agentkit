@@ -26,7 +26,8 @@ package fleet
 //
 // A targeted Spec (Spec.Target "pool:<name>" or "member:<id>") is checked
 // against its target only, and Place is not asked: a target that cannot
-// take the box is an error naming why, never a silent re-place. An
+// take the box is an error naming why, never a silent re-place. Every
+// rule above still applies to it (taint, slots, limits, reuse, after). An
 // untargeted Spec goes to Config.Place, or to the cheapest member that may
 // take it.
 //
@@ -203,7 +204,15 @@ func resolveOn(mb *member, spec isolation.Spec) (isolation.Resolution, isolation
 // box: a provider's, or a Static one with recreate.
 func (m *Manager) destroyable(mb *member) bool {
 	sp := staticOf(m.pools[mb.pool].Provider)
-	return sp == nil || sp.recreateFn != nil
+	return mb.hostAdmin && (sp == nil || sp.recreateFn != nil)
+}
+
+func taintIDs(ts []isolation.Taint) string {
+	ids := make([]string, len(ts))
+	for i, t := range ts {
+		ids[i] = t.Box
+	}
+	return strings.Join(ids, ", ")
 }
 
 // checkLocked is whether mb may take spec for who (m.mu held).
@@ -221,8 +230,11 @@ func (m *Manager) checkLocked(mb *member, spec isolation.Spec, who isolation.Ide
 	case mb.draining || mb.retiring:
 		return no(false, "member %s is draining: %v", mb.id, isolation.ErrDraining)
 	case rec != nil && len(rec.Tainted) > 0:
-		return no(false, "member %s is tainted by %s (a person clears it: Manager.Clear)", mb.id, strings.Join(rec.Tainted, ", "))
-	case mb.used >= mb.slots:
+		return no(false, "member %s is tainted by %s (a person clears it: Manager.Clear)", mb.id, taintIDs(rec.Tainted))
+	case mb.used+mb.held >= mb.slots:
+		if mb.held > 0 {
+			return no(false, "member %s is full (%d slots, %d held by its other managers' sessions)", mb.id, mb.slots, mb.held)
+		}
 		return no(false, "member %s is full (%d slots)", mb.id, mb.slots)
 	case clock().Before(mb.diskFull):
 		return no(false, "member %s is below a disk floor (at capacity until %s)", mb.id, mb.diskFull.UTC().Format(time.RFC3339))
@@ -240,6 +252,9 @@ func (m *Manager) checkLocked(mb *member, spec isolation.Spec, who isolation.Ide
 		after = isolation.AfterDestroy
 	}
 	if after == isolation.AfterDestroy && !m.destroyable(mb) {
+		if !mb.hostAdmin {
+			return no(true, "member %s does not grant this manager host admin: destroy is not this manager's to do on a machine others share (After destroy is the default; wipe asks for the slot back)", mb.id)
+		}
 		if res.Kind == isolation.KindHost {
 			return no(true, "declared guarantees need destroy; member %s is static and cannot be destroyed", mb.id)
 		}
@@ -615,6 +630,10 @@ place:
 			m.mu.Unlock()
 			return nil, isolation.Resolution{}, isolation.ErrClosed
 		}
+		if m.handover {
+			m.mu.Unlock()
+			return nil, isolation.Resolution{}, fmt.Errorf("fleet: this manager handed over: %w", isolation.ErrDraining)
+		}
 		changed := m.changed
 		m.mu.Unlock()
 		var grow []growth
@@ -649,9 +668,9 @@ place:
 	if len(env) > 0 || len(files) > 0 {
 		actx = isolation.WithResolvedSecrets(ctx, env, files)
 	}
-	b, res, err := mb.rh.Acquire(actx, c.fwd)
+	b, res, err := m.acquireAt(ctx, actx, mb, c.fwd)
 	if err != nil {
-		m.unuse(mb)
+		// acquireAt gave the reservation back (unuse) already.
 		var ac *isolation.AtCapacityError
 		if errors.As(err, &ac) && strings.HasPrefix(ac.Name, "disk:") {
 			// The member is below a disk floor (isolation disk.go): it is
@@ -673,6 +692,56 @@ place:
 	res.Guarantees = c.res.Guarantees
 	res.Delivered = c.res.Delivered
 	return &fleetBox{Box: b, m: m, pb: pb}, res, nil
+}
+
+type acquired struct {
+	b   isolation.Box
+	res isolation.Resolution
+	err error
+}
+
+// acquireAt starts the box at mb. The member runs its acquire to the end
+// whatever the caller does (the box outlives the call), so the Manager's
+// call does too, on its own bounded ctx: when the caller's ctx ends first
+// the caller gets its error at once and the box, once it exists, is
+// released there (box.reap) and its slot given back. A box the member
+// names with a "/" is released too: the Manager could not name it.
+func (m *Manager) acquireAt(ctx, actx context.Context, mb *member, spec isolation.Spec) (isolation.Box, isolation.Resolution, error) {
+	m.mu.Lock()
+	mb.inflight++
+	mb.acquires++
+	m.mu.Unlock()
+	ch := make(chan acquired, 1)
+	go func() {
+		bctx, cancel := context.WithTimeout(context.WithoutCancel(actx), acquireBound)
+		defer cancel()
+		b, res, err := mb.rh.Acquire(bctx, spec)
+		ch <- acquired{b, res, err}
+	}()
+	done := func(r acquired, why string) {
+		if r.err == nil && why != "" {
+			_ = r.b.Close()
+			m.releaseUnknown(mb, r.b.ID(), why)
+		}
+		m.mu.Lock()
+		mb.inflight--
+		m.mu.Unlock()
+		if r.err != nil || why != "" {
+			m.unuse(mb)
+		}
+	}
+	select {
+	case r := <-ch:
+		if r.err == nil && strings.Contains(r.b.ID(), "/") {
+			done(r, "its id has a /, which no Manager id can carry")
+			return nil, isolation.Resolution{}, fmt.Errorf("fleet: member %s named its box %q: a box id with a / is refused", mb.id, r.b.ID())
+		}
+		done(r, "")
+		return r.b, r.res, r.err
+	case <-ctx.Done():
+		go func() { done(<-ch, "its Acquire was canceled before the box was handed out") }()
+		return nil, isolation.Resolution{}, fmt.Errorf("fleet: acquire at %s: %w", mb.id, ctx.Err())
+	}
 }
 
 // memberOf is pb's member when it is connected, else nil.
@@ -751,8 +820,19 @@ func (m *Manager) Release(ctx context.Context, id string, opts isolation.Release
 		member, _, _ := splitID(id)
 		return isolation.CleanupReport{}, &isolation.HostUnavailableError{Host: member, Err: isolation.ErrClosed}
 	}
+	m.mu.Lock()
+	pb.releasing++
+	m.mu.Unlock()
 	rep, err := mb.rh.Release(ctx, pb.inner, opts)
-	if rep.Box != "" {
+	m.mu.Lock()
+	pb.releasing--
+	early := pb.endRep
+	if pb.releasing == 0 {
+		pb.endRep = nil
+	}
+	m.mu.Unlock()
+	switch {
+	case rep.Box != "":
 		rep.Box = id
 		// The member's report is for the owner; this one may be anyone's.
 		full := rep
@@ -760,6 +840,10 @@ func (m *Manager) Release(ctx context.Context, id string, opts isolation.Release
 			rep = rep.Redacted()
 		}
 		m.ended(pb, full, "released")
+	case early != nil:
+		// The box ended (its member said so) while this Release waited:
+		// its end is that report.
+		m.ended(pb, early.Report, early.Why)
 	}
 	return rep, err
 }
@@ -790,6 +874,7 @@ func (m *Manager) ended(pb *placed, rep isolation.CleanupReport, why string) {
 	}
 	static := staticOf(m.pools[mb.pool].Provider) != nil
 	taint, retire := "", false
+	admin := mb.hostAdmin
 	switch {
 	case rep.Dirty():
 		taint = "its cleanup found what the box left"
@@ -803,10 +888,21 @@ func (m *Manager) ended(pb *placed, rep isolation.CleanupReport, why string) {
 	case pb.after == isolation.AfterDestroy:
 		retire = true
 	}
+	if retire && !admin {
+		// Not this manager's machine to end: its other managers' boxes may
+		// run there. Kept out of placement instead, for a person.
+		retire = false
+		if taint == "" {
+			taint = "its after-policy retires the machine, and this manager is not the member's host admin"
+		}
+	}
+	if m.closed {
+		retire = false // a closing Manager ends no machine
+	}
 	if taint != "" {
-		if rec := m.records[mb.id]; rec != nil && !slices.Contains(rec.Tainted, pb.id) {
+		if rec := m.records[mb.id]; rec != nil && !slices.ContainsFunc(rec.Tainted, func(t isolation.Taint) bool { return t.Box == pb.id }) {
 			next := cloneRecord(*rec)
-			next.Tainted = append(next.Tainted, pb.id)
+			next.Tainted = append(next.Tainted, isolation.Taint{Box: pb.id, Owner: pb.owner, Labels: maps.Clone(pb.labels), At: clock()})
 			if err := m.cfg.Store.SaveMachine(context.Background(), next); err != nil {
 				taint += " (the taint was NOT saved: " + err.Error() + ")"
 			}
