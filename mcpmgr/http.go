@@ -22,7 +22,6 @@ package mcpmgr
 // request is retried once. See auth.go.
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -44,6 +43,9 @@ type httpClient struct {
 	headers map[string]string
 	auth    *authHooks
 	hc      *http.Client
+	// maxFrame caps a reply body, an SSE line and an SSE event's data
+	// (framecap.go); 0 = the default.
+	maxFrame int64
 
 	mu              sync.Mutex
 	sessionID       string
@@ -64,9 +66,10 @@ type httpClient struct {
 	closeOnce sync.Once
 }
 
-func newHTTPClient(url string, headers map[string]string, auth *authHooks) *httpClient {
+func newHTTPClient(url string, headers map[string]string, auth *authHooks, maxFrame int64) *httpClient {
 	life, cancel := context.WithCancel(context.Background())
-	return &httpClient{url: url, headers: headers, auth: auth, hc: &http.Client{}, done: make(chan struct{}), life: life, cancelLife: cancel}
+	return &httpClient{url: url, headers: headers, auth: auth, hc: &http.Client{}, maxFrame: maxFrame,
+		done: make(chan struct{}), life: life, cancelLife: cancel}
 }
 
 func (c *httpClient) setRequestHandler(fn connRequestHandler) {
@@ -216,7 +219,9 @@ func (c *httpClient) call(ctx context.Context, method string, params, out any) (
 		r, err = c.readStream(ctx, resp.Body, fmt.Sprint(id))
 	} else {
 		r = &rpcResponse{}
-		err = json.NewDecoder(resp.Body).Decode(r)
+		// Capped: one endless body must fail this request, not exhaust
+		// the host. Closing it unread (the defer) drops the connection.
+		err = json.NewDecoder(newCappedReader(resp.Body, c.maxFrame, "an HTTP reply body", raiseManager)).Decode(r)
 	}
 	if err != nil {
 		return fmt.Errorf("mcp: %s reply: %w", method, err)
@@ -244,10 +249,13 @@ func (c *httpClient) call(ctx context.Context, method string, params, out any) (
 // readStream reads SSE events until the response to request id arrives,
 // handing any notification before it to the handler.
 func (c *httpClient) readStream(ctx context.Context, body io.Reader, id string) (*rpcResponse, error) {
-	br := bufio.NewReader(body)
+	fr := newFrameReader(body, c.maxFrame, "an SSE line of an HTTP reply", raiseManager)
 	var data strings.Builder
 	for {
-		line, err := br.ReadString('\n')
+		line, err := fr.readLine()
+		if errors.Is(err, ErrFrameTooLarge) {
+			return nil, err
+		}
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" && data.Len() > 0 {
 			if r := c.handleEvent(ctx, data.String(), id); r != nil {
@@ -255,10 +263,10 @@ func (c *httpClient) readStream(ctx context.Context, body io.Reader, id string) 
 			}
 			data.Reset()
 		} else if v, ok := strings.CutPrefix(line, "data:"); ok {
-			if data.Len() > 0 {
-				data.WriteByte('\n')
+			if err := appendEventData(&data, strings.TrimPrefix(v, " "), fr.max,
+				"an SSE event of an HTTP reply", raiseManager); err != nil {
+				return nil, err
 			}
-			data.WriteString(strings.TrimPrefix(v, " "))
 		}
 		if err != nil {
 			if data.Len() > 0 {
@@ -272,6 +280,25 @@ func (c *httpClient) readStream(ctx context.Context, body io.Reader, id string) 
 			return nil, err
 		}
 	}
+}
+
+// appendEventData adds one data: line to an event's data, joined with
+// "\n" as SSE says, failing when the event as a whole passes max: every
+// line under the cap, an event made of many of them must not be unbounded
+// either.
+func appendEventData(data *strings.Builder, v string, max int64, what, raise string) error {
+	n := int64(data.Len()) + int64(len(v))
+	if data.Len() > 0 {
+		n++
+	}
+	if n > max {
+		return &FrameTooLargeError{Limit: max, What: what, Raise: raise}
+	}
+	if data.Len() > 0 {
+		data.WriteByte('\n')
+	}
+	data.WriteString(v)
+	return nil
 }
 
 // handleEvent returns the event's message when it is the response to id, and

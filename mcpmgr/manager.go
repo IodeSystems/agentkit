@@ -58,6 +58,15 @@ type MCPConfig struct {
 	// server's requests fail with -32601.
 	ClientCapabilities map[string]any `json:"clientCapabilities,omitempty"`
 
+	// MaxFrameBytes caps one frame from this server: a stdio line, an HTTP
+	// JSON body, an SSE line, one SSE event's data (framecap.go). 0 takes
+	// the Manager's (SetMaxFrameBytes), whose 0 is DefaultMaxFrameBytes
+	// (256 MiB). Over it, a stdio server's connection is closed and torn
+	// down; an HTTP request fails alone. Either way the error is a
+	// *FrameTooLargeError (errors.Is ErrFrameTooLarge). Raise it for a
+	// trusted server whose results are bigger.
+	MaxFrameBytes int64 `json:"maxFrameBytes,omitempty"`
+
 	// URL selects the Streamable HTTP transport (http.go) instead of
 	// spawning Command. Headers go on every request — Authorization: Bearer
 	// <token> for a server that takes a static token.
@@ -177,6 +186,19 @@ type Manager struct {
 	onNotify func(Notification)
 	// onRequest answers server→client requests; see request.go.
 	onRequest RequestHandler
+	// maxFrame is the frame cap for a server whose MCPConfig sets none;
+	// 0 = DefaultMaxFrameBytes. See SetMaxFrameBytes.
+	maxFrame int64
+}
+
+// SetMaxFrameBytes sets the frame cap (framecap.go) for every server
+// started after it whose MCPConfig.MaxFrameBytes is 0. n <= 0 restores
+// DefaultMaxFrameBytes (256 MiB). A running server keeps the cap it was
+// started with.
+func (m *Manager) SetMaxFrameBytes(n int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.maxFrame = n
 }
 
 // Notification is one server→client message, flattened to what a consumer
@@ -420,12 +442,18 @@ func (m *Manager) spawn(ctx context.Context, cfg MCPConfig) (*MCPServer, error) 
 		}
 	}
 
+	maxFrame := cfg.MaxFrameBytes
+	if maxFrame <= 0 {
+		m.mu.RLock()
+		maxFrame = m.maxFrame
+		m.mu.RUnlock()
+	}
 	var t transport
 	var stdio *stdioClient
 	if cfg.URL != "" {
-		t = newHTTPClient(cfg.URL, cfg.Headers, newAuthHooks(cfg.Authorization, cfg.OnUnauthorized))
+		t = newHTTPClient(cfg.URL, cfg.Headers, newAuthHooks(cfg.Authorization, cfg.OnUnauthorized), maxFrame)
 	} else {
-		stdio = newStdioClient(cfg.Command, env, args)
+		stdio = newStdioClient(cfg.Command, env, args, maxFrame)
 		t = stdio
 	}
 	mc := mcpClient{t}
