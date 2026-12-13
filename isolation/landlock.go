@@ -43,6 +43,7 @@ func (landlockDriver) Probe() Probe {
 	abi := landlockABI()
 	if abi == 0 {
 		p.Reason = "the kernel has no Landlock (5.13+, lsm=landlock)"
+		p.Missing = []string{"landlock"}
 		return p
 	}
 	p.Version = "abi " + strconv.Itoa(abi)

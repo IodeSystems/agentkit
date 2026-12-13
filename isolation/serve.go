@@ -38,15 +38,20 @@ type ServeConfig struct {
 	// calls goes to the Authorizer, and owner-only calls are refused.
 	Owner string
 	// Root marks the host's root box: Exec and FS run unconfined. The root
-	// box is the PERSON's, not a session's, so only Identity.Owner passes;
-	// anything else is OpRootExec, Sideways, for the Authorizer.
-	Root       bool
+	// box is the PERSON's, not a session's: only Identity.Owner owns it
+	// (Owner is ignored), so EVERY call from anyone else is Sideways, for
+	// the Authorizer; exec and fs ones as OpRootExec.
+	Root bool
+	// Labels are the scope's box's labels (Access.TargetLabels).
 	Labels     map[string]string
 	Guarantees []Guarantee
 	Authorizer Authorizer
 	Decisions  *Decisions
-	// Record receives access events (nil: none kept).
-	Record func(Event) Event
+	// Events is the record access events are kept in (nil: none kept): it
+	// stores the event, gives it its Seq (and Time) and returns it as
+	// stored. LocalScope.Record is one. It is the store, not a listener:
+	// a host that wants to watch subscribes to Scope.Events.
+	Events func(Event) Event
 	// Init, for a box agent, takes the host agent's box.init.
 	Init func(ctx context.Context, params json.RawMessage) error
 }
@@ -87,6 +92,9 @@ var ownerOnly = map[string]bool{"mcp.set": true}
 
 // owns is the ONE ownership predicate (ServeConfig.Owner).
 func (s *server) owns(id Identity) bool {
+	if s.cfg.Root {
+		return id.Owner
+	}
 	return id.Owner || s.cfg.Owner == "" || id.ID == s.cfg.Owner
 }
 
@@ -100,7 +108,7 @@ func (s *server) gate(ctx context.Context, p *Peer, op, target string, extra fun
 	if s.who != nil {
 		id = *s.who
 	}
-	a := Access{Who: id, Labels: s.cfg.Labels, Op: op, Box: s.cfg.Box, Target: target,
+	a := Access{Who: id, Link: p.Identity, TargetLabels: s.cfg.Labels, Op: op, Box: s.cfg.Box, Target: target,
 		Owner: s.cfg.Owner, TargetGuarantees: s.cfg.Guarantees}
 	a.Sideways = !s.owns(id)
 	unconfined := false
@@ -119,12 +127,12 @@ func (s *server) gate(ctx context.Context, p *Peer, op, target string, extra fun
 	} else {
 		err = authorize(ctx, s.cfg.Authorizer, s.cfg.Decisions, a)
 	}
-	if s.cfg.Record != nil && (recordedOps[op] || err != nil) {
+	if s.cfg.Events != nil && (recordedOps[op] || err != nil) {
 		ev := Event{Kind: "access", Access: &a, Unconfined: unconfined}
 		if err != nil {
 			ev.Denied = err.Error()
 		}
-		s.cfg.Record(ev)
+		s.cfg.Events(ev)
 	}
 	return err
 }

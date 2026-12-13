@@ -14,6 +14,8 @@ package isolation
 // execve resets it), so the agent still reads ITS /proc (Listeners).
 
 import (
+	"context"
+	"encoding/json"
 	"io"
 	"os"
 )
@@ -27,17 +29,38 @@ func ServeBoxAgent(rw io.ReadWriteCloser, cfg LocalConfig) error {
 	}
 	s := NewLocalScope(cfg)
 	defer s.Close()
-	p := ServeScope(rw, "box", Identity{}, ServeConfig{Scope: s, Tree: s, Record: s.Record})
+	p := ServeScope(rw, "box", Identity{}, ServeConfig{Scope: s, Tree: s, Events: s.Record,
+		Init: func(ctx context.Context, raw json.RawMessage) error {
+			var c BoxAgentConfig
+			if err := json.Unmarshal(raw, &c); err != nil {
+				return err
+			}
+			s.apply(c)
+			return nil
+		}})
 	<-p.Done()
 	return nil
 }
 
-// stdioLink is a process's stdin and stdout as one link.
-type stdioLink struct{}
+// BoxAgentConfig is what the host agent tells a box agent at start
+// (box.init, before the box's first handle is returned): the host's
+// settings, so a custom box main need not carry them. Zero fields keep
+// the box agent's own.
+type BoxAgentConfig struct {
+	// RingSize is a background job's kept output (LocalConfig.RingSize).
+	RingSize int `json:"ring_size,omitempty"`
+	// Provided is what the box is isolated by, stamped on every
+	// ExitStatus. Set by the host per box; the host's config leaves it zero.
+	Provided Provided `json:"provided,omitzero"`
+}
 
-func (stdioLink) Read(b []byte) (int, error)  { return os.Stdin.Read(b) }
-func (stdioLink) Write(b []byte) (int, error) { return os.Stdout.Write(b) }
-func (stdioLink) Close() error {
+// StdioLink is a process's stdin and stdout as one link: a custom box
+// main's argument to ServeBoxAgent.
+type StdioLink struct{}
+
+func (StdioLink) Read(b []byte) (int, error)  { return os.Stdin.Read(b) }
+func (StdioLink) Write(b []byte) (int, error) { return os.Stdout.Write(b) }
+func (StdioLink) Close() error {
 	os.Stdout.Close()
 	return os.Stdin.Close()
 }
@@ -49,5 +72,5 @@ func BoxAgentMain() error {
 	if err != nil {
 		dir = "/"
 	}
-	return ServeBoxAgent(stdioLink{}, LocalConfig{Env: os.Environ(), Dir: dir})
+	return ServeBoxAgent(StdioLink{}, LocalConfig{Env: os.Environ(), Dir: dir})
 }

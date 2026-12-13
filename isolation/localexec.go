@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -36,7 +37,9 @@ type execEngine struct {
 	// env is the scope's base environment; dir its default cwd.
 	env  []string
 	dir  string
-	ring int
+	ring int // under mu: box.init sets it after the engine is made
+	// provided is stamped on every ExitStatus (under mu, as ring).
+	provided Provided
 	// onEvent records (job ends).
 	onEvent func(Event)
 
@@ -242,11 +245,12 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 	}
 	e.next++
 	id := "p" + strconv.Itoa(e.next)
+	ring := e.ring
 	e.mu.Unlock()
 
 	p := &localProc{e: e, id: id, spec: spec, start: time.Now(), done: make(chan struct{}),
 		background: spec.Background || spec.Main, name: spec.Name,
-		sink: &outSink{stdout: spec.Stdout, stderr: spec.Stderr, cap: e.ring}}
+		sink: &outSink{stdout: spec.Stdout, stderr: spec.Stderr, cap: ring}}
 	if p.background {
 		p.sink.ring = []byte{}
 	}
@@ -499,6 +503,12 @@ func (p *localProc) finish(st ExitStatus) {
 	if p.status != nil {
 		p.mu.Unlock()
 		return
+	}
+	if st.Provided.Kind == "" {
+		p.e.mu.Lock()
+		st.Provided = p.e.provided
+		p.e.mu.Unlock()
+		st.Provided.Guarantees = slices.Clone(st.Provided.Guarantees)
 	}
 	p.status = &st
 	bg := p.background

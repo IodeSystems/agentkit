@@ -39,12 +39,20 @@ type LocalHostConfig struct {
 	// Orphan is how long a box with no handle lives when its Spec.Orphan
 	// is 0. 0 here: until Release.
 	Orphan time.Duration
-	// Authorizer decides Sideways access (another owner's box, the root
-	// box from a non-owner); nil denies it.
+	// Authorizer is the host's ONE decision hook, for its own calls and
+	// for every link ServeHost serves it on (access.go: asked about every
+	// gated call; nil denies exactly the Sideways ones). A box handle used
+	// in process (Acquire, Open on this LocalHost) is the host agent's
+	// own: its Scope calls are not gated, only Open and Release are. What
+	// a client does through a handle is gated where ServeHost serves it.
 	Authorizer Authorizer
 	Decisions  *Decisions
-	// Root configures the root box: the host itself, unconfined.
+	// Root configures the root box: the host itself, unconfined. Its
+	// Provided is always KindHost.
 	Root LocalConfig
+	// Box is sent to every box agent at start (box.init): RingSize here
+	// reaches box jobs, not only the root box's. Provided is set per box.
+	Box BoxAgentConfig
 	// OnEvent, when set, sees host events: box.acquire, box.release,
 	// box.orphan, job.main-exit.
 	OnEvent func(Event)
@@ -65,6 +73,34 @@ func IdentityFrom(ctx context.Context) Identity {
 
 type identityKey struct{}
 
+// withLink is ctx carrying the transport's identity (Access.Link), set by
+// ServeHost beside the identity the call acts as.
+func withLink(ctx context.Context, id Identity) context.Context {
+	return context.WithValue(ctx, linkKey{}, id)
+}
+
+// linkFrom is withLink's identity, else IdentityFrom's (an in-process call
+// is its own link).
+func linkFrom(ctx context.Context) Identity {
+	if id, ok := ctx.Value(linkKey{}).(Identity); ok {
+		return id
+	}
+	return IdentityFrom(ctx)
+}
+
+type linkKey struct{}
+
+func (h *LocalHost) authorizer() (Authorizer, *Decisions) { return h.cfg.Authorizer, h.cfg.Decisions }
+
+// Reprobe runs every driver's probe again and returns them: what a
+// long-lived host agent calls after the machine changed (bwrap installed,
+// a sysctl set). The cache is the process's, so every LocalHost in it sees
+// the new probes.
+func (h *LocalHost) Reprobe() []Probe {
+	clearProbes()
+	return Probes()
+}
+
 // LocalHost implements Host.
 type LocalHost struct {
 	cfg  LocalHostConfig
@@ -78,7 +114,18 @@ type LocalHost struct {
 
 // NewLocalHost makes a host.
 func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
+	cfg.Root.Provided = rootProvided()
 	return &LocalHost{cfg: cfg, root: NewLocalScope(cfg.Root), boxes: map[string]*localBox{}}, nil
+}
+
+func rootProvided() Provided { return Provided{Kind: KindHost, Arch: runtime.GOARCH} }
+
+// initBox sends the box agent its config: before the box is handed out, so
+// its first exec already carries Provided.
+func (h *LocalHost) initBox(ctx context.Context, sc *RemoteScope, pv Provided) error {
+	c := h.cfg.Box
+	c.Provided = pv
+	return sc.Peer().Call(ctx, "box.init", c, nil)
 }
 
 func (h *LocalHost) event(ev Event) {
@@ -111,6 +158,9 @@ type localBox struct {
 }
 
 func (h *LocalHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) {
+	if spec.CgroupParent == "" && spec.Cgroup == "" {
+		spec.CgroupParent = h.cfg.CgroupParent
+	}
 	res, _, err := pick(spec)
 	return res, err
 }
@@ -124,17 +174,17 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (Box, Resolution, er
 		return nil, Resolution{}, errors.New("isolation: LocalHostConfig.AgentPath is not set")
 	}
 	who := IdentityFrom(ctx)
-	if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Op: OpAcquire, Policy: spec.Policy, Labels: spec.Labels}); err != nil {
+	if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Op: OpAcquire, Policy: spec.Policy, TargetLabels: spec.Labels}); err != nil {
 		return nil, Resolution{}, err
 	}
-	res, _, err := pick(spec)
+	if spec.CgroupParent == "" && spec.Cgroup == "" {
+		spec.CgroupParent = h.cfg.CgroupParent // before pick: it decides limits.cgroup
+	}
+	res, fresh, err := pick(spec)
 	if err != nil {
 		return nil, Resolution{}, err
 	}
 	spec.Kind = res.Kind
-	if spec.CgroupParent == "" {
-		spec.CgroupParent = h.cfg.CgroupParent
-	}
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -161,7 +211,16 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (Box, Resolution, er
 		_ = st.Release()
 		return nil, Resolution{}, fmt.Errorf("isolation: the box agent did not answer: %w; stderr: %s", berr, stderrOf(st))
 	}
-	b := &localBox{h: h, id: id, spec: spec, pv: st.Provided, owner: who.ID, created: time.Now(),
+	// What THIS box gets (forSpec), not the driver's probe-wide claim.
+	pv := provided(fresh)
+	if err := h.initBox(ctx, scope, pv); err != nil {
+		_ = scope.Close()
+		_ = st.Kill()
+		_ = st.Wait()
+		_ = st.Release()
+		return nil, Resolution{}, fmt.Errorf("isolation: box.init: %w", err)
+	}
+	b := &localBox{h: h, id: id, spec: spec, pv: pv, owner: who.ID, created: time.Now(),
 		st: st, scope: scope, pushed: map[string]bool{}, gone: make(chan struct{}), handles: 1}
 	watch, stop := context.WithCancel(context.Background())
 	b.stop = stop
@@ -215,20 +274,30 @@ func (h *LocalHost) box(id string) *localBox {
 }
 
 // owns is ServeConfig's predicate, for the Host's own calls.
+// The Authorizer, when set, is asked about every one (access.go); Sideways
+// says whether it crosses an owner boundary.
 func (h *LocalHost) owns(ctx context.Context, b *localBox, op string) error {
 	who := IdentityFrom(ctx)
-	if who.Owner || b.owner == "" || who.ID == b.owner {
+	sideways := !(who.Owner || b.owner == "" || who.ID == b.owner)
+	if !sideways && h.cfg.Authorizer == nil {
 		return nil
 	}
+	o := OpSideways
+	if !sideways {
+		o = "box." + op
+	}
 	return authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions,
-		Access{Who: who, Op: OpSideways, Box: b.id, Target: op, Owner: b.owner, Sideways: true, TargetGuarantees: b.pv.Guarantees})
+		Access{Who: who, Link: linkFrom(ctx), Op: o, Box: b.id, Target: op, Owner: b.owner, Sideways: sideways,
+			TargetLabels: b.spec.Labels, TargetGuarantees: b.pv.Guarantees})
 }
 
-func (h *LocalHost) List(ctx context.Context) ([]BoxInfo, error) {
+func (h *LocalHost) List(ctx context.Context, opts ListOptions) ([]BoxInfo, error) {
 	h.mu.Lock()
 	bs := make([]*localBox, 0, len(h.boxes))
 	for _, b := range h.boxes {
-		bs = append(bs, b)
+		if opts.matches(b.spec.Labels) {
+			bs = append(bs, b)
+		}
 	}
 	h.mu.Unlock()
 	out := make([]BoxInfo, 0, len(bs))
@@ -382,7 +451,7 @@ func applyChanges(sc *RemoteScope, dir string, apply func(io.Reader, []string) e
 func (h *LocalHost) Root(ctx context.Context) (Box, error) {
 	who := IdentityFrom(ctx)
 	if !who.Owner {
-		if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Op: OpRootExec, Box: "root", Sideways: true}); err != nil {
+		if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Op: OpRootExec, Box: "root", Sideways: true}); err != nil {
 			return nil, err
 		}
 	}
@@ -527,7 +596,7 @@ type rootBox struct{ *LocalScope }
 
 func (r *rootBox) ID() string { return "root" }
 func (r *rootBox) Info(ctx context.Context) (BoxInfo, error) {
-	return BoxInfo{ID: "root", Provided: Provided{Kind: KindHost, Arch: runtime.GOARCH}, Attached: true}, nil
+	return BoxInfo{ID: "root", Provided: rootProvided(), Attached: true}, nil
 }
 func (r *rootBox) Workspace(ctx context.Context, spec WorkspaceSpec) (Workspace, error) {
 	return nil, fmt.Errorf("isolation: workspaces: %w", ErrNotImplemented)

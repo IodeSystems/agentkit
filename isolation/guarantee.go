@@ -83,9 +83,19 @@ type Policy struct {
 // half of it. A probe is cached for reports and resolution, and repeated
 // at every box start: the cache never grants a Require.
 type Probe struct {
-	Kind       Kind        `json:"kind"`
-	Available  bool        `json:"available"`
-	Reason     string      `json:"reason,omitempty"`
+	Kind      Kind `json:"kind"`
+	Available bool `json:"available"`
+	// Implemented is false for a provider that is named but not built in
+	// this agentkit (a stub, landlock's exec helper): no install makes it
+	// available, so it is never hinted.
+	Implemented bool   `json:"implemented"`
+	Reason      string `json:"reason,omitempty"`
+	// Missing is what this host lacks for the provider to be available, or
+	// to deliver its full set, as names a host can map to its own install
+	// steps without parsing Reason: a binary ("bwrap", "pasta", "nft"), a
+	// device ("/dev/net/tun"), a kernel feature ("userns", "landlock",
+	// "cgroup2"), a sysctl ("sysctl:kernel.apparmor_restrict_unprivileged_userns").
+	Missing    []string    `json:"missing,omitempty"`
 	Version    string      `json:"version,omitempty"`
 	Guarantees []Guarantee `json:"guarantees,omitempty"`
 	// StartCost is the typical time to a running command.
@@ -131,9 +141,13 @@ func (e *UnmetError) Error() string {
 	} else {
 		fmt.Fprintf(&b, "; none is available (%s required)", joinG(e.Require))
 	}
+	// Facts only (Hints is the data a host words): kind, what it adds,
+	// what it lacks here.
 	for _, h := range e.Hints {
-		b.WriteString("\n")
-		b.WriteString(h.String())
+		fmt.Fprintf(&b, "; %s adds %s", h.Kind, joinG(h.Adds))
+		if len(h.Missing) > 0 {
+			fmt.Fprintf(&b, " (missing %s)", strings.Join(h.Missing, ", "))
+		}
 	}
 	return b.String()
 }
@@ -270,8 +284,16 @@ func probeKind(k Kind) Probe {
 	return kp.p
 }
 
+// clearProbes drops the cache: the next probeKind of each kind runs again.
+func clearProbes() {
+	probeMu.Lock()
+	probed = map[Kind]*kindProbe{}
+	probeMu.Unlock()
+}
+
 // Probes is every registered driver's probe on this machine, each run once
-// per process and cached. It is what Capacity.Kinds reports, and the whole
+// per process and cached (until LocalHost.Reprobe, or a pick that finds
+// nothing: command.go). It is what Capacity.Kinds reports, and the whole
 // matrix (dun isolate doctor): it always probes every driver.
 func Probes() []Probe {
 	var out []Probe

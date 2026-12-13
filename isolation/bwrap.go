@@ -32,6 +32,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -64,10 +65,15 @@ func (d bwrapDriver) Probe() Probe { return d.probe(true) }
 func (d bwrapDriver) Reprobe() Probe { return d.probe(false) }
 
 func (bwrapDriver) probe(userns bool) Probe {
-	p := Probe{Kind: KindBwrap, StartCost: 100 * time.Millisecond}
+	p := Probe{Kind: KindBwrap, Implemented: true, StartCost: 100 * time.Millisecond}
+	if runtime.GOOS != "linux" {
+		p.Reason = "bwrap is Linux's"
+		return p
+	}
 	path, err := exec.LookPath("bwrap")
 	if err != nil {
 		p.Reason = "bwrap (bubblewrap) is not installed"
+		p.Missing = []string{"bwrap"}
 		return p
 	}
 	if v, err := bwrapVersion(path); err == nil {
@@ -77,8 +83,10 @@ func (bwrapDriver) probe(userns bool) Probe {
 		// checked by the box's own start
 	} else if out, err := exec.Command(path, "--unshare-user", "--ro-bind", "/", "/", "true").CombinedOutput(); err != nil {
 		p.Reason = "bwrap cannot make a user namespace here: " + strings.TrimSpace(string(out))
+		p.Missing = []string{"userns"}
 		if b, _ := os.ReadFile("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"); strings.TrimSpace(string(b)) == "1" {
 			p.Reason += " (AppArmor restricts unprivileged user namespaces)"
+			p.Missing = append(p.Missing, "sysctl:kernel.apparmor_restrict_unprivileged_userns")
 		}
 		return p
 	}
@@ -91,16 +99,26 @@ func (bwrapDriver) probe(userns bool) Probe {
 	// still runs, and a policy that requires net.policy fails closed.
 	_, perr := exec.LookPath("pasta")
 	_, terr := os.Stat("/dev/net/tun")
+	if perr != nil {
+		p.Missing = append(p.Missing, "pasta")
+	}
+	if terr != nil {
+		p.Missing = append(p.Missing, "/dev/net/tun")
+	}
 	switch {
 	case perr != nil || terr != nil:
 		p.Detail = map[string]string{"net.policy": "needs pasta (passt) and /dev/net/tun"}
 	case findNft() == "":
+		p.Missing = append(p.Missing, "nft")
 		p.Detail = map[string]string{"net.policy": "needs nft (nftables): without it egress leaves the LAN reachable"}
 	default:
 		p.Guarantees = append(p.Guarantees, GNetPolicy)
 	}
+	// Claimed per box, only where a cgroup is placed (forSpec).
 	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err == nil {
 		p.Guarantees = append(p.Guarantees, GLimitsCgroup)
+	} else {
+		p.Missing = append(p.Missing, "cgroup2")
 	}
 	return p
 }

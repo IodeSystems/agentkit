@@ -71,7 +71,7 @@ type stub struct {
 
 func (s stub) Kind() Kind { return s.kind }
 func (s stub) Probe() Probe {
-	return Probe{Kind: s.kind, Reason: s.reason}
+	return Probe{Kind: s.kind, Reason: s.reason} // not Implemented: never hinted
 }
 func (s stub) Command(context.Context, Spec, ExecSpec) (*OneShot, error) {
 	return nil, &UnavailableError{Kind: s.kind, Reason: s.reason}

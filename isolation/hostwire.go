@@ -70,18 +70,28 @@ func WithSession(ctx context.Context, session string) context.Context {
 
 type sessionKey struct{}
 
-// ServeHostConfig is a served Host's decisions on the link.
+// ServeHostConfig is a served Host's link-side settings. Its decisions are
+// the host's: ServeHost asks the Authorizer of the Host it serves (a
+// LocalHost's LocalHostConfig.Authorizer), so there is one to set and none
+// to forget. A Host with none (not a LocalHost) is the fail-closed default.
 type ServeHostConfig struct {
-	Authorizer Authorizer
-	Decisions  *Decisions
-	// Record receives the served scopes' access events (nil: none kept).
-	Record func(Event) Event
+	// Events is the record the served scopes' access events are kept in
+	// (ServeConfig.Events; nil: none kept).
+	Events func(Event) Event
+}
+
+// authorizerOf is the Authorizer a Host decides with, when it has one.
+type authorizerOf interface {
+	authorizer() (Authorizer, *Decisions)
 }
 
 // ServeHost answers link's calls from h. It returns at once; the link
 // serves until it closes, and then its handles are closed.
 func ServeHost(rw io.ReadWriteCloser, link Identity, h Host, cfg ServeHostConfig) *Peer {
 	s := &hostServer{h: h, cfg: cfg, link: link, handles: map[string]*hostHandle{}}
+	if a, ok := h.(authorizerOf); ok {
+		s.az, s.ds = a.authorizer()
+	}
 	p := Accept(rw, "host", link, s.handle)
 	go func() {
 		<-p.Done()
@@ -100,6 +110,8 @@ type hostServer struct {
 	h    Host
 	cfg  ServeHostConfig
 	link Identity
+	az   Authorizer
+	ds   *Decisions
 
 	mu      sync.Mutex
 	handles map[string]*hostHandle
@@ -120,17 +132,20 @@ func (s *hostServer) who(as string) (Identity, error) {
 	if !s.link.Owner {
 		return Identity{}, fmt.Errorf("%w: only the owner's link may act as a session", ErrDenied)
 	}
-	return Identity{ID: as}, nil
+	// Namespaced, so a session can never be mistaken for a link's
+	// identity ("unix:<uid>"), whatever it is called.
+	return Identity{ID: "session:" + as}, nil
 }
 
 type hostParams struct {
-	As      string `json:"as,omitempty"`
-	Spec    *Spec  `json:"spec,omitempty"`
-	ID      string `json:"id,omitempty"`
-	Handle  string `json:"handle,omitempty"`
-	Discard bool   `json:"discard,omitempty"`
-	Apply   string `json:"apply,omitempty"` // the client's token for host.apply
-	Limits  Limits `json:"limits,omitzero"`
+	As      string       `json:"as,omitempty"`
+	Spec    *Spec        `json:"spec,omitempty"`
+	ID      string       `json:"id,omitempty"`
+	Handle  string       `json:"handle,omitempty"`
+	Discard bool         `json:"discard,omitempty"`
+	Apply   string       `json:"apply,omitempty"` // the client's token for host.apply
+	Limits  Limits       `json:"limits,omitzero"`
+	List    *ListOptions `json:"list,omitempty"`
 }
 
 type openResult struct {
@@ -167,7 +182,7 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 	if err != nil {
 		return nil, err
 	}
-	hctx := WithIdentity(ctx, who)
+	hctx := withLink(WithIdentity(ctx, who), s.link)
 	switch method {
 	case "host.capacity":
 		return s.h.Capacity(hctx)
@@ -185,7 +200,7 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 			return nil, errors.New("isolation: no spec")
 		}
 		// The box outlives this call: the link's handles end it, not ctx.
-		b, res, err := s.h.Acquire(WithIdentity(context.WithoutCancel(ctx), who), *in.Spec)
+		b, res, err := s.h.Acquire(withLink(WithIdentity(context.WithoutCancel(ctx), who), s.link), *in.Spec)
 		if err != nil {
 			return nil, err
 		}
@@ -203,7 +218,11 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 		}
 		return s.keep(hctx, b, who, true, nil)
 	case "host.list":
-		all, err := s.h.List(hctx)
+		var opts ListOptions
+		if in.List != nil {
+			opts = *in.List
+		}
+		all, err := s.h.List(hctx, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -277,7 +296,7 @@ func (s *hostServer) keep(ctx context.Context, b Box, who Identity, root bool, r
 	}
 	cfg := ServeConfig{Scope: b, Tree: b, Box: info.ID, Owner: info.Owner, Root: root,
 		Labels: info.Spec.Labels, Guarantees: info.Provided.Guarantees,
-		Authorizer: s.cfg.Authorizer, Decisions: s.cfg.Decisions, Record: s.cfg.Record}
+		Authorizer: s.az, Decisions: s.ds, Events: s.cfg.Events}
 	w := who
 	s.mu.Lock()
 	s.next++
@@ -296,6 +315,12 @@ type RemoteHostOptions struct {
 	OnBoxGone func(id string)
 	// OnReconnect is told after each redial and reopen.
 	OnReconnect func()
+	// NoRedial: the first drop is final (aw4: its daemon owns reconnect,
+	// one layer per link). Every box then returns ErrGone, and OnBoxGone
+	// is told for each; the host's own calls fail with the dropped link's
+	// error. The boxes themselves live on at the host, per their orphan
+	// timers, for a NEW RemoteHost to Open.
+	NoRedial bool
 }
 
 // RemoteHost is a Host over a link it redials.
@@ -360,6 +385,22 @@ func (rh *RemoteHost) handle(ctx context.Context, p *Peer, method string, raw js
 // watch redials when p drops, with jittered backoff, then reopens every box.
 func (rh *RemoteHost) watch(p *Peer) {
 	<-p.Done()
+	if rh.opts.NoRedial {
+		rh.mu.Lock()
+		bs := make([]*remoteBox, 0, len(rh.boxes))
+		for b := range rh.boxes {
+			bs = append(bs, b)
+		}
+		rh.boxes = map[*remoteBox]bool{}
+		rh.mu.Unlock()
+		for _, b := range bs {
+			b.conn.Store(&scopeConn{p: p, err: goneError{b.id}})
+			if rh.opts.OnBoxGone != nil {
+				rh.opts.OnBoxGone(b.id)
+			}
+		}
+		return
+	}
 	delay := time.Second
 	for {
 		rh.mu.Lock()
@@ -463,9 +504,9 @@ func (rh *RemoteHost) Root(ctx context.Context) (Box, error) {
 	return rh.track(p, out, rh.as(ctx), true), nil
 }
 
-func (rh *RemoteHost) List(ctx context.Context) ([]BoxInfo, error) {
+func (rh *RemoteHost) List(ctx context.Context, opts ListOptions) ([]BoxInfo, error) {
 	var out []BoxInfo
-	return out, rh.peer().Call(ctx, "host.list", hostParams{As: rh.as(ctx)}, &out)
+	return out, rh.peer().Call(ctx, "host.list", hostParams{As: rh.as(ctx), List: &opts}, &out)
 }
 
 // Release runs opts.Apply HERE: the host calls back with each pushed

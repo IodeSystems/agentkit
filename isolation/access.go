@@ -27,17 +27,29 @@ type Identity struct {
 // Access is one operation the Authorizer is asked about, with the whole
 // context an implementor's grant needs.
 type Access struct {
+	// Who is the identity the call is decided as: a session the owner's
+	// link acts as ("session:<id>", RemoteHost's WithSession), else the
+	// link's own.
 	Who Identity `json:"who"`
-	// Labels are the caller's session labels (its box's or workspace's),
-	// for a grant scoped to a session or project.
-	Labels    map[string]string `json:"labels,omitempty"`
-	Op        string            `json:"op"` // the wire method, or one of the Op* below
-	Box       string            `json:"box,omitempty"`
-	Workspace string            `json:"workspace,omitempty"`
+	// Link is the transport's identity ("unix:<uid>", a securelink key):
+	// the same as Who for a call that names no session. A grant can tell
+	// a session on the owner's link from another uid's link only by it.
+	Link Identity `json:"link"`
+	// TargetLabels are the labels of the box the call reaches (for an
+	// acquire, the Spec's): a grant scoped to a project matches on them.
+	// agentkit knows no labels of the CALLER's; the host maps Who's
+	// session to its own.
+	TargetLabels map[string]string `json:"target_labels,omitempty"`
+	Op           string            `json:"op"` // the wire method, or one of the Op* below
+	Box          string            `json:"box,omitempty"`
+	Workspace    string            `json:"workspace,omitempty"`
 	// Target is the path, address, job, endpoint or server the call names.
 	Target string `json:"target,omitempty"`
-	// Owner is who owns the target (the box's or endpoint's owner id);
-	// Sideways is set when it is not the caller.
+	// Owner is who owns the target (the box's or endpoint's owner id).
+	// Sideways is set when the call crosses an owner boundary: the target
+	// is another session's, or it is the root box and Who is not the
+	// host's owner. With no Authorizer, exactly the Sideways calls are
+	// denied.
 	Owner    string `json:"owner,omitempty"`
 	Sideways bool   `json:"sideways,omitempty"`
 	// CallerGuarantees and TargetGuarantees are what each side is isolated
@@ -83,10 +95,14 @@ type Decision struct {
 // Authorizer is the ONE decision hook: configuration and behaviour
 // (grants, once/always/no, project or global scopes, asking a person) are
 // the implementor's (dun, aw4); this package only asks, enforces the
-// answer and records it. With no Authorizer configured, every SIDEWAYS
-// access (another owner's target, the root box from a non-owner link, a
-// project MCP server) is denied, and same-owner operations pass: it fails
-// closed.
+// answer and records it. It is set once, on LocalHostConfig: ServeHost
+// asks the served host's.
+//
+// When one is configured it is asked about EVERY gated call, same-owner
+// ones included (a host may meter or record them); Access.Sideways says
+// whether the call crosses an owner boundary, so "the owner's own calls
+// pass" is `if !a.Sideways { allow }`. With none configured, every
+// Sideways call is denied and the rest pass: it fails closed.
 type Authorizer func(ctx context.Context, a Access) (Decision, error)
 
 // Decisions holds Pending decisions until the implementor answers them.

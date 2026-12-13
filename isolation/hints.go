@@ -57,38 +57,42 @@ func HostDistro() Distro {
 // is reports whether d is family or is like it.
 func (d Distro) is(family string) bool { return d.ID == family || slices.Contains(d.Like, family) }
 
-// Hint is one provider's offer: the guarantees it would add, and the steps
-// to get it here.
+// Hint is one provider's offer: the guarantees it would add, and the facts
+// to get it here. It is data only, with no wording of the library's: the
+// host words it (dun's doctor, aw4's), from Available, Missing and Distro,
+// and may replace Install/Notes/Check with its own table (ResolveWith).
+// Only a provider that is built and runs on this OS is hinted.
 type Hint struct {
 	Kind Kind        `json:"kind"`
 	Adds []Guarantee `json:"adds"`
 	// Available is set when the provider is already usable here (it lost on
 	// rank or the policy's Providers list): no install, just choose it.
-	Available bool     `json:"available,omitempty"`
-	Reason    string   `json:"reason,omitempty"`
-	Install   []string `json:"install,omitempty"`
-	Notes     []string `json:"notes,omitempty"`
-	Check     string   `json:"check,omitempty"`
+	Available bool `json:"available,omitempty"`
+	// Missing is the probe's (Probe.Missing): what to install or enable.
+	Missing []string `json:"missing,omitempty"`
+	// Distro is the host the steps are for.
+	Distro Distro `json:"distro"`
+	// Reason is the probe's own account, for a log, not a sentence to show.
+	Reason  string   `json:"reason,omitempty"`
+	Install []string `json:"install,omitempty"`
+	Notes   []string `json:"notes,omitempty"`
+	Check   string   `json:"check,omitempty"`
 }
 
-func (h Hint) String() string {
-	var b strings.Builder
-	b.WriteString(string(h.Kind) + " would add " + joinG(h.Adds))
-	if h.Available {
-		b.WriteString(" (available here: name it in the policy's providers)")
-	} else if h.Reason != "" {
-		b.WriteString(" (" + h.Reason + ")")
+// kindOS is the OS family each provider runs on: a hint never offers one
+// that cannot run here (lima on Linux, bwrap on macOS).
+var kindOS = map[Kind]string{
+	KindLandlock: "linux", KindBwrap: "linux", KindDocker: "linux",
+	KindLima: "darwin", KindSeatbelt: "darwin",
+}
+
+// runsOn reports whether k runs on d.
+func runsOn(k Kind, d Distro) bool {
+	os, ok := kindOS[k]
+	if !ok {
+		return true
 	}
-	for _, s := range h.Install {
-		b.WriteString("\n  install:  " + s)
-	}
-	for _, s := range h.Notes {
-		b.WriteString("\n  note:     " + s)
-	}
-	if h.Check != "" {
-		b.WriteString("\n  check:    " + h.Check)
-	}
-	return b.String()
+	return (os == "darwin") == (d.ID == "darwin")
 }
 
 // kindCan is what each provider delivers where it runs at its best: what a
@@ -173,10 +177,10 @@ func hintsFor(picked Kind, want []Guarantee, probes []Probe, d Distro, steps []I
 	}
 	var out []Hint
 	for _, p := range probes {
-		if p.Kind == picked || p.Kind == KindHost {
+		if p.Kind == picked || p.Kind == KindHost || !p.Implemented || !runsOn(p.Kind, d) {
 			continue
 		}
-		h := Hint{Kind: p.Kind, Available: p.Available}
+		h := Hint{Kind: p.Kind, Available: p.Available, Distro: d}
 		can := kindCan[p.Kind]
 		if p.Available {
 			can = p.Guarantees
@@ -191,6 +195,7 @@ func hintsFor(picked Kind, want []Guarantee, probes []Probe, d Distro, steps []I
 		}
 		if !p.Available {
 			h.Reason = p.Reason
+			h.Missing = slices.Clone(p.Missing)
 			for _, s := range steps {
 				if s.Kind == p.Kind && s.matches(d) {
 					h.Install = append(h.Install, s.Install...)

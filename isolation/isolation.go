@@ -149,6 +149,23 @@ func (s Spec) Redacted() Spec {
 	return s
 }
 
+// ListOptions selects Host.List's boxes, on the serving side.
+type ListOptions struct {
+	// Labels: only boxes whose Spec.Labels hold every one of these
+	// key=value pairs. Empty: every box.
+	Labels map[string]string `json:"labels,omitempty"`
+}
+
+// matches reports whether labels hold every pair of o's.
+func (o ListOptions) matches(labels map[string]string) bool {
+	for k, v := range o.Labels {
+		if got, ok := labels[k]; !ok || got != v {
+			return false
+		}
+	}
+	return true
+}
+
 // Provided is what a box (or one run) was actually delivered by: recorded on
 // BoxInfo, ExitStatus and OneShot, so a downgrade is never silent. Whether
 // an engine refuses a result on it is the engine's decision.
@@ -251,7 +268,9 @@ type Host interface {
 	// the provider cannot enforce, and nothing runs. A Prefer miss runs,
 	// with Hints in the Resolution.
 	Acquire(ctx context.Context, spec Spec) (Box, Resolution, error)
-	List(ctx context.Context) ([]BoxInfo, error)
+	// List is the live boxes opts selects: all of them for the host's
+	// owner, the caller's own for a session.
+	List(ctx context.Context, opts ListOptions) ([]BoxInfo, error)
 	// Open reattaches to a live box, stopping its orphan timer.
 	Open(ctx context.Context, id string) (Box, error)
 	// Release kills everything in the box (proc.reap), jobs included,

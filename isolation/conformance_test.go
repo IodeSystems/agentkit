@@ -240,7 +240,7 @@ func TestConformanceEventsAndMCP(t *testing.T) {
 func TestASidewaysCallerIsDeniedWithNoAuthorizerAndRecorded(t *testing.T) {
 	l := newLocal(t)
 	var denied []string
-	cfg := ServeConfig{Scope: l, Owner: "session-a", Record: func(e Event) Event {
+	cfg := ServeConfig{Scope: l, Owner: "session-a", Events: func(e Event) Event {
 		if e.Denied != "" {
 			denied = append(denied, e.Access.Op)
 		}
@@ -266,7 +266,7 @@ func TestASidewaysCallerIsDeniedWithNoAuthorizerAndRecorded(t *testing.T) {
 func TestTheRootBoxRunsOnlyForTheOwnerOrAnAllow(t *testing.T) {
 	l := newLocal(t)
 	var unconfined int
-	cfg := ServeConfig{Scope: l, Root: true, Record: func(e Event) Event {
+	cfg := ServeConfig{Scope: l, Root: true, Events: func(e Event) Event {
 		if e.Unconfined && e.Denied == "" {
 			unconfined++
 		}

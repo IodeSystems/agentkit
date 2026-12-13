@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"time"
 )
 
 // OneShot is one exec in a box of its own, as an *exec.Cmd.
@@ -87,8 +88,44 @@ type Reprober interface {
 }
 
 // pick resolves spec's provider and re-probes it: what Create and Command
-// share.
+// share. When nothing here meets spec, the probe cache may be stale (bwrap
+// installed after the host agent started: dun-agent lives for days), so
+// it is cleared and the pick retried once, at most once a minute
+// (autoReprobe): a host that keeps asking for what it lacks does not
+// re-probe every time.
 func pick(spec Spec) (Resolution, Probe, error) {
+	res, p, err := pickOnce(spec)
+	var ue *UnavailableError
+	var me *UnmetError
+	if (errors.As(err, &ue) || errors.As(err, &me)) && autoReprobe() {
+		clearProbes()
+		return pickOnce(spec)
+	}
+	return res, p, err
+}
+
+var (
+	autoMu   sync.Mutex
+	lastAuto time.Time
+	// clock is time.Now; a test moves it.
+	clock = time.Now
+)
+
+// autoReprobeEvery is how often a miss may clear the probe cache.
+const autoReprobeEvery = time.Minute
+
+func autoReprobe() bool {
+	autoMu.Lock()
+	defer autoMu.Unlock()
+	now := clock()
+	if !lastAuto.IsZero() && now.Sub(lastAuto) < autoReprobeEvery {
+		return false
+	}
+	lastAuto = now
+	return true
+}
+
+func pickOnce(spec Spec) (Resolution, Probe, error) {
 	var pol Policy
 	switch {
 	case spec.Policy != nil:
@@ -107,7 +144,11 @@ func pick(spec Spec) (Resolution, Probe, error) {
 		// An explicit kind is the policy's only provider.
 		pol.Providers = []Kind{spec.Kind}
 	}
-	res, err := Resolve(pol, probesFor(pol), hostDistro())
+	probes := probesFor(pol)
+	for i := range probes {
+		probes[i] = forSpec(probes[i], spec)
+	}
+	res, err := Resolve(pol, probes, hostDistro())
 	if err != nil {
 		return Resolution{}, Probe{}, err
 	}
@@ -119,6 +160,7 @@ func pick(spec Spec) (Resolution, Probe, error) {
 		fresh = d.Probe()
 	}
 	fresh.Kind = res.Kind
+	fresh = forSpec(fresh, spec)
 	if !fresh.Available {
 		return Resolution{}, Probe{}, &UnavailableError{Kind: res.Kind, Reason: fresh.Reason}
 	}

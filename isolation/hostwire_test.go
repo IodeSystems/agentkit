@@ -152,16 +152,16 @@ func TestTheHostWorksOverALink(t *testing.T) {
 	if out := runIn(t, b, "echo in-box"); out != "in-box\n" {
 		t.Errorf("%q", out)
 	}
-	if info, err := b.Info(ctx); err != nil || info.Owner != "session-a" {
+	if info, err := b.Info(ctx); err != nil || info.Owner != "session:session-a" {
 		t.Errorf("info %+v %v", info, err)
 	}
-	if ls, _ := rh.List(ctx); len(ls) != 1 || ls[0].ID != b.ID() {
+	if ls, _ := rh.List(ctx, ListOptions{}); len(ls) != 1 || ls[0].ID != b.ID() {
 		t.Errorf("list %+v", ls)
 	}
 	if err := rh.Release(ctx, b.ID(), ReleaseOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if ls, _ := rh.List(ctx); len(ls) != 0 {
+	if ls, _ := rh.List(ctx, ListOptions{}); len(ls) != 0 {
 		t.Errorf("listed after release: %+v", ls)
 	}
 }
@@ -224,7 +224,7 @@ func TestANewClientRecoversTheBoxByLabelsOverTheLink(t *testing.T) {
 	old.Close() // the old dund is gone
 
 	fresh := remoteHost(t, l, RemoteHostOptions{As: "session-a"})
-	ls, err := fresh.List(t.Context())
+	ls, err := fresh.List(t.Context(), ListOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,14 +286,14 @@ func TestSessionsOnOneOwnerLinkCannotReachEachOthersBoxes(t *testing.T) {
 	if err := rh.Release(bctx, box.ID(), ReleaseOptions{Discard: true}); !errors.Is(err, ErrDenied) {
 		t.Errorf("b released a's box: %v", err)
 	}
-	if ls, _ := rh.List(bctx); len(ls) != 0 {
+	if ls, _ := rh.List(bctx, ListOptions{}); len(ls) != 0 {
 		t.Errorf("b lists a's box: %+v", ls)
 	}
 	if _, err := rh.Root(bctx); !errors.Is(err, ErrDenied) {
 		t.Errorf("a session reached the root box: %v", err)
 	}
 	// No session: the person, who owns everything.
-	if ls, _ := rh.List(t.Context()); len(ls) != 1 {
+	if ls, _ := rh.List(t.Context(), ListOptions{}); len(ls) != 1 {
 		t.Errorf("the owner's list: %+v", ls)
 	}
 	if r, err := rh.Root(t.Context()); err != nil {
@@ -342,7 +342,7 @@ func TestReleaseOverTheLinkAppliesOnTheClientAndKeepsTheBoxOnFailure(t *testing.
 	if err == nil {
 		t.Fatal("a failed Apply released the box")
 	}
-	if ls, _ := rh.List(t.Context()); len(ls) != 1 {
+	if ls, _ := rh.List(t.Context(), ListOptions{}); len(ls) != 1 {
 		t.Fatalf("the box was not kept: %+v", ls)
 	}
 	var n int64

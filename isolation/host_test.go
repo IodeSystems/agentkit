@@ -157,7 +157,7 @@ func TestReleaseReapsARunningJobAndASetsidEscapee(t *testing.T) {
 	if hostHasProcess(m) {
 		t.Error("the setsid escapee outlived Release")
 	}
-	if ls, _ := h.List(t.Context()); len(ls) != 0 {
+	if ls, _ := h.List(t.Context(), ListOptions{}); len(ls) != 0 {
 		t.Errorf("listed after release: %+v", ls)
 	}
 }
@@ -181,7 +181,7 @@ func TestTheMainJobsExitReleasesItsBox(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(home, "was-here")); err != nil {
 		t.Errorf("the session's HOME write did not land: %v", err)
 	}
-	if ls, _ := h.List(t.Context()); len(ls) != 0 {
+	if ls, _ := h.List(t.Context(), ListOptions{}); len(ls) != 0 {
 		t.Errorf("listed after the main job exited: %+v", ls)
 	}
 }
@@ -224,7 +224,7 @@ func TestDroppingAClientAndReopeningKeepsTheMainJobRunning(t *testing.T) {
 	id, job := b.ID(), p.ID()
 	b.Close() // dund goes away
 	evs.waitFor(t, "box.orphan", id)
-	if ls, _ := h.List(t.Context()); len(ls) != 1 || ls[0].Attached {
+	if ls, _ := h.List(t.Context(), ListOptions{}); len(ls) != 1 || ls[0].Attached {
 		t.Fatalf("want one detached box: %+v", ls)
 	}
 	b2, err := h.Open(WithIdentity(t.Context(), me), id) // the new dund
@@ -273,7 +273,7 @@ func TestABoxIsRecoveredByItsLabels(t *testing.T) {
 	h, _ := newTestHost(t, LocalHostConfig{Orphan: time.Hour})
 	b := acquire(t, h, Spec{Labels: map[string]string{"session": "s-42", "project": "dun"}})
 	b.Close()
-	ls, _ := h.List(t.Context())
+	ls, _ := h.List(t.Context(), ListOptions{})
 	i := slices.IndexFunc(ls, func(bi BoxInfo) bool { return bi.Spec.Labels["session"] == "s-42" })
 	if i < 0 {
 		t.Fatalf("not listed by label: %+v", ls)

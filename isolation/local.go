@@ -27,6 +27,10 @@ type LocalConfig struct {
 	Dir string
 	// RingSize is a background job's kept output; 0 is DefaultRingSize.
 	RingSize int
+	// Provided is what the scope is isolated by, stamped on every
+	// ExitStatus: a box agent gets it from its host (box.init), the root
+	// box is KindHost.
+	Provided Provided
 	// MCP is the scope's configured servers.
 	MCP []MCPServer
 	// Allow is the fs path policy (nil: whatever the box lets the agent
@@ -53,10 +57,20 @@ type LocalScope struct {
 func NewLocalScope(cfg LocalConfig) *LocalScope {
 	s := &LocalScope{localFS: &localFS{allow: cfg.Allow}, rec: newRecord(), mcp: cfg.MCP}
 	s.exec = newExecEngine(cfg.Env, cfg.Dir, func(ev Event) { s.rec.add(ev) })
-	if cfg.RingSize > 0 {
-		s.exec.ring = cfg.RingSize
-	}
+	s.apply(BoxAgentConfig{RingSize: cfg.RingSize, Provided: cfg.Provided})
 	return s
+}
+
+// apply sets what a BoxAgentConfig carries; zero fields keep theirs.
+func (s *LocalScope) apply(c BoxAgentConfig) {
+	s.exec.mu.Lock()
+	defer s.exec.mu.Unlock()
+	if c.RingSize > 0 {
+		s.exec.ring = c.RingSize
+	}
+	if c.Provided.Kind != "" {
+		s.exec.provided = c.Provided
+	}
 }
 
 func (s *LocalScope) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
