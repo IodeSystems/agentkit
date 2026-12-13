@@ -100,9 +100,9 @@ func runsOn(k Kind, d Distro) bool {
 // hint may promise. A probe says what it delivers HERE.
 var kindCan = map[Kind][]Guarantee{
 	KindLandlock: {GFSWriteScoped, GFSGitRO, GCacheNoPoison, GNetTCPPorts, GLimitsCgroup, GEnvClean, GLinuxSame},
-	KindBwrap:    {GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GNetDomains, GLimitsCgroup, GEnvClean, GLinuxSame, GDevGPU, GDevGPUScoped},
-	KindDocker:   {GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GNetDomains, GLimitsCgroup, GEnvClean, GLinuxSame, GDevGPU, GDevGPUScoped},
-	KindLima:     {GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GLimitsCgroup, GEnvClean, GLinuxSame},
+	KindBwrap:    {GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GNetDomains, GLimitsCgroup, GEnvClean, GLinuxSame, GDevGPU, GDevGPUScoped, GProcSyscalls},
+	KindDocker:   {GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GNetDomains, GLimitsCgroup, GEnvClean, GLinuxSame, GDevGPU, GDevGPUScoped, GProcSyscalls},
+	KindLima:     {GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GLimitsCgroup, GEnvClean, GLinuxSame, GProcSyscalls},
 	KindSeatbelt: {GFSWriteScoped, GFSGitRO, GCacheNoPoison, GEnvClean},
 }
 

@@ -83,6 +83,7 @@ func NewLocalScope(cfg LocalConfig) *LocalScope {
 	s := &LocalScope{localFS: &localFS{allow: cfg.Allow, secretDir: sd}, rec: newRecord(), mcp: cfg.MCP, resParent: cfg.resourcesParent}
 	s.exec = newExecEngine(cfg.Env, cfg.Dir, func(ev Event) { s.rec.add(ev) })
 	s.exec.secretDir, s.exec.record = sd, &s.rec.secrets
+	s.exec.recordEv = s.rec.add
 	_ = s.apply(BoxAgentConfig{RingSize: cfg.RingSize, Provided: cfg.Provided})
 	return s
 }
@@ -318,6 +319,7 @@ func (p *procRWC) Close() error {
 // Close ends every process the scope started, jobs included.
 func (s *LocalScope) Close() error {
 	s.exec.killAll()
+	s.exec.sys.close()
 	s.mu.Lock()
 	files := s.secretFiles
 	s.secretFiles = nil
