@@ -283,6 +283,12 @@ func kvLines(m map[string]string) []string {
 // resource, and says so at the first.
 func factsDir(parent string) string {
 	if parent != "" {
+		// The parent is the test's, and macOS's /tmp is a link to
+		// /private/tmp: resolved here, so writeFacts' check that the
+		// directory is not a link sees the real path.
+		if p, err := filepath.EvalSymlinks(parent); err == nil {
+			parent = p
+		}
 		d, err := os.MkdirTemp(parent, "res-")
 		if err != nil {
 			return ""

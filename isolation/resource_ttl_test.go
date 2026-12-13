@@ -437,11 +437,17 @@ func TestTheResourceCallsCrossTheWire(t *testing.T) {
 	p := newFakeRes("db")
 	p.slots, p.retry = 1, 7*time.Second
 	secret := "pw-" + genSecret(t)
-	p.facts = func(req ResourceRequest) ResourceFacts {
-		return ResourceFacts{Env: map[string]string{"PGUSER": "u"}, Secrets: map[string]string{"PGPASSWORD": secret}}
-	}
 	h, d, _ := resHost(t, map[string]ResourceRegistration{"db": {Provider: p, DefaultTTL: time.Hour}}, nil)
-	needSecretsTmpfs(t)
+	// A secret needs a tmpfs for its file; without one (macOS) the rest
+	// still crosses.
+	secrets := isTmpfs(os.Getenv(testResourcesDirEnv))
+	p.facts = func(req ResourceRequest) ResourceFacts {
+		f := ResourceFacts{Env: map[string]string{"PGUSER": "u"}}
+		if secrets {
+			f.Secrets = map[string]string{"PGPASSWORD": secret}
+		}
+		return f
+	}
 	var wire wireBuf
 	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
 		a, b := net.Pipe()
@@ -462,7 +468,7 @@ func TestTheResourceCallsCrossTheWire(t *testing.T) {
 	if err != nil || f.Env["PGUSER"] != "u" || f.Expires.IsZero() {
 		t.Fatalf("acquire: %+v %v", f, err)
 	}
-	if out := runIn(t, b, `echo "$PGPASSWORD"`); strings.Contains(out, secret) || !strings.Contains(out, "***") {
+	if out := runIn(t, b, `echo "$PGPASSWORD"`); secrets && (strings.Contains(out, secret) || !strings.Contains(out, "***")) {
 		t.Fatalf("over the wire, the exec's output: %q", out)
 	}
 	held, err := b.Resources(sess)
