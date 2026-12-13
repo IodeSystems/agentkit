@@ -416,3 +416,138 @@ func TestEveryAddressLocalhostMeansIsGatedAsADial(t *testing.T) {
 		t.Errorf("gated %q, got %+v: both addresses are asked, and one denied denies the ref", dials, got[0])
 	}
 }
+
+// An HTTPProbe's HEAD must go where the server is: Vite on a Mac listens
+// on ::1 only, so a HEAD sent to 127.0.0.1 for "localhost" would read a
+// live dev server as "no http response". By the listener table (the HEAD
+// dials the listed address) and by the connect fallback (each candidate).
+func TestAnHTTPProbeReachesADevServerOnIPv6LoopbackOnly(t *testing.T) {
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("no ::1 here: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead || r.URL.Path != "/app" {
+			w.WriteHeader(http.StatusTeapot)
+		}
+	}))
+	srv.Listener.Close()
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(srv.Close)
+	port := ln.Addr().(*net.TCPAddr).Port
+	want := "[::1]:" + strconv.Itoa(port)
+	check := func(t *testing.T) {
+		l, _ := lookupScope(t, nil)
+		got, err := l.Lookup(t.Context(), []string{"http://localhost:" + strconv.Itoa(port) + "/app"}, LookupOptions{HTTPProbe: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got[0].Kind != FoundHTTP || !got[0].Probed || got[0].Addr != want {
+			t.Errorf("a ::1-only http server: %+v (want http, probed, %s)", got[0], want)
+		}
+	}
+	t.Run("table", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("the listener table is Linux's")
+		}
+		check(t)
+	})
+	t.Run("connect", func(t *testing.T) {
+		noTable(t)
+		check(t)
+	})
+}
+
+// countFS counts every fs call a path lookup makes, and the policy's asks.
+func countFS(t *testing.T) *int {
+	t.Helper()
+	var mu sync.Mutex
+	n := new(int)
+	st, ls, rl := lookupStat, lookupLstat, lookupReadlink
+	lookupStat = func(p string) (os.FileInfo, error) { mu.Lock(); *n++; mu.Unlock(); return st(p) }
+	lookupLstat = func(p string) (os.FileInfo, error) { mu.Lock(); *n++; mu.Unlock(); return ls(p) }
+	lookupReadlink = func(p string) (string, error) { mu.Lock(); *n++; mu.Unlock(); return rl(p) }
+	t.Cleanup(func() { lookupStat, lookupLstat, lookupReadlink = st, ls, rl })
+	return n
+}
+
+// dun: a desk links only paths in the session's tree. A path outside
+// Within is denied from its spelling alone: no stat, no policy ask, so
+// nothing about it (not even whether it exists) is learned.
+func TestAPathOutsideWithinIsDeniedWithoutTouchingTheFilesystem(t *testing.T) {
+	asked := 0
+	s, dir := lookupScope(t, func(string, bool) error { asked++; return nil })
+	n := countFS(t)
+	for _, ref := range []string{"/etc/hostname", "/etc/hostname:3", "file:///etc/hostname", "~/../../etc/hostname", "../../../etc/hostname"} {
+		got, err := s.Lookup(t.Context(), []string{ref}, LookupOptions{Within: []string{dir}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got[0] != (Found{Ref: ref, Reason: "denied"}) {
+			t.Errorf("%s: %+v, want only denied", ref, got[0])
+		}
+	}
+	if *n != 0 || asked != 0 {
+		t.Errorf("a path outside Within cost %d fs calls and %d policy asks, want none", *n, asked)
+	}
+}
+
+// A symlink inside the tree that points out is denied, whether its target
+// exists or not: the target is checked before it is looked at.
+func TestASymlinkOutOfWithinIsDeniedWhetherOrNotItsTargetExists(t *testing.T) {
+	s, dir := lookupScope(t, nil)
+	tree := filepath.Join(dir, "tree")
+	os.MkdirAll(filepath.Join(tree, "src"), 0o755)
+	os.WriteFile(filepath.Join(tree, "src", "main.go"), []byte("package main\n"), 0o644)
+	outside := resolvedTemp(t)
+	os.WriteFile(filepath.Join(outside, "secret"), []byte("s"), 0o600)
+	os.Symlink(filepath.Join(outside, "secret"), filepath.Join(tree, "there"))
+	os.Symlink(filepath.Join(outside, "missing"), filepath.Join(tree, "gone"))
+	os.Symlink(outside, filepath.Join(tree, "dir"))
+	os.Symlink("src", filepath.Join(tree, "inner")) // stays inside
+	opts := LookupOptions{Within: []string{tree}, Dir: tree}
+	got, err := s.Lookup(t.Context(), []string{"there", "gone", "dir/secret", "inner/main.go:4", "src/main.go", "src/nope.go"}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if got[i].Kind != "" || got[i].Reason != "denied" || got[i].Path != "" {
+			t.Errorf("%s: %+v, want denied", got[i].Ref, got[i])
+		}
+	}
+	if got[3].Kind != FoundFile || got[3].Line != 4 || got[3].Path != filepath.Join(tree, "src", "main.go") {
+		t.Errorf("a link that stays inside: %+v", got[3])
+	}
+	if got[4].Kind != FoundFile {
+		t.Errorf("a path inside: %+v", got[4])
+	}
+	if got[5].Kind != "" || got[5].Reason != "not found" {
+		t.Errorf("a missing path inside may say so: %+v", got[5])
+	}
+}
+
+// Empty Within is the box's whole view, as before it existed.
+func TestAnEmptyWithinKeepsTheWholeView(t *testing.T) {
+	s, _ := lookupScope(t, nil)
+	outside := resolvedTemp(t)
+	os.WriteFile(filepath.Join(outside, "f"), []byte("x"), 0o644)
+	got, err := s.Lookup(t.Context(), []string{filepath.Join(outside, "f")}, LookupOptions{})
+	if err != nil || got[0].Kind != FoundFile {
+		t.Errorf("%+v %v", got, err)
+	}
+}
+
+// Within travels with the batch: a remote caller's roots bind the box.
+func TestWithinBindsALookupOverTheLink(t *testing.T) {
+	l, dir := lookupScope(t, nil)
+	os.WriteFile(filepath.Join(dir, "f"), []byte("x"), 0o644)
+	r := scopes()["remote"](t, Identity{ID: "session-a"}, ServeConfig{Scope: l, Owner: "session-a"})
+	got, err := r.Lookup(t.Context(), []string{"/etc/hostname", filepath.Join(dir, "f")}, LookupOptions{Within: []string{dir}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0].Reason != "denied" || got[1].Kind != FoundFile {
+		t.Errorf("over the link: %+v", got)
+	}
+}

@@ -56,6 +56,16 @@ type LookupOptions struct {
 	// HTTPProbe sends a HEAD to each http ref found listening, through the
 	// scope's Dial (gated as net.dial), bounded per ref and per batch.
 	HTTPProbe bool `json:"http_probe,omitempty"`
+	// Within, when set, are absolute roots in the box's namespace: a path
+	// ref outside every one is answered Kind "" Reason "denied", decided
+	// from the path alone (after ~, Dir, file:// and cleaning), before the
+	// fs policy and before anything is stat'ed. A path inside a root has
+	// its symlinks followed one component at a time, and each link's
+	// target is checked against the roots (also as resolved: macOS /tmp is
+	// /private/tmp) BEFORE anything at the target is looked at, so a link
+	// out of the tree is denied whether or not its target exists. Roots
+	// and paths are compared as spelled. Empty: the box's whole view.
+	Within []string `json:"within,omitempty"`
 }
 
 // Found is one ref's answer, in the scope's own namespace.
@@ -224,7 +234,7 @@ func (s *LocalScope) Lookup(ctx context.Context, refs []string, opts LookupOptio
 			}
 			nets = append(nets, i)
 		default:
-			s.lookupPath(&out[i], p)
+			s.lookupPath(&out[i], p, opts.Within)
 		}
 	}
 	if len(nets) == 0 {
@@ -269,7 +279,28 @@ func (s *LocalScope) Lookup(ctx context.Context, refs []string, opts LookupOptio
 // lookupPath answers a path ref. The policy is asked about the path as
 // named BEFORE anything is stat'ed, then about the resolved path (check: a
 // symlink inside the tree must not carry the lookup out of it), then stat.
-func (s *LocalScope) lookupPath(f *Found, p lookupRef) {
+func (s *LocalScope) lookupPath(f *Found, p lookupRef, within []string) {
+	if len(within) > 0 {
+		roots := make([]string, 0, len(within))
+		for _, r := range within {
+			if filepath.IsAbs(r) {
+				roots = append(roots, filepath.Clean(r))
+			}
+		}
+		if !underAny(p.path, roots) {
+			f.Reason = "denied" // from the path alone: nothing touched
+			return
+		}
+		for _, r := range roots {
+			if rr, err := filepath.EvalSymlinks(r); err == nil && rr != r {
+				roots = append(roots, rr)
+			}
+		}
+		if !resolvesWithin(p.path, roots) {
+			f.Reason = "denied"
+			return
+		}
+	}
 	if s.allow != nil {
 		if err := s.allow(p.path, false); err != nil {
 			f.Reason = "denied"
@@ -283,7 +314,7 @@ func (s *LocalScope) lookupPath(f *Found, p lookupRef) {
 		f.Reason = "denied"
 		return
 	}
-	fi, err := os.Stat(path)
+	fi, err := lookupStat(path)
 	if err != nil {
 		f.Reason = "not found"
 		return
@@ -293,6 +324,71 @@ func (s *LocalScope) lookupPath(f *Found, p lookupRef) {
 	if fi.IsDir() {
 		f.Kind, f.Size = FoundDir, 0
 	}
+}
+
+// The fs calls a path lookup makes, as variables so a test can count them
+// (a path outside Within must cost none).
+var (
+	lookupStat     = os.Stat
+	lookupLstat    = os.Lstat
+	lookupReadlink = os.Readlink
+)
+
+// underAny reports whether p is, or is lexically under, one of roots.
+func underAny(p string, roots []string) bool {
+	for _, r := range roots {
+		rel, err := filepath.Rel(r, p)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolvesWithin follows p's symlinks one component at a time and reports
+// whether every step stays under roots. A link's target, joined with what
+// is left of p, is checked BEFORE it is looked at: a link out of the roots
+// is refused without learning whether its target exists. A component that
+// does not exist ends the walk: the rest is taken as spelled.
+func resolvesWithin(p string, roots []string) bool {
+	rest := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	cur := "/"
+	for hops := 0; len(rest) > 0; {
+		c := rest[0]
+		rest = rest[1:]
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, c)
+		fi, err := lookupLstat(next)
+		if err != nil {
+			return underAny(filepath.Join(append([]string{next}, rest...)...), roots)
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		if hops++; hops > 40 {
+			return false
+		}
+		tgt, err := lookupReadlink(next)
+		if err != nil {
+			return false
+		}
+		if !filepath.IsAbs(tgt) {
+			tgt = filepath.Join(cur, tgt)
+		}
+		full := filepath.Clean(filepath.Join(append([]string{tgt}, rest...)...))
+		if !underAny(full, roots) {
+			return false
+		}
+		cur, rest = "/", strings.Split(strings.TrimPrefix(full, "/"), "/")
+	}
+	return underAny(cur, roots)
 }
 
 // listening is the TCP listener on port reachable on loopback.
