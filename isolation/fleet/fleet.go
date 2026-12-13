@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"errors"
 	"net"
 	"time"
 
@@ -37,10 +38,13 @@ type Config struct {
 	// member at once: one that does not answer is left out (Members:
 	// Unavailable), not waited on. 0 = 5 s.
 	MemberTimeout time.Duration
-	// PingInterval is how often each member link is asked member.ping, and
-	// PingTimeout how long one waits: a link that does not answer is
-	// detached (member.detach) and the member dials again. 0 = 15 s and
-	// 10 s; a negative PingInterval sends none.
+	// PingInterval is how often each member link is checked, and
+	// PingTimeout how long one member.ping waits. Any frame from the member
+	// counts as liveness (acks of what the Manager sends too), so a ping is
+	// sent only on a link idle for PingInterval, and a link is detached
+	// (member.detach; the member dials again) only after 3 pings in a row
+	// go unanswered with nothing heard meanwhile. 0 = 15 s and 10 s; a
+	// negative PingInterval checks none.
 	PingInterval, PingTimeout time.Duration
 	// ReconcileInterval is how often the Manager compares each member's
 	// boxes with its own (liveness.go): one it does not know is released;
@@ -51,8 +55,13 @@ type Config struct {
 	// MaxPending bounds the connections waiting for their member.hello (0 =
 	// 32, negative = no bound), and MaxPendingPerSource those from one
 	// source address (0 = 8, negative = no bound): over either, a new
-	// connection is closed at once.
+	// connection is closed at once. A quarter of MaxPending is held for
+	// source addresses a member has enrolled from, and a key that enrolled
+	// before gives its slot back once its handshake proves it.
 	MaxPending, MaxPendingPerSource int
+	// HandshakeTimeout bounds a new connection's securelink handshake
+	// (0 = 5 s): one that never speaks holds an admission slot no longer.
+	HandshakeTimeout time.Duration
 	// Key is the manager's static key (members pin it).
 	Key securelink.Keypair
 	// Pools are the person's recorded act of trust (aw4 5a): a member of a
@@ -93,20 +102,48 @@ type Config struct {
 
 // Store is the host's persistence, in agent.Store's pattern: the library
 // calls it, the host implements it.
+//
+// Several Managers may share one Store at once (a daemon handover's
+// overlap: the old process still serving its boxes while the successor
+// places new ones), so a save is a compare-and-swap on the record's
+// Version, never a blind overwrite: each Manager writes a record only on
+// top of the version it read. On ErrConflict the Manager reloads the
+// record (LoadMachine), applies its one change again to what is stored
+// now (a use, a taint, a clear: each a merge, never the whole record from
+// memory) and saves again, so neither Manager's use, tenant or taint is
+// lost to the other's. A placement that conflicts is decided again from
+// the reloaded record (the other Manager may have tainted the machine, or
+// placed another owner there).
 type Store interface {
 	LoadMachines(ctx context.Context) ([]MachineRecord, error)
-	// SaveMachine is called after every placement, release, taint and
-	// clear. A save that fails fails the act it records (a placement is
+	// LoadMachine is one record as stored now; ok is false when there is
+	// none.
+	LoadMachine(ctx context.Context, instance string) (m MachineRecord, ok bool, err error)
+	// SaveMachine stores m only if the stored record's Version is
+	// m.Version (0: no record is stored for m.Instance), and stores it
+	// with Version m.Version+1; otherwise it stores nothing and returns an
+	// error that errors.Is ErrConflict. It is called after every
+	// placement, release, taint and clear. A save that fails (other than a
+	// conflict, which is retried) fails the act it records (a placement is
 	// not made, a clear not done), so a restart never forgets a use or
 	// brings back a cleared taint.
 	SaveMachine(ctx context.Context, m MachineRecord) error
 }
 
+// ErrConflict is a SaveMachine whose record changed since it was read
+// (another Manager on the same Store saved it): the Manager reloads it and
+// applies its change again.
+var ErrConflict = errors.New("fleet: the machine record changed since it was read")
+
 // MachineRecord is one machine, keyed on its PROVIDER INSTANCE id (i-0abc,
 // a static pairing's name), not per boot.
 type MachineRecord struct {
 	Instance, Pool string
-	History        isolation.MachineHistory
+	// Version is the Store's compare-and-swap counter (Store.SaveMachine):
+	// the version this record was read at, 0 for one never stored. The
+	// Store sets it; a host stores and returns it as given.
+	Version uint64
+	History isolation.MachineHistory
 	// Tainted is the boxes (ids the Manager's: "<member>/<box>") whose
 	// cleanup failed, or did not check, on a box that wanted the machine
 	// back (After wipe), each with the box's Owner and Labels so a grant
@@ -119,6 +156,14 @@ type MachineRecord struct {
 	// since History.Since: what Spec.Reuse is decided against. History.
 	// Owners is its count of distinct owners.
 	Tenants []Tenant
+	// GPUTenants is every distinct owner whose box held a GPU (Spec.GPUs)
+	// here, kept across a Static machine's recreate (a container restart
+	// does not reset the card): GPU memory is not scrubbed between
+	// processes, so after one owner's GPU box no other owner's box is
+	// placed here unless the pool declares a scrub (Pool.GPUScrub). A
+	// provider machine is new (a new record) when replaced, so it starts
+	// with none.
+	GPUTenants []Tenant `json:",omitempty"`
 }
 
 // Tenant is one owner's use of a machine, with the box's labels.
@@ -145,6 +190,10 @@ type Pool struct {
 	MaxAge   time.Duration
 	// Ephemeral forces After destroy: one job per machine.
 	Ephemeral bool
+	// GPUScrub is the person's declaration that the pool's machines scrub
+	// GPU memory between boxes: only then may another owner's box follow a
+	// GPU box on one machine (MachineRecord.GPUTenants, design §8).
+	GPUScrub bool
 	// Declared is the only declarations a member of this pool may present
 	// (isolation.MemberHello.Declared).
 	Declared []isolation.Declaration

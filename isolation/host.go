@@ -355,6 +355,10 @@ type LocalHost struct {
 	// releaseHook, when set (tests only), is called as a release starts
 	// (first) and as a caller begins to wait on one in flight (!first).
 	releaseHook func(box, why string, first bool)
+	// mainExitHook, when set (tests only), is told each main job exit's
+	// decision (release the box or keep it) BEFORE its job.main-exit event,
+	// so a test that waits for the event knows the decision was made.
+	mainExitHook func(box string, release bool)
 
 	// tmu guards taints and orders their saves: a save is the whole set,
 	// so two out of order would lose one.
@@ -493,6 +497,9 @@ type localBox struct {
 	spec  Spec
 	pv    Provided
 	owner string
+	// via is the fleet manager link the box was acquired through
+	// (Access.Via's ID; "" off a fleet link): kept on its taints.
+	via string
 	// treeResolved is BoxInfo.TreeResolved.
 	treeResolved string
 	// hostname is BoxInfo.Hostname: the box's own (Started.Hostname).
@@ -741,7 +748,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	if err := checkKindTakesResources(spec); err != nil {
 		return nil, Resolution{}, err
 	}
-	rt := resTarget{id: id, owner: who.ID, labels: spec.Labels, hostPorts: spec.HostPorts}
+	rt := resTarget{id: id, owner: who.ID, via: viaFrom(ctx).ID, labels: spec.Labels, hostPorts: spec.HostPorts}
 	if err := h.gateSpecResources(ctx, rt, spec); err != nil {
 		return nil, Resolution{}, err
 	}
@@ -811,7 +818,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 				berr = b
 			}
 		}
-		h.releaseFailed(Taint{Box: id, Owner: who.ID, Labels: spec.Labels}, st)
+		h.releaseFailed(Taint{Box: id, Owner: who.ID, Labels: spec.Labels, Via: viaFrom(ctx).ID}, st)
 		return nil, Resolution{}, fmt.Errorf("isolation: the box agent did not answer: %w; stderr: %s", berr, stderrOf(st))
 	}
 	// What THIS box gets (forSpec), not the driver's probe-wide claim.
@@ -832,7 +839,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 				_ = scope.Close()
 				_ = st.Kill()
 				_ = st.Wait()
-				h.releaseFailed(Taint{Box: id, Owner: who.ID, Labels: spec.Labels}, st)
+				h.releaseFailed(Taint{Box: id, Owner: who.ID, Labels: spec.Labels, Via: viaFrom(ctx).ID}, st)
 				return nil, Resolution{}, fmt.Errorf("isolation: %s is required and the box's own GPU check did not measure it: %s", g, basis)
 			}
 		}
@@ -841,10 +848,10 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 		_ = scope.Close()
 		_ = st.Kill()
 		_ = st.Wait()
-		h.releaseFailed(Taint{Box: id, Owner: who.ID, Labels: spec.Labels}, st)
+		h.releaseFailed(Taint{Box: id, Owner: who.ID, Labels: spec.Labels, Via: viaFrom(ctx).ID}, st)
 		return nil, Resolution{}, fmt.Errorf("isolation: box.init: %w", err)
 	}
-	b := &localBox{h: h, id: id, spec: spec, pv: pv, owner: who.ID, created: time.Now(), hostname: st.Hostname,
+	b := &localBox{h: h, id: id, spec: spec, pv: pv, owner: who.ID, via: viaFrom(ctx).ID, created: time.Now(), hostname: st.Hostname,
 		st: st, scope: scope, pushed: map[TreeRef]bool{}, handles: 1,
 		ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}, res: newBoxResHost(), takesRes: takesRes, gpus: gholds, diskHold: dhold}
 	keptHold = true // the box's release lets it go
@@ -911,19 +918,26 @@ func (b *localBox) watch(ctx context.Context) {
 		if ev.Kind != "job.main-exit" {
 			return
 		}
-		b.h.event(Event{Kind: "job.main-exit", Access: &Access{Box: b.id}, Job: ev.Job})
+		// Decided before the event, so whoever waits for job.main-exit sees
+		// the decision made (mainExitHook).
+		release := true
 		if ev.Job != nil && b.goneErr("", ev.Job.ID) != nil {
 			// A drop killed it (Spec.Reattach off): the box waits for
 			// Release or its orphan timer, as a box with no main would.
-			return
+			release = false
 		}
 		b.mu.Lock()
-		pending := len(b.pushed) > 0
-		b.mu.Unlock()
-		if pending {
-			return // a pushed tree waits for the engine's Release(Apply)
+		if len(b.pushed) > 0 {
+			release = false // a pushed tree waits for the engine's Release(Apply)
 		}
-		go func() { _, _ = b.h.release(context.Background(), b, ReleaseOptions{Discard: true}, "main exited") }()
+		b.mu.Unlock()
+		if hook := b.h.mainExitHook; hook != nil {
+			hook(b.id, release)
+		}
+		b.h.event(Event{Kind: "job.main-exit", Access: &Access{Box: b.id}, Job: ev.Job})
+		if release {
+			go func() { _, _ = b.h.release(context.Background(), b, ReleaseOptions{Discard: true}, "main exited") }()
+		}
 	})
 }
 
@@ -1146,7 +1160,7 @@ func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts 
 	// Its workspaces' leases, once nothing in the box can use them, and
 	// before the check: a lease's own cleanup is not a box leftover.
 	wsErr := b.endWorkspaces()
-	rep, err := h.checkedWith(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels}, b.st, func(rep *CleanupReport) {
+	rep, err := h.checkedWith(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels, Via: b.via}, b.st, func(rep *CleanupReport) {
 		// The prestart resources only now: the box is gone and its mounts
 		// with it (st.Release), so none is released while mounted.
 		preRel, preLeft := h.releaseBoxResources(b, PhasePrestart)
@@ -1529,7 +1543,7 @@ func (h *LocalHost) ClearTaint(ctx context.Context, box string) error {
 func (h *LocalHost) taint(of Taint, rep CleanupReport) error {
 	h.tmu.Lock()
 	defer h.tmu.Unlock()
-	h.taints = append(h.taints, Taint{Box: rep.Box, Owner: of.Owner, Labels: maps.Clone(of.Labels), At: time.Now(), Report: rep})
+	h.taints = append(h.taints, Taint{Box: rep.Box, Owner: of.Owner, Via: of.Via, Labels: maps.Clone(of.Labels), At: time.Now(), Report: rep})
 	if h.cfg.Taints == nil {
 		return nil
 	}

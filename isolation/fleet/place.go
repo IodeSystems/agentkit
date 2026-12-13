@@ -65,6 +65,8 @@ type candidate struct {
 	res   isolation.Resolution
 	after isolation.AfterPolicy
 	fwd   isolation.Spec // what goes to the member
+	gpus  []isolation.GPUHold
+	gres  *gpuRes // the cards' reservation (pick with reserve)
 }
 
 // checkSpec refuses a Reuse or After value that is not one, and a Target
@@ -300,7 +302,17 @@ func (m *Manager) checkLocked(mb *member, spec isolation.Spec, who isolation.Ide
 			}
 		}
 	}
-	return candidate{mb: mb, res: res, after: after, fwd: fwd}, nil
+	if why := m.gpuTenantLocked(mb, rec, who); why != "" {
+		return no(false, "%s", why)
+	}
+	gpus, why := gpuHoldsOn(mb, spec)
+	if why != "" {
+		return no(true, "%s", why)
+	}
+	if why := gpuBusyLocked(mb, gpus); why != "" {
+		return no(false, "%s", why)
+	}
+	return candidate{mb: mb, res: res, after: after, fwd: fwd, gpus: gpus}, nil
 }
 
 // scope is the members and pools spec may go to.
@@ -442,6 +454,7 @@ func (m *Manager) pick(ctx context.Context, spec isolation.Spec, who isolation.I
 		if err := m.useLocked(ctx, mb, spec, who); err != nil {
 			return nil, nil, err
 		}
+		c.reserveGPUsLocked()
 		return &c, nil, nil
 	}
 
@@ -515,23 +528,28 @@ func boolInt(b bool) int {
 var errRetry = errors.New("fleet: placement raced, again")
 
 // useLocked records mb's next box for who: a use, a tenant, saved first.
+//
+// It is one compare-and-swap, not updateLocked's retry: the placement was
+// decided on this record, so a conflict (another Manager saved it since)
+// reloads it and sends the placement back to be decided again on what is
+// stored now (errRetry).
 func (m *Manager) useLocked(ctx context.Context, mb *member, spec isolation.Spec, who isolation.Identity) error {
-	rec := m.records[mb.id]
-	next := cloneRecord(*rec)
+	next := MachineRecord{Instance: mb.id, Pool: mb.pool, History: isolation.MachineHistory{ID: mb.id, Since: clock()}}
+	if rec := m.records[mb.id]; rec != nil {
+		next = cloneRecord(*rec)
+	}
 	next.History.Uses++
-	t := Tenant{Owner: who.ID, Labels: maps.Clone(spec.Labels)}
-	if !slices.ContainsFunc(next.Tenants, func(x Tenant) bool { return x.Owner == t.Owner && maps.Equal(x.Labels, t.Labels) }) {
-		next.Tenants = append(next.Tenants, t)
+	next.Tenants = addTenant(next.Tenants, Tenant{Owner: who.ID, Labels: spec.Labels})
+	next.History.Owners = owners(next.Tenants)
+	if len(spec.GPUs) > 0 {
+		next.GPUTenants = addTenant(next.GPUTenants, Tenant{Owner: who.ID})
 	}
-	owners := map[string]bool{}
-	for _, x := range next.Tenants {
-		owners[x.Owner] = true
-	}
-	next.History.Owners = len(owners)
-	if err := m.cfg.Store.SaveMachine(ctx, next); err != nil {
+	if err := m.saveLocked(ctx, next); err != nil {
+		if errors.Is(err, ErrConflict) {
+			return errRetry
+		}
 		return fmt.Errorf("fleet: save machine %s: %w", mb.id, err)
 	}
-	m.records[mb.id] = &next
 	mb.used++
 	return nil
 }
@@ -670,7 +688,13 @@ place:
 	}
 	b, res, err := m.acquireAt(ctx, actx, mb, c.fwd)
 	if err != nil {
-		// acquireAt gave the reservation back (unuse) already.
+		// acquireAt gave the reservation back (unuse) already; the cards'
+		// reservation is given back here.
+		if c.gres != nil {
+			m.mu.Lock()
+			delete(mb.gpus, c.gres)
+			m.mu.Unlock()
+		}
 		var ac *isolation.AtCapacityError
 		if errors.As(err, &ac) && strings.HasPrefix(ac.Name, "disk:") {
 			// The member is below a disk floor (isolation disk.go): it is
@@ -685,8 +709,11 @@ place:
 		return nil, isolation.Resolution{}, err
 	}
 	id := mb.id + "/" + b.ID()
-	pb := &placed{id: id, m: mb, inner: b.ID(), owner: who.ID, labels: maps.Clone(spec.Labels), after: c.after}
+	pb := &placed{id: id, m: mb, inner: b.ID(), owner: who.ID, labels: maps.Clone(spec.Labels), after: c.after, gres: c.gres}
 	m.mu.Lock()
+	if pb.gres != nil {
+		pb.gres.box = id
+	}
 	m.boxes[id] = pb
 	m.mu.Unlock()
 	res.Guarantees = c.res.Guarantees
@@ -860,6 +887,25 @@ func (m *Manager) Release(ctx context.Context, id string, opts isolation.Release
 //     (a provider's) or recreated (Static with recreate) once its last box
 //     is released.
 func (m *Manager) ended(pb *placed, rep isolation.CleanupReport, why string) {
+	m.endBox(pb, &rep, why)
+}
+
+// endedUnknown ends a box whose end the Manager never heard (aw4's N3):
+// its member stayed away past LostAfter, or no longer runs it and never
+// reported it (a member restart that lost its boxes). Its slot is given
+// back, but there is no report, and no report is not a dirty one: the
+// member is NOT tainted for it (a restart that loses boxes must not take
+// a static host out of placement until a person comes), and a person is
+// told (box.unknown). A destroy box still retires its machine: that needs
+// no report. The box is kept as unresolved, and its real final report,
+// when the member is back and has one (member.box-report, or the
+// member.box-ended its queue still holds), is applied then (lateReport).
+func (m *Manager) endedUnknown(pb *placed, why string) {
+	m.endBox(pb, nil, why)
+}
+
+// endBox is ended (rep set) and endedUnknown (rep nil).
+func (m *Manager) endBox(pb *placed, rep *isolation.CleanupReport, why string) {
 	m.mu.Lock()
 	if pb.ended {
 		m.mu.Unlock()
@@ -868,18 +914,42 @@ func (m *Manager) ended(pb *placed, rep isolation.CleanupReport, why string) {
 	pb.ended = true
 	delete(m.boxes, pb.id)
 	mb := pb.m
+	if pb.gres != nil {
+		delete(mb.gpus, pb.gres)
+	}
 	mb.used--
 	if mb.used == 0 {
 		mb.idle = clock()
 	}
+	taint, retire := m.policyLocked(pb, mb, rep)
+	if rep == nil {
+		m.unresolveLocked(pb)
+	}
+	taint, go1 := m.applyLocked(pb, mb, taint, retire)
+	m.mu.Unlock()
+	m.event(Event{Kind: "box.release", Pool: mb.pool, Member: mb.id, Box: pb.id, Reason: why})
+	if rep == nil {
+		m.event(Event{Kind: "box.unknown", Pool: mb.pool, Member: mb.id, Box: pb.id, Reason: why +
+			"; its cleanup report never arrived, so what it left on the machine is unknown: the member is not tainted for it (a person may check the machine), and its real report is applied if the member has one when it is back"})
+	}
+	if taint != "" {
+		m.event(Event{Kind: "member.taint", Pool: mb.pool, Member: mb.id, Box: pb.id, Reason: taint})
+	}
+	if go1 {
+		go m.retire(mb, "after "+pb.id)
+	}
+}
+
+// policyLocked is the after-policy of pb's end on mb from rep (nil: no
+// report, the unknown end): why it taints the member ("" for none), and
+// whether it retires it.
+func (m *Manager) policyLocked(pb *placed, mb *member, rep *isolation.CleanupReport) (taint string, retire bool) {
 	static := staticOf(m.pools[mb.pool].Provider) != nil
-	taint, retire := "", false
-	admin := mb.hostAdmin
 	switch {
-	case rep.Dirty():
+	case rep != nil && rep.Dirty():
 		taint = "its cleanup found what the box left"
 		retire = pb.after == isolation.AfterDestroy || !static
-	case pb.after == isolation.AfterWipe && !rep.Clean:
+	case rep != nil && pb.after == isolation.AfterWipe && !rep.Clean:
 		if static {
 			taint = "its cleanup did not check, and wipe needs a clean report"
 		} else {
@@ -888,7 +958,7 @@ func (m *Manager) ended(pb *placed, rep isolation.CleanupReport, why string) {
 	case pb.after == isolation.AfterDestroy:
 		retire = true
 	}
-	if retire && !admin {
+	if retire && !mb.hostAdmin {
 		// Not this manager's machine to end: its other managers' boxes may
 		// run there. Kept out of placement instead, for a person.
 		retire = false
@@ -899,28 +969,108 @@ func (m *Manager) ended(pb *placed, rep isolation.CleanupReport, why string) {
 	if m.closed {
 		retire = false // a closing Manager ends no machine
 	}
+	return taint, retire
+}
+
+// applyLocked records taint (when not "") on mb's record and marks mb
+// retiring when retire; it returns the taint's reason as the event says
+// it, and whether mb's retirement starts now.
+func (m *Manager) applyLocked(pb *placed, mb *member, taint string, retire bool) (string, bool) {
 	if taint != "" {
-		if rec := m.records[mb.id]; rec != nil && !slices.ContainsFunc(rec.Tainted, func(t isolation.Taint) bool { return t.Box == pb.id }) {
-			next := cloneRecord(*rec)
-			next.Tainted = append(next.Tainted, isolation.Taint{Box: pb.id, Owner: pb.owner, Labels: maps.Clone(pb.labels), At: clock()})
-			if err := m.cfg.Store.SaveMachine(context.Background(), next); err != nil {
-				taint += " (the taint was NOT saved: " + err.Error() + ")"
+		t := isolation.Taint{Box: pb.id, Owner: pb.owner, Labels: maps.Clone(pb.labels), At: clock()}
+		if _, err := m.updateLocked(context.Background(), mb.id, addTaint(t)); err != nil {
+			// Held in memory all the same: this Manager places nothing
+			// here, though a restart would forget it.
+			if rec := m.records[mb.id]; rec != nil {
+				c := cloneRecord(*rec)
+				_ = addTaint(t)(&c)
+				m.records[mb.id] = &c
 			}
-			m.records[mb.id] = &next
+			taint += " (the taint was NOT saved: " + err.Error() + ")"
 		}
 	}
 	if retire {
 		mb.retiring = true
 	}
-	go1 := m.startRetireLocked(mb)
+	start := m.startRetireLocked(mb)
 	m.notifyLocked()
+	return taint, start
+}
+
+// maxUnresolved bounds the boxes ended as unknown whose report is still
+// awaited.
+const maxUnresolved = 1024
+
+// unresolveLocked keeps pb, ended as unknown, for its late report.
+func (m *Manager) unresolveLocked(pb *placed) {
+	if _, had := m.unresolved[pb.id]; !had {
+		m.unresolvedOrder = append(m.unresolvedOrder, pb.id)
+	}
+	m.unresolved[pb.id] = pb
+	for len(m.unresolvedOrder) > maxUnresolved {
+		delete(m.unresolved, m.unresolvedOrder[0])
+		m.unresolvedOrder = m.unresolvedOrder[1:]
+	}
+}
+
+// lateReport is the real final report of a box ended as unknown: its
+// after-policy runs now, on the member's live session (when it has one),
+// once. A dirty report taints the member as it would have at the end.
+func (m *Manager) lateReport(pb *placed, rep isolation.CleanupReport, why string) {
+	m.mu.Lock()
+	if m.unresolved[pb.id] != pb {
+		m.mu.Unlock()
+		return // applied already (the ask and the member's queue both brought it)
+	}
+	delete(m.unresolved, pb.id)
+	m.unresolvedOrder = slices.DeleteFunc(m.unresolvedOrder, func(id string) bool { return id == pb.id })
+	mb := pb.m
+	if cur := m.members[mb.id]; cur != nil && !cur.gone {
+		mb = cur
+	}
+	rep.Box = pb.id
+	taint, retire := m.policyLocked(pb, mb, &rep)
+	if mb.gone {
+		retire = false
+	}
+	taint, go1 := m.applyLocked(pb, mb, taint, retire)
 	m.mu.Unlock()
-	m.event(Event{Kind: "box.release", Pool: mb.pool, Member: mb.id, Box: pb.id, Reason: why})
+	m.event(Event{Kind: "box.report", Pool: mb.pool, Member: mb.id, Box: pb.id, Reason: "the final report of a box ended as unknown: " + why})
 	if taint != "" {
 		m.event(Event{Kind: "member.taint", Pool: mb.pool, Member: mb.id, Box: pb.id, Reason: taint})
 	}
 	if go1 {
 		go m.retire(mb, "after "+pb.id)
+	}
+}
+
+// askReport asks mb for pb's final report (member.box-report), bounded by
+// Config.MemberTimeout: ok when the member has one.
+func (m *Manager) askReport(ctx context.Context, mb *member, pb *placed) (boxReport, bool) {
+	ctx, cancel := context.WithTimeout(ctx, m.memberTimeout())
+	defer cancel()
+	var out boxReport
+	if err := mb.rh.Peer().Call(ctx, "member.box-report", boxReportReq{Box: pb.inner}, &out); err != nil || !out.Found {
+		return boxReport{}, false
+	}
+	return out, true
+}
+
+// askUnresolved asks a member that is back for the final report of each
+// of its boxes this Manager ended as unknown, and applies the ones it has.
+func (m *Manager) askUnresolved(mb *member) {
+	m.mu.Lock()
+	var pbs []*placed
+	for _, id := range m.unresolvedOrder {
+		if pb := m.unresolved[id]; pb != nil && pb.m.id == mb.id {
+			pbs = append(pbs, pb)
+		}
+	}
+	m.mu.Unlock()
+	for _, pb := range pbs {
+		if r, ok := m.askReport(m.ctx, mb, pb); ok {
+			m.lateReport(pb, r.Report, r.Why)
+		}
 	}
 }
 
@@ -951,14 +1101,16 @@ func (m *Manager) retire(mb *member, why string) {
 			return
 		}
 		m.mu.Lock()
-		if rec := m.records[mb.id]; rec != nil {
-			next := cloneRecord(*rec)
-			next.History = isolation.MachineHistory{ID: mb.id, Since: clock()}
-			next.Tenants = nil
-			if err := m.cfg.Store.SaveMachine(ctx, next); err == nil {
-				m.records[mb.id] = &next
+		// The history starts again; the taints stay, and so do the GPU
+		// tenants (a recreated container runs on the same card).
+		_, _ = m.updateLocked(ctx, mb.id, func(r *MachineRecord) error {
+			if r.Instance == "" {
+				return errUnchanged
 			}
-		}
+			r.History = isolation.MachineHistory{ID: mb.id, Since: clock()}
+			r.Tenants = nil
+			return nil
+		})
 		m.mu.Unlock()
 		err := sp.recreateFn(ctx, mb.id)
 		reason := why
@@ -978,6 +1130,7 @@ func (m *Manager) retire(mb *member, why string) {
 		delete(m.members, mb.id)
 	}
 	mb.gone = true
+	mb.dead.Store(true)
 	m.notifyLocked()
 	m.mu.Unlock()
 	m.event(Event{Kind: "member.terminate", Pool: mb.pool, Member: mb.id, Reason: why, Desired: p.desired})

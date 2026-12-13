@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type dunVectors struct {
@@ -541,5 +542,41 @@ func TestARemovedKeysSessionsAreClosed(t *testing.T) {
 	<-se.Done()
 	if _, err := se.Closed(); err == nil || !strings.Contains(err.Error(), "removed") {
 		t.Errorf("%v", err)
+	}
+}
+
+// LastRecv moves on every frame from the peer, acks included: a side
+// that only sends (bulk data one way) still sees the peer alive by the
+// acks of that data, with nothing extra on the wire. A fleet Manager's
+// ping asks only when it is old.
+func TestLastRecvMovesOnThePeersAcksAlone(t *testing.T) {
+	c, s := keys(t)
+	sstreams := make(chan io.ReadWriteCloser, 1)
+	sv := &ResumeServer{Prologue: "p", Static: s, Verify: allowAll,
+		OnSession: func(se *Session, _ Accepted) { sstreams <- se.Stream() }}
+	var cs io.ReadWriteCloser
+	cl := &ResumeClient{Prologue: "p", Static: c, PeerStatic: s.Public, OnSession: func(se *Session) { cs = se.Stream() }}
+	ca, sa, _ := dropPair()
+	go sv.Serve(t.Context(), sa)
+	se, _, err := cl.Connect(t.Context(), ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss := <-sstreams
+	before := se.LastRecv()
+	// Only the client sends data; the server's side writes nothing but
+	// the acks of what it reads.
+	go io.Copy(io.Discard, ss)
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	deadline := time.Now().Add(10 * time.Second)
+	for se.LastRecv().Equal(before) {
+		if _, err := io.WriteString(cs, "data"); err != nil {
+			t.Fatal(err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("LastRecv never moved on the peer's acks")
+		}
+		<-tick.C
 	}
 }

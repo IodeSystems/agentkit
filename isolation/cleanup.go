@@ -171,7 +171,16 @@ type Taint struct {
 	// before Owner existed, or a box acquired with no identity) matches no
 	// owner-scoped grant: only the host owner, who is never asked, can read
 	// it whole or clear it. That is the safe reading of "nobody's".
-	Owner  string            `json:"owner,omitempty"`
+	Owner string `json:"owner,omitempty"`
+	// Via is the fleet manager link the box was acquired through
+	// (Access.Via's ID: the link's Name, else its key's KeyID), "" for a
+	// box no fleet link acquired. It is persisted with the taint for the
+	// same reason as Owner: a fleet member scopes a taint to the manager
+	// link that owned the box (fleet.Member), and after a member restart
+	// or a manager handover nothing else remembers which link that was. A
+	// resource taint found by the reap of an earlier host's state has none
+	// (the state file records no link): only a host admin link sees it.
+	Via    string            `json:"via,omitempty"`
 	Labels map[string]string `json:"labels,omitempty"`
 	At     time.Time         `json:"at"`
 	Report CleanupReport     `json:"report"`

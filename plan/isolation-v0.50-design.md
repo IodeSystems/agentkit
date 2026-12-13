@@ -943,7 +943,8 @@ Rules:
   by default. So after a box that held a GPU, a member is NOT wipe-reused for another owner unless its pool
   declares a GPU scrub; the default is destroy (a provider machine) or retire (a Static one). Same-owner
   wipe-reuse is unchanged. Placement counts GPUs from the member's Capacity, and honours GPUExclusive
-  (dun). A follow-up to wave 3 H, after the GPU item merges.
+  (dun). Built in fleet round 3 (§10b, "As built (round 3)"): a Static member is kept from other owners
+  (MachineRecord.GPUTenants), not retired; a provider machine likewise.
 - Test: TestAStaticMemberRefusesADestroyPlacement; TestWipeNeverReusesAcrossOwners;
   TestADroppedLinkKillsJobsUnlessReattach; TestAReattachBoxStillEndsOnItsOrphanTimer;
   TestRootIsNotSubjectToReuse.
@@ -1264,6 +1265,63 @@ type Event struct { // member.enroll|refuse|drain|taint|preempt|terminate, pool.
     TestADetachedBoxWithNoSuccessorEndsOnItsOrphanBound;
     TestADetachKillsTheJobsOfABoxWithoutReattachButTheBoxIsAdopted;
     TestASecondLiveManagerWithTheSameInstanceIsRefusedAtTheMember.
+- As built (round 3: aw4's review of 844612b, N1-N4 and (a)-(e), items 4-5, (i), (ii)):
+  - **Store is compare-and-swap (N1).** Consumers implement:
+    ```go
+    type Store interface {
+        LoadMachines(ctx context.Context) ([]MachineRecord, error)
+        LoadMachine(ctx context.Context, instance string) (m MachineRecord, ok bool, err error)
+        SaveMachine(ctx context.Context, m MachineRecord) error
+    }
+    var ErrConflict error // SaveMachine's, wrapped or not: errors.Is
+    ```
+    `MachineRecord.Version uint64`: SaveMachine stores m only if the stored record's Version equals
+    m.Version (0 = no record yet), and stores it with Version m.Version+1; else an error that Is
+    ErrConflict. Every write is an op on a fresh copy (record.go `updateLocked`: reload with LoadMachine,
+    reapply, retry, 16 tries): a taint is a merge (`addTaint`, by box), Clear removes only the taints it
+    saw, a use adds Uses+1 and a tenant. A use is ONE CAS: on a conflict the placement is decided again on
+    the stored record (`errRetry`), never placed on a stale one. Two Managers on one Store keep each
+    other's uses, tenants and taints.
+  - **Taint scope is the link KEY, persisted (N2).** `isolation.Taint.Via` is the fleet manager link
+    (`viaFrom(ctx).ID`, the KeyID) the box came through, set at Acquire and kept on every taint the box's
+    end, a resource reap or a failed acquire records, and persisted with it. A non-admin session sees and
+    clears a taint whose Via is its key, or one on a live box its key owns: so a successor instance, or
+    the same Manager after a member restart, still clears its own. The member's old in-memory map is gone.
+    A taint from the reap of EARLIER resource state (resourcestate.go) has no Via: admin only.
+  - **A box whose end never came ends UNKNOWN (N3).** A box lost past `LostAfter`, or missing at a sweep
+    with no report found, is ended by `endedUnknown`: its slot is back, no taint, `box.unknown` (for a
+    person), and a destroy box still retires its machine. It is kept (`m.unresolved`, 1024, oldest out)
+    and its REAL final report is applied when it comes: the member's queued `member.box-ended`, or the
+    answer to `member.box-report {box}` → `{found, why, report}`, asked of a member when it enrolls again
+    and of a connected member before a missing box is ended. The member answers from the ends it kept
+    (1024, per key; admin sees all) and from its host's taints. A late dirty report taints as at the end
+    (`box.report`, `member.taint`). The placed boxes of a member that comes back on a new session are
+    re-homed to it, listed or not, so a box it no longer lists is judged by the sweep at all.
+  - **Ceiling.** Reprobe asks it (N4, Op `host.reprobe`; `isolation.ContextReprober` carries the ctx over
+    the wire, a Host without it still answers Reprobe). It gets Who and Link ZEROED and the forwarded
+    caller only as `Access.Claimed *Claim{Who, Link}` (c). Non-admin Root and Reprobe are refused at the
+    member (b).
+  - **Liveness (e).** Any received frame counts (`securelink.Session.LastRecv`, data and acks), so a ping
+    is sent only on a link idle for `PingInterval`; a ping that fails while a frame arrived is no miss;
+    the link is detached after 3 misses in a row. Both ping handlers take no lock (`member.pingHold` and
+    `member.dead`/`Manager.closedA` are atomics). A 1 MiB push over a 0.7 MB/s link with 1 MiB in flight
+    and a 50 ms interval / 200 ms timeout is not detached. Close's per-link flush is bounded by
+    MemberTimeout (a TCP reset could hold it for the session's Linger).
+  - **Admission (d).** `Config.HandshakeTimeout` (0 = 5 s, was 30 s); the slot is given back as the
+    connection closes, whoever closes it. A quarter of MaxPending is held for source addresses a member
+    enrolled from; a key that enrolled before gives its slot back once its handshake proves it.
+  - **Slots (a).** `held` counts every other scope's box, live session or not, until it is reaped or
+    adopted: a crashed instance's boxes still hold their slots (replaces the 844612b "live sessions only").
+  - **Errors (item 4).** `remoteBox.Exec` wraps the Process: a link that drops under Wait, Signal,
+    Resize, Background or Detach is `*HostUnavailableError`, as the host calls already were.
+  - **GPUs (ii, §8, gpu.go).** A GPU box goes only to a member whose Capacity lists every card it names
+    ("all": at least one; hard refusal otherwise); GPUExclusive is counted between this Manager's boxes
+    and placements in flight (soft); an adopted box holds the cards its BoxInfo reports.
+    `MachineRecord.GPUTenants` (every owner of a GPU box, kept across a Static recreate) refuses another
+    owner's box on that machine unless `Pool.GPUScrub`. Holders other Managers' boxes put on a card are
+    the member's to refuse (ErrBusy); a provider machine is not destroyed after a GPU box, it only takes
+    no other owner's box (the reading that keeps both safe and cheap).
+  - Mutation-checked (each fails its test, reverted, diff clean): see the round-3 commit message.
 
 ### 10c. isolation-provider-aws (nested module, opt-in; Carl OK'd the SDK)
 
