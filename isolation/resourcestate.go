@@ -62,6 +62,9 @@ type resEntry struct {
 	Handle  ResourceHandle `json:"handle"`
 	Expires time.Time      `json:"expires,omitzero"`
 	Phase   string         `json:"phase,omitempty"`
+	// DataDir is the library's data dir for it (resourcedata.go): removed
+	// after a Destroy, the reaper's included.
+	DataDir string `json:"data_dir,omitempty"`
 	// Left: a Destroy failed; the box is tainted, and ClearTaint destroys
 	// it first.
 	Left bool `json:"left,omitempty"`
@@ -243,6 +246,9 @@ func (h *LocalHost) reapResources(ctx context.Context) {
 			}
 			h.event(Event{Kind: "resource.reaped", Access: &Access{Box: f.Box, Owner: f.Owner}, Resource: &ResourceNotice{Name: e.Name, Labels: f.Labels, Reason: reapReason(alive), Error: errText(derr)}})
 			if derr == nil {
+				if e.DataDir != "" {
+					_ = removeScratch(e.DataDir)
+				}
 				continue
 			}
 			if !e.Left {
@@ -329,6 +335,9 @@ func (h *LocalHost) destroyLeft(ctx context.Context, box string) error {
 				errs = append(errs, fmt.Errorf("resource %s: destroy: %w", e.Name, derr))
 				keep = append(keep, e)
 				continue
+			}
+			if e.DataDir != "" {
+				_ = removeScratch(e.DataDir)
 			}
 			changed = true
 		}

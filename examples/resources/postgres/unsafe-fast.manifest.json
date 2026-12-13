@@ -1,0 +1,39 @@
+{
+  "description": "A PostgreSQL server per box on disk with every durability setting off: faster than durable, bigger than memory allows, and corrupted by any crash.",
+  "durability": "NONE: fsync=off, synchronous_commit=off, full_page_writes=off on DISK. A CRASH, A KILL -9 OF THE SERVER OR A POWER LOSS CORRUPTS THE DATABASE BEYOND REPAIR. Throwaway test data only; never the default.",
+  "where": "box",
+  "verbs": {
+    "acquire": [
+      "postgres-resource",
+      "unsafe-fast"
+    ],
+    "check": [
+      "postgres-resource",
+      "unsafe-fast"
+    ],
+    "clean": [
+      "postgres-resource",
+      "unsafe-fast"
+    ],
+    "release": [
+      "postgres-resource",
+      "unsafe-fast"
+    ],
+    "destroy": [
+      "postgres-resource",
+      "unsafe-fast"
+    ],
+    "usage": [
+      "postgres-resource",
+      "unsafe-fast"
+    ]
+  },
+  "required": [
+    "port"
+  ],
+  "ports": [
+    "port"
+  ],
+  "ready_timeout": 30000000000,
+  "data_dir": true
+}
