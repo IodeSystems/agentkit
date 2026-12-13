@@ -14,7 +14,10 @@
 // capped at -cpus with GOMAXPROCS and -p to match: cgroup.go, env.go). It
 // is also agentkit dogfooding its own isolation layer: the command runs in
 // a bwrap box from isolation.LocalHost, with the current directory as the
-// writable tree, no network by default, and the Go caches mounted in.
+// writable tree, no network by default, and the Go caches (and the
+// go.mod's local replace targets: replace.go) mounted in. A command that
+// makes boxes of its own runs unboxed with -nest (nest.go says why a box
+// cannot nest here, and how boxrun spots one that needs it).
 //
 // boxrun is its own box agent: isolation starts `<boxrun> box` as each
 // box's first process, so main serves that before anything else.
@@ -36,8 +39,10 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -80,6 +85,7 @@ type options struct {
 	weight   int64
 	net      string
 	host     bool
+	nest     bool
 	status   bool
 	tree     string
 	verbose  bool
@@ -112,6 +118,7 @@ func parse(args []string, e env, stderr io.Writer) (options, error) {
 	fs.Int64Var(&o.weight, "weight", 50, "cpu.weight against the other sessions' cgroups (1..10000, kernel default 100)")
 	fs.StringVar(&o.net, "net", "none", "network: none, egress (internet, no LAN or host loopback) or full (the host's)")
 	fs.BoolVar(&o.host, "host", false, "run unboxed (no bwrap here), still under the slot budget and a cgroup")
+	fs.BoolVar(&o.nest, "nest", false, "the command makes boxes of its own (isolation tests): run it unboxed, still under the slot budget and a cgroup, with its runtime's environment")
 	fs.BoolVar(&o.status, "status", false, "list the slots' holders and exit")
 	fs.StringVar(&o.tree, "tree", "", "the box's writable tree (default: the current directory)")
 	fs.BoolVar(&o.verbose, "v", false, "say what the box got and what the run used")
@@ -166,6 +173,17 @@ func run(ctx context.Context, args []string, e env, cwd string, stdout, stderr i
 	if o.tree == "" {
 		o.tree = cwd
 	}
+	extra := slices.Clone(o.extraEnv)
+	if o.nest {
+		extra = append(extra, nestExtra(e.all)...)
+	}
+	unboxed := o.host || o.nest
+	cmdEnv := boxEnv(e.all, extra, o.cpus, o.net == "none" && !unboxed)
+	// Before the slot: a refusal should not wait its turn.
+	if !unboxed && makesBoxes(o.argv, cwd, cmdEnv) {
+		fmt.Fprintf(stderr, "%s (a tested package depends on %s; a box in a boxrun box cannot make a user namespace)\n", nestAdvice, isolationPkg)
+		return exitNeverRan
+	}
 	slot, err := slots.Acquire(Holder{PID: os.Getpid(), Cwd: cwd, Argv: o.argv, Start: time.Now()}, stderr, ctx.Done())
 	if err != nil {
 		fmt.Fprintln(stderr, "boxrun:", err)
@@ -180,8 +198,10 @@ func run(ctx context.Context, args []string, e env, cwd string, stdout, stderr i
 		defer cg.remove()
 	}
 	argv := goArgv(o.argv, e.get("GOFLAGS"), o.cpus)
-	cmdEnv := boxEnv(e.all, o.extraEnv, o.cpus, o.net == "none" && !o.host)
-	if o.host {
+	if unboxed {
+		if o.nest && o.verbose {
+			fmt.Fprintln(stderr, "boxrun: -nest: unboxed (a bwrap box's descendants are denied the capabilities a nested box needs), under the slot and the run's cgroup")
+		}
 		return runHost(ctx, o, cg, argv, cmdEnv, cwd, stdout, stderr)
 	}
 	return runBox(ctx, o, cg, argv, cmdEnv, cwd, stdout, stderr)
@@ -206,7 +226,25 @@ func runBox(ctx context.Context, o options, cg *runCgroup, argv, cmdEnv []string
 		cfg.CgroupParent = cg.dir
 		spec.Limits = isolation.Limits{MemoryMax: o.mem, Pids: o.pids}
 	}
-	spec.Mounts = mounts(goDirs(cmdEnv, stderr, o.verbose), o.tree, o.ro, o.rw)
+	g := goDirs(cmdEnv, cwd, stderr, o.verbose)
+	ro := slices.Clone(o.ro)
+	if g.bin != "" {
+		reps, err := replaceDirs(g.bin, g.mod, cmdEnv)
+		if err != nil {
+			fmt.Fprintln(stderr, "boxrun:", err)
+			return exitNeverRan
+		}
+		for _, r := range reps {
+			if within(r.Dir, o.tree) {
+				continue
+			}
+			ro = append(ro, r.Dir)
+			if o.verbose {
+				fmt.Fprintf(stderr, "boxrun: go.mod replace %s => %s: %s bound read-only\n", r.Old, r.New, r.Dir)
+			}
+		}
+	}
+	spec.Mounts = mounts(g, o.tree, ro, o.rw)
 	h, err := isolation.NewLocalHost(cfg)
 	if err != nil {
 		fmt.Fprintln(stderr, "boxrun:", err)
@@ -238,8 +276,11 @@ func runBox(ctx context.Context, o options, cg *runCgroup, argv, cmdEnv []string
 			fmt.Fprintf(stderr, "boxrun: released: %s\n", b)
 		}
 	}()
+	var refused atomic.Bool
 	p, err := box.Exec(ctx, isolation.ExecSpec{
-		Argv: argv, Dir: cwd, Stdout: stdout, Stderr: stderr,
+		Argv: argv, Dir: cwd,
+		Stdout: &refusalWatch{w: stdout, hit: &refused},
+		Stderr: &refusalWatch{w: stderr, hit: &refused},
 		// A Ctrl-C gives the command a moment to clean up (go test
 		// removes its temp dirs on SIGTERM) before the group is killed.
 		KillGrace: 3 * time.Second,
@@ -255,6 +296,10 @@ func runBox(ctx context.Context, o options, cg *runCgroup, argv, cmdEnv []string
 	}
 	if st.Bootstrap {
 		fmt.Fprintf(stderr, "boxrun: the box never ran %s: %s\n", argv[0], st.Reason)
+	}
+	if st.Code != 0 && refused.Load() {
+		fmt.Fprintf(stderr, "%s (it failed, and said it %s: exit %d)\n", nestAdvice, nestRefusal, st.Code)
+		return exitNeverRan
 	}
 	if o.verbose {
 		fmt.Fprintf(stderr, "boxrun: exit %d, cpu %v, peak memory %d MiB\n", st.Code, time.Duration(st.Usage.CPUMS)*time.Millisecond, st.Usage.MemoryPeak>>20)
@@ -317,13 +362,13 @@ func runHost(ctx context.Context, o options, cg *runCgroup, argv, cmdEnv []strin
 
 // goDirs asks the go on the box's PATH where its directories are. No go
 // (the command is not a Go one): none, and nothing is mounted for it.
-func goDirs(cmdEnv []string, stderr io.Writer, verbose bool) goPaths {
+func goDirs(cmdEnv []string, cwd string, stderr io.Writer, verbose bool) goPaths {
 	path, err := exec.LookPath("go")
 	if err != nil {
 		return goPaths{}
 	}
-	c := exec.Command(path, "env", "-json", "GOROOT", "GOMODCACHE", "GOCACHE")
-	c.Env = cmdEnv
+	c := exec.Command(path, "env", "-json", "GOROOT", "GOMODCACHE", "GOCACHE", "GOMOD")
+	c.Env, c.Dir = cmdEnv, cwd
 	out, err := c.Output()
 	if err != nil {
 		if verbose {
@@ -331,11 +376,11 @@ func goDirs(cmdEnv []string, stderr io.Writer, verbose bool) goPaths {
 		}
 		return goPaths{}
 	}
-	var v struct{ GOROOT, GOMODCACHE, GOCACHE string }
+	var v struct{ GOROOT, GOMODCACHE, GOCACHE, GOMOD string }
 	if json.Unmarshal(out, &v) != nil {
 		return goPaths{}
 	}
-	return goPaths{root: v.GOROOT, modCache: v.GOMODCACHE, cache: v.GOCACHE}
+	return goPaths{bin: path, root: v.GOROOT, modCache: v.GOMODCACHE, cache: v.GOCACHE, mod: v.GOMOD}
 }
 
 // mounts are the box's binds: the Go directories (made first where a

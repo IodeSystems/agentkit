@@ -1054,6 +1054,20 @@ func sleeper(t *testing.T, env *dockerEnv, id, lock string) string {
 	return c
 }
 
+// markDead rewrites in's lock to record a process that cannot exist: a pid
+// above PID_MAX_LIMIT (2^22), so no reuse can bring it back.
+func markDead(t *testing.T, in *dockerInstance) {
+	t.Helper()
+	if err := in.f.Truncate(0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := in.f.WriteAt([]byte(deadPidLine), 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const deadPidLine = "4194305 1\n"
+
 func containerExists(env *dockerEnv, c string) bool {
 	_, err := env.cli.run(context.Background(), nil, "inspect", c)
 	return err == nil
@@ -1071,7 +1085,14 @@ func TestTheReaperRemovesADeadHostsContainers(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := sleeper(t, env, in.id, in.lock)
-	in.f.Close() // the holder died: its flock went with its fd
+	// The holder died: its flock went with its fd, and so did its process.
+	// Both halves matter. The test binary is still alive at the pid the lock
+	// records, and every other Driver on this daemon (a concurrent go test,
+	// another agent's) reaps every dead instance it sees: one that won this
+	// lock holds it while it removes the containers, and a dead host whose
+	// recorded process still lives is, to this reaper, a live one.
+	markDead(t, in)
+	in.f.Close()
 	b := sleeper(t, env, "0123456789abcdef", filepath.Join(dir, "instance-0123456789abcdef.lock"))
 	// Never judged: a lock path that is not that instance's lock.
 	odd := sleeper(t, env, "fedcba9876543210", filepath.Join(dir, "somebody-else.lock"))
@@ -1094,6 +1115,62 @@ func TestTheReaperRemovesADeadHostsContainers(t *testing.T) {
 	}
 	if _, err := os.Stat(in.lock); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the dead instance's lock file is still there: %v", err)
+	}
+}
+
+// holdLock opens lock and takes its flock, as a peer's reaper that won it
+// does (or an fd the dead host left to a child), and lets it go at cleanup.
+func holdLock(t *testing.T, lock string) {
+	t.Helper()
+	f, err := os.OpenFile(lock, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A dead host's lock held by another fd (a peer reaper mid-reap, measured
+// as the cause of this reaper missing a dead host on a shared daemon) is
+// judged by its recorded process, and its name is let go: otherwise no one
+// removes it when the holder is not a reaper.
+func TestAReaperTakesADeadHostWhoseLockAPeerHolds(t *testing.T) {
+	d := newDockerDriver(DockerConfig{}, "")
+	d.stateDir = t.TempDir()
+	in, err := d.instance()
+	if err != nil {
+		t.Fatal(err)
+	}
+	markDead(t, in)
+	in.f.Close()
+	holdLock(t, in.lock)
+	dead, let := instanceDead(in.id, in.lock)
+	if !dead {
+		t.Fatal("a dead host whose lock a peer holds was judged alive")
+	}
+	let()
+	if _, err := os.Stat(in.lock); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the dead instance's lock file is still there: %v", err)
+	}
+}
+
+// The other half: held, and the recorded process is the one alive at its
+// pid, is a live host whatever else holds the lock.
+func TestAReaperSparesAHostWhoseRecordedProcessLives(t *testing.T) {
+	d := newDockerDriver(DockerConfig{}, "")
+	d.stateDir = t.TempDir()
+	in, err := d.instance()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.close()
+	if dead, _ := instanceDead(in.id, in.lock); dead {
+		t.Fatal("a live host (its lock held, its process alive) was judged dead")
+	}
+	if _, err := os.Stat(in.lock); err != nil {
+		t.Errorf("a live host's lock file went: %v", err)
 	}
 }
 

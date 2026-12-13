@@ -216,9 +216,14 @@ func TestAWaiterGivesUpWhenItIsCanceled(t *testing.T) {
 
 // testEnv is the caller's environment with its slot dir in a temp dir:
 // a test must not take (or wait for) one of the machine's real slots.
+// The caller's GOMAXPROCS is dropped too: boxrun keeps a caller's own
+// (env.go), so a test suite run under GOMAXPROCS=6 would see 6 where a
+// test asks -cpus for its number.
 func testEnv(t *testing.T) (env, string) {
 	dir := t.TempDir()
-	all := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "XDG_RUNTIME_DIR=") })
+	all := slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		return strings.HasPrefix(kv, "XDG_RUNTIME_DIR=") || strings.HasPrefix(kv, "GOMAXPROCS=")
+	})
 	all = append(all, "XDG_RUNTIME_DIR="+dir)
 	return env{get: func(k string) string {
 		if k == "XDG_RUNTIME_DIR" {
@@ -385,5 +390,177 @@ func TestBadFlagsAreAUsageErrorNotARun(t *testing.T) {
 		if code := run(context.Background(), args, e, "/", &out, &errb); code != 2 {
 			t.Errorf("%q: exit %d, want 2", args, code)
 		}
+	}
+}
+
+// ---- -nest ---------------------------------------------------------------
+
+func TestGoTestPackagesAreNotTheValuesOfItsFlags(t *testing.T) {
+	for _, c := range []struct {
+		args        []string
+		pkgs, flags []string
+	}{
+		{[]string{"-count=1", "-run", "TestX/sub", "./isolation/", "-v"}, []string{"./isolation/"}, nil},
+		{[]string{"-race", "-timeout", "5m", "-tags", "e2e", "./a", "./b/..."}, []string{"./a", "./b/..."}, []string{"-tags=e2e"}},
+		{[]string{"-C", "sub", "-p=4"}, []string{"."}, []string{"-C=sub"}},
+		// After -args the words are the test binary's.
+		{[]string{".", "-args", "./notapkg"}, []string{"."}, nil},
+	} {
+		pkgs, flags := goTestPackages(c.args)
+		if !slices.Equal(pkgs, c.pkgs) || !slices.Equal(flags, c.flags) {
+			t.Errorf("goTestPackages(%q) = %q %q, want %q %q", c.args, pkgs, flags, c.pkgs, c.flags)
+		}
+	}
+}
+
+func TestATestRecompiledIsolationCountsAsADependency(t *testing.T) {
+	if !dependsOnIsolation([]byte("fmt\n" + isolationPkg + " [" + isolationPkg + ".test]\n")) {
+		t.Error("isolation's own test build was not seen")
+	}
+	if dependsOnIsolation([]byte("fmt\n" + isolationPkg + "/sub\n" + isolationPkg + "x\n")) {
+		t.Error("a path that only starts with isolation's counted")
+	}
+}
+
+// Agentkit's own packages: isolation's tests make boxes, llm's do not.
+func TestAGoTestOfAnIsolationImporterIsSpottedUpFront(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("no go")
+	}
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !makesBoxes([]string{"go", "test", "-count=1", "-run", "TestX", "./isolation/"}, root, os.Environ()) {
+		t.Error("go test ./isolation/ was not seen to make boxes")
+	}
+	if makesBoxes([]string{"go", "test", "./llm/"}, root, os.Environ()) {
+		t.Error("go test ./llm/ was seen to make boxes")
+	}
+	if makesBoxes([]string{"go", "vet", "./isolation/"}, root, os.Environ()) {
+		t.Error("go vet was judged: only go test runs the packages")
+	}
+}
+
+func TestARefusalSplitAcrossWritesIsStillSeen(t *testing.T) {
+	var hit atomic.Bool
+	var out bytes.Buffer
+	w := &refusalWatch{w: &out, hit: &hit}
+	msg := "isolation: bwrap " + nestRefusal + " here\n"
+	for i := range len(msg) {
+		_, _ = w.Write([]byte{msg[i]})
+	}
+	if !hit.Load() || out.String() != msg {
+		t.Fatalf("hit %v, passed %q", hit.Load(), out.String())
+	}
+	var hit2 atomic.Bool
+	w2 := &refusalWatch{w: io.Discard, hit: &hit2}
+	_, _ = w2.Write([]byte("cannot make a"))
+	_, _ = w2.Write([]byte(" sandwich; user namespace"))
+	if hit2.Load() {
+		t.Fatal("two halves that never met were taken for the refusal")
+	}
+}
+
+func TestABoxedCommandThatCouldNotMakeItsOwnBoxIsToldToUseNest(t *testing.T) {
+	needBox(t)
+	e, _ := testEnv(t)
+	var out, errb bytes.Buffer
+	code := run(context.Background(), []string{"--", "sh", "-c", "echo 'bwrap " + nestRefusal + " here' >&2; exit 1"}, e, t.TempDir(), &out, &errb)
+	if code == exitNeverRan && strings.Contains(errb.String(), "no bwrap box here") {
+		t.Skip(errb.String())
+	}
+	if code != exitNeverRan || !strings.Contains(errb.String(), "use boxrun -nest") {
+		t.Fatalf("exit %d, stderr %s", code, errb.String())
+	}
+	// The same words from a command that succeeded are its business.
+	errb.Reset()
+	if code := run(context.Background(), []string{"--", "sh", "-c", "echo '" + nestRefusal + "'"}, e, t.TempDir(), &out, &errb); code != 0 {
+		t.Fatalf("a passing command's exit became %d: %s", code, errb.String())
+	}
+}
+
+func TestNestRunsUnboxedWithItsRuntimesEnvironment(t *testing.T) {
+	e, dir := testEnv(t)
+	e.all = append(e.all, "DOCKER_HOST=unix:///run/user/1/docker.sock", "ISOLATION_LIMA_INSTANCE=x", "SECRET_TOKEN=t")
+	tree := t.TempDir()
+	var out, errb bytes.Buffer
+	code := run(context.Background(), []string{"-nest", "--", "sh", "-c", `echo "$XDG_RUNTIME_DIR|$DOCKER_HOST|$ISOLATION_LIMA_INSTANCE|$SECRET_TOKEN"; pwd`}, e, tree, &out, &errb)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errb.String())
+	}
+	// Unboxed: the host's /tmp, so the tree's real path is its cwd.
+	want := dir + "|unix:///run/user/1/docker.sock|x|\n" + tree + "\n"
+	if out.String() != want {
+		t.Fatalf("stdout %q, want %q", out.String(), want)
+	}
+}
+
+// ---- go.mod replace -----------------------------------------------------
+
+// replaceTree is a module whose go.mod replaces example.com/sib with
+// target (written as is), and a sibling module beside it in a directory
+// the box hides (/tmp is the box's own).
+func replaceTree(t *testing.T, target string) (tree, sib string) {
+	t.Helper()
+	parent := t.TempDir()
+	tree, sib = filepath.Join(parent, "main"), filepath.Join(parent, "sib")
+	write := func(p, body string) {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(sib, "go.mod"), "module example.com/sib\n\ngo 1.22\n")
+	write(filepath.Join(sib, "sib.go"), "package sib\n\nconst Name = \"sib\"\n")
+	if target == "" {
+		target = "../sib"
+	}
+	write(filepath.Join(tree, "go.mod"), "module example.com/main\n\ngo 1.22\n\nrequire example.com/sib v0.0.0\n\nreplace (\n\texample.com/other => example.com/fork v1.0.0\n\texample.com/sib => "+target+"\n)\n")
+	write(filepath.Join(tree, "main_test.go"), "package main\n\nimport (\n\t\"testing\"\n\n\t\"example.com/sib\"\n)\n\nfunc TestSib(t *testing.T) {\n\tif sib.Name != \"sib\" {\n\t\tt.Fatal(sib.Name)\n\t}\n}\n")
+	return tree, sib
+}
+
+func TestALocalReplaceTargetIsBoundIntoTheBox(t *testing.T) {
+	needBox(t)
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("no go")
+	}
+	for _, abs := range []bool{false, true} {
+		e, _ := testEnv(t)
+		tree, sib := replaceTree(t, "")
+		if abs {
+			tree, sib = replaceTree(t, "")
+			if err := os.WriteFile(filepath.Join(tree, "go.mod"), []byte("module example.com/main\n\ngo 1.22\n\nrequire example.com/sib v0.0.0\n\nreplace example.com/sib => "+sib+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var out, errb bytes.Buffer
+		code := run(context.Background(), []string{"-v", "--", "go", "test", "-count=1", "./..."}, e, tree, &out, &errb)
+		if code == exitNeverRan && strings.Contains(errb.String(), "no bwrap box here") {
+			t.Skip(errb.String())
+		}
+		if code != 0 {
+			t.Fatalf("abs=%v: exit %d\nstdout: %s\nstderr: %s", abs, code, out.String(), errb.String())
+		}
+		if !strings.Contains(errb.String(), "example.com/sib => ") || !strings.Contains(errb.String(), sib+" bound read-only") {
+			t.Errorf("abs=%v: -v did not say what it bound: %s", abs, errb.String())
+		}
+	}
+}
+
+func TestAMissingReplaceTargetIsNamedBeforeTheBoxStarts(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("no go")
+	}
+	e, _ := testEnv(t)
+	tree, _ := replaceTree(t, "../gone")
+	var out, errb bytes.Buffer
+	code := run(context.Background(), []string{"--", "go", "test", "./..."}, e, tree, &out, &errb)
+	want := filepath.Join(filepath.Dir(tree), "gone")
+	if code != exitNeverRan || !strings.Contains(errb.String(), "../gone") || !strings.Contains(errb.String(), want) {
+		t.Fatalf("exit %d, stderr %s", code, errb.String())
 	}
 }

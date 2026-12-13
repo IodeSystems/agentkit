@@ -12,6 +12,7 @@ go install github.com/iodesystems/agentkit/cmd/boxrun@latest   # or go build ./c
 boxrun -- go test ./...
 boxrun -cpus 8 -mem 16G -- go test -race ./isolation/...
 boxrun -net egress -- go mod download
+boxrun -nest -- go test ./isolation/...     # a command that makes boxes of its own
 boxrun -status
 ```
 
@@ -42,7 +43,14 @@ output streams as it would, and boxrun exits with the command's code.
    `KindBwrap`): the current directory (or `-tree`) is the writable tree,
    GOROOT and GOMODCACHE are bound read-only, GOCACHE read-write (a warm
    build cache is the point), `/tmp` is the box's own, `$HOME` is empty but
-   for those binds. `-ro`/`-rw` add binds. The network is `-net none` by
+   for those binds. `-ro`/`-rw` add binds. The main module's local
+   `replace` targets (`=> ../sibling`, `=> /abs/path`, read from `go env
+   GOMOD` with `go mod edit -json`) are bound read-only at their own
+   paths, since a sibling checkout under `$HOME` is otherwise hidden; `-v`
+   names each one. A target that is not there fails the run (125) with
+   its path before the box starts; one inside the tree is already the
+   tree's. go.work files are not read: bind a workspace outside the tree
+   with `-ro`. The network is `-net none` by
    default (a loopback of its own: httptest works, the internet does not),
    which is enough for tests with a warm module cache; `GOPROXY=off` is set
    so a missing module fails by name. `-net egress` reaches the internet but
@@ -57,7 +65,8 @@ every `GO*` and `CGO_*`), not the caller's whole environment: a session's
 API keys stay out. `-env NAME` passes another variable.
 
 Exit codes: the command's (128+signal when a signal ended it); 125 when
-boxrun could not run it (no box here, the box never started it); 2 for a
+boxrun could not run it (no box here, the box never started it, a missing
+replace target, a command that makes its own boxes without -nest); 2 for a
 usage error. SIGINT/SIGTERM: the command gets SIGTERM, then SIGKILL after
 3 s, and the box is released either way.
 
@@ -68,6 +77,45 @@ and `memory.max`/`pids.max` on a leaf the child is cloned into. Without
 `-host` a machine that cannot make a bwrap box (no bwrap, user namespaces
 refused) fails with 125 and says to use `-host`; it never falls back by
 itself.
+
+## Commands that make boxes (-nest)
+
+agentkit's isolation tests, corrallm's sandbox tests and dun's box tests
+start bwrap or docker boxes of their own. In a boxrun box they fail with
+`bwrap cannot make a user namespace here`. `-nest` runs such a command
+unboxed, like `-host` (the slot, `cpu.max`/`cpu.weight` and the
+`memory.max`/`pids.max` leaf all apply), and passes it the environment
+its runtime needs besides the allowlist: `XDG_RUNTIME_DIR`,
+`XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`,
+`DBUS_SESSION_BUS_ADDRESS`, `DOCKER_HOST`, `DOCKER_CONTEXT`,
+`DOCKER_CONFIG`, `LIMA_HOME` and every `ISOLATION_*`. boxrun is about
+fairness between sessions, not containment; the command's own boxes are
+its walls.
+
+Without `-nest` (or `-host`) boxrun spots such a command two ways and
+exits 125 with `boxrun: this command makes its own boxes: use boxrun
+-nest`:
+
+- up front, for `go test`: a tested package that depends on
+  `github.com/iodesystems/agentkit/isolation` in its test build (`go list
+  -deps -test`, about 0.5 s; the package patterns are the arguments that
+  are not flags or flag values, and `-C`/`-tags`/`-mod`/`-modfile` are
+  passed on). It is a safe-side guess: a package that imports isolation
+  only for its types is refused too. A `go list` that fails is no answer
+  and the run goes ahead;
+- after the run, for any command: it failed and its output said
+  `cannot make a user namespace`. A command that succeeded keeps its
+  code whatever it printed.
+
+Why unboxed and not a nested box: on Ubuntu 24.04
+(`kernel.apparmor_restrict_unprivileged_userns=1`) bwrap runs under the
+`bwrap` AppArmor profile, which puts every process it starts on the
+`unpriv_bwrap` stack, and that profile has `audit deny capability`. A
+nested bwrap can still unshare a user namespace but is denied
+CAP_SYS_ADMIN in it (`apparmor="DENIED" operation="capable"
+profile="unpriv_bwrap" comm="bwrap" capname="sys_admin"`), so it can
+mount nothing. No argument of the outer bwrap lifts a profile on its
+descendants.
 
 ## Cost
 
@@ -89,6 +137,12 @@ About 0.5 s per run at load 150 (bwrap + pasta start, `go env`, release).
   writable: shared RW is refused, and an owner-scoped one is a fresh
   subdirectory (a cold cache). GOCACHE is a plain RW `Mount`, outside the
   cache budget and trimmer.
+- There is no nesting knob. `Spec` cannot ask for a box whose processes
+  may make boxes of their own, and the bwrap probe does not say whether
+  a box's processes could (on an AppArmor-restricted host none can, from
+  any bwrap argv: see -nest). The honest shape is a probe `Detail` for
+  "nested boxes refused here" plus a docker or lima route for a box that
+  must nest. boxrun's `-nest` is unboxed until then.
 - There is no machine-wide admission across processes: a `LocalHost` is
   one process's, and `Health`'s pressure numbers are advice. The slot
   budget is boxrun's own.

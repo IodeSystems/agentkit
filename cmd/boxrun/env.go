@@ -107,5 +107,6 @@ func hasP(args []string) bool {
 // content-verified by go.sum and never edited in place), and the build
 // cache read-write (the whole point of a warm cache is that the box's
 // compiles land in it). Asked of the go on PATH, so GOENV and go.env
-// files are honored.
-type goPaths struct{ root, modCache, cache string }
+// files are honored. bin is that go and mod its GOMOD, for the replace
+// targets (replace.go).
+type goPaths struct{ bin, root, modCache, cache, mod string }
