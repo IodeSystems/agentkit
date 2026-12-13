@@ -263,7 +263,7 @@ type Decision struct {
 	// Fresh: the embedder checked fresh proof of the person for this
 	// decision (a passkey assertion, a TOTP code just now). The package
 	// cannot check it; the embedder vouches for it, like By. Required for
-	// an Approve when Policy.FreshRequired says so.
+	// an Approve when Policy.NeedsFresh says so.
 	Fresh bool `json:"fresh,omitempty"`
 }
 

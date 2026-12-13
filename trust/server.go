@@ -62,6 +62,9 @@ type Server struct {
 	// OnCall, when set, sees every call before it is served (the local
 	// agent's idle timer).
 	OnCall func(method string)
+	// NoOwners serves no peer as an owner (a network listener: owner is
+	// the local socket's, never a remote's).
+	NoOwners bool
 }
 
 func (s *Server) authority() (*Authority, error) {
@@ -78,6 +81,9 @@ func (s *Server) lookup(ctx context.Context, pub [32]byte) (HostRecord, bool) {
 		return HostRecord{}, false
 	}
 	h, err := a.h.Hosts.Lookup(ctx, pub)
+	if s.NoOwners {
+		h.Owner = false
+	}
 	return h, err == nil
 }
 

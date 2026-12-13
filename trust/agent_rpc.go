@@ -1,0 +1,263 @@
+package trust
+
+// The local agent's own methods, on its socket only (RemoteServer serves
+// none of them). Unlock and status are the only ones a locked agent
+// serves; everything else is the owner's: the key that unlocked it.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"time"
+)
+
+// Agent method names.
+const (
+	MAgentStatus  = "agent.status"
+	MAgentUnlock  = "agent.unlock"
+	MAgentLock    = "agent.lock"
+	MAgentPending = "agent.pending"
+	MAgentDecide  = "agent.decide"
+	MSecretSet    = "secret.set"
+	MSecretGet    = "secret.get"
+	MSecretList   = "secret.list"
+	MSecretRm     = "secret.rm"
+	MTOTPEnroll   = "totp.enroll"
+	MTOTPConfirm  = "totp.confirm"
+)
+
+// AgentStatus is agent.status's answer.
+type AgentStatus struct {
+	Locked bool `json:"locked"`
+	TOTP   bool `json:"totp,omitempty"` // a seed is enrolled (unlocked only)
+	Owner  bool `json:"owner,omitempty"`
+}
+
+// UnlockParams is agent.unlock's.
+type UnlockParams struct {
+	Passphrase string `json:"passphrase"`
+	Code       string `json:"code,omitempty"`
+}
+
+// DecideParams is agent.decide's: a Decision for request ID, and a TOTP
+// code that makes it Fresh.
+type DecideParams struct {
+	ID       string   `json:"id"`
+	Verdict  Verdict  `json:"verdict"`
+	Reason   string   `json:"reason,omitempty"`
+	Narrowed []Change `json:"narrowed,omitempty"`
+	Code     string   `json:"code,omitempty"`
+}
+
+// SecretParams is secret.set's, get's and rm's.
+type SecretParams struct {
+	Name    string            `json:"name"`
+	Values  map[string]string `json:"values,omitempty"`
+	Expires time.Time         `json:"expires,omitzero"`
+}
+
+// TOTPEnrollParams is totp.enroll's: re-enrolling needs a current code.
+type TOTPEnrollParams struct {
+	Account string `json:"account,omitempty"`
+	Code    string `json:"code,omitempty"`
+}
+
+// TOTPEnrollResult is the otpauth:// URI to show (as text or a QR code).
+type TOTPEnrollResult struct {
+	URI string `json:"uri"`
+}
+
+func (ag *Agent) vaultOf() (*Vault, error) {
+	ag.mu.Lock()
+	defer ag.mu.Unlock()
+	if ag.vault == nil {
+		return nil, ErrLocked
+	}
+	return ag.vault, nil
+}
+
+func (ag *Agent) methods() map[string]Method {
+	owner := func(f func(ctx context.Context, p Peer, raw json.RawMessage) (any, error)) Method {
+		return Method{Owner: true, Call: f}
+	}
+	return map[string]Method{
+		MAgentStatus: {Locked: true, Anyone: true, Call: func(_ context.Context, p Peer, _ json.RawMessage) (any, error) {
+			st := AgentStatus{Locked: ag.Locked()}
+			if v, err := ag.vaultOf(); err == nil {
+				st.TOTP = v.Data().TOTP != nil
+				st.Owner = p.Enrolled && p.Host.Owner
+			}
+			return st, nil
+		}},
+		MAgentUnlock: {Locked: true, Anyone: true, Call: func(_ context.Context, p Peer, raw json.RawMessage) (any, error) {
+			q, err := decode[UnlockParams](raw)
+			if err != nil {
+				return nil, err
+			}
+			return struct{}{}, ag.Unlock([]byte(q.Passphrase), q.Code, p.Pub)
+		}},
+		MAgentLock: owner(func(context.Context, Peer, json.RawMessage) (any, error) {
+			ag.Lock()
+			return struct{}{}, nil
+		}),
+		MAgentPending: owner(func(ctx context.Context, _ Peer, _ json.RawMessage) (any, error) {
+			a, err := ag.authority()
+			if err != nil {
+				return nil, err
+			}
+			rs, err := a.List(ctx, Filter{State: StatePending})
+			if err != nil {
+				return nil, err
+			}
+			out := make([]View, 0, len(rs))
+			for _, r := range rs {
+				out = append(out, a.View(r))
+			}
+			return out, nil
+		}),
+		MAgentDecide: owner(func(ctx context.Context, _ Peer, raw json.RawMessage) (any, error) {
+			q, err := decode[DecideParams](raw)
+			if err != nil {
+				return nil, err
+			}
+			a, err := ag.authority()
+			if err != nil {
+				return nil, err
+			}
+			fresh, err := ag.fresh(q.Code)
+			if err != nil {
+				return nil, err
+			}
+			if err := a.Decide(ctx, q.ID, Decision{Verdict: q.Verdict, Reason: q.Reason, Narrowed: q.Narrowed, By: "owner (local agent)", Fresh: fresh}); err != nil {
+				return nil, err
+			}
+			r, err := a.get(ctx, q.ID)
+			if err != nil {
+				return nil, err
+			}
+			return a.View(r), nil
+		}),
+		MSecretSet: owner(func(_ context.Context, _ Peer, raw json.RawMessage) (any, error) {
+			q, err := decode[SecretParams](raw)
+			if err != nil {
+				return nil, err
+			}
+			if !SecretNameRE.MatchString(q.Name) || len(q.Values) == 0 {
+				return nil, fmt.Errorf("%w: a secret needs a name matching %s and at least one value", ErrInvalid, SecretNameRE)
+			}
+			v, err := ag.vaultOf()
+			if err != nil {
+				return nil, err
+			}
+			return struct{}{}, v.Update(func(d *VaultData) error {
+				d.Secrets[q.Name] = VaultSecret{Values: q.Values, Expires: q.Expires, Updated: ag.now()}
+				return nil
+			})
+		}),
+		MSecretGet: owner(func(_ context.Context, _ Peer, raw json.RawMessage) (any, error) {
+			q, err := decode[SecretParams](raw)
+			if err != nil {
+				return nil, err
+			}
+			v, err := ag.vaultOf()
+			if err != nil {
+				return nil, err
+			}
+			s, ok := v.Data().Secrets[q.Name]
+			if !ok {
+				return nil, fmt.Errorf("%w: no secret %s", ErrNotFound, q.Name)
+			}
+			return s, nil
+		}),
+		MSecretList: owner(func(context.Context, Peer, json.RawMessage) (any, error) {
+			v, err := ag.vaultOf()
+			if err != nil {
+				return nil, err
+			}
+			names := []string{}
+			for n := range v.Data().Secrets {
+				names = append(names, n)
+			}
+			sort.Strings(names)
+			return names, nil
+		}),
+		MSecretRm: owner(func(_ context.Context, _ Peer, raw json.RawMessage) (any, error) {
+			q, err := decode[SecretParams](raw)
+			if err != nil {
+				return nil, err
+			}
+			v, err := ag.vaultOf()
+			if err != nil {
+				return nil, err
+			}
+			return struct{}{}, v.Update(func(d *VaultData) error {
+				if _, ok := d.Secrets[q.Name]; !ok {
+					return fmt.Errorf("%w: no secret %s", ErrNotFound, q.Name)
+				}
+				delete(d.Secrets, q.Name)
+				return nil
+			})
+		}),
+		MTOTPEnroll: owner(func(_ context.Context, _ Peer, raw json.RawMessage) (any, error) {
+			q, err := decode[TOTPEnrollParams](raw)
+			if err != nil {
+				return nil, err
+			}
+			v, err := ag.vaultOf()
+			if err != nil {
+				return nil, err
+			}
+			// Replacing a seed needs the current one: an unlocked socket
+			// must not be enough to move the second factor.
+			if v.Data().TOTP != nil {
+				if err := ag.Limiter.Allow(); err != nil {
+					return nil, err
+				}
+				if err := ag.spendCode(v, q.Code); err != nil {
+					return nil, fmt.Errorf("re-enrolling needs a current code: %w", err)
+				}
+			}
+			seed := NewTOTPSeed()
+			ag.mu.Lock()
+			ag.pending = &TOTPState{Seed: seed}
+			ag.mu.Unlock()
+			account := q.Account
+			if account == "" {
+				account = "agent"
+			}
+			return TOTPEnrollResult{URI: OTPAuthURI(seed, account)}, nil
+		}),
+		MTOTPConfirm: owner(func(_ context.Context, _ Peer, raw json.RawMessage) (any, error) {
+			q, err := decode[TOTPEnrollParams](raw)
+			if err != nil {
+				return nil, err
+			}
+			v, err := ag.vaultOf()
+			if err != nil {
+				return nil, err
+			}
+			if err := ag.Limiter.Allow(); err != nil {
+				return nil, err
+			}
+			ag.mu.Lock()
+			st := ag.pending
+			ag.mu.Unlock()
+			if st == nil {
+				return nil, fmt.Errorf("%w: no enrollment in progress (totp enroll first)", ErrInvalid)
+			}
+			next := *st
+			if err := VerifyTOTP(&next, q.Code, ag.now()); err != nil {
+				ag.Limiter.Fail()
+				return nil, err
+			}
+			if err := v.Update(func(d *VaultData) error { d.TOTP = &next; return nil }); err != nil {
+				return nil, err
+			}
+			ag.mu.Lock()
+			ag.pending = nil
+			ag.mu.Unlock()
+			return struct{}{}, nil
+		}),
+	}
+}
