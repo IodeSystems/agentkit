@@ -582,10 +582,28 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 		case "box.usage":
 			return hh.box.Usage(hctx)
 		case "box.setlimits":
-			if err := hh.srv.gate(hctx, p, OpSetLimits, in.Limits.String(), nil); err != nil {
+			// Decided by direction (limits.go): a raise is its own op,
+			// with the per-field from/to on TargetLabels, measured from
+			// the limits the box has now; the host that owns the box
+			// refuses it if they changed before it lands.
+			info, err := hh.box.Info(hctx)
+			if err != nil {
 				return nil, err
 			}
-			return nil, hh.box.SetLimits(hctx, in.Limits)
+			cur := info.Limits
+			if cur.IsZero() {
+				cur = info.Spec.Limits // a Box that does not report its current ones
+			}
+			cs, raise, err := limitChanges(cur, in.Limits)
+			if err != nil {
+				return nil, err
+			}
+			if err := hh.srv.gate(hctx, p, limitsOp(raise), in.Limits.String(), func(a *Access) {
+				a.TargetLabels = limitLabels(a.TargetLabels, cs)
+			}); err != nil {
+				return nil, err
+			}
+			return nil, hh.box.SetLimits(withLimitsDecided(hctx, cur), in.Limits)
 		default:
 			s.mu.Lock()
 			delete(s.handles, in.Handle)

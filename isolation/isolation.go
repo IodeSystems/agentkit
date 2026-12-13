@@ -404,6 +404,9 @@ type BoxInfo struct {
 	// GPUs is the cards the box holds and how (Spec.GPUs resolved: "all"
 	// is every card's UUID).
 	GPUs []GPUHold `json:"gpus,omitempty"`
+	// Limits is the box's limits now: Spec.Limits (the Acquire's) until a
+	// SetLimits changes them. A setlimits' direction is decided from it.
+	Limits Limits `json:"limits,omitzero"`
 }
 
 // Usage is what a box, workspace or run used.
@@ -642,6 +645,18 @@ type Box interface {
 	PushTree(ctx context.Context, dir string, tar io.Reader) error
 	Changes(ctx context.Context, dir string, tar io.Writer) (deleted []string, err error)
 
+	// SetLimits changes the running box's limits: each field set in l
+	// replaces the box's (0 leaves it as it is, so no call removes a
+	// limit; a negative one is refused). Over a link it is decided by
+	// direction (limits.go): a change that only lowers is OpSetLimits, one
+	// that raises any field above the box's current limits (Info's Limits,
+	// at first the Acquire's) is OpRaiseLimits, the owner's or a grant's,
+	// with TargetLabels limits.<field> = raise|lower, .from, .to per
+	// changed field. Refused for everyone: a value above the host's
+	// HostPolicy.MaxLimits, and a MemoryMax under which a memory tmpfs of
+	// the box no longer has its headroom (size <= MemoryMax - max(256 MiB,
+	// MemoryMax/10), design §16: ENOSPC, never the OOM killer). Each call
+	// is a "box.setlimits" event with the op and the from/to labels.
 	SetLimits(ctx context.Context, l Limits) error
 	Usage(ctx context.Context) (Usage, error)
 

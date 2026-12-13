@@ -104,6 +104,10 @@ type BoxHandover struct {
 	// Fds are where the successor finds the box's descriptors: the link's
 	// read end, its write end, then the driver's files. Set by Exec.
 	Fds []int `json:"fds,omitempty"`
+	// Limits is the box's limits after a SetLimits (nil: Spec.Limits): a
+	// successor that took Spec's would decide the next change's direction
+	// from limits the box no longer has.
+	Limits *Limits `json:"limits,omitempty"`
 }
 
 // HandoverHost is a Host that can hand its boxes to an exec'd successor:
@@ -344,7 +348,7 @@ wait:
 		}
 		b.mu.Lock()
 		bh := BoxHandover{ID: b.id, Spec: b.spec, Provided: b.pv, Owner: b.owner, Via: b.via, Created: b.created,
-			Hostname: b.hostname, TreeResolved: b.treeResolved, Seen: b.seen.Load(), Mem: b.mem, DiskScratch: b.diskScratch, Driver: fb.dh.rec, Link: fb.ls}
+			Hostname: b.hostname, TreeResolved: b.treeResolved, Seen: b.seen.Load(), Mem: b.mem, DiskScratch: b.diskScratch, Limits: b.limits, Driver: fb.dh.rec, Link: fb.ls}
 		for r := range b.pushed {
 			bh.Pushed = append(bh.Pushed, r)
 		}
@@ -517,7 +521,7 @@ func (h *LocalHost) adoptBox(bh BoxHandover) error {
 	rs := &RemoteScope{mux: newClientMux(), owns: true}
 	rs.conn.Store(&scopeConn{p: resumePeer(link, bh.Link, rs.mux.handle)})
 	b := &localBox{h: h, id: bh.ID, spec: bh.Spec, pv: bh.Provided, owner: bh.Owner, via: bh.Via, created: bh.Created,
-		hostname: bh.Hostname, treeResolved: bh.TreeResolved, mem: bh.Mem, diskScratch: bh.DiskScratch, st: st, scope: rs, pushed: map[TreeRef]bool{},
+		hostname: bh.Hostname, treeResolved: bh.TreeResolved, mem: bh.Mem, diskScratch: bh.DiskScratch, limits: bh.Limits, st: st, scope: rs, pushed: map[TreeRef]bool{},
 		ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}, res: newBoxResHost(), takesRes: h.boxTakesResources(bh.Spec)}
 	for _, r := range bh.Pushed {
 		b.pushed[r] = true

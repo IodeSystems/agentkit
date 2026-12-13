@@ -191,6 +191,25 @@ alone brought; the record and listings are masked regardless.
   and secret entry: the file is NUL-separated, and a NUL once added bwrap
   arguments.
 
+## Changing a running box's limits
+
+`Box.SetLimits` is decided by **direction**. Lowering any field is
+`box.setlimits` (OpSetLimits); raising any field above the box's current
+limits (a request that raises one and lowers another included) is
+`box.raise-limits` (OpRaiseLimits): the owner's own call passes, anyone
+else's is Sideways (refused with no Authorizer), and a fleet member's Ceiling
+is asked it. The Access names the direction itself: for each changed field,
+`TargetLabels` has `limits.<field>` = `raise`|`lower`, `limits.<field>.from`
+and `limits.<field>.to` (`max` = unlimited), so a policy can deny raises to a
+session without parsing `Target`; a box's own labels under `limits.` are
+dropped from that Access. Refused whoever asks: a value above the host's
+`HostPolicy.MaxLimits` (an Acquire asking more, or leaving a ceilinged field
+unlimited, too), and a `MemoryMax` under which the box's memory tmpfs no
+longer has its headroom (`size <= MemoryMax - max(256 MiB, MemoryMax/10)`:
+the ENOSPC-not-OOM claim in `limits.cgroup`'s Basis). No call removes a limit
+(0 leaves a field as it is). Each attempt is a `box.setlimits` host event
+with the per-field from/to.
+
 ## A box's own hostname
 
 Every box resolves its own hostname to 127.0.0.1 and ::1 only (an

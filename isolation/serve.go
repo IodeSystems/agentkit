@@ -115,7 +115,7 @@ var recordedOps = map[string]bool{
 	"exec.start": true, "exec.job": true, "fs.write": true, "fs.remove": true, "fs.put": true,
 	"fs.get": true, "fs.edit": true, "tree.push": true, "tree.changes": true,
 	"net.dial": true, "net.expose": true, "mcp.open": true, "mcp.set": true,
-	"workspace.start": true, "workspace.end": true, OpSecretUse: true, OpSetLimits: true,
+	"workspace.start": true, "workspace.end": true, OpSecretUse: true, OpSetLimits: true, OpRaiseLimits: true,
 }
 
 // ownerOnly ops change configuration.
