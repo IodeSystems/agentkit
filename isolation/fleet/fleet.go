@@ -229,6 +229,12 @@ func (unbuiltHost) Release(context.Context, string, isolation.ReleaseOptions) (i
 	return isolation.CleanupReport{}, errUnbuilt("Release")
 }
 func (unbuiltHost) Root(context.Context) (isolation.Box, error) { return nil, errUnbuilt("Root") }
+func (unbuiltHost) MCP(context.Context, string) (isolation.MCPConn, error) {
+	return isolation.MCPConn{}, errUnbuilt("MCP")
+}
+func (unbuiltHost) MCPList(context.Context) ([]isolation.MCPEntry, error) {
+	return nil, errUnbuilt("MCPList")
+}
 func (unbuiltHost) Endpoints(context.Context) ([]isolation.EndpointInfo, error) {
 	return nil, errUnbuilt("Endpoints")
 }

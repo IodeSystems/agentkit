@@ -21,6 +21,8 @@ package isolation
 //	host.capacity  host.health  host.resolve {spec}  host.acquire {spec}
 //	host.list  host.open {id}  host.release {id, discard} (changes stream
 //	first, for a pushed tree)
+//	host.mcp {name, stream, dial} → {transport, url}  host.mcp-list → [{name, transport}]
+//	  (the root box's servers alone, gated as mcp.open: no root handle)
 //	mcp.servers  mcp.set {servers} (owner)  mcp.open {name, stream}
 //	box.info  box.limits  box.usage  box.events {from}
 //	ws.start {spec} (host agent to box agent: + grants, dir, roots)

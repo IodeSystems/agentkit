@@ -275,6 +275,8 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 			return nil, err
 		}
 		return s.keep(hctx, b, who, true, nil)
+	case "host.mcp", "host.mcp-list":
+		return s.handleMCP(hctx, p, method, raw)
 	case "host.list":
 		var opts ListOptions
 		if in.List != nil {

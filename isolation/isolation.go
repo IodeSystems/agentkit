@@ -385,6 +385,19 @@ type Host interface {
 	// Its Exec and FS run UNCONFINED on the host, so they are refused
 	// (ErrDenied) to every link but the owner's.
 	Root(ctx context.Context) (Box, error)
+	// MCP is the root box's MCP server name, and nothing else: no Root
+	// handle, so a session can be granted the host's MCP servers without
+	// root exec (hostmcp.go). It is gated exactly as mcp.open on the root
+	// box (Op "mcp.open", Target name; a non-owner is Sideways, so it is
+	// refused unless the Authorizer allows it). The conn lives until its
+	// Close or the Host's: Close ends every conn it handed out. Over a
+	// link, a drop ends an open conn: its reads and writes return
+	// *HostUnavailableError, never a hang.
+	MCP(ctx context.Context, name string) (MCPConn, error)
+	// MCPList is the root box's servers that MCP would open for the
+	// caller, each asked of the same gate: a server it may not open is
+	// never listed. No URL, no headers: names and transports only.
+	MCPList(ctx context.Context) ([]MCPEntry, error)
 	// Endpoints is every endpoint on this host, the root box's and those
 	// its boxes published, with probed reach (endpoint.go).
 	HostEndpoints

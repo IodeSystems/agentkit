@@ -1252,3 +1252,24 @@ Rules:
   - TestMcpOpenIsDeniedToANonGrantedSession;
   - TestARefusedOpenNeverDialsOrReauths (the fake's dial count and Reauth count both stay 0).
 
+
+### 13a. Host.MCP: the root box's servers without Root (dun, aw4, 2026-12-13)
+
+Through Root() alone, granting a session the host's MCP servers meant granting it OpRootExec. So the Host
+(LocalHost, RemoteHost) also has (isolation/hostmcp.go):
+
+```go
+MCP(ctx context.Context, name string) (MCPConn, error) // wire: host.mcp {name, stream, dial} → {transport, url}
+MCPList(ctx context.Context) ([]MCPEntry, error)       // wire: host.mcp-list → [{name, transport}]
+type MCPTransport string
+type MCPEntry struct{ Name string; Transport MCPTransport }
+```
+
+- MCP returns the conn only, no Root handle. It is gated exactly as mcp.open on the root box: Op "mcp.open"
+  (OpProjectMCP for a project server), Target the name, the root box's labels, guarantees and Provided, Who,
+  Link. A non-owner is Sideways, so it fails closed without an Authorizer. Root() is unchanged.
+- MCPList shows only the servers the same gate would let the caller open (a Pending is not waited on and not
+  listed), names and resolved transports only: no URL, no headers.
+- (a) A drop ends an open conn: reads and writes return `*HostUnavailableError` (also ErrGone under
+  NoRedial), never a hang. A redial does not revive it.
+- (b) LocalHost.Close (so HostAgent.Close) closes every conn MCP handed out, without waiting for them.
