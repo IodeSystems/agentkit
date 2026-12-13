@@ -172,10 +172,15 @@ type applyParams struct {
 	Deleted []string `json:"deleted,omitempty"`
 }
 
-// releaseResult is host.release's answer. A failed release carries its
-// error, not its report: the wire's error frame has no result.
+// releaseResult is host.release's answer. A release that ran (it has a
+// report: a dirty one above all) carries its error HERE, beside the report,
+// because the wire's error frame has no result: sent as a frame, the one
+// report that matters most (what a dirty release left) would be lost. A
+// release that never ran (denied, a pushed tree with no Apply, an Apply
+// that failed) is an error frame as before: there is no report to carry.
 type releaseResult struct {
 	Report CleanupReport `json:"report"`
+	Error  *rpcError     `json:"error,omitempty"`
 }
 
 func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw json.RawMessage) (any, error) {
@@ -310,7 +315,14 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 			// What was left on the machine is the owner's to see.
 			rep = rep.Redacted()
 		}
-		return releaseResult{Report: rep}, err
+		if err != nil && rep.Box == "" {
+			return nil, err
+		}
+		out := releaseResult{Report: rep}
+		if err != nil {
+			out.Error = encodeErr(err)
+		}
+		return out, nil
 	case "box.info", "box.close", "box.setlimits", "box.usage":
 		hh := s.handleOf(in.Handle)
 		if hh == nil {
@@ -591,8 +603,13 @@ func (rh *RemoteHost) Release(ctx context.Context, id string, opts ReleaseOption
 		defer func() { rh.mu.Lock(); delete(rh.applies, in.Apply); rh.mu.Unlock() }()
 	}
 	var out releaseResult
-	err := rh.peer().Call(ctx, "host.release", in, &out)
-	return out.Report, err
+	if err := rh.peer().Call(ctx, "host.release", in, &out); err != nil {
+		return CleanupReport{}, err
+	}
+	if out.Error != nil {
+		return out.Report, decodeErr(out.Error)
+	}
+	return out.Report, nil
 }
 
 // Taints is the host's tainted boxes with their reports (the owner's link

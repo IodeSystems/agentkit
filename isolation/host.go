@@ -69,7 +69,10 @@ type LocalHostConfig struct {
 	// The default (false) refuses Acquire, naming the tainting boxes: named
 	// as an opt-out so Go's zero value is the safe one (design §2).
 	AllowWhenTainted bool
-	// Taints persists taints across restarts; nil keeps them in memory.
+	// Taints persists taints across restarts; nil keeps them in memory (a
+	// restart forgets them). NewLocalHost loads them, and fails when it
+	// cannot: a host that cannot say whether it is tainted does not start
+	// taking boxes as if it were not.
 	Taints TaintStore
 	// Docker configures KindDocker (design §4).
 	Docker DockerConfig
@@ -126,10 +129,6 @@ func unbuiltConfig(cfg LocalHostConfig) error {
 	switch {
 	case len(cfg.Leases) > 0:
 		return set("Leases", "§3")
-	case cfg.AllowWhenTainted:
-		return set("AllowWhenTainted", "§2")
-	case cfg.Taints != nil:
-		return set("Taints", "§2")
 	case cfg.Docker != DockerConfig{}:
 		return set("Docker", "§4")
 	case cfg.ResourceSample != 0:
@@ -224,15 +223,28 @@ type LocalHost struct {
 	boxes  map[string]*localBox
 	next   int
 	closed bool
+
+	// tmu guards taints and orders their saves: a save is the whole set,
+	// so two out of order would lose one.
+	tmu    sync.Mutex
+	taints []Taint
 }
 
-// NewLocalHost makes a host.
+// NewLocalHost makes a host. With a TaintStore it loads the taints a
+// previous run left: a restart does not clear them.
 func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
 	if err := unbuiltConfig(cfg); err != nil {
 		return nil, err
 	}
+	var taints []Taint
+	if cfg.Taints != nil {
+		var err error
+		if taints, err = cfg.Taints.Load(context.Background()); err != nil {
+			return nil, fmt.Errorf("isolation: load the host's taints: %w", err)
+		}
+	}
 	cfg.Root.Provided = rootProvided()
-	return &LocalHost{cfg: cfg, root: NewLocalScope(cfg.Root), boxes: map[string]*localBox{}}, nil
+	return &LocalHost{cfg: cfg, root: NewLocalScope(cfg.Root), boxes: map[string]*localBox{}, taints: taints}, nil
 }
 
 func rootProvided() Provided { return Provided{Kind: KindHost, Arch: runtime.GOARCH} }
@@ -302,6 +314,9 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (Box, Resolution, er
 	if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Op: OpAcquire, Policy: spec.Policy, TargetLabels: spec.Labels}); err != nil {
 		return nil, Resolution{}, err
 	}
+	if err := h.refuseTainted(); err != nil {
+		return nil, Resolution{}, err
+	}
 	if spec.CgroupParent == "" && spec.Cgroup == "" {
 		spec.CgroupParent = h.cfg.CgroupParent // before pick: it decides limits.cgroup
 	}
@@ -333,7 +348,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (Box, Resolution, er
 				berr = b
 			}
 		}
-		_, _ = st.Release()
+		h.releaseFailed(id, st)
 		return nil, Resolution{}, fmt.Errorf("isolation: the box agent did not answer: %w; stderr: %s", berr, stderrOf(st))
 	}
 	// What THIS box gets (forSpec), not the driver's probe-wide claim.
@@ -342,7 +357,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (Box, Resolution, er
 		_ = scope.Close()
 		_ = st.Kill()
 		_ = st.Wait()
-		_, _ = st.Release()
+		h.releaseFailed(id, st)
 		return nil, Resolution{}, fmt.Errorf("isolation: box.init: %w", err)
 	}
 	b := &localBox{h: h, id: id, spec: spec, pv: pv, owner: who.ID, created: time.Now(),
@@ -546,21 +561,60 @@ func (h *LocalHost) release(b *localBox, opts ReleaseOptions, why string) (Clean
 		}
 	}
 	b.stop()
-	_ = b.scope.Close()
+	// Kill before the link closes: closing it ends the box on its own,
+	// and the check must learn the box's namespaces from its processes
+	// first (reap.go).
 	_ = b.st.Kill()
+	_ = b.scope.Close()
 	_ = b.st.Wait()
-	rep, err := b.st.Release()
-	if err != nil && !errors.Is(err, ErrCgroupUnused) {
+	rep, err := h.checked(b.id, b.st)
+	if err != nil {
 		errs = append(errs, err)
-		rep.Errors = append(rep.Errors, err.Error())
 	}
-	rep.Box = b.id
 	h.mu.Lock()
 	delete(h.boxes, b.id)
 	h.mu.Unlock()
 	close(b.gone)
 	h.event(Event{Kind: "box.release", Access: &Access{Box: b.id, Target: why}, Cleanup: &rep})
 	return rep, errors.Join(errs...)
+}
+
+// checked is st's Release with the host's part: the report named for box,
+// a driver's own error kept in it, ErrDirty whenever the report is dirty
+// (a driver that forgot to say so does not make a dirty release quiet),
+// and a dirty report tainting the host. ErrCgroupUnused is not a release
+// failure here: the host never replaces a SysProcAttr.
+func (h *LocalHost) checked(box string, st *Started) (CleanupReport, error) {
+	rep, err := st.Release()
+	rep.Box = box
+	if errors.Is(err, ErrCgroupUnused) && !errors.Is(err, ErrDirty) {
+		err = nil
+	}
+	if err != nil && !errOnlyDirty(err) && len(rep.Errors) == 0 {
+		// A driver that wrote its errors into the report is taken at its
+		// word; one that did not still gets this one kept.
+		rep.Errors = append(rep.Errors, err.Error())
+	}
+	if rep.Dirty() {
+		if !errors.Is(err, ErrDirty) {
+			err = errors.Join(dirtyError(rep), err)
+		}
+		if serr := h.taint(rep); serr != nil {
+			rep.Errors = append(rep.Errors, serr.Error())
+			err = errors.Join(err, serr)
+		}
+	}
+	if err != nil {
+		err = fmt.Errorf("isolation: box %s: %w", box, err)
+	}
+	return rep, err
+}
+
+// releaseFailed releases a box whose start failed before it was handed out:
+// nobody gets its report, but a dirty one still taints the host.
+func (h *LocalHost) releaseFailed(box string, st *Started) {
+	rep, _ := h.checked(box, st)
+	h.event(Event{Kind: "box.release", Access: &Access{Box: box, Target: "start failed"}, Cleanup: &rep})
 }
 
 // applyChanges spools dir's changes (a tar, then the deletions: they are
@@ -613,6 +667,7 @@ func (h *LocalHost) Health(ctx context.Context) (Health, error) {
 	h.mu.Lock()
 	hl.Boxes = len(h.boxes)
 	h.mu.Unlock()
+	hl.Tainted = h.taintedIDs()
 	return hl, nil
 }
 
@@ -780,12 +835,80 @@ func (r *rootBox) Close() error { return nil }
 var _ Box = (*rootBox)(nil)
 
 // Taints is the boxes whose cleanup failed here, with their reports
-// (cleanup.go). Until the cleanup checks are built (design §2, wave 2)
-// every report is NotChecked, which never taints: the list is empty.
-func (h *LocalHost) Taints(ctx context.Context) ([]Taint, error) { return nil, nil }
+// (cleanup.go): what each left, to act on. In process it is the host
+// agent's own; over a link host.taints is the owner's only.
+func (h *LocalHost) Taints(ctx context.Context) ([]Taint, error) {
+	h.tmu.Lock()
+	defer h.tmu.Unlock()
+	return slices.Clone(h.taints), nil
+}
 
 // ClearTaint is a person's act: box's taint is cleared, and the host takes
 // boxes again once none is left. A box that is not tainted is ErrNotFound.
+// With a TaintStore the clear is written through first: a save that fails
+// clears nothing, so a restart cannot bring back a taint the person was
+// told is gone, nor forget one they were told stays. The clear is a
+// "host.taint-cleared" event (who, which box) in the root box's record and
+// to OnEvent.
 func (h *LocalHost) ClearTaint(ctx context.Context, box string) error {
-	return fmt.Errorf("isolation: taint %s: %w", box, ErrNotFound)
+	h.tmu.Lock()
+	i := slices.IndexFunc(h.taints, func(t Taint) bool { return t.Box == box })
+	if i < 0 {
+		h.tmu.Unlock()
+		return fmt.Errorf("isolation: taint %s: %w", box, ErrNotFound)
+	}
+	next := slices.Delete(slices.Clone(h.taints), i, i+1)
+	if h.cfg.Taints != nil {
+		if err := h.cfg.Taints.Save(ctx, next); err != nil {
+			h.tmu.Unlock()
+			return fmt.Errorf("isolation: clear taint %s: save: %w", box, err)
+		}
+	}
+	h.taints = next
+	h.tmu.Unlock()
+	ev := Event{Kind: "host.taint-cleared", Access: &Access{Who: IdentityFrom(ctx), Link: linkFrom(ctx), Op: "host.clear-taint", Box: box}}
+	ev = h.root.Record(ev)
+	h.event(ev)
+	return nil
+}
+
+// taint records rep's box as tainting the host, and saves the set. The
+// taint holds in memory even when the save fails (the host refuses work
+// now); the error says a restart would forget it.
+func (h *LocalHost) taint(rep CleanupReport) error {
+	h.tmu.Lock()
+	defer h.tmu.Unlock()
+	h.taints = append(h.taints, Taint{Box: rep.Box, At: time.Now(), Report: rep})
+	if h.cfg.Taints == nil {
+		return nil
+	}
+	if err := h.cfg.Taints.Save(context.Background(), slices.Clone(h.taints)); err != nil {
+		return fmt.Errorf("isolation: save the host's taints: %w", err)
+	}
+	return nil
+}
+
+func (h *LocalHost) taintedIDs() []string {
+	h.tmu.Lock()
+	defer h.tmu.Unlock()
+	var ids []string
+	for _, t := range h.taints {
+		ids = append(ids, t.Box)
+	}
+	return ids
+}
+
+// refuseTainted is Acquire's refusal on a tainted host, naming the boxes,
+// unless AllowWhenTainted. What they left would be the next box's
+// neighbour: a process still running, a path still on disk.
+func (h *LocalHost) refuseTainted() error {
+	if h.cfg.AllowWhenTainted {
+		return nil
+	}
+	ids := h.taintedIDs()
+	if len(ids) == 0 {
+		return nil
+	}
+	return fmt.Errorf("isolation: this host is tainted: the cleanup of %s failed (host.taints says what was left; a person clears it with ClearTaint, or the host sets AllowWhenTainted): %w",
+		strings.Join(ids, ", "), ErrDirty)
 }

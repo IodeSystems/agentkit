@@ -305,12 +305,14 @@ func (d bwrapDriver) Command(ctx context.Context, spec Spec, ex ExecSpec) (*OneS
 	}
 	cmd := exec.CommandContext(ctx, b.argv[0], b.argv[1:]...)
 	b.setup(cmd)
-	cmd.Cancel = func() error { return b.kill(cmd) } // the whole box, not pasta alone
+	// os/exec owns the wait, so the group is signalled whenever a kill is
+	// asked (as before the report existed): Cancel runs before Wait reaps.
+	cmd.Cancel = func() error { return b.kill(cmd, nil) } // the whole box, not pasta alone
 	one := &OneShot{Cmd: cmd, Kill: func() error {
 		if cmd.Process == nil {
 			return nil
 		}
-		return b.kill(cmd)
+		return b.kill(cmd, nil)
 	}}
 	var bootOnce sync.Once
 	var bootErr error
@@ -325,8 +327,10 @@ func (d bwrapDriver) Command(ctx context.Context, spec Spec, ex ExecSpec) (*OneS
 		if cmd.ProcessState != nil {
 			_ = one.Bootstrap() // read the status before the scratch goes
 		}
-		u, err := b.release(cmd.Process != nil)
-		return u, notChecked(""), err
+		if cmd.Process != nil {
+			b.marks.setLeader(cmd.Process.Pid)
+		}
+		return b.release(cmd.Process != nil, true)
 	}
 	return one, nil
 }
@@ -335,14 +339,21 @@ func (d bwrapDriver) Command(ctx context.Context, spec Spec, ex ExecSpec) (*OneS
 // every box (hiddenDirs), so the mount point is the box's own.
 const agentInBox = "/run/isolation/agent"
 
-// prepared is a box made ready to run: its argv, scratch and cgroup.
+// prepared is a box made ready to run: its argv, scratch and cgroup, and
+// what its release checks (reap.go).
 type prepared struct {
 	argv    []string
 	scratch string
 	cg      *boxCgroup
-	once    sync.Once
-	use     Usage
-	rerr    error
+	marks   *boxMarks
+
+	killOnce sync.Once
+	killed   int
+
+	once sync.Once
+	use  Usage
+	rep  CleanupReport
+	rerr error
 }
 
 func (b *prepared) status() string { return filepath.Join(b.scratch, "status") }
@@ -368,28 +379,103 @@ func (b *prepared) setup(cmd *exec.Cmd) {
 	}
 }
 
-// kill ends the whole box: its cgroup, else its process group.
-func (b *prepared) kill(cmd *exec.Cmd) error {
+// kill ends the whole box: its process group, and its cgroup when the box
+// owns it. A borrowed cgroup (Spec.Cgroup) is never cgroup.kill'ed: it
+// holds the caller's own processes, and the kill would take them too; the
+// box's pid namespace takes what the group kill misses. reaped, when set,
+// says the group's leader was already waited for: its id may belong to
+// another group by now, so it is not signalled.
+//
+// The first kill counts what it is about to end (CleanupReport.Killed) and
+// learns the box's namespaces while there is still a process to read them
+// from.
+func (b *prepared) kill(cmd *exec.Cmd, reaped func() bool) error {
 	if cmd.Process == nil {
 		return nil
 	}
-	err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	if b.cg != nil {
+	b.marks.setLeader(cmd.Process.Pid)
+	return b.end(reaped == nil || !reaped())
+}
+
+// end signals the box: its group (when group says the id is still the
+// box's), and its own cgroup. While a member of a group lives the kernel
+// does not hand its id to another, so a group kill is safe until the last
+// member is reaped, and only pid wrap-around (millions of forks) could
+// make a later one land on a stranger.
+func (b *prepared) end(group bool) error {
+	b.killOnce.Do(func() {
+		b.marks.learn()
+		b.killed = len(b.marks.members())
+	})
+	var err error
+	if leader := b.marks.leaderPID(); group && leader > 0 {
+		err = syscall.Kill(-leader, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			err = nil // the group is gone already
+		}
+	}
+	if b.cg != nil && !b.cg.adopted {
 		err = b.cg.kill()
 	}
 	return err
 }
 
-func (b *prepared) release(started bool) (Usage, error) {
+// release ends what is left of the box (end: a one-shot released while
+// its command still runs is killed, not left), removes its cgroup (when it
+// owns it) and scratch, then checks (reap.go): is anything of the box still
+// running, is anything it made still on disk. group says the leader's id
+// may still be signalled (end). Once: a second call returns the first's
+// report and error. The error wraps ErrDirty only when a check ran and
+// failed; ErrCgroupUnused (a replaced SysProcAttr) is an error, never dirt.
+func (b *prepared) release(started, group bool) (Usage, CleanupReport, error) {
 	b.once.Do(func() {
+		var errs []error
+		owned := b.cg != nil && !b.cg.adopted
+		if started {
+			_ = b.end(group)
+		}
+		b.marks.learn() // what is still alive names its namespaces
 		if b.cg != nil {
-			b.use, b.rerr = b.cg.release(started)
+			var err error
+			if b.use, err = b.cg.release(started); err != nil {
+				errs = append(errs, err)
+			}
 		}
+		left := b.marks.settle()
 		if err := os.RemoveAll(b.scratch); err != nil {
-			b.rerr = errors.Join(b.rerr, err)
+			errs = append(errs, err)
 		}
+		r := CleanupReport{Killed: b.killed, Reaped: len(left) == 0}
+		if _, err := os.Lstat(b.scratch); errors.Is(err, os.ErrNotExist) {
+			r.ScratchRemoved = true
+		} else {
+			r.PathsLeft = append(r.PathsLeft, b.scratch)
+		}
+		if owned {
+			if _, err := os.Lstat(b.cg.dir); errors.Is(err, os.ErrNotExist) {
+				r.CgroupRemoved = true
+			} else {
+				r.PathsLeft = append(r.PathsLeft, b.cg.dir)
+			}
+		}
+		for _, pid := range left {
+			r.ProcessesLeft = append(r.ProcessesLeft, leftProcess(pid))
+		}
+		r.ListenersLeft = b.marks.listenersLeft(left)
+		b.marks.close()
+		for _, e := range errs {
+			r.Errors = append(r.Errors, e.Error())
+		}
+		// A box with no cgroup, or a borrowed one, has none to remove:
+		// CgroupRemoved stays false and does not decide Clean.
+		r.Clean = !r.Dirty() && r.Reaped && r.ScratchRemoved && (!owned || r.CgroupRemoved)
+		b.rerr = errors.Join(errs...)
+		if r.Dirty() {
+			b.rerr = errors.Join(dirtyError(r), b.rerr)
+		}
+		b.rep = r
 	})
-	return b.use, b.rerr
+	return b.use, b.rep, b.rerr
 }
 
 // prepare validates spec, makes the scratch and cgroup, and builds the
@@ -418,7 +504,7 @@ func (d bwrapDriver) prepare(spec Spec, ex ExecSpec, agent string) (*prepared, e
 	if err != nil {
 		return nil, fmt.Errorf("isolation: box scratch: %w", err)
 	}
-	b := &prepared{scratch: scratch}
+	b := &prepared{scratch: scratch, marks: newBoxMarks()}
 	switch {
 	case spec.Cgroup != "":
 		if spec.CgroupParent != "" || !spec.Limits.IsZero() {
@@ -439,8 +525,9 @@ func (d bwrapDriver) prepare(spec Spec, ex ExecSpec, agent string) (*prepared, e
 			return nil, err
 		}
 	}
+	b.marks.cg = b.cg
 	if b.argv, err = bwrapArgv(h, spec, ex, scratch); err != nil {
-		_, _ = b.release(false)
+		_, _, _ = b.release(false, false)
 		return nil, err
 	}
 	return b, nil
@@ -469,14 +556,14 @@ func (d bwrapDriver) Start(ctx context.Context, spec Spec, agentPath string) (*S
 	b.setup(cmd)
 	inR, inW, err := os.Pipe()
 	if err != nil {
-		_, _ = b.release(false)
+		_, _, _ = b.release(false, false)
 		return nil, err
 	}
 	outR, outW, err := os.Pipe()
 	if err != nil {
 		inR.Close()
 		inW.Close()
-		_, _ = b.release(false)
+		_, _, _ = b.release(false, false)
 		return nil, err
 	}
 	stderr := &tailBuf{max: 8 << 10}
@@ -486,20 +573,32 @@ func (d bwrapDriver) Start(ctx context.Context, spec Spec, agentPath string) (*S
 		inW.Close()
 		outR.Close()
 		outW.Close()
-		_, _ = b.release(false)
+		_, _, _ = b.release(false, false)
 		return nil, &BootstrapError{Kind: KindBwrap, Exit: ExitBootstrap, Reason: err.Error()}
 	}
 	inR.Close()
 	outW.Close()
+	b.marks.setLeader(cmd.Process.Pid)
 	waited := make(chan struct{})
 	var werr error
 	go func() { werr = cmd.Wait(); close(waited) }()
+	reaped := func() bool {
+		select {
+		case <-waited:
+			return true
+		default:
+			return false
+		}
+	}
 	pv := provided(probeOf(KindBwrap))
 	st := &Started{
-		Link:     &pipeLink{r: outR, w: inW},
+		// The agent's first bytes mean the box's command runs: its
+		// namespaces are learned then, so a box that later ends on its
+		// own still has them named for the release check.
+		Link:     &pipeLink{r: outR, w: inW, first: func() { go b.marks.learn() }},
 		Provided: pv,
 		Wait:     func() error { <-waited; return werr },
-		Kill:     func() error { return b.kill(cmd) },
+		Kill:     func() error { return b.kill(cmd, reaped) },
 		Usage: func() (Usage, error) {
 			if b.cg == nil {
 				return Usage{}, nil
@@ -513,8 +612,8 @@ func (d bwrapDriver) Start(ctx context.Context, spec Spec, agentPath string) (*S
 			return b.cg.set(l)
 		},
 		Release: func() (CleanupReport, error) {
-			_, err := b.release(true)
-			return notChecked(""), err
+			_, r, err := b.release(true, !reaped())
+			return r, err
 		},
 	}
 	st.Stderr = stderr.String
@@ -525,14 +624,23 @@ func (d bwrapDriver) Start(ctx context.Context, spec Spec, agentPath string) (*S
 	return st, nil
 }
 
-// pipeLink is a box agent's stdio as one link.
+// pipeLink is a box agent's stdio as one link. first, when set, runs once
+// at the first bytes read.
 type pipeLink struct {
-	r    *os.File
-	w    *os.File
-	once sync.Once
+	r     *os.File
+	w     *os.File
+	once  sync.Once
+	first func()
+	read  sync.Once
 }
 
-func (l *pipeLink) Read(b []byte) (int, error)  { return l.r.Read(b) }
+func (l *pipeLink) Read(b []byte) (int, error) {
+	n, err := l.r.Read(b)
+	if n > 0 && l.first != nil {
+		l.read.Do(l.first)
+	}
+	return n, err
+}
 func (l *pipeLink) Write(b []byte) (int, error) { return l.w.Write(b) }
 func (l *pipeLink) Close() error {
 	l.once.Do(func() { l.w.Close(); l.r.Close() })

@@ -36,7 +36,8 @@ type OneShot struct {
 	// Cmd.Start. A started Cmd that never ran in the cgroup is
 	// ErrCgroupUnused. The CleanupReport says what the cleanup checked
 	// (cleanup.go); its error wraps ErrDirty only when a check ran and
-	// failed. Until the checks are built every report is NotChecked.
+	// failed. A command still running at Release is killed first (its
+	// group; the box's pid namespace takes the rest), then checked.
 	Release func() (Usage, CleanupReport, error)
 	// Kill ends the box now: its process group, then its cgroup (cgroup.kill,
 	// which reaches a process that left the group with setsid). It is what
