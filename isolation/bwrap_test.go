@@ -242,7 +242,7 @@ func TestAFirewallThatFailsToLoadIsABootstrapFailure(t *testing.T) {
 		t.Skip(err)
 	}
 	h.nft = "/bin/false" // a load that fails
-	scratch, err := newScratch()
+	scratch, err := newScratch(egressRules)
 	if err != nil {
 		t.Fatal(err)
 	}

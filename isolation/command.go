@@ -34,6 +34,12 @@ type OneShot struct {
 	// Cmd.Start. A started Cmd that never ran in the cgroup is
 	// ErrCgroupUnused.
 	Release func() (Usage, error)
+	// Kill ends the box now: its process group, then its cgroup (cgroup.kill,
+	// which reaches a process that left the group with setsid). It is what
+	// Cmd.Cancel is set to; a caller that installs its own Cancel (aw4's
+	// proc.Run) calls Kill from it, or a cancel kills only the outer process
+	// and the box is reparented to init.
+	Kill func() error
 }
 
 // Command is the one-shot path, for a caller whose contract is *exec.Cmd
@@ -101,7 +107,7 @@ func pick(spec Spec) (Resolution, Probe, error) {
 		// An explicit kind is the policy's only provider.
 		pol.Providers = []Kind{spec.Kind}
 	}
-	res, err := Resolve(pol, Probes(), hostDistro())
+	res, err := Resolve(pol, probesFor(pol), hostDistro())
 	if err != nil {
 		return Resolution{}, Probe{}, err
 	}
@@ -136,11 +142,4 @@ func provided(p Probe) Provided {
 }
 
 // probeOf is kind's cached probe.
-func probeOf(k Kind) Probe {
-	for _, p := range Probes() {
-		if p.Kind == k {
-			return p
-		}
-	}
-	return Probe{Kind: k, Reason: "no such provider"}
-}
+func probeOf(k Kind) Probe { return probeKind(k) }

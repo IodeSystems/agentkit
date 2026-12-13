@@ -28,9 +28,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -155,16 +157,80 @@ func readHostFacts(net Network) (hostFacts, error) {
 // rest (the internet) passes. Measured: the router and the office VPN
 // hosts refused, 1.1.1.1:443 open, a forwarded 127.0.0.1 port open. A
 // rules FILE: nft's one-line form of this did not parse.
-const egressRules = `table inet box {
-	chain out {
-		type filter hook output priority 0; policy accept;
-		oif "lo" accept
-		ip daddr ` + dnsAddr + ` accept
-		ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } reject
-		ip6 daddr { fc00::/7, fe80::/10 } reject
+var egressRules = egressTable(nil)
+
+// egressTable is the firewall with the spec's allow rules (nftAllow) ahead
+// of the private-range reject: they are the only way through it.
+func egressTable(allow []string) string {
+	var b strings.Builder
+	b.WriteString("table inet box {\n\tchain out {\n\t\ttype filter hook output priority 0; policy accept;\n")
+	b.WriteString("\t\toif \"lo\" accept\n\t\tip daddr " + dnsAddr + " accept\n")
+	for _, l := range allow {
+		b.WriteString("\t\t" + l + "\n")
 	}
+	b.WriteString("\t\tip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } reject\n")
+	b.WriteString("\t\tip6 daddr { fc00::/7, fe80::/10 } reject\n\t}\n}\n")
+	return b.String()
 }
-`
+
+// nftAllow turns a spec's Rules into nft accept lines. bwrap enforces ONE
+// form: egress, allow, an IP or CIDR, optional ports and proto (aw4's
+// AW4_SANDBOX_ALLOW_NET: a LAN database, a dev server). Every other form
+// (deny, ingress, a domain, "lan", "loopback", box:, endpoint:) is refused,
+// never run unenforced: a rule the box does not keep is worse than none,
+// because the caller believes it.
+func nftAllow(rules []Rule) ([]string, error) {
+	var out []string
+	for _, r := range rules {
+		if r.Dir != "egress" || r.Action != "allow" {
+			return nil, fmt.Errorf("only egress allow rules are enforced, not %s %s", r.Dir, r.Action)
+		}
+		var ipn *net.IPNet
+		if _, n, err := net.ParseCIDR(r.To); err == nil {
+			ipn = n
+		} else if ip := net.ParseIP(r.To); ip != nil {
+			bits := 128
+			if ip.To4() != nil {
+				ip, bits = ip.To4(), 32
+			}
+			ipn = &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)}
+		} else {
+			return nil, fmt.Errorf("rule destination %q is not an IP or CIDR (domains, lan, loopback, box: and endpoint: are not enforced by bwrap)", r.To)
+		}
+		fam := "ip6"
+		if ipn.IP.To4() != nil {
+			fam = "ip"
+		}
+		line := fam + " daddr " + ipn.String()
+		var ports []string
+		for _, pr := range r.Ports {
+			if pr.From < 1 || pr.From > 65535 || pr.To != 0 && (pr.To < pr.From || pr.To > 65535) {
+				return nil, fmt.Errorf("rule port range %d-%d is not within 1-65535", pr.From, pr.To)
+			}
+			if pr.To == 0 || pr.To == pr.From {
+				ports = append(ports, strconv.Itoa(pr.From))
+			} else {
+				ports = append(ports, strconv.Itoa(pr.From)+"-"+strconv.Itoa(pr.To))
+			}
+		}
+		switch r.Proto {
+		case "tcp", "udp":
+			if len(ports) > 0 {
+				line += " " + r.Proto + " dport { " + strings.Join(ports, ", ") + " }"
+			} else {
+				line += " meta l4proto " + r.Proto
+			}
+		case "":
+			if len(ports) > 0 {
+				line += " meta l4proto { tcp, udp } th dport { " + strings.Join(ports, ", ") + " }"
+			}
+		default:
+			return nil, fmt.Errorf("rule proto %q is not tcp, udp or empty", r.Proto)
+		}
+		out = append(out, line+" accept")
+	}
+	return out, nil
+}
 
 // findNft is nft on PATH, or where distros install it (sbin is often not
 // on a user's PATH).
@@ -184,7 +250,7 @@ func findNft() string {
 // the egress firewall rules.
 // It lives in the user's cache dir, not /tmp, which a box per command would
 // otherwise fill with the very directory it hides.
-func newScratch() (string, error) {
+func newScratch(table string) (string, error) {
 	base, err := os.UserCacheDir()
 	if err != nil {
 		base = os.TempDir()
@@ -201,7 +267,7 @@ func newScratch() (string, error) {
 		_ = os.RemoveAll(dir)
 		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "egress.nft"), []byte(egressRules), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "egress.nft"), []byte(table), 0o600); err != nil {
 		_ = os.RemoveAll(dir)
 		return "", err
 	}
@@ -220,7 +286,12 @@ func (d bwrapDriver) Command(ctx context.Context, spec Spec, ex ExecSpec) (*OneS
 	cmd := exec.CommandContext(ctx, b.argv[0], b.argv[1:]...)
 	b.setup(cmd)
 	cmd.Cancel = func() error { return b.kill(cmd) } // the whole box, not pasta alone
-	one := &OneShot{Cmd: cmd}
+	one := &OneShot{Cmd: cmd, Kill: func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return b.kill(cmd)
+	}}
 	var bootOnce sync.Once
 	var bootErr error
 	one.Bootstrap = func() error {
@@ -307,21 +378,37 @@ func (d bwrapDriver) prepare(spec Spec, ex ExecSpec, agent string) (*prepared, e
 	if err := validate(spec, ex); err != nil {
 		return nil, err
 	}
-	if len(spec.Rules) > 0 {
-		// Rules beyond the presets are refused, never run unenforced.
-		return nil, &UnavailableError{Kind: KindBwrap, Reason: "network rules are not enforced by bwrap yet; only the none, egress and full presets"}
+	allow, err := nftAllow(spec.Rules)
+	if err != nil {
+		return nil, &UnavailableError{Kind: KindBwrap, Reason: err.Error()}
+	}
+	if len(allow) > 0 && spec.Network != NetEgress {
+		return nil, &UnavailableError{Kind: KindBwrap, Reason: "network rules apply to the egress preset only (none has no route; full has no firewall)"}
 	}
 	h, err := readHostFacts(spec.Network)
 	if err != nil {
 		return nil, err
 	}
+	if len(allow) > 0 && h.nft == "" {
+		return nil, &UnavailableError{Kind: KindBwrap, Reason: "network rules need nft to enforce them, and nft is not installed"}
+	}
 	h.agent = agent
-	scratch, err := newScratch()
+	scratch, err := newScratch(egressTable(allow))
 	if err != nil {
 		return nil, fmt.Errorf("isolation: box scratch: %w", err)
 	}
 	b := &prepared{scratch: scratch}
-	if spec.CgroupParent != "" || !spec.Limits.IsZero() {
+	switch {
+	case spec.Cgroup != "":
+		if spec.CgroupParent != "" || !spec.Limits.IsZero() {
+			_ = os.RemoveAll(scratch)
+			return nil, &UnavailableError{Kind: KindBwrap, Reason: "Cgroup places the box in a cgroup the caller owns: it takes no CgroupParent, and no Limits (set them on that cgroup)"}
+		}
+		if b.cg, err = adoptCgroup(KindBwrap, spec.Cgroup); err != nil {
+			_ = os.RemoveAll(scratch)
+			return nil, err
+		}
+	case spec.CgroupParent != "" || !spec.Limits.IsZero():
 		if spec.CgroupParent == "" {
 			_ = os.RemoveAll(scratch)
 			return nil, &UnavailableError{Kind: KindBwrap, Reason: "limits were asked and no cgroup parent was given to apply them under"}
@@ -629,24 +716,7 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 	if h.agent != "" {
 		a = append(a, "--ro-bind", h.agent, agentInBox)
 	}
-	for _, m := range spec.Mounts {
-		dst := m.Dst
-		if dst == "" {
-			dst = m.Src
-		}
-		flag := "--ro-bind"
-		if m.RW {
-			flag = "--bind"
-		}
-		a = append(a, flag, m.Src, dst)
-	}
-	for _, o := range spec.Overlays {
-		a = append(a, "--overlay-src", o.Lower, "--tmp-overlay", o.Dst)
-	}
-	if spec.Tree != "" {
-		a = append(a, "--bind", spec.Tree, spec.Tree)
-		a = append(a, gitBinds(spec.Tree)...)
-	}
+	a = append(a, orderedBinds(spec)...)
 	a = append(a, "--clearenv")
 	env := append(append(append([]string(nil), spec.Env...), ex.Env...), ex.Secrets...)
 	for _, kv := range env {
@@ -673,6 +743,50 @@ func redactKV(kv string) string {
 		return kv[:16] + "..."
 	}
 	return kv
+}
+
+// orderedBinds is every bind of the box's own (its Tree, the Tree's git
+// binds, Mounts, Overlays) by destination depth, parents first, keeping
+// their order within one depth. bwrap applies binds in argv order, and a
+// later bind over a path hides what an earlier one put there: in any other
+// order a read-only Mount inside the Tree came out read-write under the
+// Tree's bind (aw4), and a read-only Mount CONTAINING the Tree hid its
+// writable bind (dun's go.mod replace siblings). The scratch /tmp is bound
+// before these, so a Mount on /tmp replaces it (aw4 keeps a shared /tmp).
+func orderedBinds(spec Spec) []string {
+	type bind struct {
+		dst  string
+		args []string
+	}
+	var bs []bind
+	for _, m := range spec.Mounts {
+		dst := m.Dst
+		if dst == "" {
+			dst = m.Src
+		}
+		flag := "--ro-bind"
+		if m.RW {
+			flag = "--bind"
+		}
+		bs = append(bs, bind{dst, []string{flag, m.Src, dst}})
+	}
+	for _, o := range spec.Overlays {
+		bs = append(bs, bind{o.Dst, []string{"--overlay-src", o.Lower, "--tmp-overlay", o.Dst}})
+	}
+	if spec.Tree != "" {
+		bs = append(bs, bind{spec.Tree, []string{"--bind", spec.Tree, spec.Tree}})
+		g := gitBinds(spec.Tree)
+		for i := 0; i+2 < len(g); i += 3 {
+			bs = append(bs, bind{g[i+2], g[i : i+3]})
+		}
+	}
+	depth := func(p string) int { return strings.Count(filepath.Clean(p), string(filepath.Separator)) }
+	sort.SliceStable(bs, func(i, j int) bool { return depth(bs[i].dst) < depth(bs[j].dst) })
+	var a []string
+	for _, b := range bs {
+		a = append(a, b.args...)
+	}
+	return a
 }
 
 // gitBinds keeps what in a tree's git runs code, or moves work, unwritable:

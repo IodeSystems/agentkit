@@ -40,7 +40,8 @@ type ExecSpec struct {
 	Argv []string `json:"argv"`
 	// Dir is the working directory; empty is the box's Tree, else /.
 	Dir string `json:"dir,omitempty"`
-	// Env is KEY=VALUE pairs on top of the box's Spec.Env.
+	// Env is KEY=VALUE pairs on top of the box's Spec.Env; an entry with no
+	// "=" is an error, as in Spec.Env.
 	Env []string `json:"env,omitempty"`
 	// Secrets are KEY=VALUE pairs for this exec only. They are never stored
 	// on the box, never logged by the agent, never in a JobInfo.

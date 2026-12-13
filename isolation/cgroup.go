@@ -30,8 +30,9 @@ import (
 const emptyWait = 5 * time.Second
 
 type boxCgroup struct {
-	dir string
-	fd  int
+	dir     string
+	fd      int
+	adopted bool // Spec.Cgroup: the caller's, never killed or removed here
 
 	once sync.Once
 	use  Usage
@@ -52,7 +53,15 @@ func newCgroup(kind Kind, parent string, l Limits) (*boxCgroup, error) {
 	if err != nil {
 		return nil, gap("cgroup parent %s is not a cgroup v2 directory: %v", parent, err)
 	}
-	want := []string{"memory"}
+	// No Limits: no controller is enabled. The child is a place to put the
+	// box (and to kill it as a whole), and a parent that holds processes
+	// (aw4's session cgroup) refuses any +controller (no internal
+	// processes). The price: no memory controller, so no memory.peak, and
+	// Usage says memory was not measured.
+	var want []string
+	if l.MemoryHigh != 0 || l.MemoryMax != 0 {
+		want = append(want, "memory")
+	}
 	if l.CPUWeight != 0 {
 		want = append(want, "cpu")
 	}
@@ -104,9 +113,34 @@ func (c *boxCgroup) set(l Limits) error {
 		w("cpu.weight", l.CPUWeight), w("pids.max", l.Pids))
 }
 
-// sample reads the cgroup's usage now.
+// adoptCgroup places the box INTO dir, a cgroup the caller made and owns
+// (Spec.Cgroup): nothing is enabled, nothing made, and Release does not
+// remove it (the caller's processes may share it); it still kills the
+// box's own processes by process group.
+func adoptCgroup(kind Kind, dir string) (*boxCgroup, error) {
+	gap := func(format string, a ...any) error {
+		return &UnavailableError{Kind: kind, Reason: fmt.Sprintf(format, a...)}
+	}
+	if !filepath.IsAbs(dir) {
+		return nil, gap("cgroup %q is not an absolute path", dir)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "cgroup.procs")); err != nil {
+		return nil, gap("cgroup %s is not a cgroup v2 directory: %v", dir, err)
+	}
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, gap("cannot open cgroup %s: %v", dir, err)
+	}
+	return &boxCgroup{dir: dir, fd: fd, adopted: true}, nil
+}
+
+// sample reads the cgroup's usage now. Memory is "not measured" when the
+// cgroup has no memory controller (no memory.peak), never a 0.
 func (c *boxCgroup) sample() Usage {
 	var u Usage
+	if _, err := os.Stat(filepath.Join(c.dir, "memory.peak")); err != nil {
+		u.NotMeasured = append(u.NotMeasured, "memory")
+	}
 	u.MemoryPeak = readInt(filepath.Join(c.dir, "memory.peak"))
 	u.MemoryCurrent = readInt(filepath.Join(c.dir, "memory.current"))
 	stat := readKV(filepath.Join(c.dir, "memory.stat"))
@@ -121,12 +155,15 @@ func (c *boxCgroup) sample() Usage {
 func (c *boxCgroup) release(started bool) (Usage, error) {
 	c.once.Do(func() {
 		c.use = c.sample()
-		if started && readKV(filepath.Join(c.dir, "cpu.stat"))["usage_usec"] == 0 && c.use.MemoryPeak == 0 {
+		if started && !c.adopted && readKV(filepath.Join(c.dir, "cpu.stat"))["usage_usec"] == 0 && c.use.MemoryPeak == 0 {
 			c.err = ErrCgroupUnused
 		}
 		if c.fd >= 0 {
 			_ = syscall.Close(c.fd)
 			c.fd = -1
+		}
+		if c.adopted {
+			return // the caller's cgroup: not ours to kill or remove
 		}
 		if err := c.kill(); err != nil {
 			c.err = errors.Join(c.err, err)

@@ -105,9 +105,17 @@ type Spec struct {
 	// configured parent, else none, and then Limits that are set fail. A
 	// host agent refuses a parent outside its own.
 	CgroupParent string `json:"cgroup_parent,omitempty"`
+	// Cgroup is an existing cgroup v2 directory the box is placed directly
+	// INTO: no child is made, no controller enabled, and Release does not
+	// remove it (aw4's session cgroup, which holds the session's own
+	// processes: no controller can be enabled under it). Usage then reads
+	// that cgroup, the caller's processes included. Not with CgroupParent;
+	// not with Limits (the cgroup's limits are its owner's to set).
+	Cgroup string `json:"cgroup,omitempty"`
 
 	// Env is the box's base environment, KEY=VALUE: every exec starts from
-	// it. Nothing of the agent's own environment is inherited. Never put a
+	// it. An entry with no "=" (or an empty key) is an error, never skipped:
+	// a caller that wants leniency filters first. Nothing of the agent's own environment is inherited. Never put a
 	// secret here: it lives as long as the box (ExecSpec.Secrets).
 	Env []string `json:"env,omitempty"`
 	// MCP is the box's configured MCP servers (owner-set; mcp.go).
@@ -188,6 +196,10 @@ type Usage struct {
 	// sample: anon is the run's own need, file the cache that inflates peak.
 	MemoryAnon int64 `json:"memory_anon,omitempty"`
 	MemoryFile int64 `json:"memory_file,omitempty"`
+	// NotMeasured names what this sample could not measure ("memory": the
+	// cgroup has no memory controller, so no memory.peak), so a 0 above is
+	// never mistaken for none used.
+	NotMeasured []string `json:"not_measured,omitempty"`
 }
 
 // Capacity is what a host offers. Placement reads it; this package does not

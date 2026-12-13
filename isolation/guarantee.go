@@ -237,19 +237,64 @@ func countMet(p Probe, gs []Guarantee) int {
 }
 
 var (
-	probeOnce sync.Once
-	probes    []Probe
+	probeMu sync.Mutex
+	probed  = map[Kind]*kindProbe{}
 )
 
-// Probes is every registered driver's probe on this machine, run once per
-// process and cached (a probe may start a throwaway bwrap). It is what
-// Capacity.Kinds reports.
-func Probes() []Probe {
-	probeOnce.Do(func() { probes = probeAll() })
-	return slices.Clone(probes)
+type kindProbe struct {
+	once sync.Once
+	p    Probe
 }
 
-func probeAll() []Probe {
+// probeKind is k's probe, run once per process and cached per kind (a
+// probe may start a throwaway bwrap, or ask a VM). Resolving a Policy that
+// names its Providers probes only those (aw4: a bwrap-only process never
+// pays for the rest).
+func probeKind(k Kind) Probe {
+	probeMu.Lock()
+	kp := probed[k]
+	if kp == nil {
+		kp = &kindProbe{}
+		probed[k] = kp
+	}
+	probeMu.Unlock()
+	kp.once.Do(func() {
+		d := driverOf(k)
+		if d == nil {
+			kp.p = Probe{Kind: k, Reason: "no such provider"}
+			return
+		}
+		kp.p = d.Probe()
+		kp.p.Kind = k
+	})
+	return kp.p
+}
+
+// Probes is every registered driver's probe on this machine, each run once
+// per process and cached. It is what Capacity.Kinds reports, and the whole
+// matrix (dun isolate doctor): it always probes every driver.
+func Probes() []Probe {
+	var out []Probe
+	for _, k := range registeredKinds() {
+		out = append(out, probeKind(k))
+	}
+	return out
+}
+
+// probesFor is the probes Resolve needs for pol: only its Providers when it
+// names them.
+func probesFor(pol Policy) []Probe {
+	if len(pol.Providers) == 0 {
+		return Probes()
+	}
+	var out []Probe
+	for _, k := range pol.Providers {
+		out = append(out, probeKind(k))
+	}
+	return out
+}
+
+func registeredKinds() []Kind {
 	driversMu.RLock()
 	ds := make([]Driver, 0, len(drivers))
 	for _, d := range drivers {
@@ -257,10 +302,9 @@ func probeAll() []Probe {
 	}
 	driversMu.RUnlock()
 	sort.Slice(ds, func(i, j int) bool { return kindOrder(ds[i].Kind()) < kindOrder(ds[j].Kind()) })
-	out := make([]Probe, len(ds))
+	out := make([]Kind, len(ds))
 	for i, d := range ds {
-		out[i] = d.Probe()
-		out[i].Kind = d.Kind()
+		out[i] = d.Kind()
 	}
 	return out
 }
