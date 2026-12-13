@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 // The machine-wide slot budget. Every boxrun on the machine, whichever

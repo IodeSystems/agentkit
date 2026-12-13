@@ -1,3 +1,5 @@
+//go:build linux
+
 // Command boxrun runs one heavy command (go test ./..., a build) in an
 // agentkit isolation box, under a machine-wide budget of slots.
 //

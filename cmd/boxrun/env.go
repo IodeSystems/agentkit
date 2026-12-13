@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 // What the command sees of the caller's environment, and the Go knobs that

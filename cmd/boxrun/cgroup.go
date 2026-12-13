@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 // boxrun's own cgroup: one directory per run, boxrun-<pid>, made in a
