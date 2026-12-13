@@ -107,9 +107,13 @@ type Spec struct {
 	// MCP is the box's configured MCP servers (owner-set; mcp.go).
 	MCP []MCPServer `json:"mcp,omitempty"`
 
-	// Orphan is how long the box outlives the link that created it, should
+	// Workspace, when set, is the box's initial workspace, started with it
+	// by Acquire, its leases all or none.
+	Workspace *WorkspaceSpec `json:"workspace,omitempty"`
+
+	// Orphan is how long the box outlives the link that acquired it, should
 	// that link drop and no one reattach (Host.Open). 0: the host's default;
-	// negative: until Host.Destroy (a dund session box idle for days). The
+	// negative: until Host.Release (a dund session box idle for days). The
 	// host agent owns the timed cleanup, not the engine.
 	Orphan time.Duration `json:"orphan,omitempty"`
 	// Labels are the engine's own, round-tripped verbatim. They are the
@@ -200,26 +204,55 @@ type Health struct {
 
 // Host is one machine's isolations: capacity, then boxes. A host agent
 // serves it; a Client speaks it over the wire.
+//
+// Ownership (model §5, Carl 2026-12-12): only Acquire and Release, never a
+// move. Changing isolation is acquire the new box, release the old. The
+// engine's session owns its boxes (Labels carry the owner, the engine's own
+// ledger is the record); the host agent is the authority on what exists and
+// kills orphans on their timer. An engine restart reattaches (Open), never
+// releases. A session may hold several boxes; which is "primary" is the
+// engine's notion, not this package's.
 type Host interface {
 	Capacity(ctx context.Context) (Capacity, error)
 	Health(ctx context.Context) (Health, error)
-	// Create starts a box. It fails closed: an unmet Require (probed again
-	// now, never from the cache), a missing mount, a limit that cannot be
-	// applied, a rule the provider cannot enforce, and nothing runs. A
-	// Prefer miss runs, with Hints in the Resolution.
-	Create(ctx context.Context, spec Spec) (Box, Resolution, error)
+	// Resolve is a dry run: what spec's policy (or kind) would get on this
+	// host, with its hints, probed now, starting nothing. A grant can be
+	// decided before acquiring (the isolation MCP server's granting).
+	Resolve(ctx context.Context, spec Spec) (Resolution, error)
+	// Acquire starts a box, and its initial workspace and leases when
+	// spec.Workspace is set (all or none). For a remote box it pushes the
+	// tree. It fails closed: an unmet Require (probed again now, never from
+	// the cache), a missing mount, a limit that cannot be applied, a rule
+	// the provider cannot enforce, and nothing runs. A Prefer miss runs,
+	// with Hints in the Resolution.
+	Acquire(ctx context.Context, spec Spec) (Box, Resolution, error)
 	List(ctx context.Context) ([]BoxInfo, error)
 	// Open reattaches to a live box, stopping its orphan timer.
 	Open(ctx context.Context, id string) (Box, error)
-	// Destroy kills everything in the box and removes it. A box that is
-	// gone is not an error.
-	Destroy(ctx context.Context, id string) error
+	// Release kills everything in the box (proc.reap), jobs included,
+	// releases its leases in reverse, and removes it: nothing a box ran
+	// survives it. For a box whose tree is not the engine's own (remote,
+	// pushed), it first brings the changes back through opts.Apply, unless
+	// opts.Discard. A box that is gone is not an error.
+	Release(ctx context.Context, id string, opts ReleaseOptions) error
 
 	// The host's own network-local MCP servers (a VPN-only service, a LAN
 	// database), run under the host agent's policy with no box.
 	MCPHost
 
 	Close() error
+}
+
+// ReleaseOptions says what happens to a box's work at Release.
+type ReleaseOptions struct {
+	// Discard drops the changes of a box whose tree was pushed.
+	Discard bool `json:"discard,omitempty"`
+	// Apply receives them otherwise (Box.Changes' tar and deletions), to
+	// write into the session's worktree (ApplyChanges does that for a
+	// local directory). Unset with Discard unset on a pushed tree: Release
+	// refuses, so work is never lost by omission. Not on the wire: the
+	// client side runs it.
+	Apply func(tar io.Reader, deleted []string) error `json:"-"`
 }
 
 // Box is one isolation (OS + network). It is itself a Scope (the box's
@@ -246,7 +279,7 @@ type Box interface {
 	Usage(ctx context.Context) (Usage, error)
 
 	// Close drops this handle; the box keeps running (subject to its
-	// orphan timer). Host.Destroy ends it.
+	// orphan timer). Host.Release ends it.
 	Close() error
 }
 

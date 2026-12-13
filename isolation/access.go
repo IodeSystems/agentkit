@@ -42,7 +42,7 @@ type Authorizer func(ctx context.Context, a Access) error
 type Event struct {
 	Seq  int64     `json:"seq"`
 	Time time.Time `json:"time"`
-	// Kind: "access" (allowed or denied), "job.end", "lease.acquire",
+	// Kind: "access" (allowed or denied), "job.end", "job.main-exit", "lease.acquire",
 	// "lease.release", "edit", "workspace.start", "workspace.end".
 	Kind      string     `json:"kind"`
 	Access    *Access    `json:"access,omitempty"`

@@ -65,11 +65,19 @@ type ExecSpec struct {
 	Pty *PtySize `json:"pty,omitempty"`
 	// Background makes a job: Exec returns at once, the command survives
 	// ctx and the caller's link, its output is kept in a bounded ring for
-	// Box.Job to replay, and Host.Destroy (or the job's own Timeout) ends
+	// Box.Job to replay, and Host.Release (or the job's own Timeout) ends
 	// it. Name is how Jobs lists it. With Pty too, it is a terminal that
 	// outlives a desk reload: the ring replays the screen's output.
 	Background bool   `json:"background,omitempty"`
 	Name       string `json:"name,omitempty"`
+	// Main makes a background job the box's main job: a long-lived
+	// interactive agent (Claude Code, Codex) that runs INSIDE the box with
+	// its own tools, over a pty or stdio, its home in a leased path. Its
+	// isolation is fixed for its life. When it exits, a "job.main-exit"
+	// event fires and, for a box whose tree is the engine's own (nothing to
+	// bring back), the host agent releases the box; otherwise the engine
+	// releases it (bringing the changes back). At most one per box.
+	Main bool `json:"main,omitempty"`
 }
 
 // PtySize is a terminal's size.

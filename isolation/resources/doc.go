@@ -9,6 +9,8 @@
 //   - lock: a named mutex (exclusive) or counting semaphore (shared), with a
 //     FIFO wait and a timeout, holders visible. A DEFAULT queue: a host whose
 //     leases live elsewhere (aw4's event log) supplies its own provider.
+//   - dir: a directory of the workspace's own under the host's state (an
+//     in-box agent's home and transcript), kept or removed on release.
 //   - postgres-server: a server for tests that create and migrate their own
 //     databases (aw4's per-test schemas, e2e_<nanos>, leak-checked against
 //     the server's database list). Exclusive: a sidecar (tmpfs, fsync off).

@@ -15,8 +15,9 @@ package isolation
 // workspace rather than the box's default scope. Each is authorized by the
 // link's Identity before it runs, and recorded (access.go).
 //
-//	host.capacity  host.health  host.create {spec}  host.list
-//	host.open {id}  host.destroy {id}
+//	host.capacity  host.health  host.resolve {spec}  host.acquire {spec}
+//	host.list  host.open {id}  host.release {id, discard} (changes stream
+//	first, for a pushed tree)
 //	mcp.servers  mcp.set {servers} (owner)  mcp.open {name, stream}
 //	box.info  box.limits  box.usage  box.events {from}
 //	ws.start {spec}  ws.list  ws.info  ws.leases  ws.port {name}  ws.close

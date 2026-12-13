@@ -23,6 +23,14 @@
 // for a box and a workspace, local or remote, authorized per link identity
 // and recorded (access.go).
 //
+// # Not here
+//
+// The isolation MCP server (isolation_list, isolation_acquire,
+// isolation_release: an agent managing its own boxes) is the ENGINE's,
+// built on Host.List, Host.Resolve, Host.Acquire and Host.Release; its
+// granting (inside the project's policy: at once; looser: ask the person)
+// is the engine's too. This package never provisions or pairs a host.
+//
 // # Shape
 //
 //	engine ── Host ──(wire, any io.ReadWriteCloser)── host agent ── driver
