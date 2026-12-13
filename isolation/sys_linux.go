@@ -145,3 +145,52 @@ func watchNative(ctx context.Context, path string, fn func(FileEvent)) error {
 		}
 	}
 }
+
+// procInfo is one process as the stray code (stray.go) reads it, from
+// /proc/<pid>/stat: start is clock ticks after boot, and with the pid it
+// names one process.
+func procInfo(pid int) (procEntry, bool) {
+	st, ok := readStat(pid)
+	if !ok {
+		return procEntry{}, false
+	}
+	return procEntry{pid: pid, ppid: st.ppid, pgid: st.pgrp, start: st.start,
+		zombie: st.state == 'Z' || st.state == 'X'}, true
+}
+
+// listProcs is every process this one can see in /proc.
+func listProcs() ([]procEntry, error) {
+	ds, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]procEntry, 0, len(ds))
+	for _, d := range ds {
+		pid, err := strconv.Atoi(d.Name())
+		if err != nil {
+			continue
+		}
+		if e, ok := procInfo(pid); ok {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+// procArgv is pid's argv as /proc shows it (nil when it cannot be read).
+func procArgv(pid int) []string {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
+	if err != nil || len(b) == 0 {
+		return nil
+	}
+	return strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")
+}
+
+// strayCheck says whether ExecSpec.KeepBackground can work here: it needs
+// start times, which a /proc without stat (a hardened mount) does not give.
+func strayCheck() error {
+	if _, ok := procInfo(os.Getpid()); !ok {
+		return fmt.Errorf("isolation: KeepBackground needs /proc/<pid>/stat start times, which this box does not have: %w", ErrNotImplemented)
+	}
+	return nil
+}

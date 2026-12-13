@@ -11,7 +11,9 @@ package isolation
 // Order at a foreground exit: the process is reaped (rusage taken), the
 // whole group is SIGKILLed (nothing it started outlives it), the copiers
 // drain up to OutputGrace, then Wait returns. A background job skips the
-// group kill at exit until it is destroyed with its box.
+// group kill at exit until it is destroyed with its box. A KeepBackground
+// exec skips it too: what is left is adopted as stray jobs (stray.go), the
+// copiers go on into their ring, and Wait returns without the drain.
 //
 // Secrets (secret.go, mask.go): an exec's Secrets join its env, its
 // SecretFiles are written into the box's SecretDir before it starts and
@@ -63,6 +65,14 @@ type execEngine struct {
 	procs map[string]*localProc
 	next  int
 	main  *localProc
+
+	// The stray jobs still running (stray.go), the membership check's
+	// wake-up, and whether that check runs. strayMu is taken with no other
+	// lock held, and nothing else is taken under it.
+	strayMu      sync.Mutex
+	strays       []*localProc
+	strayPoke    chan struct{}
+	strayRunning bool
 }
 
 func newExecEngine(env []string, dir string, onEvent func(Event)) *execEngine {
@@ -84,6 +94,20 @@ type localProc struct {
 	start time.Time
 	sink  *outSink
 	stdin io.WriteCloser // for Stdin(): a pipe or the pty master
+
+	// out is where the copiers write: sink, until a KeepBackground exit
+	// moves it to its strays' ring (under outMu, so no byte lands in both
+	// or neither).
+	outMu sync.Mutex
+	out   *outSink
+	// seen is a KeepBackground exec's descendants, recorded while it runs
+	// (pid → start time; stray.go).
+	seenMu sync.Mutex
+	seen   map[int]uint64
+	// stray is set on a stray job: its members; from is the exec it was
+	// adopted from.
+	stray *strayGroup
+	from  string
 
 	mu         sync.Mutex
 	background bool
@@ -259,7 +283,8 @@ type attachment struct {
 	s       *outSink
 	w       io.Writer
 	off     int64
-	stopped bool // under s.mu
+	written int64 // what Write returned for, under s.mu
+	stopped bool  // under s.mu
 	Skipped int64
 	done    chan struct{}
 }
@@ -291,7 +316,30 @@ func (a *attachment) run() {
 			s.mu.Unlock()
 			return
 		}
+		s.mu.Lock()
+		a.written = a.off
+		s.cond.Broadcast()
+		s.mu.Unlock()
 	}
+}
+
+// waitWritten returns once a has written everything the sink holds now
+// (or stopped, or the sink ended and a with it), then detaches it: the
+// end of a viewer of a sink that goes on (a stray's, shared).
+func (s *outSink) waitWritten(a *attachment) {
+	s.mu.Lock()
+	target := s.end
+	for !a.stopped && a.written < target && !s.ended {
+		s.cond.Wait()
+	}
+	ended := s.ended
+	s.mu.Unlock()
+	if ended {
+		<-a.done
+		return
+	}
+	s.detach(a)
+	<-a.done
 }
 
 // Exec starts spec. A command that cannot start is not an error: it is a
@@ -308,6 +356,14 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 	}
 	if err := checkSecretFiles(spec.SecretFiles); err != nil {
 		return nil, err
+	}
+	if spec.KeepBackground {
+		if spec.Pty != nil {
+			return nil, errors.New("isolation: KeepBackground with Pty: the terminal hangs up on the session leader's exit, so nothing would be kept")
+		}
+		if err := strayCheck(); err != nil {
+			return nil, err
+		}
 	}
 	e.mu.Lock()
 	if spec.Main && e.main != nil && e.main.status == nil {
@@ -330,6 +386,7 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 	p := &localProc{e: e, id: id, spec: spec, start: time.Now(), done: make(chan struct{}),
 		background: spec.Background || spec.Main, name: spec.Name,
 		sink: &outSink{stdout: spec.Stdout, stderr: spec.Stderr, cap: ring}}
+	p.out = p.sink
 	if p.background {
 		p.sink.ring = []byte{}
 	}
@@ -370,7 +427,7 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 			for {
 				n, err := r.Read(buf)
 				if n > 0 {
-					p.sink.write(stream, buf[:n])
+					p.write(stream, buf[:n])
 				}
 				if err != nil {
 					return
@@ -450,6 +507,9 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 	e.register(p)
 
 	stop := make(chan struct{})
+	if spec.KeepBackground {
+		go p.watchDescendants(stop)
+	}
 	if spec.Timeout > 0 {
 		t := time.AfterFunc(spec.Timeout, func() { p.kill(true) })
 		go func() { <-stop; t.Stop() }()
@@ -473,7 +533,16 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 		// killed at the exit, while the unreaped leader still holds the
 		// group's id. Killed after the reap, the id may be another's
 		// (group.go); a kill, Signal or killAll after it sends nothing.
+		// KeepBackground reads what is left instead, at the same moment
+		// and for the same reason (stray.go). Where the exit cannot be
+		// waited for without reaping, atExit is not run: nothing is killed
+		// and nothing adopted, as no group signal follows a reap.
+		var left map[int]map[int]uint64
 		err := p.lead.reap(func() syscall.Signal {
+			if spec.KeepBackground {
+				left = p.strayScan()
+				return 0
+			}
 			p.mu.Lock()
 			defer p.mu.Unlock()
 			if p.background {
@@ -493,7 +562,10 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 		}
 		drained := make(chan struct{})
 		go func() { copiers.Wait(); close(drained) }()
-		if grace > 0 {
+		if strays := e.adoptStrays(p, left, drained, grace); len(strays) > 0 {
+			// The strays hold the pipes: the copiers read on into their
+			// ring, and the exit does not wait on them.
+		} else if grace > 0 {
 			select {
 			case <-drained:
 			case <-time.After(grace):
@@ -584,6 +656,13 @@ func statusOf(ps *os.ProcessState, err error) ExitStatus {
 	return st
 }
 
+// write hands b to the current sink (out).
+func (p *localProc) write(stream int, b []byte) {
+	p.outMu.Lock()
+	p.out.write(stream, b)
+	p.outMu.Unlock()
+}
+
 func (e *execEngine) register(p *localProc) {
 	e.mu.Lock()
 	e.procs[p.id] = p
@@ -610,7 +689,9 @@ func (p *localProc) finish(st ExitStatus) {
 	p.status = &st
 	bg := p.background
 	p.mu.Unlock()
-	p.sink.finish()
+	if p.stray == nil {
+		p.sink.finish() // a stray's is shared: the last of its exec's ends it
+	}
 	// The events before done: a Wait that returned sees them recorded.
 	if bg {
 		info := p.info()
@@ -665,10 +746,13 @@ func (p *localProc) Wait() (ExitStatus, error) {
 // leader's lock, then p.mu.
 func (p *localProc) Signal(sig syscall.Signal) error {
 	p.mu.Lock()
-	done := p.status != nil || p.lead == nil
+	done := p.status != nil || (p.lead == nil && p.stray == nil)
 	p.mu.Unlock()
 	if done {
 		return nil
+	}
+	if p.stray != nil {
+		return p.e.signalStray(p, sig) // by pid, never the group (stray.go)
 	}
 	_, err := p.lead.signalGroup(sig)
 	return err
@@ -713,12 +797,18 @@ func (p *localProc) Detach() error {
 }
 
 func (p *localProc) info() JobInfo {
+	var kind string
+	var pids []int
+	if p.stray != nil {
+		kind, pids = "stray", p.e.strayPIDs(p.stray)
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.sink.mu.Lock()
 	defer p.sink.mu.Unlock()
 	return JobInfo{ID: p.id, Name: p.name, Argv: p.spec.Argv, Started: p.start, Pty: p.pty != nil,
-		RingStart: p.sink.start, RingEnd: p.sink.end, LastOutput: p.sink.last, Exit: p.status}
+		RingStart: p.sink.start, RingEnd: p.sink.end, LastOutput: p.sink.last, Exit: p.status,
+		Kind: kind, From: p.from, PIDs: pids}
 }
 
 // Job reattaches to a background job.
@@ -757,10 +847,18 @@ func (h *jobHandle) Detach() error {
 
 // Wait returns once the job ended AND this viewer's queue is written, so a
 // caller that closes its writer after Wait loses nothing.
+//
+// A stray job's ring is its exec's, shared with its sibling strays (and
+// still read while one runs), so its viewer waits only for what was kept
+// when the job ended.
 func (h *jobHandle) Wait() (ExitStatus, error) {
 	st, err := h.localProc.Wait()
 	if h.att != nil {
-		<-h.att.done
+		if h.stray != nil {
+			h.sink.waitWritten(h.att)
+		} else {
+			<-h.att.done
+		}
 	}
 	return st, err
 }
@@ -792,22 +890,38 @@ func sortJobs(js []JobInfo) {
 }
 
 // killAll ends every process the engine started, jobs included (Release).
+// A KeepBackground exec ended here adopts what its group kill missed (a
+// setsid'd child) before its done closes, so the round repeats until no
+// proc is new: those strays are ended too.
 func (e *execEngine) killAll() {
-	e.mu.Lock()
-	ps := make([]*localProc, 0, len(e.procs))
-	for _, p := range e.procs {
-		ps = append(ps, p)
-	}
-	e.mu.Unlock()
-	for _, p := range ps {
-		// A job that ended long ago is still listed: its id is not
-		// signalled (signalGroup), it may be another group's by now.
-		if p.lead != nil {
-			_, _ = p.lead.signalGroup(syscall.SIGKILL)
+	ended := map[*localProc]bool{}
+	for {
+		e.mu.Lock()
+		ps := make([]*localProc, 0, len(e.procs))
+		for _, p := range e.procs {
+			if !ended[p] {
+				ps = append(ps, p)
+			}
 		}
-	}
-	for _, p := range ps {
-		<-p.done
+		e.mu.Unlock()
+		if len(ps) == 0 {
+			return
+		}
+		for _, p := range ps {
+			// A job that ended long ago is still listed: its id is not
+			// signalled (signalGroup), it may be another group's by now.
+			// A stray is signalled by pid (stray.go).
+			switch {
+			case p.stray != nil:
+				_ = p.Signal(syscall.SIGKILL)
+			case p.lead != nil:
+				_, _ = p.lead.signalGroup(syscall.SIGKILL)
+			}
+		}
+		for _, p := range ps {
+			<-p.done
+			ended[p] = true
+		}
 	}
 }
 
