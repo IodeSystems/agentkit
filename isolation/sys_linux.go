@@ -24,6 +24,10 @@ const prSetDumpable = 4
 // for a KeepBackground exec's hand-over (localexec.go, pipeHandover).
 const fionread = 0x541b
 
+// limaHostNets: a Linux host never starts a lima box (lima.go's Start
+// refuses), so there is no Mac to read; a test sets limaDriver.macNets.
+func limaHostNets() hostNets { return nil }
+
 // undumpable makes the agent non-dumpable (agent.go explains why).
 func undumpable() error {
 	if _, _, e := syscall.RawSyscall(syscall.SYS_PRCTL, prSetDumpable, 0, 0); e != 0 {

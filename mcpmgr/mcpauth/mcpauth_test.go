@@ -100,14 +100,14 @@ func TestFetchResourceMetadataChecksTheResource(t *testing.T) {
 	ms.docs["/.well-known/oauth-protected-resource/mcp"] = map[string]any{
 		"resource": res, "authorization_servers": []string{"https://as.example"}, "scopes_supported": []string{"read"}}
 	u, _ := ResourceMetadataURL(res)
-	md, err := FetchResourceMetadata(context.Background(), ts.Client(), u, res)
+	md, err := FetchResourceMetadata(context.Background(), ts.Client(), u, res, AllowLoopback())
 	if err != nil || md.AuthorizationServers[0] != "https://as.example" || md.ScopesSupported[0] != "read" {
 		t.Fatalf("%+v %v", md, err)
 	}
-	if _, err := FetchResourceMetadata(context.Background(), ts.Client(), u, ts.URL+"/other"); err == nil || !strings.Contains(err.Error(), "describes resource") {
+	if _, err := FetchResourceMetadata(context.Background(), ts.Client(), u, ts.URL+"/other", AllowLoopback()); err == nil || !strings.Contains(err.Error(), "describes another resource") {
 		t.Errorf("a document for another resource must be refused: %v", err)
 	}
-	if _, err := FetchResourceMetadata(context.Background(), ts.Client(), ts.URL+"/missing", ""); err == nil || !strings.Contains(err.Error(), "404") {
+	if _, err := FetchResourceMetadata(context.Background(), ts.Client(), ts.URL+"/missing", res, AllowLoopback()); err == nil || !strings.Contains(err.Error(), "404") {
 		t.Errorf("want the 404: %v", err)
 	}
 }
@@ -121,7 +121,7 @@ func TestFetchAuthServerMetadataFallsBackInOrder(t *testing.T) {
 	ms.docs["/tenant/.well-known/openid-configuration"] = map[string]any{
 		"issuer": issuer, "authorization_endpoint": issuer + "/authorize", "token_endpoint": issuer + "/token",
 		"code_challenge_methods_supported": []string{"S256"}}
-	md, err := FetchAuthServerMetadata(context.Background(), ts.Client(), issuer)
+	md, err := FetchAuthServerMetadata(context.Background(), ts.Client(), issuer, AllowLoopback())
 	if err != nil || md.TokenEndpoint != issuer+"/token" || md.CodeChallengeMethodsSupported[0] != "S256" {
 		t.Fatalf("%+v %v", md, err)
 	}
@@ -132,9 +132,9 @@ func TestFetchAuthServerMetadataFallsBackInOrder(t *testing.T) {
 
 	// RFC 8414 first when it is there; the OIDC URLs are not asked.
 	ms.hits = nil
-	ms.docs["/.well-known/oauth-authorization-server/tenant"] = map[string]any{"issuer": issuer + "/", "token_endpoint": "t"}
-	md, err = FetchAuthServerMetadata(context.Background(), ts.Client(), issuer)
-	if err != nil || md.TokenEndpoint != "t" || len(ms.hits) != 1 {
+	ms.docs["/.well-known/oauth-authorization-server/tenant"] = map[string]any{"issuer": issuer + "/", "token_endpoint": issuer + "/t"}
+	md, err = FetchAuthServerMetadata(context.Background(), ts.Client(), issuer, AllowLoopback())
+	if err != nil || md.TokenEndpoint != issuer+"/t" || len(ms.hits) != 1 {
 		t.Errorf("a trailing slash on the issuer is the same issuer: %+v %v %v", md, err, ms.hits)
 	}
 }
@@ -143,11 +143,11 @@ func TestFetchAuthServerMetadataRefusesAnotherIssuer(t *testing.T) {
 	ms := &metaServer{docs: map[string]any{"/.well-known/oauth-authorization-server": map[string]any{"issuer": "https://evil.example"}}}
 	ts := httptest.NewServer(ms)
 	defer ts.Close()
-	if _, err := FetchAuthServerMetadata(context.Background(), ts.Client(), ts.URL); err == nil || !strings.Contains(err.Error(), "describes issuer") {
+	if _, err := FetchAuthServerMetadata(context.Background(), ts.Client(), ts.URL, AllowLoopback()); err == nil || !strings.Contains(err.Error(), "describes another issuer") {
 		t.Errorf("want the issuer mismatch, got %v", err)
 	}
 	ms.docs = map[string]any{}
-	if _, err := FetchAuthServerMetadata(context.Background(), ts.Client(), ts.URL); err == nil || !strings.Contains(err.Error(), "no authorization server metadata") {
+	if _, err := FetchAuthServerMetadata(context.Background(), ts.Client(), ts.URL, AllowLoopback()); err == nil || !strings.Contains(err.Error(), "no authorization server metadata") {
 		t.Errorf("want not-found after every candidate, got %v", err)
 	}
 }

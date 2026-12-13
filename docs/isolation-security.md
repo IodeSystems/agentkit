@@ -31,6 +31,14 @@ measured each). The design doc's §19 is the same list.
   at the box's start** (an address the host gains later is reachable from a box
   already running). A VPN's routed public subnet is reachable as the host
   reaches it. Without NAT64, a v6-only host has no v4 internet in a box.
+- **A lima box (macOS) is refused the Mac's addresses as the Mac read them at
+  the box's start**, sent to the guest with the box (the guest cannot read
+  them: its traffic leaves through the Mac's sockets, so a service the Mac
+  binds on `[::]` answers it at every Mac address). Before this, only the
+  static ranges stood between a box and the Mac's global v6 and public v4.
+  Measured on a Mac whose every address is in a static range: the guest
+  reached a `[::]` listener at each, no box did; a Mac with a global address
+  was not available to measure the before.
 - **bwrap's `net.policy` is a mechanism check**, not a measured refusal: pasta
   and nft are present, and each box's table load fails its start closed. Its
   Basis says so. docker's `net.policy` and `net.domains` are measured.

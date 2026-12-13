@@ -36,6 +36,23 @@ package isolation
 //     are bound back over the hidden mount points.
 //   - HostPorts are refused: the box's loopback is the guest's, and nothing
 //     of the host's loopback reaches it.
+//   - The MAC's own addresses are refused too, not only the guest's. A
+//     guest's connection leaves through the Mac's sockets (lima's user
+//     network is the Mac's hostagent dialing for it), so a box reached a
+//     service the Mac binds on [::] or 0.0.0.0 at any of the Mac's
+//     addresses the static ranges do not cover: its global v6, a public or
+//     corporate v4, and on-link peers of the LAN's global v6 prefix
+//     (security review, 2026-12-13, H7). The guest's bwrap reads only the
+//     guest's interfaces, so the Mac reads its own (limaHostNets,
+//     sys_darwin.go: the same reading hostnets.go makes on Linux) at each
+//     box's start and sends them in the request; the guest adds them to
+//     the box's table as rejects, after its own. As on Linux, an address
+//     the Mac gains after the start is not refused for a box already
+//     running.
+//   - Every share the GUEST has mounted is hidden too, reported by
+//     limactl or not (/mnt/lima-cidata, cloud-init's seed, is root-only
+//     and under the hidden /mnt anyway; a mount a provision script made is
+//     not): the guest helper reads its mountinfo (limaguest.go).
 //
 // One box: `limactl shell --workdir / <inst> -- <AgentPath> run`. The guest
 // helper (`box-agent run`, LimaGuestRun) reads the guest Spec from stdin,
@@ -112,6 +129,9 @@ func init() { Register(newLimaDriver(LimaConfig{})) }
 
 type limaDriver struct {
 	cfg LimaConfig
+	// macNets reads the Mac's addresses for a box's rejects (nil:
+	// limaHostNets): a test's Mac.
+	macNets func() hostNets
 	// bin is limactl ("" = found on PATH or where brew puts it), env what
 	// is added to its environment, and goos the host's OS ("" =
 	// runtime.GOOS): a test's fake binary, its scenario, and "darwin".
@@ -650,9 +670,30 @@ const (
 	limaHeaderBytes = 5
 )
 
-// limaRunRequest is what the host sends the helper first.
+// limaRunRequest is what the host sends the helper first. HostRejects are
+// the Mac's addresses and on-link prefixes (CIDR): the guest's box refuses
+// them as it refuses its own (Spec.extraNets).
 type limaRunRequest struct {
-	Spec Spec `json:"spec"`
+	Spec        Spec     `json:"spec"`
+	HostRejects []string `json:"host_rejects,omitempty"`
+}
+
+// hostNets is the Mac's nets for a box's rejects.
+func (d *limaDriver) hostNets() hostNets {
+	if d.macNets != nil {
+		return d.macNets()
+	}
+	return limaHostNets()
+}
+
+// limaRequest is the request for one box: the guest Spec and the Mac's
+// nets.
+func (d *limaDriver) limaRequest(spec Spec, f limaFacts) limaRunRequest {
+	req := limaRunRequest{Spec: guestSpec(spec, f)}
+	for _, p := range d.hostNets() {
+		req.HostRejects = append(req.HostRejects, p.String())
+	}
+	return req
 }
 
 // limaStart is the helper's first frame: its bwrap Start's outcome.
@@ -957,7 +998,7 @@ func (d *limaDriver) Start(ctx context.Context, spec Spec, _ string) (*Started, 
 	if err := limaRefuse(spec, d.cfg.Instance, f.writable); err != nil {
 		return nil, err
 	}
-	req, err := json.Marshal(limaRunRequest{Spec: guestSpec(spec, f)})
+	req, err := json.Marshal(d.limaRequest(spec, f))
 	if err != nil {
 		return nil, err
 	}

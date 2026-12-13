@@ -33,7 +33,10 @@ package mcpmgr
 // answered an error status, the SSE stream ended before the response) is
 // answered on the stream as a JSON-RPC error for its id, so the engine's
 // call returns instead of waiting on a reply that will never come. Its text
-// is the relay's error; no header value is ever written into it.
+// is the relay's error; no header value is ever written into it, and no
+// part of the URL either: it says "the server" (httpsafe.go). Credentials
+// (any header Headers returns) are not sent over plain http except to
+// loopback.
 
 import (
 	"bytes"
@@ -70,7 +73,10 @@ type HTTPRelayConfig struct {
 	// body, an SSE line and an SSE event's data from the server, and a line
 	// the engine writes. 0 = DefaultMaxFrameBytes (256 MiB). Over it, a
 	// request is answered with a JSON-RPC error naming the cap, the GET
-	// stream is reopened, and Write fails.
+	// stream is reopened, and Write fails. It is a cap PER REQUEST, not per
+	// relay: every request in flight (each its own POST) and the GET
+	// stream may each hold up to it at once, a few times over while it is
+	// decoded and copied.
 	MaxFrameBytes int64
 }
 
@@ -95,9 +101,15 @@ type httpRelay struct {
 	pw    *io.PipeWriter
 	outMu sync.Mutex // one emitted line at a time
 
-	inMu   sync.Mutex // Write's partial line
-	inBuf  []byte
-	closed atomic.Bool
+	inMu  sync.Mutex // Write's partial line
+	inBuf []byte
+	// inScanned is how much of inBuf is known to hold no '\n': Write
+	// searches only what was appended since, so an engine that writes one
+	// long line in small pieces costs linear time, not quadratic.
+	inScanned int
+	// scanned counts the bytes Write searched, for the test of that.
+	scanned int64
+	closed  atomic.Bool
 
 	mu              sync.Mutex
 	sessionID       string
@@ -141,9 +153,7 @@ func NewHTTPRelay(ctx context.Context, cfg HTTPRelayConfig) (io.ReadWriteCloser,
 	life, stop := context.WithCancel(context.WithoutCancel(ctx))
 	pr, pw := io.Pipe()
 	r := &httpRelay{cfg: cfg, tr: tr, life: life, stop: stop, auth: cfg.Gate,
-		hc: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}},
+		hc: &http.Client{Transport: tr, CheckRedirect: refuseRedirect},
 		pr: pr, pw: pw, calls: map[string]context.CancelFunc{}, queue: make(chan []byte, 64)}
 	if r.auth == nil {
 		r.auth = NewChallengeGate()
@@ -159,32 +169,46 @@ func NewHTTPRelay(ctx context.Context, cfg HTTPRelayConfig) (io.ReadWriteCloser,
 func (r *httpRelay) Read(b []byte) (int, error) { return r.pr.Read(b) }
 
 // Write takes newline-framed messages; a partial line waits for its end.
+// A line over the frame cap, ended or not, fails the Write and drops what
+// is held: the stream is mid-message and cannot be resynchronized.
 func (r *httpRelay) Write(b []byte) (int, error) {
 	if r.closed.Load() {
 		return 0, errTransportClosed
 	}
 	r.inMu.Lock()
 	defer r.inMu.Unlock()
-	r.inBuf = append(r.inBuf, b...)
-	// Checked once whole lines are split off below, but the bytes are
-	// already held: bound a line with no end before it grows further.
-	if int64(len(r.inBuf)) > frameCap(r.cfg.MaxFrameBytes) && bytes.IndexByte(r.inBuf, '\n') < 0 {
-		r.inBuf = nil
-		return 0, &FrameTooLargeError{Limit: frameCap(r.cfg.MaxFrameBytes), What: "a line the engine wrote", Raise: raiseRelay}
+	max := frameCap(r.cfg.MaxFrameBytes)
+	tooLarge := func() (int, error) {
+		r.inBuf, r.inScanned = nil, 0
+		return 0, &FrameTooLargeError{Limit: max, What: "a line the engine wrote", Raise: raiseRelay}
 	}
-	rest := r.inBuf
+	r.inBuf = append(r.inBuf, b...)
+	start, from := 0, r.inScanned // the current line; where its search resumes
 	for {
-		i := bytes.IndexByte(rest, '\n')
+		i := bytes.IndexByte(r.inBuf[from:], '\n')
 		if i < 0 {
+			r.scanned += int64(len(r.inBuf) - from)
 			break
 		}
-		line := bytes.TrimSpace(rest[:i])
-		rest = rest[i+1:]
-		if len(line) > 0 {
+		r.scanned += int64(i + 1)
+		end := from + i
+		if int64(end-start) > max {
+			return tooLarge()
+		}
+		if line := bytes.TrimSpace(r.inBuf[start:end]); len(line) > 0 {
 			r.dispatch(append([]byte(nil), line...))
 		}
+		start, from = end+1, end+1
 	}
-	r.inBuf = append(r.inBuf[:0], rest...)
+	if int64(len(r.inBuf)-start) > max {
+		return tooLarge()
+	}
+	if start > 0 {
+		// What is left came after a '\n' of this Write's bytes, so the copy
+		// is at most len(b): a partial line carried over is never copied.
+		r.inBuf = append(r.inBuf[:0], r.inBuf[start:]...)
+	}
+	r.inScanned = len(r.inBuf)
 	return len(b), nil
 }
 
@@ -306,7 +330,7 @@ func (r *httpRelay) exchange(ctx context.Context, line []byte, key, method strin
 		return err
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
-		return fmt.Errorf("mcp: HTTP %d from %s with no response", resp.StatusCode, r.cfg.URL)
+		return fmt.Errorf("mcp: HTTP %d from %s with no response", resp.StatusCode, relayServer)
 	}
 	if !r.deliver(body, key, method) {
 		return errors.New("mcp: the reply was not this request's response")
@@ -415,8 +439,9 @@ func (r *httpRelay) newRequest(ctx context.Context, method string, body []byte) 
 	}
 	req, err := http.NewRequestWithContext(ctx, method, r.cfg.URL, rd)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, scrubURLError(err, relayServer)
 	}
+	credentialed := false
 	if r.cfg.Headers != nil {
 		h, err := r.cfg.Headers(ctx)
 		if err != nil {
@@ -425,6 +450,10 @@ func (r *httpRelay) newRequest(ctx context.Context, method string, body []byte) 
 		for k, vs := range h {
 			req.Header[http.CanonicalHeaderKey(k)] = append([]string(nil), vs...)
 		}
+		credentialed = len(h) > 0
+	}
+	if err := checkCleartext(req, credentialed, relayServer); err != nil {
+		return nil, 0, err
 	}
 	// net/http replays a request carrying either after a dropped idle
 	// connection: a tools/call must run at most once.
@@ -471,14 +500,14 @@ func (r *httpRelay) do(ctx context.Context, method string, body []byte) (*http.R
 		}
 		resp, err := r.hc.Do(req)
 		if err != nil {
-			return nil, err
+			return nil, scrubURLError(err, relayServer)
 		}
 		if !challenged(resp) {
 			return resp, nil
 		}
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		resp.Body.Close()
-		uerr := &UnauthorizedError{URL: r.cfg.URL, Status: resp.StatusCode,
+		uerr := &UnauthorizedError{Status: resp.StatusCode,
 			WWWAuthenticate: resp.Header.Get("WWW-Authenticate"), Body: strings.TrimSpace(string(snippet))}
 		if attempt > 0 || r.cfg.OnChallenge == nil {
 			return nil, uerr
@@ -507,18 +536,21 @@ func (r *httpRelay) checkStatus(resp *http.Response) (*http.Response, error) {
 	defer resp.Body.Close()
 	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	msg := strings.TrimSpace(string(snippet))
+	if resp.StatusCode/100 == 3 {
+		return nil, redirectError(resp.StatusCode, relayServer)
+	}
 	switch resp.StatusCode {
 	case http.StatusForbidden:
-		return nil, fmt.Errorf("mcp: HTTP 403 from %s — the server refused the credentials: %s", r.cfg.URL, msg)
+		return nil, fmt.Errorf("mcp: HTTP 403 from %s — the server refused the credentials: %s", relayServer, msg)
 	case http.StatusNotFound:
 		r.mu.Lock()
 		expired := r.sessionID != ""
 		r.mu.Unlock()
 		if expired {
-			return nil, fmt.Errorf("mcp: HTTP 404 from %s — the server ended the session; open the server again", r.cfg.URL)
+			return nil, fmt.Errorf("mcp: HTTP 404 from %s — the server ended the session; open the server again", relayServer)
 		}
 	}
-	return nil, fmt.Errorf("mcp: HTTP %d from %s: %s", resp.StatusCode, r.cfg.URL, msg)
+	return nil, fmt.Errorf("mcp: HTTP %d from %s: %s", resp.StatusCode, relayServer, msg)
 }
 
 // startGet opens the GET stream once: what the server sends outside any

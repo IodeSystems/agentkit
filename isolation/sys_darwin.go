@@ -15,6 +15,13 @@ import (
 	"unsafe"
 )
 
+// limaHostNets is the Mac's addresses and on-link prefixes, for a lima
+// box's egress rejects (lima.go): every interface, up or down, as
+// net.Interfaces sees it here, the same reading a Linux host makes of its
+// own (hostnets.go). The guest cannot read them: its interfaces are the
+// VM's, and its traffic leaves through the Mac's sockets.
+func limaHostNets() hostNets { return readHostNets() }
+
 // undumpable: a box agent only runs inside a Linux box.
 func undumpable() error { return nil }
 

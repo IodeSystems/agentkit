@@ -20,6 +20,10 @@ package mcpmgr
 // Authorization instead — asked on every request, so a refreshed token is used
 // without reconnecting — and OnUnauthorized, which runs on a 401 before the
 // request is retried once. See auth.go.
+//
+// Redirects are not followed, an error names the server by its origin only,
+// and credentials are not sent over plain http except to loopback
+// (httpsafe.go says why).
 
 import (
 	"bytes"
@@ -39,7 +43,9 @@ import (
 const httpCloseTimeout = 3 * time.Second
 
 type httpClient struct {
-	url     string
+	url string
+	// shown is how errors name the server: url's origin (httpsafe.go).
+	shown   string
 	headers map[string]string
 	auth    *authHooks
 	hc      *http.Client
@@ -68,7 +74,8 @@ type httpClient struct {
 
 func newHTTPClient(url string, headers map[string]string, auth *authHooks, maxFrame int64) *httpClient {
 	life, cancel := context.WithCancel(context.Background())
-	return &httpClient{url: url, headers: headers, auth: auth, hc: &http.Client{}, maxFrame: maxFrame,
+	return &httpClient{url: url, shown: serverOrigin(url), headers: headers, auth: auth,
+		hc: &http.Client{CheckRedirect: refuseRedirect}, maxFrame: maxFrame,
 		done: make(chan struct{}), life: life, cancelLife: cancel}
 }
 
@@ -93,7 +100,7 @@ func (c *httpClient) newRequest(ctx context.Context, method string, body []byte)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.url, r)
 	if err != nil {
-		return nil, "", err
+		return nil, "", scrubURLError(err, c.shown)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
@@ -112,6 +119,9 @@ func (c *httpClient) newRequest(ctx context.Context, method string, body []byte)
 		if authz != "" {
 			req.Header.Set("Authorization", authz)
 		}
+	}
+	if err := checkCleartext(req, len(c.headers) > 0, c.shown); err != nil {
+		return nil, "", err
 	}
 	c.mu.Lock()
 	if c.sessionID != "" {
@@ -146,7 +156,7 @@ func (c *httpClient) post(ctx context.Context, msg any) (*http.Response, error) 
 		}
 		resp, err := c.hc.Do(req)
 		if err != nil {
-			return nil, err
+			return nil, scrubURLError(err, c.shown)
 		}
 		if resp.StatusCode == http.StatusUnauthorized {
 			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -171,19 +181,22 @@ func (c *httpClient) checkStatus(resp *http.Response) (*http.Response, error) {
 	if resp.StatusCode/100 != 2 {
 		defer resp.Body.Close()
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		if resp.StatusCode/100 == 3 {
+			return nil, redirectError(resp.StatusCode, c.shown)
+		}
 		switch resp.StatusCode {
 		case http.StatusForbidden:
 			return nil, fmt.Errorf("mcp: HTTP %d from %s — the server refused the credentials: %s",
-				resp.StatusCode, c.url, strings.TrimSpace(string(snippet)))
+				resp.StatusCode, c.shown, strings.TrimSpace(string(snippet)))
 		case http.StatusNotFound:
 			c.mu.Lock()
 			expired := c.sessionID != ""
 			c.mu.Unlock()
 			if expired {
-				return nil, fmt.Errorf("mcp: HTTP 404 from %s — the server ended the session; restart the server", c.url)
+				return nil, fmt.Errorf("mcp: HTTP 404 from %s — the server ended the session; restart the server", c.shown)
 			}
 		}
-		return nil, fmt.Errorf("mcp: HTTP %d from %s: %s", resp.StatusCode, c.url, strings.TrimSpace(string(snippet)))
+		return nil, fmt.Errorf("mcp: HTTP %d from %s: %s", resp.StatusCode, c.shown, strings.TrimSpace(string(snippet)))
 	}
 	return resp, nil
 }
