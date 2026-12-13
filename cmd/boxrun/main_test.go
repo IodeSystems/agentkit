@@ -564,3 +564,60 @@ func TestAMissingReplaceTargetIsNamedBeforeTheBoxStarts(t *testing.T) {
 		t.Fatalf("exit %d, stderr %s", code, errb.String())
 	}
 }
+
+// cgroupScript prints the command's own cgroup's cpu.max and pids.max and
+// its parent's cpu.weight (the run's directory).
+const cgroupScript = `rel=$(sed -n 's/^0:://p' /proc/self/cgroup); d=/sys/fs/cgroup$rel; cat "$d/cpu.max" "$d/pids.max" "$d/../cpu.weight"`
+
+// checkCgroupOut is cgroupScript's output for -cpus 2 -pids 77 -weight 30:
+// the cap and pids are isolation.Limits on the command's own cgroup (not
+// boxrun's own writes on the run directory), and the weight is the run
+// directory's, where it has siblings.
+func checkCgroupOut(t *testing.T, code int, out, errb string) {
+	t.Helper()
+	if strings.Contains(errb, "WITHOUT") {
+		t.Skip(errb)
+	}
+	if code != 0 {
+		t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, out, errb)
+	}
+	if got := strings.Join(strings.Fields(out), " "); got != "200000 100000 77 30" {
+		t.Errorf("cpu.max, pids.max, the run's cpu.weight: %q, want \"200000 100000 77 30\"", got)
+	}
+}
+
+// boxrun wrote cpu.max on its run directory itself (Limits had no CPU cap)
+// and, for -host, built its own cgroup leaf (KindHost refused Limits). Both
+// paths now take -cpus as Limits.CPUMax on the command's own cgroup.
+func TestAHostRunIsCappedThroughIsolationLimitsInACgroupOfItsOwn(t *testing.T) {
+	e, _ := testEnv(t)
+	var out, errb bytes.Buffer
+	code := run(context.Background(), []string{"-host", "-cpus", "2", "-pids", "77", "-weight", "30", "--", "sh", "-c", cgroupScript}, e, t.TempDir(), &out, &errb)
+	checkCgroupOut(t, code, out.String(), errb.String())
+}
+
+func TestABoxRunIsCappedThroughIsolationLimits(t *testing.T) {
+	needBox(t)
+	e, _ := testEnv(t)
+	var out, errb bytes.Buffer
+	code := run(context.Background(), []string{"-cpus", "2", "-pids", "77", "-weight", "30", "--", "sh", "-c", cgroupScript}, e, t.TempDir(), &out, &errb)
+	if code == exitNeverRan && strings.Contains(errb.String(), "no bwrap box here") {
+		t.Skip(errb.String())
+	}
+	checkCgroupOut(t, code, out.String(), errb.String())
+}
+
+// DelegatedCgroup names a run's directory as a slice under a slice; the
+// sweep must still find a dead run's.
+func TestAStaleRunsDirectoryIsFoundUnderEitherName(t *testing.T) {
+	for name, want := range map[string]int{"boxrun_42": 42, "app-boxrun_42.slice": 42, "app-x-boxrun_7.slice": 7} {
+		if pid, ok := runPid(name); !ok || pid != want {
+			t.Errorf("%s: %d %v", name, pid, ok)
+		}
+	}
+	for _, name := range []string{"boxrun-42", "app-other_1.slice", "app-boxrun_x.slice", "isolation-abc"} {
+		if _, ok := runPid(name); ok {
+			t.Errorf("%s was taken for a run's", name)
+		}
+	}
+}

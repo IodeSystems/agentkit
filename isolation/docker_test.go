@@ -866,20 +866,20 @@ func TestDockerLimitsAreTheContainersCgroup(t *testing.T) {
 	env := needDocker(t)
 	h := dockerHost(t, env, false, nil)
 	spec := dockerSpec(NetNone)
-	spec.Limits = Limits{MemoryMax: 64 << 20, Pids: 64, CPUWeight: 50}
+	spec.Limits = Limits{MemoryMax: 64 << 20, Pids: 64, CPUWeight: 50, CPUMax: 500}
 	b := acquireDocker(t, h, spec)
-	out, code := sh(t, b, "cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/pids.max /sys/fs/cgroup/cpu.weight")
-	if code != 0 || strings.Fields(out)[0] != strconv.Itoa(64<<20) || strings.Fields(out)[1] != "64" || strings.Fields(out)[2] != "50" {
+	out, code := sh(t, b, "cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/pids.max /sys/fs/cgroup/cpu.weight /sys/fs/cgroup/cpu.max")
+	if f := strings.Fields(out); code != 0 || len(f) < 5 || f[0] != strconv.Itoa(64<<20) || f[1] != "64" || f[2] != "50" || f[3]+" "+f[4] != "50000 100000" {
 		t.Errorf("the box's cgroup: %q (exit %d)", out, code)
 	}
 	info, _ := b.Info(t.Context())
 	if !slices.Contains(info.Provided.Guarantees, GLimitsCgroup) {
 		t.Errorf("a box with limits does not claim limits.cgroup: %v", info.Provided.Guarantees)
 	}
-	if err := b.SetLimits(t.Context(), Limits{Pids: 99, CPUWeight: 300}); err != nil {
+	if err := b.SetLimits(t.Context(), Limits{Pids: 99, CPUWeight: 300, CPUMax: 1500}); err != nil {
 		t.Fatal(err)
 	}
-	if out, _ := sh(t, b, "cat /sys/fs/cgroup/pids.max /sys/fs/cgroup/cpu.weight"); strings.Join(strings.Fields(out), " ") != "99 300" {
+	if out, _ := sh(t, b, "cat /sys/fs/cgroup/pids.max /sys/fs/cgroup/cpu.weight /sys/fs/cgroup/cpu.max"); strings.Join(strings.Fields(out), " ") != "99 300 150000 100000" {
 		t.Errorf("after SetLimits: %q", out)
 	}
 	if err := b.SetLimits(t.Context(), Limits{MemoryHigh: 1 << 20}); err == nil {

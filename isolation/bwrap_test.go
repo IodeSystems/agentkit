@@ -3,6 +3,8 @@ package isolation
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"net"
 	"os"
@@ -440,19 +442,13 @@ func TestTheStubKindsFailClosed(t *testing.T) {
 	}
 }
 
-// cgroupParent is a delegated cgroup with no processes, made beside this
-// test process's own, or a skip.
+// cgroupParent is a delegated cgroup with no processes (DelegatedCgroup,
+// a fresh name), or a skip.
 func cgroupParent(t *testing.T) string {
 	t.Helper()
-	b, err := os.ReadFile("/proc/self/cgroup")
-	if err != nil {
-		t.Skip("no /proc/self/cgroup")
-	}
-	rel, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "0::")
-	if !ok {
-		t.Skip("not cgroup v2")
-	}
-	dir, err := os.MkdirTemp(filepath.Dir(filepath.Join("/sys/fs/cgroup", rel)), "isolation-test-")
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	dir, err := DelegatedCgroup("isolation_test_" + hex.EncodeToString(b[:]))
 	if err != nil {
 		t.Skipf("no delegated cgroup to make a parent in: %v", err)
 	}
