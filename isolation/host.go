@@ -202,7 +202,12 @@ func linkFrom(ctx context.Context) Identity {
 
 type linkKey struct{}
 
-func (h *LocalHost) authorizer() (Authorizer, *Decisions) { return h.cfg.Authorizer, h.cfg.Decisions }
+// Authorizer is LocalHostConfig.Authorizer: the AuthorizerSource ServeHost
+// asks, and the one a wrapper around this host forwards.
+func (h *LocalHost) Authorizer() Authorizer { return h.cfg.Authorizer }
+
+// Decisions is LocalHostConfig.Decisions (DecisionsSource).
+func (h *LocalHost) Decisions() *Decisions { return h.cfg.Decisions }
 
 // Reprobe runs every driver's probe again and returns them: what a
 // long-lived host agent calls after the machine changed (bwrap installed,
@@ -525,7 +530,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 				berr = b
 			}
 		}
-		h.releaseFailed(id, st)
+		h.releaseFailed(Taint{Box: id, Owner: who.ID, Labels: spec.Labels}, st)
 		return nil, Resolution{}, fmt.Errorf("isolation: the box agent did not answer: %w; stderr: %s", berr, stderrOf(st))
 	}
 	// What THIS box gets (forSpec), not the driver's probe-wide claim.
@@ -534,7 +539,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 		_ = scope.Close()
 		_ = st.Kill()
 		_ = st.Wait()
-		h.releaseFailed(id, st)
+		h.releaseFailed(Taint{Box: id, Owner: who.ID, Labels: spec.Labels}, st)
 		return nil, Resolution{}, fmt.Errorf("isolation: box.init: %w", err)
 	}
 	b := &localBox{h: h, id: id, spec: spec, pv: pv, owner: who.ID, created: time.Now(),
@@ -779,7 +784,7 @@ func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts 
 	// Its workspaces' leases, once nothing in the box can use them, and
 	// before the check: a lease's own cleanup is not a box leftover.
 	wsErr := b.endWorkspaces()
-	rep, err := h.checked(b.id, b.st)
+	rep, err := h.checked(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels}, b.st)
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -799,7 +804,10 @@ func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts 
 // (a driver that forgot to say so does not make a dirty release quiet),
 // and a dirty report tainting the host. ErrCgroupUnused is not a release
 // failure here: the host never replaces a SysProcAttr.
-func (h *LocalHost) checked(box string, st *Started) (CleanupReport, error) {
+//
+// of names the box (Box, Owner, Labels: the Taint a dirty report becomes).
+func (h *LocalHost) checked(of Taint, st *Started) (CleanupReport, error) {
+	box := of.Box
 	rep, err := st.Release()
 	rep.Box = box
 	rep = rep.counted() // whatever the driver filled in: Left is the lists'
@@ -815,7 +823,7 @@ func (h *LocalHost) checked(box string, st *Started) (CleanupReport, error) {
 		if !errors.Is(err, ErrDirty) {
 			err = errors.Join(dirtyError(rep), err)
 		}
-		if serr := h.taint(rep); serr != nil {
+		if serr := h.taint(of, rep); serr != nil {
 			rep.Errors = append(rep.Errors, serr.Error())
 			err = errors.Join(err, serr)
 		}
@@ -828,9 +836,9 @@ func (h *LocalHost) checked(box string, st *Started) (CleanupReport, error) {
 
 // releaseFailed releases a box whose start failed before it was handed out:
 // nobody gets its report, but a dirty one still taints the host.
-func (h *LocalHost) releaseFailed(box string, st *Started) {
-	rep, _ := h.checked(box, st)
-	h.event(Event{Kind: "box.release", Access: &Access{Box: box, Target: "start failed"}, Cleanup: &rep})
+func (h *LocalHost) releaseFailed(of Taint, st *Started) {
+	rep, _ := h.checked(of, st)
+	h.event(Event{Kind: "box.release", Access: &Access{Box: of.Box, Target: "start failed"}, Cleanup: &rep})
 }
 
 // applyChanges spools dir's changes (a tar, then the deletions: they are
@@ -1092,13 +1100,14 @@ func (h *LocalHost) ClearTaint(ctx context.Context, box string) error {
 	return nil
 }
 
-// taint records rep's box as tainting the host, and saves the set. The
-// taint holds in memory even when the save fails (the host refuses work
-// now); the error says a restart would forget it.
-func (h *LocalHost) taint(rep CleanupReport) error {
+// taint records rep's box (of: its id, owner and labels) as tainting the
+// host, and saves the set. The taint holds in memory even when the save
+// fails (the host refuses work now); the error says a restart would
+// forget it. The labels are copied: the taint outlives the box's Spec.
+func (h *LocalHost) taint(of Taint, rep CleanupReport) error {
 	h.tmu.Lock()
 	defer h.tmu.Unlock()
-	h.taints = append(h.taints, Taint{Box: rep.Box, At: time.Now(), Report: rep})
+	h.taints = append(h.taints, Taint{Box: rep.Box, Owner: of.Owner, Labels: maps.Clone(of.Labels), At: time.Now(), Report: rep})
 	if h.cfg.Taints == nil {
 		return nil
 	}

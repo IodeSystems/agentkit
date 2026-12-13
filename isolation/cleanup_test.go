@@ -6,6 +6,7 @@ package isolation
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -436,19 +437,20 @@ func TestATaintedHostRefusesAcquireByDefault(t *testing.T) {
 // A report whose checks did not run never taints, and a dirty one taints
 // even when the driver forgot to say ErrDirty.
 func TestANotCheckedReleaseNeverTaints(t *testing.T) {
-	h, err := NewLocalHost(LocalHostConfig{})
+	store := &memTaints{}
+	h, err := NewLocalHost(LocalHostConfig{Taints: store})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer h.Close()
-	rep, err := h.checked("box-1", &Started{Release: func() (CleanupReport, error) { return notChecked(""), nil }})
+	rep, err := h.checked(Taint{Box: "box-1"}, &Started{Release: func() (CleanupReport, error) { return notChecked(""), nil }})
 	if err != nil || rep.Box != "box-1" || rep.Clean {
 		t.Fatalf("%+v %v", rep, err)
 	}
 	if ts, _ := h.Taints(t.Context()); len(ts) != 0 {
 		t.Fatalf("a NotChecked report tainted the host: %+v", ts)
 	}
-	_, err = h.checked("box-2", &Started{Release: func() (CleanupReport, error) {
+	_, err = h.checked(Taint{Box: "box-2", Owner: "session:d1", Labels: map[string]string{"project": "p"}}, &Started{Release: func() (CleanupReport, error) {
 		return CleanupReport{Reaped: true, ScratchRemoved: true, PathsLeft: []string{"/x"}}, nil
 	}})
 	if !errors.Is(err, ErrDirty) {
@@ -456,6 +458,77 @@ func TestANotCheckedReleaseNeverTaints(t *testing.T) {
 	}
 	if ts, _ := h.Taints(t.Context()); len(ts) != 1 || ts[0].Box != "box-2" {
 		t.Errorf("taints %+v", ts)
+	}
+}
+
+// A taint keeps the box's owner and labels, in memory and through the
+// TaintStore's serialized form: the box is gone when a grant scoped by
+// them is asked, so a taint that dropped them could only be scoped by
+// its id (or, after a restart, not at all).
+func TestATaintLosesItsBoxOwnerAndLabelsOnTheWayToTheStore(t *testing.T) {
+	store := &memTaints{}
+	h, err := NewLocalHost(LocalHostConfig{Taints: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	labels := map[string]string{"project": "p"}
+	_, _ = h.checked(Taint{Box: "box-2", Owner: "session:d1", Labels: labels}, &Started{Release: func() (CleanupReport, error) {
+		return CleanupReport{Reaped: true, ScratchRemoved: true, PathsLeft: []string{"/x"}}, nil
+	}})
+	labels["project"] = "changed after" // the taint holds its own copy
+	ts, _ := h.Taints(t.Context())
+	if len(ts) != 1 || ts[0].Owner != "session:d1" || ts[0].Labels["project"] != "p" {
+		t.Fatalf("the taint in memory: %+v", ts)
+	}
+	saved := store.last()
+	if len(saved) != 1 {
+		t.Fatalf("saved %+v", saved)
+	}
+	raw, err := json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back []Taint
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	if len(back) != 1 || back[0].Owner != "session:d1" || back[0].Labels["project"] != "p" {
+		t.Errorf("the taint after a JSON round trip: %s", raw)
+	}
+	// And a restart that loads it scopes it the same.
+	h2, err := NewLocalHost(LocalHostConfig{Taints: &memTaints{load: back}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h2.Close()
+	if ts, _ := h2.Taints(t.Context()); len(ts) != 1 || ts[0].Owner != "session:d1" {
+		t.Errorf("after a restart: %+v", ts)
+	}
+}
+
+// Dirty counts Left as well as the lists: a Redacted report has no lists,
+// and one whose only leftover was a path (ScratchRemoved true) read clean
+// to every non-owner.
+func TestARedactedReportWhoseOnlyLeftoverIsAPathReadsClean(t *testing.T) {
+	rep := CleanupReport{Box: "b", Reaped: true, ScratchRemoved: true, PathsLeft: []string{"/mnt/x"}}.Redacted()
+	if len(rep.PathsLeft) != 0 || rep.Left.Paths != 1 {
+		t.Fatalf("the redaction: %+v", rep)
+	}
+	if !rep.Dirty() {
+		t.Errorf("a redacted paths-only report read as not dirty: %+v", rep)
+	}
+	for name, r := range map[string]CleanupReport{
+		"processes": {Reaped: true, ScratchRemoved: true, Left: LeftCounts{Processes: 1}},
+		"listeners": {Reaped: true, ScratchRemoved: true, Left: LeftCounts{Listeners: 1}},
+	} {
+		if !r.Dirty() {
+			t.Errorf("a report left with %s (counted only) read as not dirty", name)
+		}
+	}
+	clean := CleanupReport{Box: "b", Clean: true, Reaped: true, ScratchRemoved: true}.Redacted()
+	if clean.Dirty() {
+		t.Errorf("a clean redacted report read dirty: %+v", clean)
 	}
 }
 
