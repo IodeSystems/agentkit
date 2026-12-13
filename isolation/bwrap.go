@@ -107,6 +107,8 @@ func (bwrapDriver) probe(userns bool) Probe {
 // a test can set them.
 type hostFacts struct {
 	bwrap, pasta string
+	// agent, for Start, is the box agent's binary, bound at agentInBox.
+	agent string
 	// nft is the netns firewall; "" leaves egress with the LAN open (and
 	// the probe then does not claim net.policy).
 	nft      string
@@ -211,66 +213,13 @@ func newScratch() (string, error) {
 }
 
 func (d bwrapDriver) Command(ctx context.Context, spec Spec, ex ExecSpec) (*OneShot, error) {
-	spec.Network = netOf(spec)
-	if err := validate(spec, ex); err != nil {
-		return nil, err
-	}
-	if len(spec.Rules) > 0 {
-		// Rules are enforced by nftables in the box's netns (model step 2).
-		// Until then a rule is refused, never run unenforced.
-		return nil, &UnavailableError{Kind: KindBwrap, Reason: "network rules are not enforced by bwrap yet; only the none, egress and full presets"}
-	}
-	h, err := readHostFacts(spec.Network)
+	b, err := d.prepare(spec, ex, "")
 	if err != nil {
 		return nil, err
 	}
-	scratch, err := newScratch()
-	if err != nil {
-		return nil, fmt.Errorf("isolation: box scratch: %w", err)
-	}
-	var cg *boxCgroup
-	if spec.CgroupParent != "" || !spec.Limits.IsZero() {
-		if spec.CgroupParent == "" {
-			_ = os.RemoveAll(scratch)
-			return nil, &UnavailableError{Kind: KindBwrap, Reason: "limits were asked and no cgroup parent was given to apply them under"}
-		}
-		if cg, err = newCgroup(KindBwrap, spec.CgroupParent, spec.Limits); err != nil {
-			_ = os.RemoveAll(scratch)
-			return nil, err
-		}
-	}
-	args, err := bwrapArgv(h, spec, ex, scratch)
-	if err != nil {
-		if cg != nil {
-			_, _ = cg.release(false)
-		}
-		_ = os.RemoveAll(scratch)
-		return nil, err
-	}
-	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
-	cmd.Dir = "/"
-	// pasta and bwrap need nothing from the environment; the command's is
-	// set by --clearenv and --setenv.
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
-	if cg != nil {
-		cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: cg.fd}
-	}
-	var (
-		once sync.Once
-		use  Usage
-		rerr error
-	)
-	release := func() (Usage, error) {
-		once.Do(func() {
-			if cg != nil {
-				use, rerr = cg.release(cmd.Process != nil)
-			}
-			if err := os.RemoveAll(scratch); err != nil {
-				rerr = errors.Join(rerr, err)
-			}
-		})
-		return use, rerr
-	}
+	cmd := exec.CommandContext(ctx, b.argv[0], b.argv[1:]...)
+	b.setup(cmd)
+	cmd.Cancel = func() error { return b.kill(cmd) } // the whole box, not pasta alone
 	one := &OneShot{Cmd: cmd}
 	var bootOnce sync.Once
 	var bootErr error
@@ -278,16 +227,231 @@ func (d bwrapDriver) Command(ctx context.Context, spec Spec, ex ExecSpec) (*OneS
 		if cmd.ProcessState == nil {
 			return errors.New("isolation: Bootstrap is read after the command has exited")
 		}
-		bootOnce.Do(func() { bootErr = bootstrapOf(cmd.ProcessState, filepath.Join(scratch, "status")) })
+		bootOnce.Do(func() { bootErr = bootstrapOf(cmd.ProcessState, b.status()) })
 		return bootErr
 	}
 	one.Release = func() (Usage, error) {
 		if cmd.ProcessState != nil {
 			_ = one.Bootstrap() // read the status before the scratch goes
 		}
-		return release()
+		return b.release(cmd.Process != nil)
 	}
 	return one, nil
+}
+
+// agentInBox is where a box agent's binary is bound: /run is a tmpfs in
+// every box (hiddenDirs), so the mount point is the box's own.
+const agentInBox = "/run/isolation/agent"
+
+// prepared is a box made ready to run: its argv, scratch and cgroup.
+type prepared struct {
+	argv    []string
+	scratch string
+	cg      *boxCgroup
+	once    sync.Once
+	use     Usage
+	rerr    error
+}
+
+func (b *prepared) status() string { return filepath.Join(b.scratch, "status") }
+
+// setup is the host-side process: pasta and bwrap need nothing from the
+// environment (the command's is set by --clearenv and --setenv), and it
+// starts inside the box's cgroup and in a process group of its own.
+//
+// The group is what a kill must reach. The process this package starts is
+// pasta (egress) or the outer bwrap; killing it alone (CommandContext's
+// default) left the outer bwrap, pasta's child, reparented to init and
+// running, with the command inside it (measured: a canceled one-shot's
+// sleep outlived its test). The outer bwrap stays in this group; the inner
+// one (--new-session) follows it by --die-with-parent, and its pid
+// namespace takes the rest. With a cgroup, cgroup.kill reaches all of it
+// anyway.
+func (b *prepared) setup(cmd *exec.Cmd) {
+	cmd.Dir = "/"
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if b.cg != nil {
+		cmd.SysProcAttr.UseCgroupFD, cmd.SysProcAttr.CgroupFD = true, b.cg.fd
+	}
+}
+
+// kill ends the whole box: its cgroup, else its process group.
+func (b *prepared) kill(cmd *exec.Cmd) error {
+	if cmd.Process == nil {
+		return nil
+	}
+	err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	if b.cg != nil {
+		err = b.cg.kill()
+	}
+	return err
+}
+
+func (b *prepared) release(started bool) (Usage, error) {
+	b.once.Do(func() {
+		if b.cg != nil {
+			b.use, b.rerr = b.cg.release(started)
+		}
+		if err := os.RemoveAll(b.scratch); err != nil {
+			b.rerr = errors.Join(b.rerr, err)
+		}
+	})
+	return b.use, b.rerr
+}
+
+// prepare validates spec, makes the scratch and cgroup, and builds the
+// argv; agent, when set, is bound into the box at agentInBox.
+func (d bwrapDriver) prepare(spec Spec, ex ExecSpec, agent string) (*prepared, error) {
+	spec.Network = netOf(spec)
+	if err := validate(spec, ex); err != nil {
+		return nil, err
+	}
+	if len(spec.Rules) > 0 {
+		// Rules beyond the presets are refused, never run unenforced.
+		return nil, &UnavailableError{Kind: KindBwrap, Reason: "network rules are not enforced by bwrap yet; only the none, egress and full presets"}
+	}
+	h, err := readHostFacts(spec.Network)
+	if err != nil {
+		return nil, err
+	}
+	h.agent = agent
+	scratch, err := newScratch()
+	if err != nil {
+		return nil, fmt.Errorf("isolation: box scratch: %w", err)
+	}
+	b := &prepared{scratch: scratch}
+	if spec.CgroupParent != "" || !spec.Limits.IsZero() {
+		if spec.CgroupParent == "" {
+			_ = os.RemoveAll(scratch)
+			return nil, &UnavailableError{Kind: KindBwrap, Reason: "limits were asked and no cgroup parent was given to apply them under"}
+		}
+		if b.cg, err = newCgroup(KindBwrap, spec.CgroupParent, spec.Limits); err != nil {
+			_ = os.RemoveAll(scratch)
+			return nil, err
+		}
+	}
+	if b.argv, err = bwrapArgv(h, spec, ex, scratch); err != nil {
+		_, _ = b.release(false)
+		return nil, err
+	}
+	return b, nil
+}
+
+// Start runs the box agent inside the box. The link is the agent's stdin
+// and stdout: pasta closes every inherited fd above 2, so stdio is the one
+// channel that reaches the agent, and it is a pipe: nothing in the box can
+// dial it, and the agent (PR_SET_DUMPABLE 0, ServeBoxAgent) keeps box
+// processes out of its /proc fds. The box's lifetime is the link's: when
+// the host agent closes it or dies, the agent reads EOF and exits, bwrap's
+// pid 1 goes with it, and the pid namespace takes every process the box
+// ran (a setsid escapee included). Kill does the same at once (cgroup.kill
+// with a cgroup, else the box's top process, which bwrap --die-with-parent
+// follows). The process is NOT bound to ctx: a box outlives the call that
+// started it.
+func (d bwrapDriver) Start(ctx context.Context, spec Spec, agentPath string) (*Started, error) {
+	if agentPath == "" || !filepath.IsAbs(agentPath) {
+		return nil, fmt.Errorf("isolation: the box agent path %q is not absolute", agentPath)
+	}
+	b, err := d.prepare(spec, ExecSpec{Argv: []string{agentInBox, "box"}}, agentPath)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(b.argv[0], b.argv[1:]...)
+	b.setup(cmd)
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		_, _ = b.release(false)
+		return nil, err
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		inR.Close()
+		inW.Close()
+		_, _ = b.release(false)
+		return nil, err
+	}
+	stderr := &tailBuf{max: 8 << 10}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, stderr
+	if err := cmd.Start(); err != nil {
+		inR.Close()
+		inW.Close()
+		outR.Close()
+		outW.Close()
+		_, _ = b.release(false)
+		return nil, &BootstrapError{Kind: KindBwrap, Exit: ExitBootstrap, Reason: err.Error()}
+	}
+	inR.Close()
+	outW.Close()
+	waited := make(chan struct{})
+	var werr error
+	go func() { werr = cmd.Wait(); close(waited) }()
+	pv := provided(probeOf(KindBwrap))
+	st := &Started{
+		Link:     &pipeLink{r: outR, w: inW},
+		Provided: pv,
+		Wait:     func() error { <-waited; return werr },
+		Kill:     func() error { return b.kill(cmd) },
+		Usage: func() (Usage, error) {
+			if b.cg == nil {
+				return Usage{}, nil
+			}
+			return b.cg.sample(), nil
+		},
+		SetLimits: func(l Limits) error {
+			if b.cg == nil {
+				return &UnavailableError{Kind: KindBwrap, Reason: "the box has no cgroup to set limits on"}
+			}
+			return b.cg.set(l)
+		},
+		Release: func() error {
+			_, err := b.release(true)
+			return err
+		},
+	}
+	st.Stderr = stderr.String
+	st.Bootstrap = func() error {
+		<-waited
+		return bootstrapOf(cmd.ProcessState, b.status())
+	}
+	return st, nil
+}
+
+// pipeLink is a box agent's stdio as one link.
+type pipeLink struct {
+	r    *os.File
+	w    *os.File
+	once sync.Once
+}
+
+func (l *pipeLink) Read(b []byte) (int, error)  { return l.r.Read(b) }
+func (l *pipeLink) Write(b []byte) (int, error) { return l.w.Write(b) }
+func (l *pipeLink) Close() error {
+	l.once.Do(func() { l.w.Close(); l.r.Close() })
+	return nil
+}
+
+// tailBuf keeps the last max bytes written (a box's stderr, for an error).
+type tailBuf struct {
+	mu  sync.Mutex
+	b   []byte
+	max int
+}
+
+func (t *tailBuf) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	t.b = append(t.b, p...)
+	if over := len(t.b) - t.max; over > 0 {
+		t.b = append([]byte(nil), t.b[over:]...)
+	}
+	t.mu.Unlock()
+	return len(p), nil
+}
+
+func (t *tailBuf) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.b)
 }
 
 // bootstrapOf says whether a one-shot box ran its command: nil when it did,
@@ -324,10 +488,6 @@ func bwrapVersion(path string) (string, error) {
 	v := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(out)), "bubblewrap"))
 	bwrapVersions.Store(path, v)
 	return v, nil
-}
-
-func (d bwrapDriver) Start(ctx context.Context, spec Spec, agentPath string) (*Started, error) {
-	return nil, fmt.Errorf("isolation: the agent-backed bwrap box: %w (use Command for one-shot)", ErrNotImplemented)
 }
 
 func netOf(spec Spec) Network {
@@ -466,6 +626,9 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 		a = append(a, "--ro-bind", h.resolv, h.resolv)
 	}
 	a = append(a, "--bind", filepath.Join(scratch, "tmp"), "/tmp")
+	if h.agent != "" {
+		a = append(a, "--ro-bind", h.agent, agentInBox)
+	}
 	for _, m := range spec.Mounts {
 		dst := m.Dst
 		if dst == "" {

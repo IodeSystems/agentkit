@@ -21,7 +21,8 @@ type Driver interface {
 	// Start starts a box whose first process is the box agent at agentPath
 	// (run as `agentPath box`), and returns the agent's stdio as the link.
 	// The box ends when the link closes, when Kill is called, or when the
-	// process that called Start dies.
+	// process that called Start dies (the link closes with it). It is not
+	// bound to ctx: a box outlives the call that started it.
 	Start(ctx context.Context, spec Spec, agentPath string) (*Started, error)
 }
 
@@ -35,6 +36,11 @@ type Started struct {
 	SetLimits func(Limits) error
 	// Release removes the box's cgroup and scratch, after Wait.
 	Release func() error
+	// Stderr is the tail of the box's own stderr (pasta, bwrap, the agent's
+	// log), for an error; Bootstrap, after Wait, says whether the box ever
+	// ran its agent (a *BootstrapError when it did not).
+	Stderr    func() string
+	Bootstrap func() error
 }
 
 var (

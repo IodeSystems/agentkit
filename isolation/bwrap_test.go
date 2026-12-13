@@ -712,3 +712,34 @@ func TestACanceledBoxIsNotABootstrapFailure(t *testing.T) {
 		t.Errorf("a canceled box read as %v", err)
 	}
 }
+
+// A canceled one-shot ends ALL of its box: the outer bwrap (pasta's child)
+// and the command, not only the process this package started.
+func TestACanceledOneShotLeavesNoProcessOfItsBox(t *testing.T) {
+	needBwrap(t, NetEgress)
+	m := marker(t)
+	for _, n := range []Network{NetEgress, NetNone} {
+		ctx, cancel := context.WithCancel(t.Context())
+		one, err := Command(ctx, Spec{Kind: KindBwrap, Network: n}, ExecSpec{Argv: []string{"sh", "-c", "echo up; sleep 600; : " + m}, Env: []string{"PATH=/usr/bin:/bin"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, _ := one.Cmd.StdoutPipe()
+		if err := one.Cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 3)
+		out.Read(buf)
+		cancel()
+		_ = one.Cmd.Wait()
+		one.Release()
+		tick := time.NewTicker(10 * time.Millisecond)
+		for deadline := time.Now().Add(5 * time.Second); hostHasProcess(m); <-tick.C {
+			if time.Now().After(deadline) {
+				t.Errorf("%s: the box's command outlived the cancel", n)
+				break
+			}
+		}
+		tick.Stop()
+	}
+}

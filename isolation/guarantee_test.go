@@ -143,7 +143,10 @@ func TestAnImplementorsInstallTableReplacesTheDefault(t *testing.T) {
 // nft, a policy that requires it runs; without, it fails closed.
 func TestRequiringNetPolicyRunsOnlyWhereNftIs(t *testing.T) {
 	needBwrap(t, NetEgress)
-	_, err := Command(t.Context(), Spec{Policy: &aw4Baseline}, ExecSpec{Argv: []string{"true"}})
+	one, err := Command(t.Context(), Spec{Policy: &aw4Baseline}, ExecSpec{Argv: []string{"true"}})
+	if err == nil {
+		defer one.Release()
+	}
 	var ue *UnmetError
 	if findNft() == "" {
 		if !errors.As(err, &ue) || !slices.Contains(ue.Missing, GNetPolicy) {
