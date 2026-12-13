@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -107,6 +108,9 @@ type memberProcConfig struct {
 	ReleaseKeys [][]byte `json:"release_keys,omitempty"`
 	Scratch     string   `json:"scratch"`
 	ExecFails   bool     `json:"exec_fails,omitempty"`
+	// HoldTold is a FIFO the told upgrade's cleanup opens, and reads to
+	// its end, before it runs: the test holds the cleanup there.
+	HoldTold string `json:"hold_told,omitempty"`
 }
 
 // memberMain is the member process: what box-agent connect does, with
@@ -133,6 +137,14 @@ func memberMain(path string) int {
 	if err := json.Unmarshal(b, &c); err != nil {
 		fmt.Fprintln(os.Stderr, "member:", err)
 		return 1
+	}
+	if c.HoldTold != "" {
+		toldHook = func() {
+			if f, err := os.Open(c.HoldTold); err == nil {
+				_, _ = io.Copy(io.Discard, f)
+				f.Close()
+			}
+		}
 	}
 	if c.ExecFails {
 		execInPlace = func(*isolation.Handover, string, []string, []string, func(func(*os.File) (int, error)) ([]string, error)) error {
@@ -935,4 +947,62 @@ func TestAHungNewBinaryIsRestoredByTheWatchdogAndTheSupervisor(t *testing.T) {
 		t.Fatalf("the member says version %q", v)
 	}
 	pf.binaryIs(t, old)
+}
+
+// An Upgrade returns only once the member's cleanup of it ran: with that
+// cleanup held (the told hook, on a FIFO), the Upgrade has not returned;
+// let go, it returns, nothing of the upgrade is beside the binary, and the
+// member takes the next upgrade at once (not busy telling this one).
+func TestAnUpgradeReturnsOnlyOnceTheMemberCleanedItUp(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "told")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pf := newProcFixture(t, "v1.0.0", false, func(c *memberProcConfig) { c.HoldTold = fifo })
+	rel := pf.newRelease(t, "v1.1.0", "normal")
+	type res struct {
+		rep UpgradeReport
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		rep, err := pf.m.Upgrade(ownerCtx(t), "s-1", rel, UpgradeOptions{Mode: UpgradeDrain, Deadline: 100 * time.Millisecond, ComeBack: 30 * time.Second})
+		done <- res{rep, err}
+	}()
+	opened := make(chan *os.File, 1)
+	go func() {
+		f, err := os.OpenFile(fifo, os.O_WRONLY, 0) // returns once the cleanup is held in the hook
+		if err == nil {
+			opened <- f
+		}
+	}()
+	var hold *os.File
+	select {
+	case hold = <-opened:
+	case r := <-done:
+		t.Fatalf("the upgrade ended before the member's cleanup began: %v %+v", r.err, r.rep)
+	case <-time.After(wait):
+		t.Fatal("the member's cleanup never began")
+	}
+	select {
+	case r := <-done:
+		t.Fatalf("the Upgrade returned while the member's cleanup was held: %v %+v", r.err, r.rep)
+	default:
+	}
+	hold.Close()
+	var r res
+	select {
+	case r = <-done:
+	case <-time.After(wait):
+		t.Fatal("the Upgrade did not return after the cleanup")
+	}
+	if r.err != nil || r.rep.Outcome != UpgradeUpgraded {
+		t.Fatalf("upgrade: %v %+v", r.err, r.rep)
+	}
+	pf.binaryIs(t, pf.release)
+	_ = os.Remove(fifo) // the next upgrade's cleanup is not held
+	rel2 := pf.newRelease(t, "v1.2.0", "normal")
+	if rep, err := pf.m.Upgrade(ownerCtx(t), "s-1", rel2, UpgradeOptions{Mode: UpgradeDrain, Deadline: 100 * time.Millisecond, ComeBack: 30 * time.Second}); err != nil {
+		t.Fatalf("the next upgrade at once: %v %+v", err, rep)
+	}
 }

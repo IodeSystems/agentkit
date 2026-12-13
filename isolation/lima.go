@@ -88,6 +88,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -763,11 +764,20 @@ func readLimaFrame(r io.Reader) (byte, []byte, error) {
 
 // limaBox is one box: the limactl shell carrying its helper.
 type limaBox struct {
-	cmd    *exec.Cmd
+	// pid is limactl's (its group's: Setpgid), reaped through lead so a
+	// keep-boxes handover (handover_lima.go) can hold it for its
+	// successor. stdin is the helper's (the link's write end), outR its
+	// stream, dr/dw the pipe the demux writes the link's bytes into (dr
+	// is the link's read end), errR limactl's stderr into stderr: all
+	// pipes this package holds, so a handover passes them on.
+	pid    int
+	lead   *leader
 	stdin  *os.File
-	pr     *io.PipeReader
-	pw     *io.PipeWriter
+	outR   *os.File
+	dr, dw *os.File
+	errR   *os.File
 	stderr *tailBuf
+	dx     limaDemux
 
 	// grace is limaKillGrace when the box started.
 	grace    time.Duration
@@ -796,7 +806,7 @@ func (b *limaBox) killGroup() {
 	if b.ended() {
 		return
 	}
-	_ = syscall.Kill(-b.cmd.Process.Pid, syscall.SIGKILL)
+	_ = syscall.Kill(-b.pid, syscall.SIGKILL)
 }
 
 // ended is limactl waited and its stream drained.
@@ -834,59 +844,162 @@ func (b *limaBox) kill() error {
 	return nil
 }
 
+// limaDemux is the demux's position in the stream: the bytes read and
+// not yet a frame (raw), the data frame's bytes not yet written to the
+// link (out), whether the magic was read. It owns its buffers, with no
+// reader ahead of it, so a stop at a deadline (a handover) keeps exactly
+// what the successor's demux goes on from.
+type limaDemux struct {
+	limaPos
+
+	stopping atomic.Bool
+	stopped  chan struct{} // closed as the demux returns, stopped or ended
+	halted   bool          // it returned at a deadline while stopping
+}
+
+// limaPos is the demux's position, as a handover carries it.
+type limaPos struct {
+	Raw   []byte `json:"raw,omitempty"`
+	Out   []byte `json:"out,omitempty"`
+	Magic bool   `json:"magic,omitempty"`
+}
+
 // demux reads the helper's stream: the start frame to started, data to
 // the link, the end frame kept. A write to a link the host has closed is
-// dropped and the stream still drained, so the end frame is read.
-func (b *limaBox) demux(out io.Reader) {
-	defer close(b.demuxed)
+// dropped and the stream still drained, so the end frame is read. It goes
+// on from b.dx (a handover's position).
+func (b *limaBox) demux() {
+	stopped := b.dx.stopped
+	halted := false
+	defer func() {
+		b.dx.halted = halted
+		if !halted {
+			close(b.demuxed)
+		}
+		close(stopped)
+	}()
 	fail := func(err error) {
 		b.mu.Lock()
 		b.demerr = err
 		b.mu.Unlock()
-		b.pw.CloseWithError(io.EOF)
-		_, _ = io.Copy(io.Discard, out)
+		_ = b.dw.Close()
+		_, _ = io.Copy(io.Discard, b.outR)
 	}
-	br := bufio.NewReaderSize(out, 64<<10)
-	magic := make([]byte, len(limaMagic))
-	if _, err := io.ReadFull(br, magic); err != nil || string(magic) != limaMagic {
-		fail(fmt.Errorf("the guest helper did not start its stream (read %q)", magic))
-		return
+	halt := func(err error) bool {
+		if b.dx.stopping.Load() && errors.Is(err, os.ErrDeadlineExceeded) {
+			halted = true
+			return true
+		}
+		return false
 	}
+	buf := make([]byte, 64<<10)
 	for {
-		t, payload, err := readLimaFrame(br)
-		if err != nil {
-			if err != io.EOF {
-				fail(err)
+		for len(b.dx.Out) > 0 {
+			n, err := b.dw.Write(b.dx.Out)
+			b.dx.Out = b.dx.Out[n:]
+			if err != nil {
+				if halt(err) {
+					return
+				}
+				if errors.Is(err, os.ErrDeadlineExceeded) {
+					continue // a handover undone (thaw): write on
+				}
+				b.dx.Out = nil // the host closed the link: dropped
+			}
+		}
+		if !b.dx.Magic {
+			if len(b.dx.Raw) >= len(limaMagic) {
+				if string(b.dx.Raw[:len(limaMagic)]) != limaMagic {
+					fail(fmt.Errorf("the guest helper did not start its stream (read %q)", b.dx.Raw[:len(limaMagic)]))
+					return
+				}
+				b.dx.Raw, b.dx.Magic = b.dx.Raw[len(limaMagic):], true
+				continue
+			}
+		} else if len(b.dx.Raw) >= limaHeaderBytes {
+			n := binary.BigEndian.Uint32(b.dx.Raw[1:limaHeaderBytes])
+			if n > limaFrameMax {
+				fail(fmt.Errorf("a guest frame of %d bytes (more than %d)", n, limaFrameMax))
 				return
 			}
-			b.pw.CloseWithError(io.EOF)
+			if len(b.dx.Raw) >= limaHeaderBytes+int(n) {
+				t := b.dx.Raw[0]
+				payload := slices.Clone(b.dx.Raw[limaHeaderBytes : limaHeaderBytes+int(n)])
+				b.dx.Raw = b.dx.Raw[limaHeaderBytes+int(n):]
+				if err := b.frame(t, payload); err != nil {
+					fail(err)
+					return
+				}
+				continue
+			}
+		}
+		k, err := b.outR.Read(buf)
+		b.dx.Raw = append(b.dx.Raw, buf[:k]...)
+		switch {
+		case err == nil:
+			continue
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			if halt(err) {
+				return
+			}
+			continue // a handover undone (thaw): read on
+		case k > 0:
+			continue // the bytes first: the next Read says the error again
+		case err != io.EOF:
+			fail(err)
 			return
 		}
-		switch t {
-		case limaFrameStart:
-			var s limaStart
-			if err := json.Unmarshal(payload, &s); err != nil {
-				s.Error = "the guest's start frame: " + err.Error()
-			}
-			if !b.gotStart {
-				b.gotStart = true
-				b.started <- s
-			}
-		case limaFrameData:
-			_, _ = b.pw.Write(payload)
-		case limaFrameEnd:
-			var e limaEnd
-			if err := json.Unmarshal(payload, &e); err != nil {
-				e = limaEnd{Report: notChecked(""), Error: "the guest's end frame: " + err.Error()}
-			}
+		switch {
+		case !b.dx.Magic:
 			b.mu.Lock()
-			b.end = &e
+			b.demerr = fmt.Errorf("the guest helper did not start its stream (read %q)", b.dx.Raw)
 			b.mu.Unlock()
-		default:
-			fail(fmt.Errorf("a guest frame of type %q", t))
-			return
+		case len(b.dx.Raw) > 0 && len(b.dx.Raw) < limaHeaderBytes:
+			b.mu.Lock()
+			b.demerr = errors.New("the guest stream ended inside a frame header")
+			b.mu.Unlock()
+		case len(b.dx.Raw) > 0:
+			b.mu.Lock()
+			b.demerr = errors.New("the guest stream ended inside a frame")
+			b.mu.Unlock()
 		}
+		_ = b.dw.Close()
+		return
 	}
+}
+
+// startDemux runs the demux, from b.dx.
+func (b *limaBox) startDemux() {
+	b.dx.stopped = make(chan struct{})
+	go b.demux()
+}
+
+// frame is one whole frame of the stream.
+func (b *limaBox) frame(t byte, payload []byte) error {
+	switch t {
+	case limaFrameStart:
+		var s limaStart
+		if err := json.Unmarshal(payload, &s); err != nil {
+			s.Error = "the guest's start frame: " + err.Error()
+		}
+		if !b.gotStart {
+			b.gotStart = true
+			b.started <- s
+		}
+	case limaFrameData:
+		b.dx.Out = payload
+	case limaFrameEnd:
+		var e limaEnd
+		if err := json.Unmarshal(payload, &e); err != nil {
+			e = limaEnd{Report: notChecked(""), Error: "the guest's end frame: " + err.Error()}
+		}
+		b.mu.Lock()
+		b.end = &e
+		b.mu.Unlock()
+	default:
+		return fmt.Errorf("a guest frame of type %q", t)
+	}
+	return nil
 }
 
 // wait is the box ended: limactl waited, the stream drained.
@@ -945,23 +1058,6 @@ func (b *limaBox) stderrTail() string {
 	return s
 }
 
-// limaLink is the box's link: reads are the helper's data frames, writes
-// go to its stdin.
-type limaLink struct {
-	b    *limaBox
-	once sync.Once
-}
-
-func (l *limaLink) Read(p []byte) (int, error)  { return l.b.pr.Read(p) }
-func (l *limaLink) Write(p []byte) (int, error) { return l.b.stdin.Write(p) }
-func (l *limaLink) Close() error {
-	l.once.Do(func() {
-		l.b.closeStdin()
-		_ = l.b.pr.Close()
-	})
-	return nil
-}
-
 // ---- the Driver -------------------------------------------------------
 
 // Command: the one-shot path is bwrap's own, on Linux. A lima box is
@@ -1011,31 +1107,45 @@ func (d *limaDriver) Start(ctx context.Context, spec Spec, _ string) (*Started, 
 	cmd.Env = slices.Clone(cli.env)
 	cmd.Dir = "/"
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	inR, inW, err := os.Pipe()
+	// Every pipe is one this package holds (a handover passes each on):
+	// the helper's stdin and stream, limactl's stderr, and the link's
+	// read side, which the demux writes.
+	var all []*os.File
+	pipe := func() (r, w *os.File) {
+		if err == nil {
+			if r, w, err = os.Pipe(); err == nil {
+				all = append(all, r, w)
+			}
+		}
+		return r, w
+	}
+	inR, inW := pipe()
+	outR, outW := pipe()
+	errR, errW := pipe()
+	dr, dw := pipe()
 	if err != nil {
+		for _, f := range all {
+			f.Close()
+		}
 		return nil, err
 	}
-	outR, outW, err := os.Pipe()
-	if err != nil {
-		inR.Close()
-		inW.Close()
-		return nil, err
-	}
-	pr, pw := io.Pipe()
-	b := &limaBox{cmd: cmd, stdin: inW, pr: pr, pw: pw, stderr: &tailBuf{max: 8 << 10}, grace: limaKillGrace,
+	b := &limaBox{stdin: inW, outR: outR, dr: dr, dw: dw, errR: errR, stderr: &tailBuf{max: 8 << 10}, grace: limaKillGrace,
 		exited: make(chan struct{}), demuxed: make(chan struct{}), started: make(chan limaStart, 1)}
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, b.stderr
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, errW
 	if err := cmd.Start(); err != nil {
-		inR.Close()
-		inW.Close()
-		outR.Close()
-		outW.Close()
+		for _, f := range all {
+			f.Close()
+		}
 		return nil, &BootstrapError{Kind: KindLima, Exit: ExitBootstrap, Reason: err.Error()}
 	}
 	inR.Close()
 	outW.Close()
-	go func() { b.werr = cmd.Wait(); close(b.exited) }()
-	go func() { b.demux(outR); outR.Close() }()
+	errW.Close()
+	b.pid = cmd.Process.Pid
+	b.lead = ownedLeader(b.pid)
+	go func() { _, _ = io.Copy(b.stderr, errR) }()
+	go func() { b.werr = b.lead.reap(nil, cmd.Wait); close(b.exited) }()
+	b.startDemux()
 	// The request, then nothing until the host's link writes: the helper
 	// reads exactly the frame before it starts the box.
 	go func() {
@@ -1049,7 +1159,7 @@ func (d *limaDriver) Start(ctx context.Context, spec Spec, _ string) (*Started, 
 		b.closeStdin()
 		b.killGroup()
 		_ = b.wait()
-		_ = pr.Close()
+		_ = dr.Close()
 		return nil, &BootstrapError{Kind: KindLima, Exit: ExitBootstrap, Reason: reason}
 	}
 	t := time.NewTimer(limaStartTimeout)
@@ -1081,8 +1191,13 @@ func (d *limaDriver) Start(ctx context.Context, spec Spec, _ string) (*Started, 
 	// narrowing, for a caller of the driver alone. The arch is the guest's.
 	pv := provided(forBox(d, d.cachedProbe(), spec, &hostRules{}))
 	pv.Arch = st.Arch
-	return &Started{
-		Link:     &limaLink{b: b},
+	return b.startedAs(pv, st.Hostname), nil
+}
+
+// startedAs is the box's Started (Start, and resumeLimaBox).
+func (b *limaBox) startedAs(pv Provided, hostname string) *Started {
+	st := &Started{
+		Link:     &pipeLink{r: b.dr, w: b.stdin},
 		Provided: pv,
 		Wait:     b.wait,
 		Kill:     b.kill,
@@ -1096,7 +1211,7 @@ func (d *limaDriver) Start(ctx context.Context, spec Spec, _ string) (*Started, 
 		Release: b.release,
 		Stderr:  b.stderrTail,
 		// The guest's hostname: the box's, and not the host's.
-		Hostname: st.Hostname,
+		Hostname: hostname,
 		Bootstrap: func() error {
 			_ = b.wait()
 			b.mu.Lock()
@@ -1108,5 +1223,7 @@ func (d *limaDriver) Start(ctx context.Context, spec Spec, _ string) (*Started, 
 			}
 			return nil
 		},
-	}, nil
+	}
+	st.handover = func() (*driverHandover, error) { return b.handover(hostname) }
+	return st
 }

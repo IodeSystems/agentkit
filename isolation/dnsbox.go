@@ -4,12 +4,14 @@ package isolation
 // denial events it reports, as a driver hands them to its host.
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -78,19 +80,42 @@ type netEvents struct {
 	next  int
 	ended bool // read returned: the resolver is gone
 	slow  bool // a flush ran out, and no marker came back since
+	// A keep-boxes handover (nethandover.go): frozen, a flush returns at
+	// once; wdone is closed as the control writer ends, rdone as the
+	// reader stops at its deadline (stopping), leaving carry (the bytes
+	// of a line not yet whole) and skip (inside an over-long line).
+	frozen   bool
+	wdone    chan struct{}
+	rdone    chan struct{}
+	stopping atomic.Bool
+	carry    []byte
+	skip     bool
+	rstopped bool
+	pending  func()
 }
 
-func (n *netEvents) set(f func(Event)) { n.sink.Store(&f) }
+func (n *netEvents) set(f func(Event)) {
+	n.sink.Store(&f)
+	n.mu.Lock()
+	start := n.pending
+	n.pending = nil
+	n.mu.Unlock()
+	if start != nil {
+		start() // a resume's reader, held for its sink (nethandover.go)
+	}
+}
 
 // control makes w where flush requests go: one line "flush <nonce>"
 // each, written by one goroutine (a stuck w stalls only it; a request
 // that finds its queue full is dropped, and its flush runs out).
 func (n *netEvents) control(w io.Writer) {
 	reqs := make(chan string, 16)
+	wdone := make(chan struct{})
 	n.mu.Lock()
-	n.reqs = reqs
+	n.reqs, n.wdone = reqs, wdone
 	n.mu.Unlock()
 	go func() {
+		defer close(wdone)
 		for nonce := range reqs {
 			if _, err := io.WriteString(w, "flush "+nonce+"\n"); err != nil {
 				return
@@ -108,7 +133,7 @@ func (n *netEvents) control(w io.Writer) {
 // request (guardControl): what an exited command was refused is in.
 func (n *netEvents) flush() {
 	n.mu.Lock()
-	if n.reqs == nil || n.ended {
+	if n.reqs == nil || n.ended || n.frozen {
 		n.mu.Unlock()
 		return
 	}
@@ -159,46 +184,97 @@ func (n *netEvents) marked(nonce string) {
 // an over-long line) is skipped. The sink is called in the stream's
 // order, so a marker is seen only after the events ahead of it were
 // handed over.
-func (n *netEvents) read(r io.Reader) {
+func (n *netEvents) read(r io.Reader) { n.readFrom(r, nil, false) }
+
+// netLineMax is the longest line read: a longer one is skipped whole.
+const netLineMax = 4096
+
+// readFrom is read starting from carry (a handover's: the bytes of a line
+// not yet whole, skip when inside an over-long one). It owns its buffer,
+// with no reader ahead of it, so a stop at a read deadline while stopping
+// (freeze) leaves exactly the bytes read and not yet a line: nothing the
+// resolver wrote is lost or read twice across a handover.
+func (n *netEvents) readFrom(r io.Reader, carry []byte, skip bool) {
+	rdone := make(chan struct{})
+	n.mu.Lock()
+	n.rdone = rdone
+	n.mu.Unlock()
+	stopped := false
 	defer func() {
 		n.mu.Lock()
-		n.ended = true
-		for k, ch := range n.waits {
-			close(ch)
-			delete(n.waits, k)
+		if !stopped {
+			n.ended = true
+			for k, ch := range n.waits {
+				close(ch)
+				delete(n.waits, k)
+			}
 		}
 		n.mu.Unlock()
+		close(rdone)
 	}()
-	br := bufio.NewReaderSize(r, 4096)
-	for {
-		line, err := br.ReadSlice('\n')
-		if err == bufio.ErrBufferFull {
-			for err == bufio.ErrBufferFull { // skip the rest of it
-				_, err = br.ReadSlice('\n')
+	buf := make([]byte, 2*netLineMax)
+	m := copy(buf, carry)
+	// drain hands on every whole line in buf[:m] and keeps the rest.
+	drain := func() {
+		start := 0
+		for {
+			i := bytes.IndexByte(buf[start:m], '\n')
+			if i < 0 {
+				break
 			}
+			line := buf[start : start+i+1]
+			start += i + 1
+			if skip {
+				skip = false // the end of an over-long line
+				continue
+			}
+			n.line(line)
+		}
+		m = copy(buf, buf[start:m])
+		if m >= netLineMax {
+			m, skip = 0, true // over-long: skip the rest of it
+		}
+	}
+	for {
+		drain()
+		k, err := r.Read(buf[m:])
+		m += k
+		if err == nil {
 			continue
 		}
-		if err != nil {
-			return
+		drain() // the lines this read completed, before its error
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			if !n.stopping.Load() {
+				continue // a freeze undone (thaw): never the stream's end
+			}
+			n.mu.Lock()
+			n.carry, n.skip, n.rstopped = slices.Clone(buf[:m]), skip, true
+			n.mu.Unlock()
+			stopped = true
 		}
-		var d struct {
-			DNSDenial
-			Flush string `json:"flush"`
-		}
-		if json.Unmarshal(line, &d) != nil {
-			continue
-		}
-		if d.Flush != "" {
-			n.marked(d.Flush)
-			continue
-		}
-		if d.Name == "" && d.Reason == "" {
-			continue
-		}
-		if f := n.sink.Load(); f != nil {
-			den := d.DNSDenial
-			(*f)(Event{Kind: "net.dns-deny", Time: time.Now(), DNS: &den})
-		}
+		return
+	}
+}
+
+// line is one whole line of the stream.
+func (n *netEvents) line(line []byte) {
+	var d struct {
+		DNSDenial
+		Flush string `json:"flush"`
+	}
+	if json.Unmarshal(line, &d) != nil {
+		return
+	}
+	if d.Flush != "" {
+		n.marked(d.Flush)
+		return
+	}
+	if d.Name == "" && d.Reason == "" {
+		return
+	}
+	if f := n.sink.Load(); f != nil {
+		den := d.DNSDenial
+		(*f)(Event{Kind: "net.dns-deny", Time: time.Now(), DNS: &den})
 	}
 }
 

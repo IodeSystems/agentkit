@@ -55,8 +55,15 @@ package fleet
 //
 // Coming back: the new process (Resumed, then NewMember with the Resume)
 // reports the outcome in its hello on the upgrading link
-// (MemberHello.Upgrade). Once that hello is answered the record and the
-// old binary are removed. If no hello was answered within ComeBack, the
+// (MemberHello.Upgrade). Once that hello is answered the record, the
+// kept old binary and anything staged are removed, and only THEN does the
+// manager's Upgrade return: the member says so (member.upgrade-told, or
+// the next hello's Told when that call did not get through), so an
+// Upgrade that returned finds nothing of it beside the binary and the
+// member not busy telling it. A crash after the answer and before the
+// removal leaves the record: the next start (resumeFromDisk) owes the
+// outcome again, reports it, and removes them then; nothing is left for
+// good. If no hello was answered within ComeBack, the
 // new process restores the old binary and re-execs it (keep-boxes: with
 // the boxes, so they survive a bad upgrade too). If the new binary cannot
 // even do that (it hangs or crashes), the watchdog restores the old
@@ -262,6 +269,25 @@ type owedUpgrade struct {
 	rec        upgradeRecord
 }
 
+// toldAck is an upgrade told and cleaned up, for its link's manager.
+type toldAck struct {
+	key, id string
+}
+
+// upgradeTold is member.upgrade-told's params.
+type upgradeTold struct {
+	ID string `json:"id"`
+}
+
+// acked is a toldAck the manager has.
+func (m *Member) acked(a *toldAck) {
+	m.mu.Lock()
+	if m.toldAck == a {
+		m.toldAck = nil
+	}
+	m.mu.Unlock()
+}
+
 // restartReq asks Run to stop the sessions and restart (upgrade.go's
 // exec, or a rollback's).
 type restartReq struct {
@@ -374,6 +400,9 @@ func (m *Member) told(o *owedUpgrade) {
 	}
 	m.owed = nil
 	m.mu.Unlock()
+	if toldHook != nil {
+		toldHook()
+	}
 	if o.backup != "" {
 		_ = os.Remove(o.backup)
 	}
@@ -383,6 +412,9 @@ func (m *Member) told(o *owedUpgrade) {
 	if o.record != "" {
 		_ = os.Remove(o.record)
 	}
+	m.mu.Lock()
+	m.toldAck = &toldAck{key: o.key, id: o.u.ID}
+	m.mu.Unlock()
 	m.logf("fleet member: upgrade %s %s -> %s: %s %s", o.u.ID, o.u.From, o.u.To, o.u.Outcome, o.u.Reason)
 }
 
@@ -955,6 +987,9 @@ func (m *Member) rolledBackInPlace(rec upgradeRecord, why string) error {
 	m.logf("fleet member: upgrade %s rolled back in place: %s", rec.ID, why)
 	return nil
 }
+
+// toldHook, when set (a test), runs as a told upgrade's cleanup begins.
+var toldHook func()
 
 // execInPlace is the exec (isolation.Handover.Exec); a test's fault
 // replaces it to make the exec fail.

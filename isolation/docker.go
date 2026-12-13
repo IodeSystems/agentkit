@@ -71,6 +71,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"os"
@@ -1196,9 +1197,18 @@ type dockerBox struct {
 	holder string // "" without one (NetNone, NetFull)
 	// guard is the box resolver's sidecar ("" without domain rules), its
 	// attach, and the events it reports on stdout.
-	guard    string
-	guardCmd *exec.Cmd
-	ev       netEvents
+	guard string
+	ev    netEvents
+	// guardProc is the resolver's CLI (docker run -i), guardWait its
+	// wait; guardOut its stdout (the events), guardIn its stdin (flush
+	// requests), guardErr its stderr into guardTail: pipes this package
+	// holds, so a keep-boxes handover (handover_docker.go) passes them on.
+	guardProc *os.Process
+	guardWait func() error
+	guardOut  *os.File
+	guardIn   *os.File
+	guardErr  *os.File
+	guardTail *tailBuf
 	// agent is the box agent's host path (the resolver is its dns mode);
 	// dnsUpstream overrides the resolver's upstream (the measurement's).
 	agent       string
@@ -1207,8 +1217,12 @@ type dockerBox struct {
 	spec        Spec
 	marks       *boxMarks
 
-	link   *pipeLink
-	cmd    *exec.Cmd
+	link *pipeLink
+	// attach is the box's docker start -a -i CLI, errR its stderr (a pipe
+	// this package holds, read into stderr).
+	attach *os.Process
+	lead   *leader
+	errR   *os.File
 	waited chan struct{}
 	werr   error
 	stderr *tailBuf
@@ -1407,33 +1421,51 @@ func (b *dockerBox) startGuard(ctx context.Context, cfg dnsGuardConfig, ups []st
 	cmd.Env = slices.Clone(b.cli.env)
 	cmd.Dir = "/"
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	errb := &tailBuf{max: 4 << 10}
-	cmd.Stderr = errb
-	out, err := cmd.StdoutPipe()
+	var ends []*os.File // the child's ends, closed once it started
+	pipe := func() (r, w *os.File) {
+		if err == nil {
+			r, w, err = os.Pipe()
+		}
+		return r, w
+	}
+	outR, outW := pipe()
+	inR, inW := pipe()
+	errR, errW := pipe()
+	ends = append(ends, outW, inR, errW)
 	if err != nil {
+		for _, f := range []*os.File{outR, outW, inR, inW, errR, errW} {
+			if f != nil {
+				f.Close()
+			}
+		}
 		return err
 	}
-	ctl, err := cmd.StdinPipe() // flush requests (guardControl), via -i
-	if err != nil {
-		return err
-	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, errW
 	if err := cmd.Start(); err != nil {
+		for _, f := range []*os.File{outR, outW, inR, inW, errR, errW} {
+			f.Close()
+		}
 		return err
 	}
-	b.ev.control(ctl)
-	b.guardCmd = cmd
+	for _, f := range ends {
+		f.Close()
+	}
+	b.guardTail = &tailBuf{max: 4 << 10}
+	go func() { _, _ = io.Copy(b.guardTail, errR) }()
+	b.guardProc, b.guardWait = cmd.Process, cmd.Wait
+	b.guardOut, b.guardIn, b.guardErr = outR, inW, errR
+	b.ev.control(inW)
 	ready := make(chan error, 1)
-	br := bufio.NewReaderSize(out, 4096)
 	go func() {
-		// ReadSlice, not ReadString: the line is bounded by br's 4 KiB.
-		raw, err := br.ReadSlice('\n')
-		line := string(raw)
+		// The first line a byte at a time: the reader after it owns
+		// every byte from there (a handover carries its position).
+		line, err := readLineUnbuffered(outR, 256)
 		if err != nil || strings.TrimSpace(line) != "ready" {
-			ready <- fmt.Errorf("the box's resolver did not start: %s", strings.TrimSpace(line+" "+errb.String()))
+			ready <- fmt.Errorf("the box's resolver did not start: %s", strings.TrimSpace(line+" "+b.guardTail.String()))
 			return
 		}
 		ready <- nil
-		b.ev.read(br)
+		b.ev.read(outR)
 	}()
 	select {
 	case err := <-ready:
@@ -1443,6 +1475,26 @@ func (b *dockerBox) startGuard(ctx context.Context, cfg dnsGuardConfig, ups []st
 	case <-time.After(dockerStartTimeout):
 		return fmt.Errorf("the box's resolver was not ready after %s", dockerStartTimeout)
 	}
+}
+
+// readLineUnbuffered reads up to a newline (or max bytes) one byte at a
+// time, so nothing after it is read.
+func readLineUnbuffered(r io.Reader, max int) (string, error) {
+	var b []byte
+	one := make([]byte, 1)
+	for len(b) < max {
+		n, err := r.Read(one)
+		if n == 1 {
+			b = append(b, one[0])
+			if one[0] == '\n' {
+				return string(b), nil
+			}
+		}
+		if err != nil {
+			return string(b), err
+		}
+	}
+	return string(b), errors.New("an over-long line")
 }
 
 // guardResolv is the resolv.conf every box with domain rules gets, bound
@@ -1636,19 +1688,35 @@ func (d *dockerDriver) startBoxWith(ctx context.Context, cli dockerCLI, inst *do
 		inW.Close()
 		return fail(err)
 	}
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, b.stderr
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		inR.Close()
+		inW.Close()
+		outR.Close()
+		outW.Close()
+		return fail(err)
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, errW
 	if err := cmd.Start(); err != nil {
 		inR.Close()
 		inW.Close()
 		outR.Close()
 		outW.Close()
+		errR.Close()
+		errW.Close()
 		return fail(&BootstrapError{Kind: KindDocker, Exit: ExitBootstrap, Reason: err.Error()})
 	}
 	inR.Close()
 	outW.Close()
-	b.cmd = cmd
+	errW.Close()
+	b.attach, b.errR = cmd.Process, errR
+	go func() { _, _ = io.Copy(b.stderr, errR) }()
 	b.link = &pipeLink{r: outR, w: inW}
-	go func() { b.werr = cmd.Wait(); close(b.waited) }()
+	// Reaped through a leader (group.go), so a handover can hold the
+	// zombie for its successor: the attach's pid is never another's
+	// while a successor waits on it.
+	b.lead = ownedLeader(cmd.Process.Pid)
+	go func() { b.werr = b.lead.reap(nil, cmd.Wait); close(b.waited) }()
 	if err := b.awaitRunning(ctx); err != nil {
 		return fail(err)
 	}
@@ -1863,23 +1931,26 @@ func (b *dockerBox) release() (CleanupReport, error) {
 		if b.link != nil {
 			b.link.Close()
 		}
-		if b.cmd != nil {
+		if b.attach != nil {
 			select {
 			case <-b.waited:
 			case <-time.After(10 * time.Second):
-				_ = b.cmd.Process.Kill()
+				_ = b.attach.Kill()
 				<-b.waited
 			}
 		}
-		if b.guardCmd != nil {
+		if b.guardProc != nil {
 			// The sidecar was killed above; its attach ends with it.
 			gw := make(chan struct{})
-			go func() { _ = b.guardCmd.Wait(); close(gw) }()
+			go func() { _ = b.guardWait(); close(gw) }()
 			select {
 			case <-gw:
 			case <-time.After(10 * time.Second):
-				_ = b.guardCmd.Process.Kill()
+				_ = b.guardProc.Kill()
 				<-gw
+			}
+			for _, f := range []*os.File{b.guardOut, b.guardIn, b.guardErr} {
+				_ = f.Close()
 			}
 		}
 		for _, n := range b.names() {
@@ -2072,31 +2143,5 @@ func (d *dockerDriver) Start(ctx context.Context, spec Spec, agentPath string) (
 	// narrowing, for a caller of the driver alone.
 	pv := provided(forBox(d, d.cachedProbe(), spec, &hostRules{}))
 	pv.Image = spec.Image
-	return &Started{
-		Link:     b.link,
-		Provided: pv,
-		Wait:     func() error { <-b.waited; return b.werr },
-		Kill:     b.kill,
-		Usage:    func() (Usage, error) { return b.usage(), nil },
-		SetLimits: func(l Limits) error {
-			return b.setLimits(l)
-		},
-		Release:    b.release,
-		Stderr:     b.stderr.String,
-		Hostname:   b.name,
-		scratchDir: scratch,
-		OnNetEvent: b.onNetEvent(),
-		NetFlush:   b.onNetFlush(),
-		Pids:       b.marks.members,
-		Bootstrap: func() error {
-			<-b.waited
-			b.mu.Lock()
-			ran := b.running
-			b.mu.Unlock()
-			if !ran {
-				return &BootstrapError{Kind: KindDocker, Exit: ExitBootstrap, Reason: "the box's container never ran: " + strings.TrimSpace(b.stderr.String())}
-			}
-			return nil
-		},
-	}, nil
+	return b.started(pv), nil
 }

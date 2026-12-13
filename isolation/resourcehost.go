@@ -68,6 +68,7 @@ type heldRes struct {
 	phase    string
 	prov     ResourceProvider
 	boxRun   bool
+	manifest *Manifest // a box-run one's (a handover's successor makes its provider again)
 	handle   ResourceHandle
 	facts    ResourceFacts // Secrets included: delivered into the box only
 	ready    bool
@@ -450,7 +451,7 @@ func (h *LocalHost) makeResource(ctx context.Context, t resTarget, r Resource) (
 		h.dropData(t.b, gone)
 		return nil, err
 	}
-	hr := &heldRes{name: r.Name, reg: regName, phase: r.Phase, prov: prov, boxRun: r.Manifest != nil, handle: hd, facts: facts, dataDir: req.DataDir,
+	hr := &heldRes{name: r.Name, reg: regName, phase: r.Phase, prov: prov, boxRun: r.Manifest != nil, manifest: r.Manifest, handle: hd, facts: facts, dataDir: req.DataDir,
 		acquired: h.clk.Now(), ttl: ttl, onExpire: OnExpireTaint, grace: DefaultResourceGrace}
 	if reg != nil {
 		hr.maxTTL = reg.MaxTTL

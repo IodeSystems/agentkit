@@ -39,14 +39,24 @@ package isolation
 //     reader with the carry, the watch from the event after the last one
 //     seen, the orphan timer started (the bound restarts at the exec).
 //
+// Each driver writes down what lives in this process (handover_*.go):
+// bwrap its leader (pasta or the outer bwrap), cgroup, held namespaces and
+// recorded processes, scratch lock and its resolver's FIFOs; docker its
+// attach and resolver CLIs, their pipes, and its instance (the lock that
+// keeps a peer's reaper off its containers); lima its limactl and the
+// guest stream's demux, mid-frame. The host writes down its own: its
+// instance (the resource state's lock, and with it ResourceKey), each
+// box's workspaces and their grants, its GPU holds, and its resources
+// with their TTLs, whose timers the successor sets at the same deadlines.
+//
 // What is NOT handed over, so a host with it refuses a handover before
-// anything changes (CanHandOver): a box of a driver with no handover
-// (bwrap, docker and lima in this build: their pasta, cgroup, namespace,
-// container CLI and guest helper state is not written down yet), a box
-// with a workspace, a resource or a GPU, a box being released, and a
-// handle held in this process (only a link's handles can be dropped). A
-// late Release of a box already released here is not answered by the
-// successor.
+// anything changes (CanHandOver, each named): a box of a driver with no
+// handover (a host-registered driver), a box being released, a workspace
+// still starting, a lease whose provider cannot adopt its grant in the
+// successor (LeaseAdopter), a resource acquire still queued or in flight,
+// a resource whose expiry has begun, and a handle held in this process
+// (only a link's handles can be dropped). A late Release of a box already
+// released here is not answered by the successor.
 
 import (
 	"bufio"
@@ -74,13 +84,34 @@ type Handover struct {
 	Next    int           `json:"next"`
 	Taints  []Taint       `json:"taints,omitempty"`
 	Boxes   []BoxHandover `json:"boxes,omitempty"`
+	// Host is the host's own part: its instance and its locks.
+	Host hostCarry `json:"host"`
 
-	host   *LocalHost
-	frozen []*frozenBox
+	host      *LocalHost
+	frozen    []*frozenBox
+	hostFiles []*os.File
+}
+
+// hostCarry is a LocalHost's own state in a handover. Instance is the
+// host's (resourcestate.go): the successor IS the same instance, so its
+// persisted resource handles stay its own, never a dead instance's for
+// its reaper, and ResourceKey is unchanged. StateLock and DockerLock name
+// the indexes in Fds of the instance locks (-1 none): an flock belongs to
+// the open file, so the dup'd descriptor keeps it held across the exec,
+// where the lock this process opened (close-on-exec) would let it go and
+// a peer's reaper (or the successor's own) would judge the instance dead.
+type hostCarry struct {
+	Instance   string `json:"instance"`
+	StateLock  int    `json:"state_lock"`
+	Docker     string `json:"docker,omitempty"` // the docker instance id
+	DockerLock int    `json:"docker_lock"`
+	DockerPath string `json:"docker_path,omitempty"`
+	DockerSeq  int64  `json:"docker_seq,omitempty"`
+	Fds        []int  `json:"fds,omitempty"`
 }
 
 // handoverVersion is Handover.Version: a successor refuses another.
-const handoverVersion = 1
+const handoverVersion = 2
 
 // BoxHandover is one box in a Handover.
 type BoxHandover struct {
@@ -101,6 +132,13 @@ type BoxHandover struct {
 	DiskScratch string          `json:"disk_scratch,omitempty"`
 	Driver      json.RawMessage `json:"driver"`
 	Link        linkState       `json:"link"`
+	// Workspaces, GPUs and Resources are the host's records of the box's
+	// workspaces (their grants re-bound in the successor: LeaseAdopter),
+	// its cards, and its resources (their timers set again at the same
+	// deadlines).
+	Workspaces []wsCarry  `json:"workspaces,omitempty"`
+	GPUs       []GPUHold  `json:"gpus,omitempty"`
+	Resources  []resCarry `json:"resources,omitempty"`
 	// Fds are where the successor finds the box's descriptors: the link's
 	// read end, its write end, then the driver's files. Set by Exec.
 	Fds []int `json:"fds,omitempty"`
@@ -132,11 +170,13 @@ var _ HandoverHost = (*LocalHost)(nil)
 
 // frozenBox is one box's frozen state in this process.
 type frozenBox struct {
-	b    *localBox
-	link *pipeLink
-	old  *Peer
-	dh   *driverHandover
-	ls   linkState
+	b      *localBox
+	link   *pipeLink
+	old    *Peer
+	dh     *driverHandover
+	ls     linkState
+	unprep func() // the driver's handoverPrep undone
+	timers bool   // the resources' timers were stopped: a thaw sets them
 }
 
 // driverHandover is a driver's part of a box's handover: its record, the
@@ -149,9 +189,17 @@ type driverHandover struct {
 
 var errHandoverEnded = errors.New("isolation: the box ended during the handover")
 
-// resumers rebuild a driver's Started in a successor, by kind.
-var resumers = map[Kind]func(rec json.RawMessage, link *pipeLink, files []*os.File) (*Started, error){
-	KindHost: resumeHostBox,
+// resumers rebuild a driver's Started in a successor, by kind: the
+// driver's record, the link, the driver's files (in its record's order).
+type resumer func(h *LocalHost, bh BoxHandover, link *pipeLink, files []*os.File) (*Started, error)
+
+var resumers = map[Kind]resumer{
+	KindHost: func(_ *LocalHost, bh BoxHandover, link *pipeLink, files []*os.File) (*Started, error) {
+		return resumeHostBox(bh.Driver, link, files)
+	},
+	KindBwrap:  resumeBwrapBox,
+	KindDocker: resumeDockerBox,
+	KindLima:   resumeLimaBox,
 }
 
 // hostHandover is a LocalHost's handover state.
@@ -210,33 +258,52 @@ func (h *LocalHost) EndHandover() { h.ho.active.Store(false) }
 // handoverRefusal is why b cannot be handed over, or nil. handles counts
 // open handles as a refusal (Handover, after the links closed); the
 // precheck leaves them out, as closing the links drops them.
-func handoverRefusal(b *localBox, handles bool) error {
+func (h *LocalHost) handoverRefusal(b *localBox, handles bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	switch {
 	case b.released || b.run != nil:
 		return fmt.Errorf("box %s is being released", b.id)
 	case b.st.handover == nil:
-		return fmt.Errorf("box %s is a %s box: this build hands over only host boxes", b.id, b.spec.Kind)
-	case b.st.OnNetEvent != nil || b.st.NetFlush != nil:
-		// A box resolver (domain rules; dnsbox.go): its event stream and
-		// flush control channel are the driver's pipes, and the flush
-		// state (nonces in flight, slow) lives in this process. No driver
-		// hands them over yet: refused, so a successor never runs a box
-		// whose denials and flushes went nowhere.
-		return fmt.Errorf("box %s has a DNS resolver: its event and flush channels are not handed over by this build", b.id)
-	case len(b.ws) > 0 || len(b.wsPending) > 0:
-		return fmt.Errorf("box %s has a workspace", b.id)
-	case len(b.gpus) > 0:
-		return fmt.Errorf("box %s holds a GPU", b.id)
+		return fmt.Errorf("box %s is a %s box, and its driver has no handover", b.id, b.spec.Kind)
+	case len(b.wsPending) > 0:
+		return fmt.Errorf("box %s has a workspace starting", b.id)
 	case handles && b.handles > 0:
 		return fmt.Errorf("box %s has %d open handles in this process", b.id, b.handles)
 	}
-	b.res.mu.Lock()
-	n := len(b.res.held) + len(b.res.pending)
-	b.res.mu.Unlock()
-	if n > 0 {
-		return fmt.Errorf("box %s holds a resource", b.id)
+	for _, w := range b.wsOrder {
+		for _, g := range w.held.gs {
+			if g.Release == nil {
+				continue // nothing to give back: nothing to re-bind
+			}
+			if _, ok := h.leases[g.Provider].(LeaseAdopter); !ok {
+				return fmt.Errorf("box %s: workspace %s: lease %s: provider %q cannot adopt its grant in a successor (no LeaseAdopter)",
+					b.id, w.spec.Name, g.Name, g.Provider)
+			}
+		}
+	}
+	return b.res.handoverRefusal(b.id)
+}
+
+// handoverRefusal is the box's resources' part: an acquire still queued
+// or in flight (its waiter and its provider call are this process's), or
+// an expiry begun (its release is running here).
+func (r *boxResHost) handoverRefusal(box string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for name := range r.pending {
+		return fmt.Errorf("box %s: resource %s: an acquire is queued or in flight", box, name)
+	}
+	for _, hr := range r.order {
+		if hr.expiring {
+			return fmt.Errorf("box %s: resource %s: its expiry has begun", box, hr.name)
+		}
+	}
+	for name, l := range r.locks {
+		if !l.TryLock() {
+			return fmt.Errorf("box %s: resource %s: an acquire, release or clean is running", box, name)
+		}
+		l.Unlock()
 	}
 	return nil
 }
@@ -255,7 +322,7 @@ func (h *LocalHost) liveBoxes() []*localBox {
 func (h *LocalHost) CanHandOver() error {
 	var errs []error
 	for _, b := range h.liveBoxes() {
-		if err := handoverRefusal(b, false); err != nil {
+		if err := h.handoverRefusal(b, false); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -309,7 +376,7 @@ wait:
 		}
 	}
 	for _, b := range h.liveBoxes() {
-		if err := handoverRefusal(b, true); err != nil {
+		if err := h.handoverRefusal(b, true); err != nil {
 			return fail(fmt.Errorf("isolation: handover: %w", err))
 		}
 		b.mu.Lock()
@@ -327,8 +394,18 @@ wait:
 			ho.frozen = append(ho.frozen, &frozenBox{b: b})
 			return fail(fmt.Errorf("isolation: handover: box %s's link is not a pipe pair", b.id))
 		}
-		p := b.scope.Peer()
 		fb := &frozenBox{b: b, link: link}
+		ho.frozen = append(ho.frozen, fb)
+		// The driver's own readers first (a box resolver's: its sink calls
+		// box.record on the link, so it stops before the link is quiet).
+		if b.st.handoverPrep != nil {
+			undo, err := b.st.handoverPrep()
+			fb.unprep = undo
+			if err != nil {
+				return fail(fmt.Errorf("isolation: handover: box %s: %w", b.id, err))
+			}
+		}
+		p := b.scope.Peer()
 		qctx, cancel := context.WithTimeout(ctx, handoverQuiet)
 		err := p.waitQuiet(qctx)
 		cancel()
@@ -339,24 +416,50 @@ wait:
 			fb.old = p // its reader stopped: a thaw starts a new one
 		}
 		if err != nil {
-			ho.frozen = append(ho.frozen, fb)
 			return fail(fmt.Errorf("isolation: handover: box %s: %w", b.id, err))
 		}
-		ho.frozen = append(ho.frozen, fb)
+		// The link is frozen: no far call (a heartbeat, an extension) can
+		// reach the resources now. Their timers stop here and are set again
+		// from the same deadlines by the successor (or a thaw).
+		rc, err := b.res.freeze(b.id)
+		fb.timers = true
+		if err != nil {
+			return fail(fmt.Errorf("isolation: handover: %w", err))
+		}
 		if fb.dh, err = b.st.handover(); err != nil {
 			return fail(fmt.Errorf("isolation: handover: box %s: %w", b.id, err))
 		}
 		b.mu.Lock()
 		bh := BoxHandover{ID: b.id, Spec: b.spec, Provided: b.pv, Owner: b.owner, Via: b.via, Created: b.created,
-			Hostname: b.hostname, TreeResolved: b.treeResolved, Seen: b.seen.Load(), Mem: b.mem, DiskScratch: b.diskScratch, Limits: b.limits, Driver: fb.dh.rec, Link: fb.ls}
+			Hostname: b.hostname, TreeResolved: b.treeResolved, Seen: b.seen.Load(), Mem: b.mem, DiskScratch: b.diskScratch, Limits: b.limits, Driver: fb.dh.rec, Link: fb.ls,
+			GPUs: slices.Clone(b.gpus), Resources: rc}
 		for r := range b.pushed {
 			bh.Pushed = append(bh.Pushed, r)
 		}
 		for k := range b.gone {
 			bh.Gone = append(bh.Gone, k)
 		}
+		for _, w := range b.wsOrder {
+			wc := wsCarry{Spec: w.spec, Info: w.info, At: slices.Clone(w.held.at)}
+			for _, g := range w.held.gs {
+				wc.Grants = append(wc.Grants, *g)
+				wc.HasRelease = append(wc.HasRelease, g.Release != nil)
+			}
+			bh.Workspaces = append(bh.Workspaces, wc)
+		}
 		b.mu.Unlock()
 		ho.Boxes = append(ho.Boxes, bh)
+	}
+	// The host's own: its instance and the locks that say it lives.
+	ho.Host = hostCarry{Instance: h.instance, StateLock: -1, DockerLock: -1}
+	if h.state != nil && h.state.lock != nil {
+		ho.Host.StateLock = len(ho.hostFiles)
+		ho.hostFiles = append(ho.hostFiles, h.state.lock)
+	}
+	if in := h.docker.carried(); in != nil {
+		ho.Host.Docker, ho.Host.DockerPath, ho.Host.DockerSeq = in.id, in.lock, h.docker.seq.Load()
+		ho.Host.DockerLock = len(ho.hostFiles)
+		ho.hostFiles = append(ho.hostFiles, in.f)
 	}
 	return ho, nil
 }
@@ -390,6 +493,16 @@ func (ho *Handover) thaw() {
 			b.scope = rs
 			b.mu.Unlock()
 			fb.old.retire()
+			b.rescope(rs)
+		}
+		if fb.unprep != nil {
+			// The resolver's reader after the link: its sink records each
+			// event on the box's link (box.record), and on the frozen one
+			// that call is refused and the record loses the denial.
+			fb.unprep()
+		}
+		if fb.timers {
+			h.rearm(b)
 		}
 		h.rewatch(b)
 		b.mu.Lock()
@@ -397,6 +510,7 @@ func (ho *Handover) thaw() {
 		b.mu.Unlock()
 	}
 	ho.frozen = nil
+	ho.hostFiles = nil
 }
 
 // rewatch starts b's watch (from the event after the last one seen) and
@@ -440,6 +554,19 @@ func (ho *Handover) Exec(argv0 string, argv, env []string, prep func(dup func(*o
 		dups = append(dups, nfd)
 		return nfd, nil
 	}
+	if err := ho.dupFiles(dup); err != nil {
+		return err
+	}
+	extra, err := prep(dup)
+	if err != nil {
+		return err
+	}
+	return syscall.Exec(argv0, argv, append(slices.Clone(env), extra...))
+}
+
+// dupFiles dups every descriptor of ho (each box's link and driver files,
+// then the host's locks) and writes the numbers into it.
+func (ho *Handover) dupFiles(dup func(*os.File) (int, error)) error {
 	for i, fb := range ho.frozen {
 		files := append([]*os.File{fb.link.r, fb.link.w}, fb.dh.files...)
 		fds := make([]int, 0, len(files))
@@ -452,11 +579,15 @@ func (ho *Handover) Exec(argv0 string, argv, env []string, prep func(dup func(*o
 		}
 		ho.Boxes[i].Fds = fds
 	}
-	extra, err := prep(dup)
-	if err != nil {
-		return err
+	ho.Host.Fds = nil
+	for _, f := range ho.hostFiles {
+		fd, err := dup(f)
+		if err != nil {
+			return fmt.Errorf("isolation: handover: dup the host's locks: %w", err)
+		}
+		ho.Host.Fds = append(ho.Host.Fds, fd)
 	}
-	return syscall.Exec(argv0, argv, append(slices.Clone(env), extra...))
+	return nil
 }
 
 // AdoptLocalHost is NewLocalHost in a handover's successor: the host, then
@@ -476,11 +607,14 @@ func AdoptLocalHost(cfg LocalHostConfig, ho *Handover) (*LocalHost, error) {
 		closeFds(ho)
 		return nil, err
 	}
+	for i, fd := range ho.Host.Fds {
+		if fd >= 0 { // a lock this host did not take (no StateDir now)
+			_ = syscall.Close(fd)
+			ho.Host.Fds[i] = -1
+		}
+	}
 	for _, bh := range ho.Boxes {
 		if err := h.adoptBox(bh); err != nil {
-			for _, fd := range bh.Fds {
-				_ = syscall.Close(fd)
-			}
 			h.event(Event{Kind: "box.handover-lost", Access: &Access{Box: bh.ID, Target: err.Error()}})
 		}
 	}
@@ -488,6 +622,11 @@ func AdoptLocalHost(cfg LocalHostConfig, ho *Handover) (*LocalHost, error) {
 }
 
 func closeFds(ho *Handover) {
+	for _, fd := range ho.Host.Fds {
+		if fd >= 0 { // taken (adoptInstance): its *os.File closes it
+			_ = syscall.Close(fd)
+		}
+	}
 	for _, bh := range ho.Boxes {
 		for _, fd := range bh.Fds {
 			_ = syscall.Close(fd)
@@ -496,7 +635,23 @@ func closeFds(ho *Handover) {
 }
 
 // adoptBox is one box of a handover in this process.
-func (h *LocalHost) adoptBox(bh BoxHandover) error {
+//
+// A box that is not adopted has every descriptor closed here (its agent
+// reads EOF and ends it), each once: as an *os.File once it is one.
+func (h *LocalHost) adoptBox(bh BoxHandover) (err error) {
+	files := make([]*os.File, len(bh.Fds))
+	defer func() {
+		if err == nil {
+			return
+		}
+		for i, fd := range bh.Fds {
+			if files[i] != nil {
+				_ = files[i].Close()
+			} else {
+				_ = syscall.Close(fd)
+			}
+		}
+	}()
 	resume := resumers[bh.Spec.Kind]
 	if resume == nil {
 		return fmt.Errorf("isolation: box %s: a %s box is not adopted by this build", bh.ID, bh.Spec.Kind)
@@ -504,20 +659,27 @@ func (h *LocalHost) adoptBox(bh BoxHandover) error {
 	if len(bh.Fds) < 2 {
 		return fmt.Errorf("isolation: box %s: no link descriptors", bh.ID)
 	}
-	files := make([]*os.File, len(bh.Fds))
-	for i, fd := range bh.Fds {
+	// Before anything starts on them: what the box holds must be this
+	// host's to hold (its resources' registrations).
+	if err := h.resourcesAdoptable(bh); err != nil {
+		return err
+	}
+	for _, fd := range bh.Fds {
 		var st syscall.Stat_t
 		if err := syscall.Fstat(fd, &st); err != nil {
 			return fmt.Errorf("isolation: box %s: descriptor %d: %w", bh.ID, fd, err)
 		}
+	}
+	for i, fd := range bh.Fds {
 		syscall.CloseOnExec(fd) // this process's children never get it
 		files[i] = os.NewFile(uintptr(fd), fmt.Sprintf("handover-%s-%d", bh.ID, i))
 	}
 	link := &pipeLink{r: files[0], w: files[1]}
-	st, err := resume(bh.Driver, link, files[2:])
+	st, err := resume(h, bh, link, files[2:])
 	if err != nil {
 		return err
 	}
+	// From here nothing fails: the driver's goroutines own the files.
 	rs := &RemoteScope{mux: newClientMux(), owns: true}
 	rs.conn.Store(&scopeConn{p: resumePeer(link, bh.Link, rs.mux.handle)})
 	b := &localBox{h: h, id: bh.ID, spec: bh.Spec, pv: bh.Provided, owner: bh.Owner, via: bh.Via, created: bh.Created,
@@ -540,6 +702,17 @@ func (h *LocalHost) adoptBox(bh BoxHandover) error {
 			b.diskHold = dh
 		}
 	}
+	if st.OnNetEvent != nil {
+		// The box resolver's events, from the carried stream on: the
+		// resume's reader holds them until this sink is set.
+		st.OnNetEvent(b.netEvent)
+	}
+	if len(bh.GPUs) > 0 {
+		b.gpus = slices.Clone(bh.GPUs)
+		h.gpus.adopt(b.id, b.gpus)
+	}
+	h.adoptWorkspaces(b, bh.Workspaces)
+	h.adoptResources(b, bh.Resources)
 	h.rewatch(b)
 	go func() {
 		_ = st.Wait()

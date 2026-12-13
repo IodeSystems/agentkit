@@ -44,6 +44,11 @@ type MemberHello struct {
 	// on the member's first hello after it (fleet's Manager.Upgrade
 	// waits for it); nil on any other hello.
 	Upgrade *MemberUpgrade `json:"upgrade,omitempty"`
+	// Told is the ID of an upgrade whose outcome an earlier hello carried
+	// and whose cleanup has run since (the record, the kept old binary,
+	// the staged one removed), when member.upgrade-told did not get
+	// through: the manager's Upgrade returns on it (fleet's upgrade.go).
+	Told string `json:"told,omitempty"`
 }
 
 // MemberUpgrade is an upgrade's outcome as the member reports it.

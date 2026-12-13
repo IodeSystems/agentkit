@@ -271,6 +271,10 @@ type Member struct {
 	upgrading bool
 	upDrain   bool
 	owed      *owedUpgrade
+	// toldAck is an upgrade whose outcome was told and whose cleanup ran,
+	// until the manager has that too (member.upgrade-told, or the next
+	// hello's Told).
+	toldAck   *toldAck
 	restartCh chan *restartReq
 	// rwg is the runners of Run's current round (a member.redial's too).
 	rwg *sync.WaitGroup
@@ -1045,6 +1049,12 @@ func (m *Member) hello(ctx context.Context, ms *msession) error {
 	} else {
 		owed = nil
 	}
+	ack := m.toldAck
+	if ack != nil && ack.key == ms.l.key {
+		hello.Told = ack.id
+	} else {
+		ack = nil
+	}
 	m.mu.Unlock()
 	var w memberWelcome
 	if err := ms.peer.Call(hctx, "member.hello", hello, &w); err != nil {
@@ -1060,8 +1070,22 @@ func (m *Member) hello(ctx context.Context, ms *msession) error {
 		return fmt.Errorf("fleet: the manager's hello reply names instance %q, its member.welcome %q", w.Instance, ms.instance)
 	}
 	m.logf("fleet member: enrolled as %s in pool %s on %s (instance %s)", w.Member, w.Pool, ms.l.id.ID, w.Instance)
+	if ack != nil {
+		m.acked(ack) // this hello carried it
+	}
 	if owed != nil {
 		m.told(owed) // the manager has the upgrade's outcome
+		// The cleanup has run: the manager's Upgrade returns on this, so
+		// an Upgrade that returned finds nothing of this one on disk and
+		// no outcome owed (a next upgrade is not refused busy).
+		m.mu.Lock()
+		ack = m.toldAck
+		m.mu.Unlock()
+		if ack != nil && ack.key == ms.l.key {
+			if err := ms.peer.Call(hctx, "member.upgrade-told", upgradeTold{ID: ack.id}, nil); err == nil {
+				m.acked(ack)
+			}
+		}
 	}
 	signal(ms.load)
 	return nil

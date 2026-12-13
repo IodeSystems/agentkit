@@ -295,7 +295,35 @@ func (m *Manager) sendUpgrade(ctx context.Context, mb *member, rel Release, o Up
 	return ack, err
 }
 
-// upgradeBack is a hello's report of an upgrade: given to its waiter.
+// upgradeOutcome is a hello's report of an upgrade, kept until the
+// member's cleanup of it ran (upgradeTold). An Upgrade that returned then
+// finds nothing of the upgrade left beside the binary, and the member
+// takes the next upgrade at once (it is not busy telling this one).
+func (m *Manager) upgradeOutcome(mb *member, u isolation.MemberUpgrade) {
+	m.mu.Lock()
+	mb.upOutcome = &u
+	m.mu.Unlock()
+}
+
+// upgradeTold is the member's word that upgrade id's cleanup ran: its
+// outcome goes to its waiter. A crash of the member between its cleanup
+// and this word loses the outcome: the Upgrade ends at its own wait's
+// bound, and the member, back, holds no record of the upgrade.
+func (m *Manager) upgradeTold(mb *member, id string) {
+	m.mu.Lock()
+	u := mb.upOutcome
+	if u != nil && u.ID == id {
+		mb.upOutcome = nil
+	} else {
+		u = nil
+	}
+	m.mu.Unlock()
+	if u != nil {
+		m.upgradeBack(mb, *u)
+	}
+}
+
+// upgradeBack is a reported upgrade, cleaned up: given to its waiter.
 func (m *Manager) upgradeBack(mb *member, u isolation.MemberUpgrade) {
 	m.mu.Lock()
 	ch := m.upgrades[u.ID]

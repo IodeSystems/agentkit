@@ -180,7 +180,11 @@ type member struct {
 	used     int // boxes placed (and placements in flight)
 	draining bool
 	drained  bool
-	retiring bool // ends (terminated or recreated) once empty
+	// upOutcome is an upgrade's outcome a hello reported, until the
+	// member says its cleanup ran (member.upgrade-told, or a later
+	// hello's Told): only then does the Upgrade waiting for it return.
+	upOutcome *isolation.MemberUpgrade
+	retiring  bool // ends (terminated or recreated) once empty
 	// retireStarted: its retirement ran (once per member value).
 	retireStarted bool
 	gone          bool
@@ -618,6 +622,17 @@ func (m *Manager) serveMember(s *securelink.Session, stream io.ReadWriteCloser, 
 			}
 			return struct{}{}, nil
 		},
+		"member.upgrade-told": func(ctx context.Context, raw json.RawMessage) (any, error) {
+			if !isClosed(enrolled) {
+				return nil, fmt.Errorf("fleet: member.upgrade-told before member.hello: %w", isolation.ErrDenied)
+			}
+			var in upgradeTold
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			m.upgradeTold(mb, in.ID)
+			return nil, nil
+		},
 		"member.load": func(ctx context.Context, raw json.RawMessage) (any, error) {
 			if !isClosed(enrolled) {
 				return nil, fmt.Errorf("fleet: member.load before member.hello: %w", isolation.ErrDenied)
@@ -967,7 +982,10 @@ func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHell
 	}
 	m.event(Event{Kind: "member.enroll", Pool: mb.pool, Member: mb.id})
 	if h.Upgrade != nil {
-		m.upgradeBack(mb, *h.Upgrade)
+		m.upgradeOutcome(mb, *h.Upgrade)
+	}
+	if h.Told != "" {
+		m.upgradeTold(mb, h.Told)
 	}
 	go m.askUnresolved(mb)
 	return w, nil

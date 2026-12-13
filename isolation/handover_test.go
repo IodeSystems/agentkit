@@ -303,20 +303,67 @@ func TestRunUpgradeCheckRefusesARelativePath(t *testing.T) {
 	}
 }
 
-// A box with a resolver (domain rules) is never handed over: its event
-// stream and flush channel would be left behind, so the successor's box
-// would lose its DNS denials and every flush would wait out its bound.
-func TestABoxWithADNSResolverIsNotHandedOver(t *testing.T) {
+// What cannot be carried is refused before anything changes, each named:
+// a workspace still starting, a lease whose provider cannot re-bind its
+// grant in a successor, a resource acquire still queued, a resource whose
+// expiry has begun. A grant with nothing to give back (no Release) needs no
+// adopter, and a lease provider that is a LeaseAdopter is carried.
+func TestWhatAHandoverCannotCarryIsRefusedByName(t *testing.T) {
 	h, _ := plainHost(t)
-	var ev netEvents
+	h.leases = map[string]LeaseProvider{"plain": plainLeases{}, "adopts": adoptingLeases{}}
 	st := &Started{handover: func() (*driverHandover, error) { return nil, errors.New("not reached") }}
-	st.OnNetEvent, st.NetFlush = ev.set, ev.flush
-	b := &localBox{h: h, id: "box-dns", spec: plainSpec, st: st, res: newBoxResHost()}
-	if err := handoverRefusal(b, true); err == nil || !strings.Contains(err.Error(), "DNS resolver") {
-		t.Fatalf("a box with a resolver: %v", err)
+	newBox := func() *localBox {
+		return &localBox{h: h, id: "box-x", spec: plainSpec, st: st, res: newBoxResHost(),
+			ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}}
 	}
-	st.OnNetEvent, st.NetFlush = nil, nil
-	if err := handoverRefusal(b, true); err != nil {
-		t.Fatalf("the same box without one: %v", err)
+	release := func(context.Context) error { return nil }
+	withGrant := func(b *localBox, provider string, rel func(context.Context) error) {
+		w := &hostWorkspace{b: b, spec: WorkspaceSpec{Name: "w", Owner: "o"},
+			held: heldGrants{gs: []*Grant{{ID: "g1", Name: "db", Provider: provider, Release: rel}}, at: []time.Time{time.Now()}}}
+		b.ws["w"], b.wsOrder = w, append(b.wsOrder, w)
 	}
+	cases := []struct {
+		name, want string
+		mod        func(*localBox)
+	}{
+		{"nothing", "", func(*localBox) {}},
+		{"a workspace starting", "workspace starting", func(b *localBox) { b.wsPending["w"] = true }},
+		{"a lease with no adopter", `lease db: provider "plain" cannot adopt`, func(b *localBox) { withGrant(b, "plain", release) }},
+		{"a grant with nothing to give back", "", func(b *localBox) { withGrant(b, "plain", nil) }},
+		{"a lease whose provider adopts", "", func(b *localBox) { withGrant(b, "adopts", release) }},
+		{"a queued acquire", "resource pg: an acquire is queued", func(b *localBox) { b.res.pending["pg"] = &resWaiter{} }},
+		{"an expiry begun", "resource pg: its expiry has begun", func(b *localBox) {
+			hr := &heldRes{name: "pg", expiring: true}
+			b.res.held["pg"], b.res.order = hr, []*heldRes{hr}
+		}},
+		{"a release running", "resource pg: an acquire, release or clean is running", func(b *localBox) {
+			b.res.lock("pg")() // made, then
+			b.res.locks["pg"].Lock()
+		}},
+	}
+	for _, c := range cases {
+		b := newBox()
+		c.mod(b)
+		err := h.handoverRefusal(b, true)
+		switch {
+		case c.want == "" && err != nil:
+			t.Errorf("%s: refused: %v", c.name, err)
+		case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
+			t.Errorf("%s: %v, want a refusal naming %q", c.name, err, c.want)
+		}
+	}
+}
+
+type plainLeases struct{}
+
+func (plainLeases) Name() string { return "plain" }
+func (plainLeases) Acquire(context.Context, LeaseRequest) (*Grant, error) {
+	return nil, errors.New("not here")
+}
+
+type adoptingLeases struct{ plainLeases }
+
+func (adoptingLeases) Name() string { return "adopts" }
+func (adoptingLeases) AdoptGrant(context.Context, Grant) (func(context.Context) error, error) {
+	return func(context.Context) error { return nil }, nil
 }
