@@ -187,6 +187,23 @@ type Spec struct {
 	// Labels are the engine's own, round-tripped verbatim. They are the
 	// RECOVERY KEY: an engine that lost a box's id finds it with Host.List.
 	Labels map[string]string `json:"labels,omitempty"`
+
+	// ScratchMax bounds the box's on-disk scratch (bwrap: its /tmp and
+	// overlay uppers; docker: its /tmp tmpfs), in bytes (scratch.go). 0:
+	// the host's LocalHostConfig.ScratchMax; negative: none. A bwrap box's
+	// is MEASURED by its LocalHost, which releases a box found over it
+	// (event disk.scratch-over); docker's is a hard tmpfs size. Command
+	// refuses one (no host samples it), and so does a lima box (its
+	// scratch is the guest's).
+	ScratchMax int64 `json:"scratch_max,omitempty"`
+	// TmpfsMax is the size of each tmpfs the box gets ($HOME, /run, the
+	// hidden dirs, Spec.Hide; a docker box's /run/isolation), in RAM. 0:
+	// the host's LocalHostConfig.TmpfsMax, else min(ScratchMax, 1 GiB),
+	// else 1 GiB; negative: unsized.
+	TmpfsMax int64 `json:"tmpfs_max,omitempty"`
+	// scratchRoot is the host's ScratchDir, set by a LocalHost on the Spec
+	// a driver starts ("" = the default): never on the wire.
+	scratchRoot string
 }
 
 // Redacted is s without what a listing must not show: Env, SecretRefs
@@ -343,6 +360,13 @@ type Health struct {
 	// tainted host refuses Acquire, naming them, until a person clears
 	// them. The full Taint, with its report, is through host.taints.
 	Tainted []string `json:"tainted,omitempty"`
+	// Disk is each watched file system and the budgeted caches on it, as
+	// their last background measure left them (disk.go): a Health call
+	// is statfs only, never a walk.
+	Disk []DiskUsage `json:"disk,omitempty"`
+	// Warnings are the host's disk gaps a person acts on: a writable named
+	// mount with no Cache budget, a bwrap that cannot size a tmpfs.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // Host is one machine's isolations: capacity, then boxes. A host agent

@@ -50,6 +50,10 @@ type Started struct {
 	// read the host's own name would wave through a ref the box agent
 	// takes as its loopback, and dial it ungated.
 	Hostname string
+	// scratchDir is the box's on-disk scratch on the host (bwrap's), for
+	// the LocalHost's ScratchMax sample (scratch.go); "" for a kind whose
+	// scratch is not the host's to measure.
+	scratchDir string
 }
 
 var (

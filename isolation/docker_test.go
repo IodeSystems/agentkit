@@ -375,7 +375,8 @@ func TestTheDockerArgvBindsOnlyWhatTheSpecNames(t *testing.T) {
 	if !slices.Equal(mounts, want) {
 		t.Errorf("binds\n got %q\nwant %q", mounts, want)
 	}
-	if !slices.Contains(tmpfs, filepath.Join(tree, "secret")+":rw,nosuid,nodev") {
+	// Every tmpfs is sized (scratch.go): a Hide's at the default 1 GiB.
+	if !slices.Contains(tmpfs, filepath.Join(tree, "secret")+":rw,nosuid,nodev,size=1073741824") {
 		t.Errorf("Hide is not a tmpfs over the bind: %q", tmpfs)
 	}
 	if !slices.Equal(envs, []string{"A=1", "B=2", "A=3", boxEnvKeys + `=["A","B"]`}) {

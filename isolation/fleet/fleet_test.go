@@ -931,3 +931,30 @@ func TestTTLAndNoWaitReachTheMemberThroughTheFleet(t *testing.T) {
 		t.Fatalf("%d member boxes, want 2", len(boxes))
 	}
 }
+
+// A member below a disk floor refuses an Acquire as at capacity
+// (*AtCapacityError "disk:<path>"): placement moves on to the next member
+// rather than failing, and the full member takes nothing until its hint.
+func TestAMemberBelowADiskFloorIsSkippedNotFailed(t *testing.T) {
+	att := &keyed{}
+	f := newFixture(t, []Pool{{Name: "bare", Provider: Static(nil), Attestor: att}}, nil)
+	f.enroll(att, "a", memberOpt{pool: "bare", fake: isolation.KindLandlock, disk: isolation.DiskPolicy{MinFree: 1 << 62, Sweep: -1}})
+	f.enroll(att, "b", memberOpt{pool: "bare", fake: isolation.KindLandlock})
+	spec := isolation.Spec{Kind: isolation.KindLandlock, Reuse: isolation.ReuseOwner, After: isolation.AfterWipe, Orphan: -1}
+	b, _, err := f.m.Acquire(t.Context(), spec)
+	if err != nil {
+		t.Fatalf("an Acquire with one member at a disk floor: %v", err)
+	}
+	defer b.Close()
+	if !strings.HasPrefix(b.ID(), "b/") {
+		t.Fatalf("placed on %s", b.ID())
+	}
+	spec.Target = "member:a"
+	if _, _, err := f.m.Acquire(t.Context(), spec); err == nil || !strings.Contains(err.Error(), "below a disk floor") {
+		t.Fatalf("a targeted Acquire on the full member: %v", err)
+	}
+	h, _ := f.m.Health(t.Context())
+	if !slices.ContainsFunc(h.Disk, func(d isolation.DiskUsage) bool { return strings.HasPrefix(d.Path, "a:") }) {
+		t.Errorf("the fleet's Health has no disk of member a: %+v", h.Disk)
+	}
+}

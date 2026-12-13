@@ -135,6 +135,9 @@ type dockerDriver struct {
 	env []string
 	// stateDir holds the instance lock ("" = dockerStateDir()).
 	stateDir string
+	// pruneScope, when set (tests), is one more label every object a
+	// prune lists must carry (dockerprune.go).
+	pruneScope string
 
 	pmu    sync.Mutex
 	cached *Probe
@@ -842,9 +845,26 @@ func dockerBinds(spec Spec, agent string) []string {
 		a = append(a, "--mount", m)
 	}
 	for _, h := range spec.Hide {
-		a = append(a, "--tmpfs", h+":rw,nosuid,nodev")
+		a = append(a, "--tmpfs", h+":rw,nosuid,nodev"+tmpfsOpt(tmpfsSize(spec)))
 	}
 	return a
+}
+
+// tmpfsOpt is a docker --tmpfs size option, "" for unsized.
+func tmpfsOpt(n int64) string {
+	if n <= 0 {
+		return ""
+	}
+	return ",size=" + strconv.FormatInt(n, 10)
+}
+
+// dockerScratchSize is a docker box's /tmp size: its scratch, so
+// ScratchMax, else the tmpfs size (scratch.go).
+func dockerScratchSize(spec Spec) int64 {
+	if spec.ScratchMax > 0 {
+		return spec.ScratchMax
+	}
+	return tmpfsSize(spec)
 }
 
 // dockerCreateArgs is the box container's `docker create` argv after the
@@ -862,7 +882,8 @@ func dockerCreateArgs(spec Spec, name, holder, agent string, labels []string) ([
 	}
 	a = append(a, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--log-driver", "none", "--user", "0:0")
 	a = append(a, labels...)
-	a = append(a, "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777", "--tmpfs", "/run/isolation:rw,nosuid,nodev,mode=0755")
+	a = append(a, "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777"+tmpfsOpt(dockerScratchSize(spec)),
+		"--tmpfs", "/run/isolation:rw,nosuid,nodev,mode=0755"+tmpfsOpt(tmpfsSize(spec)))
 	a = append(a, dockerLimitArgs(spec.Limits)...)
 	if spec.CgroupParent != "" {
 		slice, err := dockerSlice(spec.CgroupParent)

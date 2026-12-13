@@ -89,6 +89,12 @@ type NamedMount struct {
 	// basis for cache.no-poison, never Probed: a box's env can turn
 	// content verification off.
 	Verified string `json:"verified,omitempty"`
+	// Cache budgets the mount's directory (design §14, disk.go): the sweep
+	// trims it by its Kind's rule, and under a disk floor. Its Src is
+	// checked at NewLocalHost (absolute, clean, this uid's directory, not
+	// /, $HOME or the scratch or state dir). nil: never trimmed, and a
+	// writable one is a Health warning.
+	Cache *CacheBudget `json:"cache,omitempty"`
 }
 
 // MountScope is how a named mount is keyed.

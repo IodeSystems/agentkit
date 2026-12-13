@@ -78,10 +78,17 @@ type AtCapacityError struct {
 	Name       string        `json:"name"`
 	RetryAfter time.Duration `json:"retry_after,omitempty"`
 	Position   int           `json:"position,omitempty"`
+	// Reason, when set, is the whole of what to tell a person, shown as
+	// is (a disk floor: "the disk holding <path> has 3% free (floor 5%);
+	// free space or set Disk.MinFreePct"). Name is then "disk:<path>".
+	Reason string `json:"reason,omitempty"`
 }
 
 func (e *AtCapacityError) Error() string {
 	msg := "isolation: resource " + e.Name + " is at capacity"
+	if e.Reason != "" {
+		msg = "isolation: " + e.Reason
+	}
 	if e.Position > 0 {
 		msg += fmt.Sprintf(" (position %d in its queue)", e.Position)
 	}

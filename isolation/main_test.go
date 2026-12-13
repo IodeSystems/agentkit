@@ -9,10 +9,18 @@ import (
 	"testing"
 )
 
+// testScratchRootEnv hands the run's scratch root to its children.
+const testScratchRootEnv = "ISOLATION_TEST_SCRATCH_ROOT"
+
 // TestMain lets the test binary be the box agent: Driver.Start runs
 // `<agent> box`, and the tests pass os.Args[0] as the agent, so no binary
 // is built.
 func TestMain(m *testing.M) {
+	if r := os.Getenv(testScratchRootEnv); r != "" {
+		// A child of this run (a lima guest's box-agent mode) keeps the
+		// run's scratch root: no real one is ever made.
+		defaultScratchRoot = func() string { return r }
+	}
 	if sc := os.Getenv(fakeDockerEnv); sc != "" {
 		// The docker CLI, faked (docker_test.go): a scenario's daemon.
 		os.Exit(fakeDocker(sc, os.Args[1:]))
@@ -75,7 +83,18 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
+	// No test makes, reaps or measures a real scratch dir: every box's
+	// scratch, and every LocalHost's default ScratchDir, is under this
+	// run's own temp dir (scratch.go).
+	scratchRoot, err := os.MkdirTemp("", "isolation-test-scratch-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "scratch root:", err)
+		os.Exit(1)
+	}
+	defaultScratchRoot = func() string { return scratchRoot }
+	os.Setenv(testScratchRootEnv, scratchRoot)
 	code := m.Run()
+	_ = removeScratch(scratchRoot)
 	dockerTestCleanup() // the images and files the docker tests made
 	os.Exit(code)
 }

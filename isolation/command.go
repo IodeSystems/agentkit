@@ -95,6 +95,12 @@ func Command(ctx context.Context, spec Spec, ex ExecSpec) (*OneShot, error) {
 		return nil, err
 	}
 	spec.Kind = res.Kind
+	// A bwrap one-shot's scratch is on disk: below the floor of its file
+	// system it is refused (*AtCapacityError, ErrAtCapacity), statfs only
+	// (diskhost.go).
+	if err := oneShotDiskCheck(res.Kind, spec); err != nil {
+		return nil, err
+	}
 	one, err := driverOf(res.Kind).Command(ctx, spec, ex)
 	if err != nil {
 		return nil, err

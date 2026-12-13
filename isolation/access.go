@@ -281,6 +281,9 @@ type Event struct {
 	// Resource is a resource.* event's subject (resource.go): which
 	// resource, its usage, its place in a queue, an expiry. Never a secret.
 	Resource *ResourceNotice `json:"resource,omitempty"`
+	// Disk is a disk.* event's subject (disk.go): disk.trim, disk.reap,
+	// disk.scratch-over, disk.prune.
+	Disk *DiskNotice `json:"disk,omitempty"`
 }
 
 // Conn is a proxied connection: a net.Conn whose addresses are the box
