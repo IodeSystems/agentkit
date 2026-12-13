@@ -723,6 +723,8 @@ type limaBox struct {
 	pw     *io.PipeWriter
 	stderr *tailBuf
 
+	// grace is limaKillGrace when the box started.
+	grace    time.Duration
 	inOnce   sync.Once
 	killOnce sync.Once
 	exited   chan struct{} // limactl was waited
@@ -739,25 +741,45 @@ type limaBox struct {
 // closeStdin ends the box: the helper reads EOF.
 func (b *limaBox) closeStdin() { b.inOnce.Do(func() { _ = b.stdin.Close() }) }
 
-// killGroup kills limactl and its ssh (Setpgid: one group).
+// killGroup kills limactl and its ssh (Setpgid: one group). The group,
+// not only limactl: an ssh that outlived it would hold the stream open,
+// and Wait with it. A group outlives its leader while a member lives, and
+// its id is not reused while it does; once the stream is drained and
+// limactl waited, nothing of it is left to kill.
 func (b *limaBox) killGroup() {
+	if b.ended() {
+		return
+	}
+	_ = syscall.Kill(-b.cmd.Process.Pid, syscall.SIGKILL)
+}
+
+// ended is limactl waited and its stream drained.
+func (b *limaBox) ended() bool {
 	select {
 	case <-b.exited:
 	default:
-		_ = syscall.Kill(-b.cmd.Process.Pid, syscall.SIGKILL)
+		return false
+	}
+	select {
+	case <-b.demuxed:
+		return true
+	default:
+		return false
 	}
 }
 
-// kill closes the helper's stdin, and kills limactl if the helper has not
-// ended within limaKillGrace. It does not block: Wait does.
+// kill closes the helper's stdin, and kills limactl's group if the box
+// has not ended within limaKillGrace. It does not block: Wait does.
 func (b *limaBox) kill() error {
 	b.closeStdin()
 	b.killOnce.Do(func() {
 		go func() {
-			t := time.NewTimer(limaKillGrace)
+			t := time.NewTimer(b.grace)
 			defer t.Stop()
+			done := make(chan struct{})
+			go func() { _ = b.wait(); close(done) }()
 			select {
-			case <-b.exited:
+			case <-done:
 			case <-t.C:
 				b.killGroup()
 			}
@@ -954,7 +976,7 @@ func (d *limaDriver) Start(ctx context.Context, spec Spec, _ string) (*Started, 
 		return nil, err
 	}
 	pr, pw := io.Pipe()
-	b := &limaBox{cmd: cmd, stdin: inW, pr: pr, pw: pw, stderr: &tailBuf{max: 8 << 10},
+	b := &limaBox{cmd: cmd, stdin: inW, pr: pr, pw: pw, stderr: &tailBuf{max: 8 << 10}, grace: limaKillGrace,
 		exited: make(chan struct{}), demuxed: make(chan struct{}), started: make(chan limaStart, 1)}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, b.stderr
 	if err := cmd.Start(); err != nil {

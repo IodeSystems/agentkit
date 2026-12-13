@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The lima tests run everywhere through a fake limactl: the test binary
@@ -150,6 +151,13 @@ func limaGuestTestMode() error {
 	os.Unsetenv(limaGuestModeEnv)
 	if mode == "" {
 		return LimaGuestRun(os.Stdin, os.Stdout)
+	}
+	if mode == "hang" {
+		// A helper that starts and then never ends: it ignores its stdin
+		// closing, and blocks until it is killed.
+		io.WriteString(os.Stdout, limaMagic)
+		(&limaFrames{w: os.Stdout}).json(limaFrameStart, limaStart{Arch: runtime.GOARCH, Hostname: "hang"})
+		select {}
 	}
 	pr, pw := io.Pipe()
 	done := make(chan error, 1)
@@ -634,6 +642,30 @@ func TestAGuestThatSendsNoReportIsNotCheckedNotClean(t *testing.T) {
 	}
 	if ts, _ := h.Taints(t.Context()); len(ts) != 0 {
 		t.Errorf("an unchecked release tainted: %+v", ts)
+	}
+}
+
+func TestAHelperThatIgnoresTheClosedLinkIsKilledAfterTheGrace(t *testing.T) {
+	old := limaKillGrace
+	limaKillGrace = 100 * time.Millisecond
+	t.Cleanup(func() { limaKillGrace = old })
+	f := newLimaFake(t, "running", LimaConfig{})
+	f.d.env = append(f.d.env, fakeLimaEnv+"_GUEST=hang")
+	st, err := f.d.Start(t.Context(), Spec{Tree: f.writable}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Hostname != "hang" || st.Provided.Arch != runtime.GOARCH {
+		t.Errorf("started: %+v", st)
+	}
+	_ = st.Kill()
+	// Wait returns once limactl is waited AND its stream drained: the
+	// helper holds that stream and never ends on its own, so only the
+	// group's kill gets here.
+	_ = st.Wait()
+	rep, err := st.Release()
+	if err == nil || errors.Is(err, ErrDirty) || !slices.Equal(rep.NotChecked, AllChecks) || !strings.Contains(rep.Errors[0], "without a cleanup report") {
+		t.Errorf("a killed helper: %v %+v", err, rep)
 	}
 }
 
