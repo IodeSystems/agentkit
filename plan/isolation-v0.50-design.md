@@ -1778,6 +1778,103 @@ DockerConfig.{Prune *CacheBudget; PruneBuildCache bool}
   labeled images past MaxAge or over MaxBytes (rmi without -f); build cache only with PruneBuildCache.
 - Tests: disk_test.go, dockerprune_test.go (fake CLI + real daemon), fleet TestAMemberBelowADiskFloorIsSkippedNotFailed.
 
+## 16. Storage media per use (as built; Carl, 2026-12-13: a per-use Medium in v0.50, Postgres as an EXAMPLE resource)
+
+Motivation: a test database, a build's scratch or a cache is often faster and cheaper in RAM, and a consumer must be
+able to say so per use without the library ever putting a byte in RAM it was not asked to, or on disk when RAM was
+asked. dun's and corrallm's review requirements are binding and each is listed with where it is met. Files:
+medium.go (the type, the rules, the runtime dir, the memory dir), resourcedata.go (resource data dirs), small hunks
+in bwrap.go, docker.go, disk.go, diskhost.go, host.go, hostwire.go, workspaces.go, resourcehost.go,
+resourcestate.go, cgroup.go; examples/resources/postgres/.
+
+```go
+type Medium string // MediumDisk ("disk"; "" = it, the default) | MediumMemory ("memory")
+Spec.ScratchMedium Medium             // the box's /tmp (+ overlay uppers where sizable)
+WorkspaceSpec.Medium Medium           // its tmp and default Dir
+NamedMount.Medium Medium              // memory = a dir under $XDG_RUNTIME_DIR
+Manifest.{DataDir bool; DataMedium Medium; DataDiskOnly bool}
+type ResourceData struct{ Medium Medium; DiskOnly bool }
+type ResourceDataProvider interface{ DataDir() (ResourceData, bool) } // optional, by type assertion
+ResourceRequest.{DataDir string; Medium Medium}                      // verb input data_dir, medium
+Resource.Medium, ResourceAcquireOptions.Medium Medium                 // overrides; on the wire (hostParams.Medium)
+type BoxMemory struct{ Dir string; Size int64; Refused string }       // BoxAgentConfig.{ScratchMedium; Memory *BoxMemory}
+Usage.Media map[Medium]Metric   // disk: the scratch walked now (Box.Usage); memory: cgroup memory.stat shmem
+Health.Media map[Medium]int64   // the budgeted caches' bytes by medium (memory named mounts: the HOST's)
+DiskUsage.Medium, CacheUsage.Medium Medium
+```
+
+Rules (requirements 1-7):
+1. Memory is opt-in everywhere; "" is disk for a scratch, a named mount, a data dir default. A workspace's "" is
+   the box's scratch medium (disk unless the BOX chose memory), so the opt-in is still the caller's; an explicit
+   MediumDisk in a memory-scratch box is refused. BEHAVIOR CHANGE: a docker box's /tmp was a container tmpfs (RAM)
+   by default; it is now `<ScratchDir>/box-*/tmp` on disk, bound in (made 1777, locked, reaped, sampled against
+   ScratchMax, removed and counted in ScratchBytes at release), so "disk is the default" is true for docker too.
+   The driver's own probe boxes keep a sized container tmpfs.
+2. No silent fallback: a memory use that cannot be had is an `*UnavailableError` whose Reason names "medium memory"
+   and why: host/landlock (no tmpfs of their own), bwrap with no `--size`, a bwrap memory scratch with Overlays
+   (`--tmp-overlay` is bwrap's only memory upper and takes no size), lima's /run (the guest bwrap's size is not the
+   host's to see), no runtime dir, a host provider's memory data dir, lima with a memory named mount.
+3. Every memory tmpfs has a hard size of its own, cgroup or not: memory scratch = ScratchMax else the tmpfs size
+   (TmpfsMax, default min(ScratchMax, 1 GiB) else 1 GiB); the memory dir (/run/isolation/mem on the box's /run
+   tmpfs, or the memory /tmp) = that size. An unsized one (TmpfsMax < 0 with no ScratchMax, bwrap < 0.9) is
+   refused. The box agent re-checks before a memory workspace (statfs: a tmpfs, total <= size + a page): a driver
+   that forgot the size is caught, not trusted. Audit of the box tmpfs that are NOT media: $HOME, /run, the hidden
+   dirs, Spec.Hide, the GPU card list (bwrap), /run/isolation and Hide (docker) are sized TmpfsMax; they are unsized
+   only by a Spec's explicit TmpfsMax < 0 or a bwrap without --size (a Health warning since §15), and no memory
+   medium is ever placed on one then. bwrap overlays always have disk uppers (§15); `--tmp-overlay` is never emitted.
+4. ENOSPC, never the OOM killer: with Limits.MemoryMax, a memory medium is refused unless
+   `size <= MemoryMax - max(256 MiB, MemoryMax/10)` (memoryFits; nothing fits under 256 MiB). Checked per tmpfs at
+   Acquire (scratch) and at the memory dir (BoxMemory.Refused). limits.cgroup's Basis (bwrap and docker probes)
+   states the claim AND its gap: per tmpfs, not summed over the box's other tmpfs.
+5. Memory named mount: Src under $XDG_RUNTIME_DIR (resolved, must be a tmpfs), made 0700 by the host; a Cache budget
+   is REQUIRED, with MaxBytes > 0 and <= half the runtime dir's tmpfs (refused naming the path and its size), and a
+   per-entry kind (go-build, generic-lru: a whole kind is never cleared for pressure, §15, so the floor could not be
+   kept). The trimmer keeps `max(64 MiB, 25%)` free on that file system (diskManager.floorFor), beyond MaxBytes and
+   the disk floor; below it Acquire refuses (`AtCapacityError`, text naming the session's sockets) and the pressure
+   trim runs. bwrap's probe Detail: `memory.runtime_dir`, `memory.runtime_dir_size`, `memory.linger`. Health warns
+   with `loginctl enable-linger` when linger is off: the mount lives until the last logout (until reboot with linger).
+6. Charging: a tmpfs page is charged to the cgroup that first touched it and stays there (a zombie memcg) after the
+   box ends. A memory scratch dies with the box's mount namespace; a memory named mount's bytes are the HOST's in
+   Health.Media, never a box's. Usage.Media[memory] is the box cgroup's shmem (its tmpfs and shm pages).
+7. Where memory comes from: bwrap `--size N --tmpfs /tmp` (host RAM); docker `--tmpfs /tmp:...,size=N` (the
+   container's, host RAM); lima: the guest's bwrap does the same in GUEST RAM, counted against the VM; lima's
+   ScratchMax is taken for a memory scratch (a tmpfs size), still refused for a disk one.
+
+Resource data dirs (resourcedata.go): a provider that asks for one gets it per acquire on its default medium unless
+the caller's Medium overrides; DiskOnly refuses memory with ErrDenied naming disk-only; a Medium for a provider with
+no data dir is refused. Host provider: disk only, `<StateDir>/resource-data/<key>` (0700), persisted in the handle's
+entry (resEntry.DataDir), removed after Release/Destroy, the reaper's and ClearTaint's included; memory refused (the
+host's only unprivileged RAM is the shared runtime dir, and a provider's data has no budget the trimmer may cut).
+Box manifest: disk `/tmp/.isolation-res/<name>` (refused in a memory-scratch box), memory
+`<BoxMemory.Dir>/res/<name>`; the verb makes it (box code), the library removes it at release.
+
+Postgres (examples/resources/postgres/, package main, stdlib + isolation): one binary `postgres-resource
+<variant>` speaking the manifest verbs, three box manifests: `manifest.json` durable (THE DEFAULT, stock settings,
+DataDiskOnly), `memory.manifest.json` (DataMedium memory: dies with the lease, fsync off), `unsafe-fast.manifest.json`
+(disk, fsync/synchronous_commit/full_page_writes off; its `durability` field says in capitals that a crash corrupts
+the database; never the default). The host's own binaries ($PG_BIN, PATH, /usr/lib/postgresql/<v>/bin), 127.0.0.1
+only, no unix socket, trust auth, dynamic_shared_memory_type mmap, the server in its own session so it outlives the
+verb. Tests skip with no initdb/postgres (nothing downloaded or pulled); the in-box test re-uses the test binary as
+the box agent and the verb, so nothing is built.
+
+Tests (medium_test.go): TestAMemoryScratchAKindCannotGiveIsRefusedNotPutOnDisk,
+TestABwrapMemoryScratchIsATmpfsInPlaceOfTheDiskBind, TestAMemoryScratchIsSizedWithNoCgroupAndFullIsENOSPC,
+TestAnUnsizedMemoryTmpfsIsRefusedWithOrWithoutACgroup, TestADockerDiskScratchIsAHostBindNotATmpfs,
+TestADockerBoxsTmpIsDiskByDefaultAndASizedTmpfsInMemory, TestAMemoryMediumMustLeaveMemoryMaxItsHeadroom,
+TestAMemoryMountOverHalfTheRuntimeDirIsRefusedNamingIt, TestAMemoryMountWithoutItsBoundsIsRefused,
+TestLingerOffIsAHealthHint, TestTheTrimmerKeepsAFreeFloorOnTheRuntimeDir, TestLimaRefusesAMemoryNamedMount,
+TestADiskOnlyProviderRefusesMemory, TestAHostProviderGetsADiskDataDirAndNoMemoryOne,
+TestTheBoxAgentRefusesAMemoryDirThatIsNotSized, TestAMemoryWorkspaceIsOnTheBoxsSizedTmpfs,
+TestTheResourceMediumCrossesTheWire; examples/resources/postgres: TestTheManifestsLoadAndStateTheirDurability,
+TestHostileParamsAreRefused, TestTheVerbsRunAServerAndDestroyLeavesNothing, TestTheMemoryVariantRunsInABoxOnItsTmpfs.
+Mutations (each failed a test, reverted, diff clean): memory falling back to disk (bwrap size 0; the kind check),
+an unsized memory scratch (no refusal; no --size in argv), the headroom removed and not applied, the half check, the
+memory floor, disk-only accepting memory, a host memory data dir, lima taking a memory mount, the agent's statfs
+check, docker's disk scratch back to a tmpfs.
+
+Open (not built): a host provider's memory data dir with a budget of its own; a sized memory overlay upper on bwrap;
+summing a box's tmpfs against MemoryMax.
+
 ## 17. Manager-driven member upgrade (as built; Carl, v0.50.0)
 
 The Manager supplies a member's new binary and triggers the swap and restart; the MEMBER decides, on its own
@@ -1846,6 +1943,7 @@ boxagent.go, access.go, cmd/box-agent.
   box's watch from its last event seq, orphan bounds re-armed, disk holds re-taken. Jobs and output rings are the
   box agent's and never notice; a manager re-reads a job by offset (`Job(id, from, w)`), as after a Reattach.
   Owners and pending ends carried, so each manager's session comes back as after a Detach (adopted at hello).
+  The box's media (§16: its BoxMemory and disk scratch path) are carried in BoxHandover (`mem`, `disk_scratch`).
 - Coming back: the successor owes the outcome to the upgrading link's next hello (record's link key); once that
   hello is answered the record and the backup are removed and the Manager's waiter gets the report. No answered
   hello within ComeBack (the successor's own timer, from the swap): restore the backup (rename), record phase

@@ -67,8 +67,19 @@ func TestAThawedHandoverKeepsTheJobAndItsWholeOutput(t *testing.T) {
 	if len(ho.Boxes) != 1 || ho.Boxes[0].ID != id || len(ho.Boxes[0].Driver) == 0 {
 		t.Fatalf("handover: %+v", ho.Boxes)
 	}
-	if _, err := json.Marshal(ho); err != nil {
+	enc, err := json.Marshal(ho)
+	if err != nil {
 		t.Fatalf("a handover must be JSON: %v", err)
+	}
+	var back Handover
+	if err := json.Unmarshal(enc, &back); err != nil || len(back.Boxes) != 1 {
+		t.Fatalf("a handover's JSON: %v", err)
+	}
+	h.mu.Lock()
+	want := h.boxes[id]
+	h.mu.Unlock()
+	if back.Boxes[0].Mem != want.mem || back.Boxes[0].DiskScratch != want.diskScratch {
+		t.Fatalf("the box's media across the handover: %+v %q, want %+v %q", back.Boxes[0].Mem, back.Boxes[0].DiskScratch, want.mem, want.diskScratch)
 	}
 	if err := h.Thaw(ho); err != nil {
 		t.Fatal(err)

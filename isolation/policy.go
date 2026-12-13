@@ -98,6 +98,16 @@ type NamedMount struct {
 	// /, $HOME or the scratch or state dir). nil: never trimmed, and a
 	// writable one is a Health warning.
 	Cache *CacheBudget `json:"cache,omitempty"`
+	// Medium is where Src is (medium.go): "" or MediumDisk, a directory
+	// the owner provisions; MediumMemory, a directory under
+	// $XDG_RUNTIME_DIR (made by the host if absent), RAM shared with the
+	// login session's sockets, so it REQUIRES a Cache budget whose
+	// MaxBytes is at most half that tmpfs, and the trimmer keeps a free
+	// floor there (max(64 MiB, 25%)). It lives until the user's last
+	// logout, or until reboot with linger (Health hints `loginctl
+	// enable-linger` when linger is off). Its bytes are counted against
+	// the host, never a box. Lima refuses one.
+	Medium Medium `json:"medium,omitempty"`
 }
 
 // MountScope is how a named mount is keyed.
@@ -188,6 +198,9 @@ func checkNamedMount(name string, m NamedMount) error {
 	}
 	if m.Dst != "" && !filepath.IsAbs(m.Dst) {
 		return fmt.Errorf("Dst %q is not an absolute path", m.Dst)
+	}
+	if err := checkMedium("Medium", m.Medium); err != nil {
+		return err
 	}
 	switch {
 	case m.Scope == "":

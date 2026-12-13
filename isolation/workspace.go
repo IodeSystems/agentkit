@@ -141,6 +141,14 @@ type WorkspaceSpec struct {
 	// ErrNotImplemented today.
 	Parent string            `json:"parent,omitempty"`
 	Labels map[string]string `json:"labels,omitempty"`
+	// Medium is where the workspace's tmp and default Dir live
+	// (medium.go): "" is the box's scratch (on disk unless the box itself
+	// chose Spec.ScratchMedium memory); MediumDisk refuses a box with no
+	// disk scratch; MediumMemory is the box's memory dir (BoxMemory: its
+	// memory /tmp, else its sized /run tmpfs), checked by the box agent to
+	// be a tmpfs no bigger than the host said. An explicit Dir is the
+	// tree's, on the tree's medium: Medium memory with a Dir is refused.
+	Medium Medium `json:"medium,omitempty"`
 }
 
 // WorkspaceInfo is a workspace as a listing shows it.

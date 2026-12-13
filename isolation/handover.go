@@ -84,19 +84,23 @@ const handoverVersion = 1
 
 // BoxHandover is one box in a Handover.
 type BoxHandover struct {
-	ID           string          `json:"id"`
-	Spec         Spec            `json:"spec"`
-	Provided     Provided        `json:"provided"`
-	Owner        string          `json:"owner,omitempty"`
-	Via          string          `json:"via,omitempty"`
-	Created      time.Time       `json:"created"`
-	Hostname     string          `json:"hostname,omitempty"`
-	TreeResolved string          `json:"tree_resolved,omitempty"`
-	Pushed       []TreeRef       `json:"pushed,omitempty"`
-	Gone         []string        `json:"gone,omitempty"`
-	Seen         int64           `json:"seen"`
-	Driver       json.RawMessage `json:"driver"`
-	Link         linkState       `json:"link"`
+	ID           string    `json:"id"`
+	Spec         Spec      `json:"spec"`
+	Provided     Provided  `json:"provided"`
+	Owner        string    `json:"owner,omitempty"`
+	Via          string    `json:"via,omitempty"`
+	Created      time.Time `json:"created"`
+	Hostname     string    `json:"hostname,omitempty"`
+	TreeResolved string    `json:"tree_resolved,omitempty"`
+	Pushed       []TreeRef `json:"pushed,omitempty"`
+	Gone         []string  `json:"gone,omitempty"`
+	Seen         int64     `json:"seen"`
+	// Mem and DiskScratch are the box's media (medium.go): its memory dir
+	// and its disk scratch in the box, for a resource's data dir.
+	Mem         BoxMemory       `json:"mem"`
+	DiskScratch string          `json:"disk_scratch,omitempty"`
+	Driver      json.RawMessage `json:"driver"`
+	Link        linkState       `json:"link"`
 	// Fds are where the successor finds the box's descriptors: the link's
 	// read end, its write end, then the driver's files. Set by Exec.
 	Fds []int `json:"fds,omitempty"`
@@ -333,7 +337,7 @@ wait:
 		}
 		b.mu.Lock()
 		bh := BoxHandover{ID: b.id, Spec: b.spec, Provided: b.pv, Owner: b.owner, Via: b.via, Created: b.created,
-			Hostname: b.hostname, TreeResolved: b.treeResolved, Seen: b.seen.Load(), Driver: fb.dh.rec, Link: fb.ls}
+			Hostname: b.hostname, TreeResolved: b.treeResolved, Seen: b.seen.Load(), Mem: b.mem, DiskScratch: b.diskScratch, Driver: fb.dh.rec, Link: fb.ls}
 		for r := range b.pushed {
 			bh.Pushed = append(bh.Pushed, r)
 		}
@@ -506,7 +510,7 @@ func (h *LocalHost) adoptBox(bh BoxHandover) error {
 	rs := &RemoteScope{mux: newClientMux(), owns: true}
 	rs.conn.Store(&scopeConn{p: resumePeer(link, bh.Link, rs.mux.handle)})
 	b := &localBox{h: h, id: bh.ID, spec: bh.Spec, pv: bh.Provided, owner: bh.Owner, via: bh.Via, created: bh.Created,
-		hostname: bh.Hostname, treeResolved: bh.TreeResolved, st: st, scope: rs, pushed: map[TreeRef]bool{},
+		hostname: bh.Hostname, treeResolved: bh.TreeResolved, mem: bh.Mem, diskScratch: bh.DiskScratch, st: st, scope: rs, pushed: map[TreeRef]bool{},
 		ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}, res: newBoxResHost(), takesRes: h.boxTakesResources(bh.Spec)}
 	for _, r := range bh.Pushed {
 		b.pushed[r] = true

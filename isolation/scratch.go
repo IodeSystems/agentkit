@@ -13,17 +13,23 @@ package isolation
 //   - $HOME, /run, /home, /mnt, /media, /srv, /var/tmp and Spec.Hide are
 //     tmpfs, in RAM, each sized TmpfsMax (bwrap's --size, when this bwrap
 //     has it: probed, and Health says when it does not).
-//   - a docker box's /tmp is a tmpfs of its container (RAM), sized
-//     ScratchMax (else TmpfsMax); its other tmpfs TmpfsMax.
+//   - a docker box's /tmp is the same on-disk scratch, bound into the
+//     container (design §16: it was a container tmpfs in RAM before);
+//     its /run/isolation and Hide are tmpfs sized TmpfsMax.
+//   - Spec.ScratchMedium memory moves /tmp into RAM, by choice: a tmpfs
+//     of the box's own whose size (ScratchMax, else TmpfsMax) is a hard
+//     limit (medium.go).
 //
 // ScratchMax is MEASURED, not a quota: an unprivileged host agent has no
 // per-directory quota on ext4 or btrfs, and a tmpfs would put the scratch
 // back in RAM. A LocalHost samples each bwrap box's scratch (scratchEvery)
 // and RELEASES a box found over it (event disk.scratch-over): a box can
-// overshoot by what it writes in one sample. A docker box's tmpfs size is
-// a hard limit (ENOSPC). Command, with no host to sample, refuses a
-// ScratchMax; a lima box's scratch is in the guest, out of the host's
-// sight, so a Spec.ScratchMax there is refused too.
+// overshoot by what it writes in one sample; a docker box's disk scratch
+// is sampled the same way. A memory scratch's size is a hard limit
+// (ENOSPC). Command, with no host to sample, refuses a disk ScratchMax; a
+// lima box's disk scratch is in the guest, out of the host's sight, so a
+// Spec.ScratchMax there is refused too (a memory one is the guest's
+// tmpfs size, and taken).
 //
 // A leaked scratch (its host agent died before Release) is reaped by the
 // same rule as a dead instance's resources: liveness by flock, never by

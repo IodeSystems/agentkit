@@ -133,14 +133,15 @@ type LocalHostConfig struct {
 	// *mcpmgr.UnauthorizedError.
 	MCPAuth MCPAuth
 
-	// ScratchDir is the root of every bwrap box's on-disk scratch (its
-	// /tmp, overlay uppers; scratch.go). "" = os.UserCacheDir()/
+	// ScratchDir is the root of every bwrap and docker box's on-disk
+	// scratch (its /tmp, overlay uppers; scratch.go). "" = os.UserCacheDir()/
 	// agentkit-isolation. The reaper (leaked scratch of dead boxes, by
 	// their locks) and the disk floor watch it.
 	ScratchDir string
 	// ScratchMax is a box's scratch bound when its Spec sets none
-	// (Spec.ScratchMax): measured for bwrap (a box over it is released),
-	// a tmpfs size for docker; not applied to a lima box. 0: none.
+	// (Spec.ScratchMax): measured on disk (a box over it is released), a
+	// hard tmpfs size for a memory scratch; not applied to a lima box. 0:
+	// none.
 	ScratchMax int64
 	// TmpfsMax is each box tmpfs's size when its Spec sets none
 	// (Spec.TmpfsMax). 0: min(ScratchMax, 1 GiB), else 1 GiB.
@@ -483,7 +484,7 @@ func rootProvided() Provided { return Provided{Kind: KindHost, Arch: runtime.GOA
 
 // initBox sends the box agent its config: before the box is handed out, so
 // its first exec already carries Provided.
-func (h *LocalHost) initBox(ctx context.Context, sc *RemoteScope, pv Provided, secrets []string, files map[string]string, takesRes bool) error {
+func (h *LocalHost) initBox(ctx context.Context, sc *RemoteScope, pv Provided, secrets []string, files map[string]string, takesRes bool, med Medium, mem BoxMemory) error {
 	c := h.cfg.Box
 	c.Provided = pv
 	c.Secrets = append(slices.Clone(c.Secrets), secrets...)
@@ -496,6 +497,8 @@ func (h *LocalHost) initBox(ctx context.Context, sc *RemoteScope, pv Provided, s
 	}
 	c.Scratch = boxScratchOf(pv.Kind) // where its workspaces live
 	c.Resources = takesRes            // its facts directory (resourceagent.go)
+	// Its media (medium.go): where a memory workspace may go.
+	c.ScratchMedium, c.Memory = mediumOf(med), &mem
 	return sc.Peer().Call(ctx, "box.init", c, nil)
 }
 
@@ -556,6 +559,10 @@ type localBox struct {
 	// takesRes: the box has a facts directory (boxTakesResources), so it
 	// can take a resource.
 	takesRes bool
+	// mem is the box's memory dir and diskScratch its disk scratch in the
+	// box ("" none), for a resource's data dir (medium.go).
+	mem         BoxMemory
+	diskScratch string
 	// gpus is the cards the box holds (gpu.go).
 	gpus []GPUHold
 	// seen is the next event Seq the watch wants: carried by a handover.
@@ -869,7 +876,8 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 			}
 		}
 	}
-	if err := h.initBox(ctx, scope, pv, secEnv, secFiles, takesRes); err != nil {
+	mem := boxMemoryOf(res.Kind, start)
+	if err := h.initBox(ctx, scope, pv, secEnv, secFiles, takesRes, start.ScratchMedium, mem); err != nil {
 		_ = scope.Close()
 		_ = st.Kill()
 		_ = st.Wait()
@@ -878,7 +886,8 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	}
 	b := &localBox{h: h, id: id, spec: spec, pv: pv, owner: who.ID, via: viaFrom(ctx).ID, created: time.Now(), hostname: st.Hostname,
 		st: st, scope: scope, pushed: map[TreeRef]bool{}, handles: 1,
-		ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}, res: newBoxResHost(), takesRes: takesRes, gpus: gholds, diskHold: dhold}
+		ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}, res: newBoxResHost(), takesRes: takesRes, gpus: gholds, diskHold: dhold,
+		mem: mem, diskScratch: diskScratchOf(res.Kind, start)}
 	keptHold = true // the box's release lets it go
 	if st.OnNetEvent != nil {
 		st.OnNetEvent(func(ev Event) {
@@ -1463,6 +1472,13 @@ func (x *boxHandle) SetLimits(ctx context.Context, l Limits) error { return x.b.
 func (x *boxHandle) Usage(ctx context.Context) (Usage, error) {
 	u := x.b.info().Usage
 	u.Resources = x.b.h.resourceUsage(ctx, x.b)
+	if d := x.b.st.scratchDir; d != "" {
+		// Walked now: Box.Usage is asked for, a listing never walks.
+		if u.Media == nil {
+			u.Media = map[Medium]Metric{}
+		}
+		u.Media[MediumDisk] = Metric{Value: dirBytes(d), Prov: MetricMeasured}
+	}
 	gpuUsage(ctx, x.b.h.gpu, x.b.gpus, x.b.st.Pids, &u)
 	return u, nil
 }
