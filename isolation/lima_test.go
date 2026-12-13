@@ -293,7 +293,7 @@ func (f *limaFake) noWrites(t *testing.T) {
 func TestALimaProbeIsTheGuestsBwrapWithLimasVersion(t *testing.T) {
 	f := newLimaFake(t, "running", LimaConfig{})
 	p := f.d.Probe()
-	bw := bwrapDriver{}.Probe()
+	bw := withSyscallProbe(bwrapDriver{}.Probe()) // the guest adds its kernel's filter support
 	if !bw.Available {
 		// The guest is this machine: its bwrap's gap (or, on a Mac, its
 		// OS) is the guest's.
@@ -510,7 +510,7 @@ func TestTheGuestProbeModeWritesTheBwrapProbe(t *testing.T) {
 	if err := json.Unmarshal(out, &gp); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
-	bw := bwrapDriver{}.Probe()
+	bw := withSyscallProbe(bwrapDriver{}.Probe())
 	if gp.Probe.Kind != KindBwrap || gp.Probe.Available != bw.Available || gp.Arch != runtime.GOARCH || gp.OS != runtime.GOOS || !slices.Equal(gp.Probe.Guarantees, bw.Guarantees) {
 		t.Errorf("probe mode: %+v", gp)
 	}

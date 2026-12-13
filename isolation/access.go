@@ -143,6 +143,11 @@ const (
 	// (Target the member), and of the member's Ceiling (Target the
 	// version; TargetLabels from, to, os, arch, mode, allow_downgrade).
 	OpUpgrade = "host.upgrade"
+	// OpSyscallsLoosen: a layer or mode change that loosens a live box's
+	// system-call filter (Host.UpdateSyscalls; Box and Target the box).
+	// The owner is never asked; anyone else is Sideways, so it fails
+	// closed without a grant. Tightening needs only the box.
+	OpSyscallsLoosen = "box.syscalls-loosen"
 	// OpSetLimits: a box.setlimits on a served handle that only LOWERS
 	// limits (Target the limits asked, Limits.String; TargetLabels the
 	// box's plus limits.<field> = "lower", .from, .to per changed field:
@@ -326,6 +331,10 @@ type Event struct {
 	// Disk is a disk.* event's subject (disk.go): disk.trim, disk.reap,
 	// disk.scratch-over, disk.prune.
 	Disk *DiskNotice `json:"disk,omitempty"`
+	// Syscall is a sys.denied, sys.would-deny or sys.listener-lost
+	// event's subject (seccomp.go): the call, the process, its exec, how
+	// often.
+	Syscall *SyscallEvent `json:"syscall,omitempty"`
 }
 
 // Conn is a proxied connection: a net.Conn whose addresses are the box

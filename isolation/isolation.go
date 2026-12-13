@@ -192,6 +192,12 @@ type Spec struct {
 	// the host's included). Off, a profiler in the box finds no counters.
 	// Only with GPUs.
 	GPUProfiling bool `json:"gpu_profiling,omitempty"`
+	// Syscalls is the box's system-call filter (seccomp.go, design §18):
+	// a preset (open, loose, balanced, secure, paranoid) with layers, in
+	// enforce or observe. nil: no filter, the box exactly as without one.
+	// bwrap, docker and lima (each in the box agent); refused elsewhere.
+	// GPUProfiling adds a layer allowing perf_event_open (EffectiveSyscalls).
+	Syscalls *SyscallPolicy `json:"syscalls,omitempty"`
 	// gpu is the host's resolved binding (Acquire): the driver binds it,
 	// so the cards started are the ones the ledger holds.
 	gpu *gpuPlan

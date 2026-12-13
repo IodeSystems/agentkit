@@ -302,6 +302,8 @@ type hostParams struct {
 	Extend time.Duration     `json:"extend,omitempty"`
 	// Medium is an acquire's data dir medium (ResourceAcquireOptions).
 	Medium Medium `json:"medium,omitempty"`
+	// Syscalls is a host.syscalls update (seccomphost.go).
+	Syscalls *SyscallUpdate `json:"syscalls,omitempty"`
 }
 
 type openResult struct {
@@ -409,6 +411,15 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 			lh.event(Event{Kind: "host.reprobe", Access: &Access{Who: who, Link: s.link, Op: "host.reprobe"}})
 		}
 		return ps, nil
+	case "host.syscalls":
+		// The box's holder for an update that tightens; the owner's, or
+		// an OpSyscallsLoosen grant's, for one that loosens (the host's
+		// UpdateSyscalls decides which).
+		sh, ok := s.h.(syscallsHost)
+		if !ok || in.Syscalls == nil {
+			return nil, fmt.Errorf("%w: %s", ErrNotImplemented, method)
+		}
+		return nil, sh.UpdateSyscalls(hctx, in.ID, *in.Syscalls)
 	case "host.taints", "host.clear-taint":
 		// The owner's, or a grant's (OpTaintRead, OpTaintClear): a taint's
 		// report names what was left on the machine (taintaccess.go).

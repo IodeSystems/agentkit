@@ -578,6 +578,9 @@ func (d *limaDriver) probe() Probe {
 	p.Provenance = maps.Clone(gp.Probe.Provenance)
 	p.Basis = maps.Clone(gp.Probe.Basis)
 	p.Detail["arch"] = gp.Arch
+	if s := gp.Probe.Detail["seccomp"]; s != "" {
+		p.Detail["seccomp"] = s // the guest kernel's (sysRule)
+	}
 	return p
 }
 

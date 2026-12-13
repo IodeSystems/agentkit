@@ -637,6 +637,14 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 		}
 		return r.handle(ctx, method, raw)
 
+	case "box.syscalls", "box.syscalls-flush":
+		// The host agent's (seccomphost.go), on the box agent's only link:
+		// no gate, as box.init has none.
+		if s.cfg.agent == nil {
+			return nil, fmt.Errorf("%w: %s", ErrNotImplemented, method)
+		}
+		return s.cfg.agent.exec.sys.handle(ctx, s.cfg.agent.exec, method, raw)
+
 	case "box.record":
 		// The host agent's (a box resolver's event, dnsbox.go), on the box
 		// agent's only link: no gate, as box.init has none.

@@ -87,6 +87,13 @@ const (
 	// exclusivity: other boxes and host processes may share the card
 	// (Spec.GPUExclusive is that).
 	GDevGPUScoped Guarantee = "dev.gpu-scoped"
+	// GProcSyscalls: the box's processes run under its system-call filter
+	// (Spec.Syscalls, enforce): a canary call the policy denies was denied
+	// in the box with the policy's errno and reported by the listener
+	// (seccompagent.go). Claimed per box, never for observe (it denies
+	// nothing) nor open (it denies nothing native); Basis names the policy
+	// (preset, layers, hash of its canonical JSON).
+	GProcSyscalls Guarantee = "proc.syscalls"
 )
 
 // Provenance is how a guarantee is known (design §7, dun + aw4): a wall
@@ -139,7 +146,7 @@ func accepts(accept []Provenance, pv Provenance) bool {
 }
 
 // AllGuarantees is the vocabulary, in the model's table order.
-var AllGuarantees = []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GNetDomains, GNetTCPPorts, GLimitsCgroup, GEnvClean, GLinuxSame, GDevGPU, GDevGPUScoped}
+var AllGuarantees = []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GNetDomains, GNetTCPPorts, GLimitsCgroup, GEnvClean, GLinuxSame, GDevGPU, GDevGPUScoped, GProcSyscalls}
 
 // Policy is what a project asks of the box its code runs in (dun.json,
 // .dun/isolation.json, aw4's config).
@@ -493,6 +500,7 @@ func probeKind(k Kind) Probe {
 		}
 		kp.p = d.Probe()
 		kp.p.Kind = k
+		kp.p = withSyscallProbe(kp.p)
 	})
 	return kp.p
 }

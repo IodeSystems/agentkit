@@ -297,6 +297,7 @@ func (p netFlushProc) Wait() (ExitStatus, error) {
 // returns, before its only explanation arrived. A box without a resolver
 // is unwrapped.
 func (b *localBox) flushOnWait(p Process, err error) (Process, error) {
+	p = b.sysOnWait(p) // its filter's denials too (seccomphost.go)
 	if err != nil || b.st.NetFlush == nil {
 		return p, err
 	}

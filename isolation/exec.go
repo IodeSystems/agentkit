@@ -122,6 +122,16 @@ type ExecSpec struct {
 	// gives no start times, and with Pty (the terminal's hangup at the
 	// session leader's exit would end them anyway).
 	KeepBackground bool `json:"keep_background,omitempty"`
+	// Syscalls are layers on the box's system-call filter for this exec
+	// only (seccomp.go): anyone who may exec may TIGHTEN (each entry
+	// checked by the box agent, which knows the box's policy; one that
+	// loosens is refused, ErrDenied). On a box with no filter they apply
+	// over "open", enforced. Loosening a live box's filter is its owner's
+	// (Host.UpdateSyscalls, OpSyscallsLoosen).
+	Syscalls []SyscallLayer `json:"syscalls,omitempty"`
+	// sysQuiet: the box's own canary (seccompagent.go): its denials are
+	// its Wait's, never the record's.
+	sysQuiet bool
 }
 
 // PtySize is a terminal's size.
@@ -171,6 +181,11 @@ type ExitStatus struct {
 	Usage    Usage `json:"usage"`
 	// Provided is what the run was isolated by (BoxInfo.Provided).
 	Provided Provided `json:"provided"`
+	// Syscalls is what the box's filter denied this exec (enforce) or
+	// would have (observe), deduplicated per call and argv[0], each also a
+	// sys.denied or sys.would-deny event recorded before Wait returned.
+	// nil without a filter, or with nothing denied.
+	Syscalls []SyscallEvent `json:"syscalls,omitempty"`
 }
 
 // JobInfo is one background job.

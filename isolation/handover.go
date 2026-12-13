@@ -695,6 +695,12 @@ func (h *LocalHost) adoptBox(bh BoxHandover) (err error) {
 		}
 	}
 	b.seen.Store(bh.Seen)
+	if sp, err := effectiveSyscalls(b.spec.Syscalls, b.spec); err == nil && sp != nil {
+		// The box agent keeps its filter; the host's barrier comes back
+		// with the Spec's policy (an UpdateSyscalls made before the
+		// handover is the agent's, not this record's).
+		b.sys.Store(newHostSys(*sp))
+	}
 	// The budgeted caches it mounts are held again (the predecessor's
 	// hold went with it).
 	if dirs, ov := h.cacheDirs(b.owner, b.spec); len(dirs) > 0 {

@@ -68,6 +68,12 @@ type execEngine struct {
 	// exec's streams are masked with all of it. Never nil.
 	secretDir string
 	mask      *secretmask.Masker
+	// sys is the box's system-call filter (seccompagent.go), shared with
+	// every workspace's engine; nil in a scope that is not a box agent's.
+	// recordEv records an event and returns it with its seq (the filter's
+	// events; nil: onEvent, unsequenced).
+	sys      *sysAgent
+	recordEv func(Event) Event
 	// res is the box's delivered resources (resourceagent.go), shared with
 	// every workspace's engine; nil takes none (the root box, a test's
 	// scope).
@@ -85,6 +91,15 @@ type execEngine struct {
 	strays       []*localProc
 	strayPoke    chan struct{}
 	strayRunning bool
+}
+
+// recordSys is recordEv, or onEvent for an engine with no record of its own.
+func (e *execEngine) recordSys(ev Event) Event {
+	if e.recordEv != nil {
+		return e.recordEv(ev)
+	}
+	e.onEvent(ev)
+	return ev
 }
 
 func newExecEngine(env []string, dir string, onEvent func(Event)) *execEngine {
@@ -508,6 +523,13 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 	cmd.Dir = dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	p.cmd = cmd
+	// The exec's filter, when the box has one or the exec adds layers: it
+	// starts through the trampoline (seccompagent.go).
+	sx, err := e.sys.prepare(id, cmd, spec, e.recordSys)
+	if err != nil {
+		removeSecretFiles(files)
+		return nil, err
+	}
 
 	var parentEnds []*os.File // closed after Start
 	var copiers sync.WaitGroup
@@ -599,10 +621,18 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 		if p.pty != nil {
 			p.pty.Close()
 		}
+		sx.abort()
 		return fail(err)
 	}
 	for _, f := range parentEnds {
 		f.Close()
+	}
+	var sysErr error
+	if sx != nil {
+		if sysErr = sx.started(); sysErr != nil {
+			// Refused its filter: it must not run unfiltered.
+			_ = cmd.Process.Kill()
+		}
 	}
 	p.lead = ownedLeader(cmd.Process.Pid)
 	e.register(p)
@@ -696,6 +726,11 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 		// The exec's file secrets end with it, before Wait returns: a
 		// caller that saw the exit never finds one still there.
 		removeSecretFiles(files)
+		if sysErr != nil {
+			st = ExitStatus{Code: ExitBootstrap, Bootstrap: true, Reason: sysErr.Error(), Usage: st.Usage}
+		}
+		// Its filter's denials, recorded before Wait returns.
+		st.Syscalls = sx.flush()
 		p.finish(st)
 	}()
 	return p, nil

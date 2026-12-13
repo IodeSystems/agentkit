@@ -16,6 +16,7 @@ const testScratchRootEnv = "ISOLATION_TEST_SCRATCH_ROOT"
 // `<agent> box`, and the tests pass os.Args[0] as the agent, so no binary
 // is built.
 func TestMain(m *testing.M) {
+	maybeSeccompMode(os.Args) // an exec's filter trampoline, the canary
 	if r := os.Getenv(testScratchRootEnv); r != "" {
 		// A child of this run (a lima guest's box-agent mode) keeps the
 		// run's scratch root: no real one is ever made.

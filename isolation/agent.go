@@ -31,6 +31,9 @@ func ServeBoxAgent(rw io.ReadWriteCloser, cfg LocalConfig) error {
 		return err
 	}
 	s := NewLocalScope(cfg)
+	// The box's filter state: a box agent filters its execs once the host
+	// says so (box.syscalls); the host's own root scope never does.
+	s.exec.sys = newSysAgent()
 	defer s.Close()
 	wss := newAgentWorkspaces(s, cfg.Scratch)
 	defer wss.closeAll()

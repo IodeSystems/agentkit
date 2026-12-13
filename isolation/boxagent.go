@@ -40,6 +40,20 @@ func isDNSAgentArgs(args []string) bool {
 	return len(args) >= 3 && args[1] == dnsAgentArg
 }
 
+// maybeSeccompMode runs the agent's two filter modes when args are one:
+// the trampoline that installs an exec's filter (`<agent> seccomp-exec
+// <bin> -- <argv...>`, which execs the command) and the guarantee's canary
+// (`<agent> seccomp-canary <nr> <arg0>`, or `... filters` for its filter
+// count). Neither returns.
+func maybeSeccompMode(args []string) {
+	if len(args) >= 2 && args[1] == sysExecArg {
+		seccompExecMain(args[2:])
+	}
+	if (len(args) == 4 || len(args) == 3) && args[1] == sysCanaryArg {
+		seccompCanaryMain(args[2:])
+	}
+}
+
 // IsBoxAgent reports whether this process was started by a driver as one
 // of the agent's modes: a box's agent (`<agent> box`, any driver) or its
 // filtering resolver (`<agent> dns <config> ...`, domain rules). A binary
@@ -60,6 +74,7 @@ func IsBoxAgent() bool { return isBoxAgentArgs(os.Args) || isDNSAgentArgs(os.Arg
 // <record>` (an upgrade's watchdog), so a binary that embeds a fleet
 // member is upgradable with no code of its own.
 func MaybeServeBoxAgent() {
+	maybeSeccompMode(os.Args)
 	if len(os.Args) == 2 && os.Args[1] == upgradeCheckArg {
 		if err := serveUpgradeCheck(os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "upgrade-check:", err)
