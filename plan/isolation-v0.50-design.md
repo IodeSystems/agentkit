@@ -241,8 +241,9 @@ type ResourceProvider interface { // NEW (resource.go)
 }
 type ResourceRequest struct {
 	Box, Name string
-	// Key is derived by the LIBRARY: a stable hash of (owner, box, name). A host-side provider names every
-	// object it creates from Key, never from Params (dun).
+	// Key is derived by the LIBRARY: a stable hash of (owner, box, name), 20 lowercase hex, so a prefixed
+	// name fits Postgres's 63 bytes. A host-side provider names every object it creates from Key, never
+	// from Params (dun).
 	Key       string
 	Owner     string            // the box's owner (for keying on a shared service)
 	Labels    map[string]string // the box's labels (project, class)
@@ -291,7 +292,7 @@ type Resource struct { // Spec.Resources []Resource (NEW)
 type HostPolicy struct{ ...; Resources map[string]ResourceRegistration } // NEW (§6)
 type ResourceRegistration struct {
 	Provider    ResourceProvider
-	Config      map[string]any // template, server, allow-lists, url params, allow_createdb, ...
+	Config      map[string]any // server, templates, allow-lists, url params, ... (aw4-db's, §4c)
 	AllowParams []string       // the only params a caller may set; any other is refused, naming it
 }
 type LocalHostConfig struct{ ...; ResourceSample time.Duration }   // NEW: usage sample period; 0 = 60 s
@@ -322,8 +323,14 @@ type HeldResource struct {
     holder; Sideways otherwise, so denied without an Authorizer. On the root box: owner only.
   - Idempotent per (box, name): a second acquire returns the same facts. The handle is persisted before it
     returns, as at start. The resource is still released with the box and appears in its report.
-  - The facts' Env and Secrets apply to execs started AFTER the acquire; running jobs do not change.
+  - The facts' Env and Secrets apply to execs started AFTER the acquire; running jobs' env does not change.
     `ResourceFacts.AppliesTo` (NEW, "new execs") says so in the returned facts.
+  - The FACTS FILE (aw4 and dun), so processes already running can pick up a mid-session acquire:
+    `$ISOLATION_RESOURCES` (NEW) is a per-box directory on the box's tmpfs, fixed at box start, mode 0700,
+    in every exec's env. On acquire the box agent writes `<name>.env` (the facts WITHOUT Secrets, `KEY=value`
+    lines) and `<name>.secrets.env` (the Secrets, 0600), each atomically (temp plus rename), readable only by
+    the box user; on release it removes both. The library writes them, not the provider (a host-side script
+    cannot write into the box). Neither file's content is ever recorded.
   - A failed ReleaseResource dirties the box (taint, §2), exactly as at release, and Destroy runs at once.
   - In use (aw4): the box agent records which execs got the resource's Env and Secrets, meaning those started
     after the acquire, jobs included. If any is still running, ReleaseResource is refused with the existing
@@ -340,6 +347,81 @@ type HeldResource struct {
   `resource.usage {box, name, labels, usage}` event in the box's record, so a host can attribute by project or
   class. `Box.Usage` and the final `Usage` carry `Resources`.
 - `isolation.Command` (OneShot) refuses a Spec with Resources: there is no box agent to run or remove one.
+
+Pre-start, capacity and TTL (Carl, via aw4):
+
+```go
+type Resource struct{ ...
+	Phase  string        `json:"phase,omitempty"`   // "" = runtime (after start, before Main) | "prestart"
+	NoWait bool          `json:"no_wait,omitempty"` // at capacity: fail at once instead of queueing
+	TTL    time.Duration `json:"ttl,omitempty"`     // 0 = the registration's DefaultTTL; capped at MaxTTL
+}
+type ResourceFacts struct{ ...; Mounts []Mount `json:"mounts,omitempty"` } // prestart only: host path, named volume, device
+type ResourceRegistration struct{ ...
+	// DefaultTTL 0 = no expiry: the resource lives exactly as long as its box. MaxTTL 0 = no cap.
+	DefaultTTL, MaxTTL time.Duration
+	RequireTTL         bool          // scarce pools: an acquire with no TTL (and no DefaultTTL) is refused
+	Grace              time.Duration // after expiry with dependent execs, before the forced destroy; 0 = 5 m
+	OnExpire           string        // "taint" (default) | "kill"
+}
+var ErrAtCapacity = errors.New("isolation: resource at capacity") // NEW
+type AtCapacityError struct{ Name string; RetryAfter time.Duration; Position int } // Is(ErrAtCapacity)
+// Optional, by type assertion (and the manifest's optional `capacity` verb).
+type CapacityReporter interface{ Capacity(ctx context.Context) (free, inUse int, err error) }
+func (b Box) ExtendResource(ctx context.Context, name string, d time.Duration) (expires time.Time, err error) // wire box.resource-extend
+func (b Box) HeartbeatResources(ctx context.Context) error // extends every held TTL resource by its TTL, up to the cap; wire box.resource-heartbeat
+func (h *LocalHost) ResourceInventory(ctx context.Context) ([]ResourceInventory, error)                     // wire host.resources; RemoteHost too
+type ResourceInventory struct {
+	Name         string
+	Free, InUse  int // -1 when the provider has no capacity verb
+	Queued       int
+	OldestWait   time.Duration
+}
+type HeldResource struct{ ... // also covers a PENDING acquire, so a desk can show "2nd in line, ~3 min"
+	State    string        // "held" | "pending"
+	Expires  time.Time     // zero = lives as long as the box
+	Position int           // pending: place in the registration's queue (1 = next)
+	EstWait  time.Duration // pending: the library's estimate (RetryAfter, else the mean hold time of the last releases)
+}
+```
+
+1. Pre-start. A `Phase: "prestart"` resource is acquired BEFORE the box starts; its facts' Mounts merge into the
+   box's Spec and pass the same narrowing (§7) as Spec mounts (a device is refused unless the Spec's policy
+   allows devices).
+   - The box does not start until every prestart resource's Check is ready, bounded by Acquire's ctx. Any
+     failure: Destroy everything acquired so far, and Acquire fails closed.
+   - Release and Destroy of a prestart resource run only AFTER the box is gone and its mounts released, never
+     while mounted (Box Release: runtime resources first, the box, then prestart ones).
+   - Runtime `AcquireResource` stays for resources with no mount; a runtime acquire whose facts carry Mounts
+     is refused (and the made resource destroyed).
+2. Capacity and queueing. A provider may answer Acquire with `*AtCapacityError{RetryAfter, Position}` (a
+   manifest: exit 75 with `{"at_capacity": {...}}`).
+   - The library queues the request FIFO per registration and retries when another holder's Release or
+     Destroy frees a slot, or at RetryAfter, whichever is first, until the caller's ctx ends.
+   - Events: `resource.queued {position, est_wait}` (the same data as a pending `HeldResource`), `resource.started`, `resource.dequeued {reason}` (ctx, granted,
+     refused).
+   - `Resource.NoWait` returns the AtCapacityError at once (`errors.Is(err, ErrAtCapacity)`, RetryAfter set).
+   - Inventory: `ResourceInventory` per registration; under a fleet, per member (`MemberInfo.Resources`, §10b).
+3. TTL and extension (dun's refinement). The default is the registration's DefaultTTL; when it sets none, the
+   resource lives exactly as long as its box, with no expiry. A Spec or acquire may request a TTL, capped at
+   MaxTTL (the cap applied is in the facts). A registration may set `RequireTTL` (scarce pools).
+   `ExtendResource` and `HeartbeatResources` both count as extensions, capped the same way. Expiry shows in
+   `Resources()`, Usage and inventory.
+   - At expiry the library releases it under the ErrBusy rules. With dependent execs still running,
+     `OnExpire` decides: "kill" kills them and releases (as Force); "taint" (default) taints the box and
+     force-destroys the resource after `Grace`.
+   - Always an event: `resource.expiring {name, at}` at 10% of the TTL or 5 minutes before expiry, whichever
+     is SHORTER; `resource.expired` at T. Never silent.
+   - The reaper: an EXPIRED lease is reclaimable with no liveness guess (the expiry is persisted in the
+     handle). Tradeoff: a live holder that misses extensions during a daemon handover loses the resource;
+     `resource.expiring` is its warning.
+- Test: TestAPrestartMountIsInTheBoxAndNarrowed; TestAFailedPrestartDestroysTheRestAndFailsClosed;
+  TestAPrestartResourceIsReleasedOnlyAfterTheBoxIsGone; TestARuntimeAcquireWithMountsIsRefused;
+  TestAtCapacityQueuesFIFOAndStartsOnRelease; TestAtCapacityRetriesAtRetryAfter; TestNoWaitReturnsAtCapacity;
+  TestTheQueueGivesUpWithTheCtx; TestInventoryCountsFreeInUseQueued; TestTheTTLIsCappedAtMax;
+  TestExtendIsCapped; TestNoDefaultTTLLivesAsLongAsTheBox; TestRequireTTLRefusesAnAcquireWithout;
+  TestAHeartbeatExtendsUpToTheCap; TestAPendingAcquireShowsPositionAndEstimatedWait; TestExpiryWithNoExecsReleases; TestExpiryWithAnExecTaintsThenDestroysAfterGrace;
+  TestOnExpireKillKillsThenReleases; TestExpiringIsAnnouncedAtTheShorterOf10PctOr5Min; TestTheReaperReclaimsAnExpiredLease.
 
 Trust, by where the provider runs:
 - A provider that runs INSIDE the box (a Manifest with `Where: "box"`, run by the box agent in the box's netns,
@@ -367,14 +449,14 @@ The built-in MANIFEST provider: each verb is a command, JSON on stdin, JSON on s
 ```go
 type Manifest struct { // NEW; NewManifestProvider(name string, m Manifest) ResourceProvider for the host side
 	Where        string              `json:"where"`         // "box" | "host"; REQUIRED
-	Verbs        map[string][]string `json:"verbs"`         // acquire check clean release destroy usage: argv; all six REQUIRED
+	Verbs        map[string][]string `json:"verbs"`         // the six verbs: argv, all REQUIRED; `capacity` optional
 	Required     []string            `json:"required"`      // params that must be set; a missing one is an error naming it
 	Ports        []string            `json:"ports"`         // params that are box-loopback ports: refused on a HostPorts clash
 	ReadyTimeout time.Duration       `json:"ready_timeout"` // 0 = 30 s
 	VerbTimeout  time.Duration       `json:"verb_timeout"`  // per verb run; 0 = 60 s
 }
 // stdin:  {"verb", "box", "name", "key", "owner", "labels", "params", "handle"}
-// stdout: acquire {"handle", "env", "secrets", "addrs", "provided"}; check {"ready", "reason"}; usage ResourceUsage;
+// stdout: acquire {"handle", "env", "secrets", "addrs", "provided"}; check {"ready", "reason"}; usage ResourceUsage; capacity {"free", "in_use"};
 //         others {} . A non-zero exit or unparsable stdout is the verb's error (stderr's tail in it).
 ```
 No shell: argv runs directly (`runTool`'s rules, files/scale.go). A box manifest's argv resolves inside the box.
@@ -389,8 +471,8 @@ suite every provider and manifest runs:
 - Usage on a half-made resource returns, NotMeasured where it must, and does not fail;
 - `Hostile`: every verb runs with hostile params (quotes, `;`, NUL, `..`, values of 1 MiB), and the pass
   asserts that nothing outside the handle changed (the suite's `Snapshot` hook: the provider's view of its
-  shared service before and after). For (a) it also asserts that box A's role cannot connect to box B's
-  database, including one B created itself, once Check has run.
+  shared service before and after). For the fork (§4c, 2) it also asserts that box A's role cannot
+  connect to box B's database once Check has run.
 
 - No Postgres is shipped as a provider under `isolation/` (Carl, via dun); a mention is fine. The library ships the mechanism: ResourceProvider,
   the manifest provider, `resourcetest` with the Hostile pass, Key, `ResourceFacts.Secrets`, name-first
@@ -402,64 +484,136 @@ suite every provider and manifest runs:
 - Default: no registrations; a Spec or call naming one is refused with the name.
 - Test: TestAHostManifestInASpecIsRefused; TestAHostProviderIsGatedByTheAuthorizer;
   TestAFailedReleaseTaintsAndDestroys; TestTheReaperDestroysAPersistedHandle; TestUsageIsSampledAtRelease;
-  TestAMissingRequiredParamIsNamed; TestAPortClashWithHostPortsIsRefused; TestCommandRefusesResources; plus
-  resourcetest.Run over a fake manifest provider in-tree, so the suite itself is tested without a database.
+  TestAMissingRequiredParamIsNamed; TestAPortClashWithHostPortsIsRefused; TestCommandRefusesResources;
+  TestAParamOffTheAllowListIsRefused; TestAMidSessionAcquireReachesLaterExecs;
+  TestARunningJobDoesNotSeeANewResource; TestADoubleAcquireReturnsTheSameFacts;
+  TestAReleasedResourceIsGoneFromLaterExecs; TestASidewaysAcquireIsDenied;
+  TestARunningJobRefusesReleaseWithErrBusyNamingIt; TestForceKillsTheJobThenReleases;
+  TestReleaseSucceedsAfterTheJobEnds; TestAnExecStartedBeforeTheAcquireDoesNotBlock;
+  TestARunningJobSeesTheFactsFileAfterAnAcquire; TestTheFactsFileIsGoneAfterRelease;
+  TestTheSecretsFileIs0600; TestNeitherFactsFileReachesTheRecord; plus resourcetest.Run over a fake manifest
+  provider in-tree, so the suite itself is tested without a database.
 
-### 4c. The Postgres catalog: `examples/resources/postgres/` (WAITING on aw4's write-up)
+### 4c. The Postgres catalog: `examples/resources/postgres/` (aw4's write-up, measured)
 
-Docs plus example manifests, each written as "the optimal way to do X": when to use it, the isolation it
-gives, its cost, its cleanup, and the six verbs as example scripts. Every example passes `resourcetest.Run`,
-Hostile included, in CI wherever a Postgres is available, and skips otherwise. aw4's write-up feeds this
-section; the entries below are the outline until it lands. Common to every host-side entry: names derive from
-Key; server, port, admin credentials (a §9 ref), url query params (`sslmode=disable`; default none) and every
-allow-list are registration config; identifiers are quoted with `format('%I')` and values bound; PGHOST
-PGPORT PGUSER PGDATABASE go in Env, PGPASSWORD and any URL carrying it (`url_env`, e.g. `TEST_DATABASE_URL`)
-in Secrets; minimum server 16 (on 13-15 only with `allow_pre16`, recorded in Basis, since CREATEROLE there can
-alter any non-superuser role).
+Source: aw4's write-up and scripts (2026-12-13), measured on aw4's test server at 127.0.0.1:5433 (PostgreSQL
+18.7, tmpfs, fsync off, host load 9-44). The scripts move in as they are: `lib.sh` plus one directory per
+entry (`lease/`, `fork/`, `readonly/`, `schema/`, `workspace-schema/`, `server/`), each with `manifest.json`,
+a registration where host-side, and the six verbs. `resourcetest.Run` runs over `examples/`, Hostile
+included, in CI wherever a Postgres is available, and skips otherwise. Nothing moves into `isolation/`.
 
-1. Check out a single database. An exclusive lease of an EXISTING database: Acquire recredentials it for the
-   holder (a fresh role and password, the previous grants saved in the handle), Release restores them. For a
-   database that is expensive to copy. Isolation: exclusive by lease, Declared. Cleanup: restore; Destroy
-   revokes the holder role and restores from the handle.
-2. Check out a fork. The DEFAULT for per-box work. Every rule agreed for the old (a):
-   - Acquire creates role `box_<key>` (LOGIN NOSUPERUSER NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS,
-     random password; NOCREATEDB unless the registration sets `allow_createdb`), then database `box_<key>`
-     OWNED by it, `TEMPLATE` an allow-listed template (default `template0`; a named one is serialized by an
-     advisory lock keyed by name, since a template with connections cannot be copied; Check reports which).
-     On create and on every re-clone: `REVOKE ALL ON DATABASE ... FROM PUBLIC`, then `GRANT CONNECT` to the
-     box's role only. `protect` (registration) is a second guard: the script never touches a listed database.
-     The registering role needs CREATEDB and CREATEROLE, not superuser.
-   - Clean drops and re-clones, which KILLS the box's open connections; Check's reason says so.
-   - Release and Destroy drop every database the role owns (`WITH (FORCE)`), then the role. Check after
-     Release passes only at zero owned databases. The reaper does the same for `box_*` roles under §4's
-     liveness rule; a role with no handle is reaped only when no live instance holds the lock.
-   - With `allow_createdb` (aw4's test runners): every Check and Usage sample revokes PUBLIC from every
-     database the role owns (via the registrar's ADMIN over the role: `GRANT box_<key> TO <registrar> WITH
-     INHERIT FALSE, SET TRUE`, then `SET ROLE`), and Check lists what it fixed. `ALTER DEFAULT PRIVILEGES`
-     doesn't cover databases and event triggers don't fire on `CREATE DATABASE`, so this is a WINDOW, not a
-     wall, and Basis says so. Without it there is no window.
-   - Usage: DiskBytes = SUM of `pg_database_size` over the role's databases (measured); CPU and IO estimated
-     (`pg_stat_database`, `pg_stat_statements`), NotMeasured when the extension is absent; memory NotMeasured.
-   - Provided: Isolation logical, Declared, Basis "role and database per box on <server>". Spec params: only
-     `template` (allow-listed) and `url_env`.
-   - Stronger option, not in v0.50: pg_hba managed through an owner-permitted include file, one line per box
-     role. `sameuser` matches only a database named like the role, so self-made databases need a per-box
-     pattern or a role-based rule.
-3. Shared read-only. One database many boxes read: a per-box role with CONNECT and SELECT only (default
-   privileges for new tables), dropped at Release. Cheapest; isolation is read-only by grant, Declared.
-4. A schema per box. In one database: schema `box_<key>` owned by a per-box role, `search_path` set on the
-   role, PUBLIC's CREATE on `public` revoked. Cheaper than a fork, weaker: the database's shared objects and
-   extensions are common. Destroy drops the schema CASCADE and the role.
-5. A forked parent schema-set across a workspace. A workspace's (§3) sub-boxes share one fork of a set of
-   schemas, leased per workspace (Key from the workspace, not the box), and each box gets its own role on it.
-   Waits on `WorkspaceSpec.Parent` (§12, 8) for the sub-agent case.
-6. Server per box. The costly fallback (the old (b)), Where box: the host's own `initdb`/`postgres` inside the
-   box, data on tmpfs, trust on loopback at `127.0.0.1:<port>`; `user`, `database`, `port` REQUIRED params
-   (its own server, so safe). Missing binaries: Check's reason `bin:postgres-<ver>`, and Acquire fails closed.
-   Fully measured through a sub-cgroup. Its tmpfs data counts against the BOX's memory limit: size MemoryMax
-   for it. Provided: Isolation process, Probed.
+Common to the host-side entries (`lib.sh`):
+- argv[1] of every verb is the owner's registration file. It names the server, the admin credential
+  (`admin_password_file`), `url_query` (`sslmode=disable`; default none) and every shared object. Nothing
+  is read from the request except Key and the handle; a request with params is refused.
+- Names are `<name_prefix><key>`, refused when the Key is not `[a-z0-9]+`, the name is over 63 bytes, or it
+  is on `protect`. Identifiers go in as psql variables (`:"box"`, `:'pw'`); a DO body reads them through
+  `set_config` and uses `format('%I')`.
+- The box role's password is HMAC(registration secret, Key): fresh per box, the same on a repeated acquire,
+  never stored. PGHOST PGPORT PGUSER PGDATABASE in Env; PGPASSWORD and the URLs (the registration's
+  `facts.url_env` list, e.g. `TEST_DATABASE_URL`) in Secrets.
+- PostgreSQL 16+ is required: the admin (CREATEDB and CREATEROLE, not superuser) holds ADMIN only over the
+  roles it made, and names them through `GRANT box TO admin WITH INHERIT FALSE, SET TRUE`.
+- Script wall times are dominated by about 8 psql and jq starts; a Go provider would come close to the
+  server-side figures.
 
-The sidecar (the old (c)) is dropped (Carl: not efficient).
+SAFETY (in the README and the fork entry):
+- `REASSIGN OWNED` must NEVER be used. It reaches shared objects: run inside one copy, it handed the template
+  database and an unrelated database to the box role (measured). With the admin as the template owner it
+  would hand over every project's test database on the server.
+- Ownership moves object by object, in this order: `GRANT CREATE, USAGE ON SCHEMA` to the new owner first;
+  the box grants the admin CREATE on the database for the duration (ALTER SCHEMA OWNER checks it for the
+  CURRENT user); tables, sequences, views, routines, types and large objects; schemas LAST; then the
+  admin's CREATE is revoked.
+- `REVOKE ... FROM PUBLIC` runs AS the owner: as the admin it is a silent no-op with a warning.
+- `DROP DATABASE` runs under `SET ROLE box`: it needs the owner.
+
+1. Lease: check out a single existing database (`lease/`). When: a pool of pre-made databases, e.g. a big
+   seeded fixture too costly to copy. Each pooled database is owned by its own NOLOGIN role; Acquire picks
+   one under `pg_advisory_xact_lock` and gives the role LOGIN and an HMAC password; Release sets NOLOGIN,
+   `PASSWORD NULL` and terminates its sessions. A pooled owner that is a superuser, has CREATEDB, CREATEROLE
+   or BYPASSRLS, or is the admin, is refused. Cost: ~1 ms (ALTER ROLE). Isolation: exclusive, but the data
+   is whatever the last holder left; Clean can only end sessions. Cleanup never drops anything. Capacity is
+   the pool size (§4b's AtCapacityError when empty).
+2. Fork: `aw4-db` (`fork/`, registration `fork/aw4-db.registration.json`). The DEFAULT for per-box work.
+   - Acquire: role `box_<key>` (LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION
+     NOBYPASSRLS, `connection_limit` 40), then `CREATE DATABASE box_<key> TEMPLATE <tpl> OWNER box_<key>
+     STRATEGY <copy_strategy>`, PUBLIC revoked as the owner, and every object handed over in the SAFETY
+     order. Final ACL `{box=CTc/box, admin=c/box}`. FORCE RLS still applies to the box as owner (measured).
+   - Template: `<template.prefix>` + 12 hex of sha256 over the `*.up.sql` files of `migrations_dir` (C-locale
+     order), on `allow_templates`. `build-template` (also run by acquire, and by the owner or a post-land
+     hook) builds under `<tpl>_b<pid>` with the project's own migrator (aw4: `bin/db migrate`, 9.8 s with the
+     compile), applies `post_sql` (`DROP SCHEMA public`), discards the build if the migrations changed, then
+     RENAMEs and only then sets `IS_TEMPLATE true ALLOW_CONNECTIONS false`. No lock while building: the first
+     RENAME wins, losers drop theirs. Keeps the newest `keep` (2); a DROP waits for a copy in progress. A
+     branch with new migrations gets main's template and migrates the rest.
+   - Copy strategy is registration config (`copy_strategy`): FILE_COPY ~14 ms (forces a checkpoint: cheap
+     only with fsync off; the first copy took 116 ms), WAL_LOG 27-35 ms for a durable server. Handover 25
+     ms. Script wall 255-966 ms; release 74-205 ms; Clean (drop and re-copy, which KILLS open connections)
+     127-542 ms.
+   - Check: the role and database exist, the database is the role's and accepts connections, PUBLIC has no
+     grant, and nothing in it is still the admin's. Release is Destroy. Destroy drops the database as the
+     box role `WITH (FORCE)`, then the role; a handle naming anything but `box_<key>` is refused.
+   - Usage: DiskBytes measured (`pg_database_size`); ReadBytes estimated (`pg_stat_database.blks_read` x
+     block size, carried across a Clean so it stays monotonic); CPU, writes and memory NotMeasured
+     (pg_stat_statements needs a superuser on 5433).
+   - Provided: logical, Declared, Basis "own database and role on <server>, copied from <tpl>; NOCREATEDB,
+     PUBLIC revoked; the server, its catalogs and its connection pool are shared".
+   - Breaks a copy: a connection to the template (CREATE DATABASE waits up to 5 s; `ALLOW_CONNECTIONS false`
+     prevents it); copying a template not flagged `datistemplate` (non-owners may not); event triggers and
+     superuser-only extensions cannot come from a non-superuser's template.
+   - Gap: a box role can still CONNECT to any database that grants PUBLIC CONNECT (measured: `aw4_test`,
+     its 54 test schemas, all 41 database names). The owner runs `REVOKE CONNECT ON DATABASE <each> FROM
+     PUBLIC` once; owners keep their access. Stronger, not in v0.50 (dun): pg_hba through an owner-permitted
+     include file, one line per box role; with NOCREATEDB, `sameuser` fits, since the one database is named
+     like the role.
+   - Reaper: the library's (§4b) calls Destroy on each persisted handle of a dead host instance; the script
+     needs nothing more.
+   - NOCREATEDB is deliberate: aw4's e2e `Ephemeral` test (CREATE DATABASE) fails in a copy, so it moves to
+     schemas or to entry 6.
+   - Mid-session (`resources acquire aw4-db`): no params, so nothing in the running box changes; new execs
+     get Env and Secrets, running ones read §4b's facts file.
+3. Read-only (`readonly/`). A role with CONNECT, USAGE and `SELECT ON ALL TABLES` plus
+   `default_transaction_read_only` (advisory; the grants are the wall: INSERT is denied even after `SET
+   default_transaction_read_only=off`, measured). Cost: grants; release is revoke plus DROP ROLE. Gaps:
+   tables made after acquire are not granted; any function PUBLIC may EXECUTE still runs (as its owner when
+   SECURITY DEFINER); when the admin does not own the database `GRANT CONNECT` does nothing and PUBLIC's
+   default CONNECT is what admits the role. Usage: nothing attributed (not the box's database).
+4. Schema per box (`schema/`). `CREATE SCHEMA <box> AUTHORIZATION <box>`, then the migrations run AS the box
+   role, so it owns every object; the schema is named like the role, so `"$user"` finds it. Another box gets
+   "permission denied for schema", and neither can create in `public`. Cost: replay 190-230 ms server-side,
+   wall 581 ms; release 120 ms. Gap: other boxes can read the table names in the catalog (39). Wrong for
+   aw4's suite, whose testpg must CREATE its own schemas (CREATE on the database).
+5. Workspace parent schema-set (`workspace-schema/`). One migrated parent schema per migrations hash
+   (build-then-RENAME); each box gets `pg_dump -n parent --no-owner --no-acl --enable-row-security`
+   (required under FORCE RLS, or the dump fails), renamed with sed and restored AS the box role. Cost: dump
+   87 ms plus restore 111-120 ms, wall 377-612 ms; release 120 ms. WHEN NOT TO USE IT: it loses to the fork,
+   ~80 ms against ~40 ms (14-35 copy plus 25 handover), is fragile (the textual rename can rewrite data rows
+   containing `<parent>.`; `CREATE TABLE (LIKE ... INCLUDING ALL)` is faster but loses foreign keys, views,
+   policies and seed rows), and adds no wall. Use it only inside a box that cannot CREATE DATABASE, e.g.
+   testpg forking test schemas from a fork's `aw4` schema instead of replaying (~80 ms against 190 ms).
+6. Server per box (`server/`, Where box). initdb from the host's binaries inside the box on its tmpfs, at
+   `127.0.0.1:<port>`; `user`, `database`, `port` REQUIRED params (its own server). Cost: 0.6-0.8 s before
+   migrations (initdb 487 + start 113 ms; with replay 134 ms more), 40-49 MB of tmpfs and ~90 MB RSS per box
+   (estimated), release 107-147 ms, and a Clean that re-runs initdb. The tmpfs counts against the BOX's
+   memory limit: size MemoryMax for it. Missing binaries: Check's reason `bin:postgres-<ver>`, Acquire fails
+   closed. Fully measured through a sub-cgroup. Provided: process, Probed. Use it only when a project needs
+   its own server settings or a superuser-only extension (on 5433 `pg_stat_statements` needs a superuser;
+   pgcrypto, citext and hstore install as the database owner, measured).
+
+The sidecar: the same strategy as entry 6 with a container around it: an image, `--pull never`, and a 256 MB
+`shared_buffers` floor per run. aw4 already runs it on the Surface (`aw4-pg-<id>`, the run's container in its
+netns). It ships as this paragraph only, not as an example (Carl: not efficient).
+
+Removed with the old generic shared-server manifest: `allow_createdb` and its revoke-on-every-Check sweep (a
+fork never opens that window), the `template0` default (an empty database is useless to a migrated
+project), `allow_pre16` (the fork needs PG16+ SET semantics) and `url_env` as a param (now registration
+`facts.url_env`). aw4-db's registration fields replace them.
+
+aw4 findings, for aw4 to file (not this library's): 35 leaked databases and 52 `ovl_ro_*` roles on 5433 that
+nothing sweeps; `ensuredb.InstanceSQL` lacks the CREATEROLE start.sh grants; every sandboxed box can reach
+every database on 5433 with aw4's own credentials (the largest gap, which entry 2 closes for boxes once the
+owner revokes PUBLIC CONNECT).
 
 ## 5. Lima: a driver plus a deployment
 
@@ -802,6 +956,7 @@ type MemberInfo struct {
 	Provided              isolation.Provided // guarantees WITH provenance
 	History               isolation.MachineHistory
 	ColdStart             time.Duration; CostPerHour float64
+	Resources             []isolation.ResourceInventory // the member's registrations: free, in use, queued (§4b)
 }
 type PoolInfo struct {
 	Name                        string
@@ -966,8 +1121,11 @@ func (rh *RemoteHost) Reprobe(ctx context.Context) ([]Probe, error) // NEW
   - F2: §4b the provider mechanism (REOPENED: the per-kind §4b dun and aw4 approved is replaced, so both
     review it again); needs B (report, taint) and C1 (HostPolicy, provenance, the new op). New resource.go,
     the manifest provider, resourcetest/ (Hostile pass included), the `ResourceProvider` → `LeaseProvider`
-    rename, and removing the planned Postgres providers from isolation/resources/doc.go. Independent of F1.
-  - F3: §4c the Postgres examples catalog, examples/resources/postgres/; after F2 AND aw4's write-up.
+    rename, removing the planned Postgres providers from isolation/resources/doc.go, and the facts file
+    (`$ISOLATION_RESOURCES`). Independent of F1.
+  - F3: §4c the Postgres examples catalog, built from aw4's scripts (lib.sh plus lease, fork/aw4-db,
+    readonly, schema, workspace-schema, server) into examples/resources/postgres/. Every example must pass
+    resourcetest, Hostile included, and skip without a Postgres. After F2; aw4's write-up is in.
   - G: §5 lima; needs B. Mac-only tests.
   - H: §10a/b fleet, including §8's reuse; needs B and C1. Inventory, targeted Acquire, Store and ScaleUp do
     NOT depend on D; only the manager-side secret resolution waits for D. New isolation/fleet, cmd/box-agent
