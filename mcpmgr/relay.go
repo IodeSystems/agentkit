@@ -421,9 +421,15 @@ func (r *httpRelay) emit(line []byte) {
 
 func (r *httpRelay) emitError(id json.RawMessage, err error) {
 	e := map[string]any{"code": relayErrorCode, "message": err.Error()}
+	// data.status is the HTTP status, so the engine need not read the
+	// message either: an UnauthorizedError first (it also unwraps to an
+	// HTTPStatusError of the same status).
 	var ue *UnauthorizedError
+	var he *HTTPStatusError
 	if errors.As(err, &ue) {
 		e["data"] = map[string]any{"status": ue.status()}
+	} else if errors.As(err, &he) {
+		e["data"] = map[string]any{"status": he.Status}
 	}
 	b, _ := json.Marshal(map[string]any{"jsonrpc": jsonrpcVersion, "id": id, "error": e})
 	r.emit(b)
@@ -535,22 +541,14 @@ func (r *httpRelay) checkStatus(resp *http.Response) (*http.Response, error) {
 	}
 	defer resp.Body.Close()
 	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-	msg := strings.TrimSpace(string(snippet))
-	if resp.StatusCode/100 == 3 {
-		return nil, redirectError(resp.StatusCode, relayServer)
-	}
-	switch resp.StatusCode {
-	case http.StatusForbidden:
-		return nil, fmt.Errorf("mcp: HTTP 403 from %s — the server refused the credentials: %s", relayServer, msg)
-	case http.StatusNotFound:
+	// URL stays "": the error's text goes to the engine (httpsafe.go).
+	herr := &HTTPStatusError{Status: resp.StatusCode, Body: strings.TrimSpace(string(snippet))}
+	if resp.StatusCode == http.StatusNotFound {
 		r.mu.Lock()
-		expired := r.sessionID != ""
+		herr.SessionEnded = r.sessionID != ""
 		r.mu.Unlock()
-		if expired {
-			return nil, fmt.Errorf("mcp: HTTP 404 from %s — the server ended the session; open the server again", relayServer)
-		}
 	}
-	return nil, fmt.Errorf("mcp: HTTP %d from %s: %s", resp.StatusCode, relayServer, msg)
+	return nil, herr
 }
 
 // startGet opens the GET stream once: what the server sends outside any

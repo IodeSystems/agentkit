@@ -57,6 +57,14 @@ func (e *UnauthorizedError) Error() string {
 
 func (e *UnauthorizedError) Is(target error) bool { return target == ErrUnauthorized }
 
+// Unwrap is the same answer as an *HTTPStatusError (httpstatus.go), so a
+// host that reads every non-2xx status through errors.As sees a 401 too.
+// UnauthorizedError stays its own type, matched first, because a refused
+// credential means "log in again", not "the server is gone".
+func (e *UnauthorizedError) Unwrap() error {
+	return &HTTPStatusError{Status: e.status(), URL: e.URL, Body: e.Body}
+}
+
 // authHooks carries MCPConfig.Authorization and OnUnauthorized into the HTTP
 // client, plus the gate that makes concurrent 401s run one refresh.
 type authHooks struct {
