@@ -162,7 +162,10 @@ type Taint struct {
 	// clear their own boxes' taints and not each other's. They are kept
 	// with the taint, and persisted by a TaintStore, because the box itself
 	// is gone by the time anyone asks: a restarted host must scope a taint
-	// it has no box for.
+	// it has no box for. A taint with no Owner (one a TaintStore persisted
+	// before Owner existed, or a box acquired with no identity) matches no
+	// owner-scoped grant: only the host owner, who is never asked, can read
+	// it whole or clear it. That is the safe reading of "nobody's".
 	Owner  string            `json:"owner,omitempty"`
 	Labels map[string]string `json:"labels,omitempty"`
 	At     time.Time         `json:"at"`
