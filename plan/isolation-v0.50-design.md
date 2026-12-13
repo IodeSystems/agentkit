@@ -1954,6 +1954,9 @@ boxagent.go, access.go, cmd/box-agent.
   box agent's and never notice; a manager re-reads a job by offset (`Job(id, from, w)`), as after a Reattach.
   Owners and pending ends carried, so each manager's session comes back as after a Detach (adopted at hello).
   The box's media (§16: its BoxMemory and disk scratch path) are carried in BoxHandover (`mem`, `disk_scratch`).
+  A box with a DNS resolver (Started.OnNetEvent/NetFlush: its event stream, flush control channel and flush state)
+  is refused for handover (CanHandOver) until a driver's handover carries them; today only bwrap and docker
+  boxes have one, and they are refused as kinds anyway. `box.record` calls are part of the link's quiesce.
 - Coming back: the successor owes the outcome to the upgrading link's next hello (record's link key); once that
   hello is answered the record and the backup are removed and the Manager's waiter gets the report. No answered
   hello within ComeBack (the successor's own timer, from the swap): restore the backup (rename), record phase

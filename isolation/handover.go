@@ -214,6 +214,13 @@ func handoverRefusal(b *localBox, handles bool) error {
 		return fmt.Errorf("box %s is being released", b.id)
 	case b.st.handover == nil:
 		return fmt.Errorf("box %s is a %s box: this build hands over only host boxes", b.id, b.spec.Kind)
+	case b.st.OnNetEvent != nil || b.st.NetFlush != nil:
+		// A box resolver (domain rules; dnsbox.go): its event stream and
+		// flush control channel are the driver's pipes, and the flush
+		// state (nonces in flight, slow) lives in this process. No driver
+		// hands them over yet: refused, so a successor never runs a box
+		// whose denials and flushes went nowhere.
+		return fmt.Errorf("box %s has a DNS resolver: its event and flush channels are not handed over by this build", b.id)
 	case len(b.ws) > 0 || len(b.wsPending) > 0:
 		return fmt.Errorf("box %s has a workspace", b.id)
 	case len(b.gpus) > 0:

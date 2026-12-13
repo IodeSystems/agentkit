@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -299,5 +300,23 @@ func TestTheWatchdogRestoresTheOldBinaryAtItsDeadlineAndOnlyThen(t *testing.T) {
 func TestRunUpgradeCheckRefusesARelativePath(t *testing.T) {
 	if _, err := RunUpgradeCheck(t.Context(), "box-agent", nil); err == nil {
 		t.Fatal("a relative path ran")
+	}
+}
+
+// A box with a resolver (domain rules) is never handed over: its event
+// stream and flush channel would be left behind, so the successor's box
+// would lose its DNS denials and every flush would wait out its bound.
+func TestABoxWithADNSResolverIsNotHandedOver(t *testing.T) {
+	h, _ := plainHost(t)
+	var ev netEvents
+	st := &Started{handover: func() (*driverHandover, error) { return nil, errors.New("not reached") }}
+	st.OnNetEvent, st.NetFlush = ev.set, ev.flush
+	b := &localBox{h: h, id: "box-dns", spec: plainSpec, st: st, res: newBoxResHost()}
+	if err := handoverRefusal(b, true); err == nil || !strings.Contains(err.Error(), "DNS resolver") {
+		t.Fatalf("a box with a resolver: %v", err)
+	}
+	st.OnNetEvent, st.NetFlush = nil, nil
+	if err := handoverRefusal(b, true); err != nil {
+		t.Fatalf("the same box without one: %v", err)
 	}
 }
