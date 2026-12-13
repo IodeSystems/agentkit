@@ -237,6 +237,9 @@ type LocalHost struct {
 	boxes  map[string]*localBox
 	next   int
 	closed bool
+	// mcpConns are the MCP conns MCP handed out and not yet closed: Close
+	// ends them (hostmcp.go).
+	mcpConns map[io.Closer]bool
 
 	// tmu guards taints and orders their saves: a save is the whole set,
 	// so two out of order would lose one.
@@ -894,6 +897,7 @@ func psi(what string) float64 {
 }
 
 // Close releases every box (Discard): nothing outlives the host agent.
+// Every MCP conn MCP handed out is closed too, without waiting for it.
 func (h *LocalHost) Close() error {
 	h.mu.Lock()
 	h.closed = true
@@ -901,7 +905,10 @@ func (h *LocalHost) Close() error {
 	for _, b := range h.boxes {
 		bs = append(bs, b)
 	}
+	conns := h.mcpConns
+	h.mcpConns = nil
 	h.mu.Unlock()
+	closeMCPConns(conns)
 	var errs []error
 	for _, b := range bs {
 		if _, err := h.release(b, ReleaseOptions{Discard: true}, "host closed"); err != nil {
