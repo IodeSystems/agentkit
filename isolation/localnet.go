@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -169,6 +170,10 @@ func pipe(a, b io.ReadWriteCloser) {
 // localListeners reads the sockets listening in this network namespace,
 // owners from /proc/*/fd.
 func localListeners(ctx context.Context, owner func(pid int) (ws, job string)) ([]Listener, error) {
+	if runtime.GOOS != "linux" {
+		// /proc/net is Linux's; an empty list would claim nothing listens.
+		return nil, fmt.Errorf("isolation: listeners on %s: %w", runtime.GOOS, ErrNotImplemented)
+	}
 	inodes := map[string]int{}
 	procs, _ := os.ReadDir("/proc")
 	for _, p := range procs {

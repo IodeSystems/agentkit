@@ -22,8 +22,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
-	"unsafe"
 )
 
 type localFS struct {
@@ -376,75 +374,14 @@ func unifiedDiff(path, a, b string) string {
 	return w.String()
 }
 
-// Watch reports changes under path with inotify, recursively, until ctx is
-// done.
+// Watch reports changes under path, recursively, until ctx is done
+// (inotify on Linux; ErrNotImplemented elsewhere for now).
 func (f *localFS) Watch(ctx context.Context, path string, fn func(FileEvent)) error {
 	path, err := f.check(path, false, true)
 	if err != nil {
 		return err
 	}
-	fd, err := syscall.InotifyInit1(syscall.IN_CLOEXEC | syscall.IN_NONBLOCK)
-	if err != nil {
-		return fmt.Errorf("isolation: watch: %w", ErrNotImplemented)
-	}
-	file := os.NewFile(uintptr(fd), "inotify")
-	defer file.Close()
-	const mask = syscall.IN_CREATE | syscall.IN_MODIFY | syscall.IN_CLOSE_WRITE | syscall.IN_DELETE |
-		syscall.IN_MOVED_FROM | syscall.IN_MOVED_TO | syscall.IN_DELETE_SELF
-	dirs := map[int32]string{}
-	add := func(d string) {
-		if wd, err := syscall.InotifyAddWatch(fd, d, mask); err == nil {
-			dirs[int32(wd)] = d
-		}
-	}
-	_ = filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && d.IsDir() {
-			if d.Name() == ".git" && p != path {
-				return filepath.SkipDir
-			}
-			add(p)
-		}
-		return nil
-	})
-	if len(dirs) == 0 {
-		add(path)
-	}
-	go func() { <-ctx.Done(); _ = file.SetReadDeadline(time.Now()) }()
-	buf := make([]byte, 64<<10)
-	for {
-		n, err := file.Read(buf)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
-		}
-		for off := 0; off+syscall.SizeofInotifyEvent <= n; {
-			ev := (*syscall.InotifyEvent)(unsafe.Pointer(&buf[off]))
-			name := ""
-			if ev.Len > 0 {
-				raw := buf[off+syscall.SizeofInotifyEvent : off+syscall.SizeofInotifyEvent+int(ev.Len)]
-				name = strings.TrimRight(string(raw), "\x00")
-			}
-			off += syscall.SizeofInotifyEvent + int(ev.Len)
-			p := filepath.Join(dirs[ev.Wd], name)
-			op := "write"
-			switch {
-			case ev.Mask&(syscall.IN_CREATE|syscall.IN_MOVED_TO) != 0:
-				op = "create"
-				if ev.Mask&syscall.IN_ISDIR != 0 {
-					add(p)
-				}
-			case ev.Mask&(syscall.IN_DELETE|syscall.IN_DELETE_SELF) != 0:
-				op = "remove"
-			case ev.Mask&syscall.IN_MOVED_FROM != 0:
-				op = "rename"
-			case ev.Mask&syscall.IN_MODIFY != 0:
-				continue // the CLOSE_WRITE that follows says it once
-			}
-			fn(FileEvent{Path: p, Op: op})
-		}
-	}
+	return watchNative(ctx, path, fn)
 }
 
 // PushTree unpacks a tar at dir and records the manifest Changes compares

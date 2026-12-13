@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -471,6 +472,11 @@ func TestConformanceWatchReportsAWriteAndEndsWithItsCtx(t *testing.T) {
 				}
 			case <-tick.C:
 				os.WriteFile(target, []byte("x"), 0o644)
+			case err := <-ended:
+				if errors.Is(err, ErrNotImplemented) {
+					t.Skipf("no watch on %s: %v (and the error reached the caller)", runtime.GOOS, err)
+				}
+				t.Fatalf("watch ended early: %v", err)
 			case <-ctx.Done():
 				t.Fatal("no event for the write")
 			}
@@ -509,10 +515,12 @@ func TestConformanceListenersAndMCPServersList(t *testing.T) {
 		defer ln.Close()
 		port := ln.Addr().(*net.TCPAddr).Port
 		ls, err := s.Listeners(t.Context())
-		if err != nil {
+		switch {
+		case errors.Is(err, ErrNotImplemented):
+			t.Logf("no listeners on %s: %v (and the error reached the caller)", runtime.GOOS, err)
+		case err != nil:
 			t.Fatal(err)
-		}
-		if !slices.ContainsFunc(ls, func(l Listener) bool { return l.Port == port }) {
+		case !slices.ContainsFunc(ls, func(l Listener) bool { return l.Port == port }):
 			t.Errorf("port %d not listed", port)
 		}
 		s.SetMCPServers(t.Context(), []MCPServer{{Name: "web", URL: "http://127.0.0.1:1/mcp", Env: []string{"TOKEN=x"}}})

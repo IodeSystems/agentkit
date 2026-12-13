@@ -343,7 +343,7 @@ func (b *prepared) setup(cmd *exec.Cmd) {
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if b.cg != nil {
-		cmd.SysProcAttr.UseCgroupFD, cmd.SysProcAttr.CgroupFD = true, b.cg.fd
+		intoCgroup(cmd.SysProcAttr, b.cg.fd)
 	}
 }
 

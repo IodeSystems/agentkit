@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -106,11 +107,12 @@ func TestWatchReportsACreateAndAWrite(t *testing.T) {
 	defer cancel()
 	evs := make(chan FileEvent, 16)
 	ready := make(chan struct{})
+	ended := make(chan error, 1)
 	go func() {
 		// The watch is armed once Watch has added its watches; a file made
 		// before then may be missed, so the test writes after a marker.
 		close(ready)
-		f.Watch(ctx, dir, func(e FileEvent) { evs <- e })
+		ended <- f.Watch(ctx, dir, func(e FileEvent) { evs <- e })
 	}()
 	<-ready
 	// Watch has no "armed" signal, so a write before its watches are added
@@ -126,6 +128,11 @@ func TestWatchReportsACreateAndAWrite(t *testing.T) {
 				return
 			}
 		case <-tick.C:
+		case err := <-ended:
+			if errors.Is(err, ErrNotImplemented) {
+				t.Skipf("no watch on %s: %v", runtime.GOOS, err)
+			}
+			t.Fatalf("watch ended early: %v", err)
 		case <-ctx.Done():
 			t.Fatal("no event")
 		}
@@ -220,7 +227,9 @@ func TestATarCannotEscapeTheTreeByPathOrBySymlink(t *testing.T) {
 // scope's own processes made (ln -s /etc /ws/l) must not carry a write or
 // a read out of the allowed tree.
 func TestASymlinkInsideTheAllowedTreeCannotCarryAnOpOutOfIt(t *testing.T) {
-	ws, outside := t.TempDir(), t.TempDir()
+	// Resolved: allow sees resolved paths (on macOS t.TempDir is under /var,
+	// a link to /private/var), so its roots must be resolved too.
+	ws, outside := resolvedTemp(t), resolvedTemp(t)
 	os.WriteFile(filepath.Join(outside, "secret"), []byte("s"), 0o644)
 	os.Symlink(outside, filepath.Join(ws, "l"))
 	os.Symlink(filepath.Join(outside, "secret"), filepath.Join(ws, "f"))
@@ -295,4 +304,14 @@ func TestReadFileHonoursOffsetLimitAndRemoveRecursive(t *testing.T) {
 	if _, err := f.ReadFile(ctx, "relative", 0, 0); !errors.Is(err, ErrDenied) {
 		t.Errorf("relative: %v", err)
 	}
+}
+
+// resolvedTemp is t.TempDir with its symlinks resolved.
+func resolvedTemp(t *testing.T) string {
+	t.Helper()
+	d, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
 }

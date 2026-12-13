@@ -16,17 +16,14 @@ package isolation
 import (
 	"io"
 	"os"
-	"syscall"
 )
-
-const prSetDumpable = 4
 
 // ServeBoxAgent serves a LocalScope on rw until the link closes, then ends
 // every process the scope started. Its only caller is the box's host
 // agent, which decided already: the scope is served with no Owner.
 func ServeBoxAgent(rw io.ReadWriteCloser, cfg LocalConfig) error {
-	if _, _, e := syscall.RawSyscall(syscall.SYS_PRCTL, prSetDumpable, 0, 0); e != 0 {
-		return os.NewSyscallError("prctl(PR_SET_DUMPABLE, 0)", e)
+	if err := undumpable(); err != nil {
+		return err
 	}
 	s := NewLocalScope(cfg)
 	defer s.Close()

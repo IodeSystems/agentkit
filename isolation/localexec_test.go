@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-	"unsafe"
 )
 
 // syncBuf is a goroutine-safe buffer a test can wait on.
@@ -117,23 +116,6 @@ func TestNothingAForegroundExecStartedOutlivesIt(t *testing.T) {
 	if !diesWithin(t, pid, 5*time.Second) {
 		t.Errorf("the backgrounded child %d outlived its exec", pid)
 	}
-}
-
-// diesWithin waits on a pidfd for pid to exit.
-func diesWithin(t *testing.T, pid int, d time.Duration) bool {
-	t.Helper()
-	const sysPidfdOpen = 434
-	fd, _, e := syscall.Syscall(sysPidfdOpen, uintptr(pid), 0, 0)
-	if e != 0 {
-		return e == syscall.ESRCH // already gone
-	}
-	defer syscall.Close(int(fd))
-	pfd := struct {
-		fd             int32
-		events, revent int16
-	}{int32(fd), 1 /* POLLIN */, 0}
-	n, _, _ := syscall.Syscall(syscall.SYS_POLL, uintptr(unsafe.Pointer(&pfd)), 1, uintptr(d.Milliseconds()))
-	return n == 1
 }
 
 func TestATimeoutKillsTheGroupAndSaysSo(t *testing.T) {

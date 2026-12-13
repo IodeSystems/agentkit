@@ -29,7 +29,6 @@ import (
 	"os"
 	"strconv"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -46,24 +45,22 @@ func (e goneError) Is(t error) bool {
 }
 
 // UnixPeerIdentity is the identity of a unix socket's peer, from the
-// kernel (SO_PEERCRED): "unix:<uid>", Owner when the peer runs as this
+// kernel (SO_PEERCRED on Linux, LOCAL_PEERCRED on macOS): "unix:<uid>", Owner when the peer runs as this
 // process's user.
 func UnixPeerIdentity(c *net.UnixConn) (Identity, error) {
 	raw, err := c.SyscallConn()
 	if err != nil {
 		return Identity{}, err
 	}
-	var cred *syscall.Ucred
+	var uid int
 	var cerr error
-	if err := raw.Control(func(fd uintptr) {
-		cred, cerr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
-	}); err != nil {
+	if err := raw.Control(func(fd uintptr) { uid, cerr = peerUID(int(fd)) }); err != nil {
 		return Identity{}, err
 	}
 	if cerr != nil {
 		return Identity{}, cerr
 	}
-	return Identity{ID: "unix:" + strconv.Itoa(int(cred.Uid)), Owner: int(cred.Uid) == os.Getuid()}, nil
+	return Identity{ID: "unix:" + strconv.Itoa(uid), Owner: uid == os.Getuid()}, nil
 }
 
 // WithSession is ctx naming the session a RemoteHost call acts as.

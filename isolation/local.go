@@ -30,7 +30,11 @@ type LocalConfig struct {
 	// MCP is the scope's configured servers.
 	MCP []MCPServer
 	// Allow is the fs path policy (nil: whatever the box lets the agent
-	// reach).
+	// reach). It is asked about the RESOLVED path, symlinks followed (or
+	// the link itself, for an op on a link), never the one the caller
+	// named: compare it with roots resolved the same way
+	// (filepath.EvalSymlinks). On macOS /var and /tmp are links to
+	// /private/..., so an unresolved root there denies everything under it.
 	Allow func(path string, write bool) error
 }
 

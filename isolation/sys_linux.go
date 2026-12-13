@@ -1,0 +1,131 @@
+package isolation
+
+// The Linux half of what differs by OS. Boxes are Linux (bwrap, cgroups,
+// a box agent's prctl); the rest has a macOS counterpart in sys_darwin.go,
+// because dun's client and dun-agent run on a Mac (a RemoteHost, the root
+// box, a Lima VM's link).
+
+import (
+	"context"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+const prSetDumpable = 4
+
+// undumpable makes the agent non-dumpable (agent.go explains why).
+func undumpable() error {
+	if _, _, e := syscall.RawSyscall(syscall.SYS_PRCTL, prSetDumpable, 0, 0); e != 0 {
+		return os.NewSyscallError("prctl(PR_SET_DUMPABLE, 0)", e)
+	}
+	return nil
+}
+
+// intoCgroup clones the process straight into the cgroup open at fd.
+func intoCgroup(a *syscall.SysProcAttr, fd int) { a.UseCgroupFD, a.CgroupFD = true, fd }
+
+// peerUID is a unix socket peer's uid (SO_PEERCRED).
+func peerUID(fd int) (int, error) {
+	cred, err := syscall.GetsockoptUcred(fd, syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+	if err != nil {
+		return 0, err
+	}
+	return int(cred.Uid), nil
+}
+
+// openPty opens a pseudo-terminal pair with the standard library only.
+func openPty() (master, slave *os.File, err error) {
+	m, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	var unlock int32
+	if err := ioctl(m.Fd(), syscall.TIOCSPTLCK, uintptr(unsafe.Pointer(&unlock))); err != nil {
+		m.Close()
+		return nil, nil, err
+	}
+	var n uint32
+	if err := ioctl(m.Fd(), syscall.TIOCGPTN, uintptr(unsafe.Pointer(&n))); err != nil {
+		m.Close()
+		return nil, nil, err
+	}
+	s, err := os.OpenFile("/dev/pts/"+strconv.Itoa(int(n)), os.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		m.Close()
+		return nil, nil, err
+	}
+	return m, s, nil
+}
+
+// watchNative is Watch's inotify loop.
+func watchNative(ctx context.Context, path string, fn func(FileEvent)) error {
+	fd, err := syscall.InotifyInit1(syscall.IN_CLOEXEC | syscall.IN_NONBLOCK)
+	if err != nil {
+		return fmt.Errorf("isolation: watch: %w", ErrNotImplemented)
+	}
+	file := os.NewFile(uintptr(fd), "inotify")
+	defer file.Close()
+	const mask = syscall.IN_CREATE | syscall.IN_MODIFY | syscall.IN_CLOSE_WRITE | syscall.IN_DELETE |
+		syscall.IN_MOVED_FROM | syscall.IN_MOVED_TO | syscall.IN_DELETE_SELF
+	dirs := map[int32]string{}
+	add := func(d string) {
+		if wd, err := syscall.InotifyAddWatch(fd, d, mask); err == nil {
+			dirs[int32(wd)] = d
+		}
+	}
+	_ = filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			if d.Name() == ".git" && p != path {
+				return filepath.SkipDir
+			}
+			add(p)
+		}
+		return nil
+	})
+	if len(dirs) == 0 {
+		add(path)
+	}
+	go func() { <-ctx.Done(); _ = file.SetReadDeadline(time.Now()) }()
+	buf := make([]byte, 64<<10)
+	for {
+		n, err := file.Read(buf)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		for off := 0; off+syscall.SizeofInotifyEvent <= n; {
+			ev := (*syscall.InotifyEvent)(unsafe.Pointer(&buf[off]))
+			name := ""
+			if ev.Len > 0 {
+				raw := buf[off+syscall.SizeofInotifyEvent : off+syscall.SizeofInotifyEvent+int(ev.Len)]
+				name = strings.TrimRight(string(raw), "\x00")
+			}
+			off += syscall.SizeofInotifyEvent + int(ev.Len)
+			p := filepath.Join(dirs[ev.Wd], name)
+			op := "write"
+			switch {
+			case ev.Mask&(syscall.IN_CREATE|syscall.IN_MOVED_TO) != 0:
+				op = "create"
+				if ev.Mask&syscall.IN_ISDIR != 0 {
+					add(p)
+				}
+			case ev.Mask&(syscall.IN_DELETE|syscall.IN_DELETE_SELF) != 0:
+				op = "remove"
+			case ev.Mask&syscall.IN_MOVED_FROM != 0:
+				op = "rename"
+			case ev.Mask&syscall.IN_MODIFY != 0:
+				continue // the CLOSE_WRITE that follows says it once
+			}
+			fn(FileEvent{Path: p, Op: op})
+		}
+	}
+}
