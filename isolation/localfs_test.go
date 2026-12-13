@@ -215,3 +215,84 @@ func TestATarCannotEscapeTheTreeByPathOrBySymlink(t *testing.T) {
 		t.Error("a file was written outside the tree")
 	}
 }
+
+// The path policy is asked about the path really touched: a symlink the
+// scope's own processes made (ln -s /etc /ws/l) must not carry a write or
+// a read out of the allowed tree.
+func TestASymlinkInsideTheAllowedTreeCannotCarryAnOpOutOfIt(t *testing.T) {
+	ws, outside := t.TempDir(), t.TempDir()
+	os.WriteFile(filepath.Join(outside, "secret"), []byte("s"), 0o644)
+	os.Symlink(outside, filepath.Join(ws, "l"))
+	os.Symlink(filepath.Join(outside, "secret"), filepath.Join(ws, "f"))
+	f := &localFS{allow: func(p string, write bool) error {
+		if !within(p, ws) {
+			return ErrDenied
+		}
+		return nil
+	}}
+	ctx := t.Context()
+	if _, err := f.Put(ctx, filepath.Join(ws, "l", "x"), strings.NewReader("x"), 0o644); !errors.Is(err, ErrDenied) {
+		t.Errorf("put through a dir link: %v", err)
+	}
+	if _, err := f.Put(ctx, filepath.Join(ws, "l", "new", "deep", "x"), strings.NewReader("x"), 0o644); !errors.Is(err, ErrDenied) {
+		t.Errorf("put through a dir link into new dirs: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "x")); err == nil {
+		t.Error("the write landed outside")
+	}
+	if _, err := f.ReadFile(ctx, filepath.Join(ws, "l", "secret"), 0, 0); !errors.Is(err, ErrDenied) {
+		t.Errorf("read through a dir link: %v", err)
+	}
+	if _, err := f.ReadFile(ctx, filepath.Join(ws, "f"), 0, 0); !errors.Is(err, ErrDenied) {
+		t.Errorf("read through a file link: %v", err)
+	}
+	if _, err := f.Edit(ctx, filepath.Join(ws, "f"), []Edit{{Old: "s", New: "t"}}, ""); !errors.Is(err, ErrDenied) {
+		t.Errorf("edit through a file link: %v", err)
+	}
+	if err := f.Remove(ctx, filepath.Join(ws, "l", "secret"), false); !errors.Is(err, ErrDenied) {
+		t.Errorf("remove through a dir link: %v", err)
+	}
+	// The link itself is in the tree: lstat and unlink act on it.
+	if fi, err := f.Stat(ctx, filepath.Join(ws, "f")); err != nil || fi.Link == "" {
+		t.Errorf("stat of the link: %+v %v", fi, err)
+	}
+	if err := f.Remove(ctx, filepath.Join(ws, "f"), false); err != nil {
+		t.Errorf("remove the link: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(outside, "secret")); string(b) != "s" {
+		t.Errorf("outside changed: %q", b)
+	}
+}
+
+func TestReadFileHonoursOffsetLimitAndRemoveRecursive(t *testing.T) {
+	d := t.TempDir()
+	f := &localFS{}
+	ctx := t.Context()
+	p := filepath.Join(d, "a")
+	if err := f.WriteFile(ctx, p, []byte("0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := f.ReadFile(ctx, p, 3, 4); err != nil || string(b) != "3456" {
+		t.Errorf("%q %v", b, err)
+	}
+	if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o600 {
+		t.Errorf("mode %v", fi.Mode())
+	}
+	os.MkdirAll(filepath.Join(d, "t", "u"), 0o755)
+	os.WriteFile(filepath.Join(d, "t", "u", "v"), nil, 0o644)
+	if es, err := f.ReadDir(ctx, d); err != nil || len(es) != 2 {
+		t.Errorf("readdir %v %v", es, err)
+	}
+	if err := f.Remove(ctx, filepath.Join(d, "t"), false); err == nil {
+		t.Error("a non-recursive remove deleted a full directory")
+	}
+	if err := f.Remove(ctx, filepath.Join(d, "t"), true); err != nil {
+		t.Error(err)
+	}
+	if _, err := f.ReadFile(ctx, filepath.Join(d, "gone"), 0, 0); !errors.Is(err, ErrNotFound) {
+		t.Errorf("missing: %v", err)
+	}
+	if _, err := f.ReadFile(ctx, "relative", 0, 0); !errors.Is(err, ErrDenied) {
+		t.Errorf("relative: %v", err)
+	}
+}

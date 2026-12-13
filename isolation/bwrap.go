@@ -82,13 +82,13 @@ func (bwrapDriver) probe(userns bool) Probe {
 	}
 	p.Available = true
 	p.Guarantees = []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GEnvClean, GLinuxSame}
-	_, perr := exec.LookPath("pasta")
-	_, terr := os.Stat("/dev/net/tun")
-	if perr == nil && terr == nil {
-		p.Guarantees = append(p.Guarantees, GNetPolicy)
-	} else {
-		p.Detail = map[string]string{"net.policy": "needs pasta (passt) and /dev/net/tun"}
-	}
+	// net.policy is NOT claimed: pasta's egress denies the host's loopback
+	// and does not publish the box's listeners, but it carries the box's
+	// connections out through host sockets, so the LAN (the router, a VPN's
+	// subnet) is reachable. It is claimed once the deny set is enforced in
+	// the box's netns (nftables); until then a policy that requires it
+	// fails closed, with this reason.
+	p.Detail = map[string]string{"net.policy": "egress does not block the LAN yet: the netns firewall is not built"}
 	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err == nil {
 		p.Guarantees = append(p.Guarantees, GLimitsCgroup)
 	}
@@ -469,32 +469,83 @@ func gitBinds(tree string) []string {
 	if fi.IsDir() {
 		return append([]string{"--ro-bind", dotgit, dotgit}, writableIfDir(filepath.Join(dotgit, "objects"))...)
 	}
-	b, err := os.ReadFile(dotgit)
-	if err != nil {
-		return nil
-	}
-	gitdir, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir:")
+	gitdir, common, ok := linkedWorktree(tree)
 	if !ok {
 		return nil
+	}
+	out := []string{"--ro-bind", common, common}
+	out = append(out, writableIfDir(filepath.Join(common, "objects"))...)
+	return append(out, writableIfDir(gitdir)...)
+}
+
+// linkedWorktree reads a worktree's ".git" file, which the PREVIOUS box
+// could write: it names the directories this box gets read-write, so taken
+// at its word it is a way to bind any host path (gitdir: /home/user). It is
+// believed only when git's own records outside the tree agree: the gitdir
+// is <common>/worktrees/<name>, holds a "gitdir" file pointing back at this
+// tree's .git, and common is a repository (HEAD, objects). A box can write
+// none of those (they are outside its tree, and the common dir is bound
+// read-only), so it cannot forge the agreement. Anything else gets no git
+// binds: git inside the box then fails on the worktree, which is the safe
+// failure.
+func linkedWorktree(tree string) (gitdir, common string, ok bool) {
+	dotgit := filepath.Join(tree, ".git")
+	fi, err := os.Lstat(dotgit)
+	if err != nil || !fi.Mode().IsRegular() {
+		return "", "", false
+	}
+	b, err := os.ReadFile(dotgit)
+	if err != nil {
+		return "", "", false
+	}
+	gitdir, found := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir:")
+	if !found {
+		return "", "", false
 	}
 	gitdir = strings.TrimSpace(gitdir)
 	if !filepath.IsAbs(gitdir) {
 		gitdir = filepath.Join(tree, gitdir)
 	}
-	common := gitdir
+	if gitdir, err = filepath.EvalSymlinks(gitdir); err != nil {
+		return "", "", false
+	}
+	rtree, err := filepath.EvalSymlinks(tree)
+	if err != nil {
+		return "", "", false
+	}
+	if within(gitdir, rtree) {
+		return "", "", false // inside the tree: writable already, nothing to bind
+	}
+	back, err := os.ReadFile(filepath.Join(gitdir, "gitdir"))
+	if err != nil {
+		return "", "", false
+	}
+	backPath := strings.TrimSpace(string(back))
+	if !filepath.IsAbs(backPath) {
+		backPath = filepath.Join(gitdir, backPath)
+	}
+	if rb, err := filepath.EvalSymlinks(backPath); err != nil || rb != filepath.Join(rtree, ".git") {
+		return "", "", false
+	}
+	common = gitdir
 	if c, err := os.ReadFile(filepath.Join(gitdir, "commondir")); err == nil {
 		common = strings.TrimSpace(string(c))
 		if !filepath.IsAbs(common) {
 			common = filepath.Join(gitdir, common)
 		}
 	}
-	common = filepath.Clean(common)
-	if _, err := os.Stat(common); err != nil {
-		return nil
+	if common, err = filepath.EvalSymlinks(common); err != nil {
+		return "", "", false
 	}
-	out := []string{"--ro-bind", common, common}
-	out = append(out, writableIfDir(filepath.Join(common, "objects"))...)
-	return append(out, writableIfDir(gitdir)...)
+	if filepath.Dir(gitdir) != filepath.Join(common, "worktrees") {
+		return "", "", false
+	}
+	for _, need := range []string{"HEAD", "objects"} {
+		if _, err := os.Stat(filepath.Join(common, need)); err != nil {
+			return "", "", false
+		}
+	}
+	return gitdir, common, true
 }
 
 func writableIfDir(d string) []string {

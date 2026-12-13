@@ -5,15 +5,19 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // Every Scope behaves the same in process and over a link: each scenario
@@ -284,7 +288,7 @@ func TestSetMCPServersIsTheOwnersAndAProjectServerAsksTheAuthorizer(t *testing.T
 	l := newLocal(t)
 	l.SetMCPServers(t.Context(), []MCPServer{{Name: "proj", Command: []string{"cat"}, Source: "project"}})
 	asked := ""
-	cfg := ServeConfig{Scope: l, Authorizer: func(ctx context.Context, a Access) (Decision, error) {
+	cfg := ServeConfig{Scope: l, Owner: "session-a", Authorizer: func(ctx context.Context, a Access) (Decision, error) {
 		if a.Op == OpProjectMCP {
 			asked = a.Target
 			return Decision{Verdict: Deny, Reason: "not trusted yet"}, nil
@@ -298,4 +302,223 @@ func TestSetMCPServersIsTheOwnersAndAProjectServerAsksTheAuthorizer(t *testing.T
 	if _, err := s.MCP(t.Context(), "proj"); !errors.Is(err, ErrDenied) || asked != "proj" {
 		t.Errorf("project server: %v (asked %q)", err, asked)
 	}
+}
+
+// Listings and the record name paths, argv and peers: a sideways link that
+// may not exec may not read them either.
+func TestASidewaysCallerCannotListOrReadTheRecord(t *testing.T) {
+	l := newLocal(t)
+	l.Record(Event{Kind: "access", Access: &Access{Op: "exec.start", Target: "secret-tool"}})
+	s := scopes()["remote"](t, Identity{ID: "session-b"}, ServeConfig{Scope: l, Owner: "session-a"})
+	if _, err := s.Jobs(t.Context()); !errors.Is(err, ErrDenied) {
+		t.Errorf("jobs: %v", err)
+	}
+	if _, err := s.Listeners(t.Context()); !errors.Is(err, ErrDenied) {
+		t.Errorf("listeners: %v", err)
+	}
+	if _, err := s.MCPServers(t.Context()); !errors.Is(err, ErrDenied) {
+		t.Errorf("mcp servers: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var got []Event
+	if err := s.Events(ctx, 0, func(e Event) { got = append(got, e) }); !errors.Is(err, ErrDenied) || len(got) != 0 {
+		t.Errorf("events: %v %v", err, got)
+	}
+}
+
+// One ownership predicate: a box agent served with no Owner treats its one
+// link as the owner, so the host agent may configure it.
+func TestABoxAgentsOnlyLinkMaySetItsMCPConfig(t *testing.T) {
+	l := newLocal(t)
+	s := scopes()["remote"](t, Identity{}, ServeConfig{Scope: l})
+	if err := s.SetMCPServers(t.Context(), []MCPServer{{Name: "c", Command: []string{"cat"}}}); err != nil {
+		t.Errorf("%v", err)
+	}
+	// The person (Identity.Owner) owns a session's box too.
+	s2 := scopes()["remote"](t, Identity{ID: "carl", Owner: true}, ServeConfig{Scope: l, Owner: "session-a"})
+	if _, err := s2.Jobs(t.Context()); err != nil {
+		t.Errorf("the host's owner was sideways: %v", err)
+	}
+}
+
+// A refused upload returns its refusal: the upload's stream was never
+// taken, and the copier must not wait for credit forever.
+func TestARefusedPutOfMoreThanTheWindowReturnsTheRefusal(t *testing.T) {
+	l := newLocal(t)
+	s := scopes()["remote"](t, Identity{ID: "session-b"}, ServeConfig{Scope: l, Owner: "session-a"})
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.Put(t.Context(), filepath.Join(l.exec.dir, "f"), bytes.NewReader(make([]byte, 1<<20)), 0o644)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrDenied) {
+			t.Errorf("%v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a refused Put hung")
+	}
+}
+
+// Streams are forgotten once both ends closed: a long-lived link does not
+// grow by a stream table entry per exec.
+func TestAFinishedExecLeavesNoStreamOnEitherEnd(t *testing.T) {
+	l := newLocal(t)
+	a, b := net.Pipe()
+	srv := ServeScope(b, "box", Identity{}, ServeConfig{Scope: l})
+	r, err := Connect(t.Context(), a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer srv.Close()
+	for range 20 {
+		var out syncBuf
+		p, err := r.Exec(t.Context(), ExecSpec{Argv: []string{"echo", "x"}, Stdin: strings.NewReader("in"), Stdout: &out, Stderr: io.Discard})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Wait()
+	}
+	count := func(p *Peer) int {
+		p.smu.Lock()
+		defer p.smu.Unlock()
+		return len(p.streams)
+	}
+	// The server's last close frames may still be in flight: wait on them
+	// through a round trip (a call is answered after every earlier frame).
+	r.Jobs(t.Context())
+	if n := count(r.p); n != 0 {
+		t.Errorf("client holds %d streams", n)
+	}
+	if n := count(srv); n != 0 {
+		t.Errorf("server holds %d streams", n)
+	}
+}
+
+// A far end that sends past the credit it was granted fails the link
+// instead of being buffered without bound.
+func TestAPeerSendingPastItsCreditFailsTheLink(t *testing.T) {
+	a, b := net.Pipe()
+	srv := Accept(b, "box", Identity{}, func(ctx context.Context, p *Peer, m string, raw json.RawMessage) (any, error) {
+		return nil, nil
+	})
+	defer srv.Close()
+	cl, err := Dial(t.Context(), a, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	chunk := base64.StdEncoding.EncodeToString(make([]byte, 32<<10))
+	for range 4 { // 128 KiB against a 64 KiB window, nothing read
+		if cl.Notify("stream.data", streamMsg{ID: 1, Data: chunk}) != nil {
+			break
+		}
+	}
+	select {
+	case <-srv.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the link survived a peer sending past its credit")
+	}
+}
+
+func TestConformancePlainFileOps(t *testing.T) {
+	eachScope(t, func(t *testing.T, s Scope, l *LocalScope) {
+		ctx := t.Context()
+		d := l.exec.dir
+		p := filepath.Join(d, "a")
+		if err := s.WriteFile(ctx, p, []byte("0123456789"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := s.ReadFile(ctx, p, 2, 3); err != nil || string(b) != "234" {
+			t.Errorf("read %q %v", b, err)
+		}
+		if fi, err := s.Stat(ctx, p); err != nil || fi.Size != 10 || fi.Mode.Perm() != 0o600 {
+			t.Errorf("stat %+v %v", fi, err)
+		}
+		os.Mkdir(filepath.Join(d, "sub"), 0o755)
+		os.WriteFile(filepath.Join(d, "sub", "x"), nil, 0o644)
+		if es, err := s.ReadDir(ctx, d); err != nil || len(es) != 2 {
+			t.Errorf("readdir %+v %v", es, err)
+		}
+		if err := s.Remove(ctx, filepath.Join(d, "sub"), true); err != nil {
+			t.Error(err)
+		}
+		if _, err := s.ReadFile(ctx, filepath.Join(d, "sub", "x"), 0, 0); !errors.Is(err, ErrNotFound) {
+			t.Errorf("removed: %v", err)
+		}
+	})
+}
+
+func TestConformanceWatchReportsAWriteAndEndsWithItsCtx(t *testing.T) {
+	eachScope(t, func(t *testing.T, s Scope, l *LocalScope) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		seen := make(chan string, 64)
+		ended := make(chan error, 1)
+		go func() { ended <- s.Watch(ctx, l.exec.dir, func(e FileEvent) { seen <- e.Path }) }()
+		tick := time.NewTicker(20 * time.Millisecond) // the watch may not be armed yet
+		defer tick.Stop()
+		target := filepath.Join(l.exec.dir, "w.txt")
+	loop:
+		for {
+			select {
+			case p := <-seen:
+				if p == target {
+					break loop
+				}
+			case <-tick.C:
+				os.WriteFile(target, []byte("x"), 0o644)
+			case <-ctx.Done():
+				t.Fatal("no event for the write")
+			}
+		}
+		cancel()
+		if err := <-ended; err != nil {
+			t.Errorf("watch ended with %v", err)
+		}
+	})
+}
+
+func TestConformanceJobsListAndResizeAPty(t *testing.T) {
+	eachScope(t, func(t *testing.T, s Scope, _ *LocalScope) {
+		var out syncBuf
+		p, err := s.Exec(t.Context(), ExecSpec{Argv: []string{"sh", "-c", "stty size; read x; stty size"}, Pty: &PtySize{Rows: 10, Cols: 40}, Background: true, Name: "tty", Stdout: &out})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.waitFor("10 40")
+		js, err := s.Jobs(t.Context())
+		if err != nil || len(js) != 1 || js[0].Name != "tty" || !js[0].Pty {
+			t.Errorf("jobs %+v %v", js, err)
+		}
+		if err := p.Resize(PtySize{Rows: 30, Cols: 100}); err != nil {
+			t.Fatal(err)
+		}
+		io.WriteString(p.Stdin(), "\n")
+		out.waitFor("30 100")
+		p.Wait()
+	})
+}
+
+func TestConformanceListenersAndMCPServersList(t *testing.T) {
+	eachScope(t, func(t *testing.T, s Scope, _ *LocalScope) {
+		ln, _ := net.Listen("tcp", "127.0.0.1:0")
+		defer ln.Close()
+		port := ln.Addr().(*net.TCPAddr).Port
+		ls, err := s.Listeners(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(ls, func(l Listener) bool { return l.Port == port }) {
+			t.Errorf("port %d not listed", port)
+		}
+		s.SetMCPServers(t.Context(), []MCPServer{{Name: "web", URL: "http://127.0.0.1:1/mcp", Env: []string{"TOKEN=x"}}})
+		ms, err := s.MCPServers(t.Context())
+		if err != nil || len(ms) != 1 || ms[0].Name != "web" {
+			t.Errorf("%+v %v", ms, err)
+		}
+	})
 }

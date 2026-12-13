@@ -41,17 +41,64 @@ type fileStamp struct {
 	mode  fs.FileMode
 }
 
-func (f *localFS) check(path string, write bool) (string, error) {
+// check resolves path and asks allow about the path that will really be
+// touched. allow is asked about the RESOLVED path, never the one the caller
+// spelled: the scope's own processes can make symlinks, so a lexical check
+// of "/ws/l/cron.d/x" would pass while the write lands in /etc (ln -s /etc
+// /ws/l). Every existing ancestor is resolved; the final name too when
+// follow is set (the op opens it: read, list, edit, watch). Stat, Remove
+// and Put act on the final name itself (lstat, unlink, rename over it), so
+// a symlink there is the object, not a way out.
+//
+// What is left is a race: a process that swaps an ancestor for a symlink
+// between this check and the open. Closing it needs openat2's
+// RESOLVE_BENEATH against a root, which an allow func does not have; the
+// box's own walls (bwrap) still bound it.
+func (f *localFS) check(path string, write, follow bool) (string, error) {
 	if !filepath.IsAbs(path) {
 		return "", fmt.Errorf("isolation: %q is not an absolute path: %w", path, ErrDenied)
 	}
-	path = filepath.Clean(path)
+	path, err := resolvePath(filepath.Clean(path), follow)
+	if err != nil {
+		return "", err
+	}
 	if f.allow != nil {
 		if err := f.allow(path, write); err != nil {
 			return "", err
 		}
 	}
 	return path, nil
+}
+
+// resolvePath resolves the symlinks in path's longest existing prefix (and
+// path itself when follow is set and it exists); the names after that
+// prefix do not exist yet, so they are kept as spelled.
+func resolvePath(path string, follow bool) (string, error) {
+	if follow {
+		if r, err := filepath.EvalSymlinks(path); err == nil {
+			return r, nil
+		}
+	}
+	dir, rest := filepath.Dir(path), []string{filepath.Base(path)}
+	if path == "/" {
+		return path, nil
+	}
+	for {
+		if _, err := os.Lstat(dir); err == nil {
+			r, err := filepath.EvalSymlinks(dir)
+			if err != nil {
+				return "", err
+			}
+			for i := len(rest) - 1; i >= 0; i-- {
+				r = filepath.Join(r, rest[i])
+			}
+			return r, nil
+		}
+		if dir == "/" {
+			return path, nil
+		}
+		dir, rest = filepath.Dir(dir), append(rest, filepath.Base(dir))
+	}
 }
 
 func notFound(err error) error {
@@ -62,7 +109,7 @@ func notFound(err error) error {
 }
 
 func (f *localFS) ReadFile(ctx context.Context, path string, off, limit int64) ([]byte, error) {
-	path, err := f.check(path, false)
+	path, err := f.check(path, false, true)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +141,7 @@ func infoOf(name string, fi fs.FileInfo, full string) FileInfo {
 }
 
 func (f *localFS) Stat(ctx context.Context, path string) (FileInfo, error) {
-	path, err := f.check(path, false)
+	path, err := f.check(path, false, false)
 	if err != nil {
 		return FileInfo{}, err
 	}
@@ -106,7 +153,7 @@ func (f *localFS) Stat(ctx context.Context, path string) (FileInfo, error) {
 }
 
 func (f *localFS) ReadDir(ctx context.Context, path string) ([]FileInfo, error) {
-	path, err := f.check(path, false)
+	path, err := f.check(path, false, true)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +173,7 @@ func (f *localFS) ReadDir(ctx context.Context, path string) ([]FileInfo, error) 
 }
 
 func (f *localFS) Remove(ctx context.Context, path string, recursive bool) error {
-	path, err := f.check(path, true)
+	path, err := f.check(path, true, false)
 	if err != nil {
 		return err
 	}
@@ -141,7 +188,7 @@ func (f *localFS) Remove(ctx context.Context, path string, recursive bool) error
 
 // Put streams r into path through a temp file and a rename.
 func (f *localFS) Put(ctx context.Context, path string, r io.Reader, perm fs.FileMode) (Sum, error) {
-	path, err := f.check(path, true)
+	path, err := f.check(path, true, false)
 	if err != nil {
 		return Sum{}, err
 	}
@@ -197,7 +244,7 @@ func (c ctxReader) Read(p []byte) (int, error) {
 }
 
 func (f *localFS) Get(ctx context.Context, path string, w io.Writer) (Sum, error) {
-	path, err := f.check(path, false)
+	path, err := f.check(path, false, true)
 	if err != nil {
 		return Sum{}, err
 	}
@@ -215,7 +262,7 @@ func (f *localFS) Get(ctx context.Context, path string, w io.Writer) (Sum, error
 }
 
 func (f *localFS) Edit(ctx context.Context, path string, edits []Edit, expectSHA string) (EditResult, error) {
-	path, err := f.check(path, true)
+	path, err := f.check(path, true, true)
 	if err != nil {
 		return EditResult{}, err
 	}
@@ -332,7 +379,7 @@ func unifiedDiff(path, a, b string) string {
 // Watch reports changes under path with inotify, recursively, until ctx is
 // done.
 func (f *localFS) Watch(ctx context.Context, path string, fn func(FileEvent)) error {
-	path, err := f.check(path, false)
+	path, err := f.check(path, false, true)
 	if err != nil {
 		return err
 	}
@@ -404,7 +451,7 @@ func (f *localFS) Watch(ctx context.Context, path string, fn func(FileEvent)) er
 // against. Entries may not escape dir, by path or through a symlink an
 // earlier entry made.
 func (f *localFS) PushTree(ctx context.Context, dir string, r io.Reader) error {
-	dir, err := f.check(dir, true)
+	dir, err := f.check(dir, true, true)
 	if err != nil {
 		return err
 	}
@@ -522,7 +569,7 @@ func stampTree(dir string) (map[string]fileStamp, error) {
 
 // Changes writes a tar of what differs from the last PushTree to dir.
 func (f *localFS) Changes(ctx context.Context, dir string, w io.Writer) ([]string, error) {
-	dir, err := f.check(dir, false)
+	dir, err := f.check(dir, false, true)
 	if err != nil {
 		return nil, err
 	}

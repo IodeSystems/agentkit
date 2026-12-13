@@ -141,19 +141,29 @@ func (x *exposure) Close() error {
 	return nil
 }
 
-// pipe copies both ways until either side ends, then closes both.
+// pipe copies both ways. One direction's end is passed on as a half close
+// (CloseWrite) where the other side has one (tcp, a link stream), so a
+// client that shuts its sending after a request still gets the reply;
+// both are closed once both directions are done. With no half close, the
+// first end closes both, as before.
 func pipe(a, b io.ReadWriteCloser) {
 	done := make(chan struct{}, 2)
-	cp := func(dst io.Writer, src io.Reader) {
+	cp := func(dst io.ReadWriteCloser, src io.Reader) {
 		_, _ = io.Copy(dst, src)
+		if hc, ok := dst.(interface{ CloseWrite() error }); ok {
+			_ = hc.CloseWrite()
+		} else {
+			a.Close()
+			b.Close()
+		}
 		done <- struct{}{}
 	}
 	go cp(a, b)
 	go cp(b, a)
 	<-done
+	<-done
 	a.Close()
 	b.Close()
-	<-done
 }
 
 // localListeners reads the sockets listening in this network namespace,

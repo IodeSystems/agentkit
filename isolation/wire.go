@@ -34,7 +34,7 @@ package isolation
 // Notifications:
 //
 //	exec.exit {proc, status}   box.event {event}
-//	stream.data {id, data (base64)}  stream.close {id, err}  stream.credit {id, n}
+//	stream.data {id, data (base64)}  stream.close {id, err, reset}  stream.credit {id, n}
 //
 // Streams are numbered by whoever opens them (odd: the client side, even:
 // the server side, so neither needs to ask). A byte stream (exec stdio, a
@@ -43,7 +43,12 @@ package isolation
 // most the credit its peer granted in flight (64 KiB initially, re-granted
 // as the peer's reader consumes), so one stalled stream (a reader not
 // draining a tar) never blocks the link's other streams or its RPCs; a
-// datagram that does not fit the credit is dropped, as udp would.
+// datagram that does not fit the credit is dropped, as udp would. A byte
+// stream sent past its credit fails the link (the far end is broken).
+// stream.close without reset is a half close (CloseWrite: the sender reads
+// on); with reset the sender reads no more either (Close). A stream is
+// forgotten once both ends closed their sending, or at a reset; a late
+// frame for a forgotten id is dropped.
 //
 // Errors cross as JSON-RPC errors whose data.kind names a sentinel
 // ("not_found", "not_implemented", "closed", "denied", "busy",

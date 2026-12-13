@@ -52,6 +52,14 @@ type Peer struct {
 	smu        sync.Mutex
 	streams    map[uint64]*Stream
 	nextStream atomic.Uint64
+	// held counts streams the far end sent to before any call named them.
+	held int
+	// farFloor and farGone remember the far end's forgotten stream ids, so
+	// a late frame for one is dropped instead of making a new held stream.
+	// The far end numbers its streams upward, so every id below farFloor
+	// is gone and farGone keeps only the ones closed out of order.
+	farFloor uint64
+	farGone  map[uint64]bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -96,13 +104,15 @@ func newPeer(rw io.ReadWriteCloser, client bool, role string, h Handler) *Peer {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &Peer{
 		rw: rw, r: bufio.NewReaderSize(rw, 64<<10), handler: h,
-		pending: map[int64]chan *frame{}, streams: map[uint64]*Stream{},
+		pending: map[int64]chan *frame{}, streams: map[uint64]*Stream{}, farGone: map[uint64]bool{},
 		ctx: ctx, cancel: cancel, done: make(chan struct{}),
 	}
 	if client {
 		p.nextStream.Store(1)
+		p.farFloor = 2
 	} else {
 		p.nextStream.Store(2)
+		p.farFloor = 1
 	}
 	go p.readLoop(role)
 	return p
@@ -431,17 +441,29 @@ type Stream struct {
 	p        *Peer
 	id       uint64
 	datagram bool
+	// named is set once this end opened it or a call named it (AcceptStream);
+	// a stream the far end sent to first is held until then.
+	named bool
 
 	mu     sync.Mutex
 	cond   *sync.Cond
 	buf    [][]byte // received, unread
 	unread int
-	rclose error // the far end's close (io.EOF on a clean close)
+	rclose error // the far end's close of its sending (io.EOF on a clean close)
 	lclose error // this end closed (or the link died)
-	credit int   // bytes this end may still send
+	// wclosed: this end sent its close. reset: the far end Closed (it reads
+	// no more), so writing to it is pointless.
+	wclosed bool
+	reset   bool
+	credit  int // bytes this end may still send
 	// granted is bytes read since the last credit sent back.
 	granted int
 }
+
+// held streams and their bytes are bounded: a far end that names streams
+// it never uses, or sends past its credit, is broken or hostile, and the
+// link fails rather than buffer without end.
+const maxHeldStreams = 1024
 
 // OpenStream numbers a new stream on this end. The far end learns of it
 // from the call that names its id.
@@ -450,14 +472,26 @@ func (p *Peer) OpenStream(datagram bool) *Stream {
 	return p.addStream(id, datagram)
 }
 
-// AcceptStream is the far end's stream id, named in a call's params.
+// AcceptStream is the far end's stream id, named in a call's params. A
+// stream the far end already forgot (it Closed before the call ran) comes
+// back closed.
 func (p *Peer) AcceptStream(id uint64, datagram bool) *Stream {
 	p.smu.Lock()
 	if s := p.streams[id]; s != nil {
+		if !s.named {
+			s.named = true
+			p.held--
+		}
 		p.smu.Unlock()
 		s.mu.Lock()
 		s.datagram = datagram
 		s.mu.Unlock()
+		return s
+	}
+	if p.farIDGone(id) {
+		p.smu.Unlock()
+		s := &Stream{p: p, id: id, datagram: datagram, named: true, rclose: io.EOF, lclose: io.ErrClosedPipe, reset: true, wclosed: true}
+		s.cond = sync.NewCond(&s.mu)
 		return s
 	}
 	p.smu.Unlock()
@@ -465,7 +499,7 @@ func (p *Peer) AcceptStream(id uint64, datagram bool) *Stream {
 }
 
 func (p *Peer) addStream(id uint64, datagram bool) *Stream {
-	s := &Stream{p: p, id: id, datagram: datagram, credit: streamWindow}
+	s := &Stream{p: p, id: id, datagram: datagram, named: true, credit: streamWindow}
 	s.cond = sync.NewCond(&s.mu)
 	p.smu.Lock()
 	if old := p.streams[id]; old != nil {
@@ -482,6 +516,34 @@ func (p *Peer) addStream(id uint64, datagram bool) *Stream {
 	return s
 }
 
+func (p *Peer) isFarID(id uint64) bool { return id%2 == p.farFloor%2 }
+
+// farIDGone: called with smu held.
+func (p *Peer) farIDGone(id uint64) bool {
+	return p.isFarID(id) && (id < p.farFloor || p.farGone[id])
+}
+
+// forget drops a stream from the link's table once neither end will send
+// on it again; the holder keeps reading what was buffered.
+func (p *Peer) forget(s *Stream) {
+	p.smu.Lock()
+	defer p.smu.Unlock()
+	if p.streams[s.id] != s {
+		return
+	}
+	delete(p.streams, s.id)
+	if !s.named {
+		p.held--
+	}
+	if p.isFarID(s.id) {
+		p.farGone[s.id] = true
+		for p.farGone[p.farFloor] {
+			delete(p.farGone, p.farFloor)
+			p.farFloor += 2
+		}
+	}
+}
+
 // ID is the stream's number, to name in a call.
 func (s *Stream) ID() uint64 { return s.id }
 
@@ -490,6 +552,8 @@ type streamMsg struct {
 	Data string `json:"data,omitempty"`
 	N    int    `json:"n,omitempty"`
 	Err  string `json:"err,omitempty"`
+	// Reset (on stream.close): the sender also stops reading; forget it.
+	Reset bool `json:"reset,omitempty"`
 }
 
 func (p *Peer) streamFrame(method string, raw json.RawMessage) {
@@ -499,36 +563,67 @@ func (p *Peer) streamFrame(method string, raw json.RawMessage) {
 	}
 	p.smu.Lock()
 	s := p.streams[m.ID]
-	if s == nil && method == "stream.data" {
+	if s == nil {
+		if method != "stream.data" || !p.isFarID(m.ID) || p.farIDGone(m.ID) {
+			// One of ours we forgot, or a far stream already gone: late.
+			p.smu.Unlock()
+			return
+		}
+		if p.held >= maxHeldStreams {
+			p.smu.Unlock()
+			p.fail(fmt.Errorf("isolation: the far end opened over %d streams no call named", maxHeldStreams))
+			return
+		}
 		// Data can beat the call that names the stream: hold it.
 		s = &Stream{p: p, id: m.ID, credit: streamWindow}
 		s.cond = sync.NewCond(&s.mu)
 		p.streams[m.ID] = s
+		p.held++
 	}
 	p.smu.Unlock()
-	if s == nil {
-		return
-	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	forget := false
 	switch method {
 	case "stream.data":
 		b, err := base64.StdEncoding.DecodeString(m.Data)
 		if err != nil {
+			s.mu.Unlock()
 			return
+		}
+		if s.rclose != nil {
+			s.mu.Unlock()
+			return // after its own close: late, drop
+		}
+		if !s.datagram && s.unread+s.granted+len(b) > streamWindow {
+			s.mu.Unlock()
+			p.fail(fmt.Errorf("isolation: stream %d: the far end sent past its credit", s.id))
+			return
+		}
+		if s.datagram && s.unread+len(b) > streamWindow {
+			break // a datagram over the window: drop it, as udp would
 		}
 		s.buf = append(s.buf, b)
 		s.unread += len(b)
 	case "stream.credit":
 		s.credit += m.N
 	case "stream.close":
-		if m.Err != "" {
-			s.rclose = errors.New(m.Err)
-		} else {
-			s.rclose = io.EOF
+		if s.rclose == nil {
+			if m.Err != "" {
+				s.rclose = errors.New(m.Err)
+			} else {
+				s.rclose = io.EOF
+			}
 		}
+		if m.Reset {
+			s.reset = true
+		}
+		forget = s.wclosed || s.reset
 	}
 	s.cond.Broadcast()
+	s.mu.Unlock()
+	if forget {
+		p.forget(s)
+	}
 }
 
 // Read reads received bytes (a whole datagram, for a datagram stream;
@@ -567,7 +662,8 @@ func (s *Stream) Read(b []byte) (int, error) {
 		s.granted += n
 	}
 	grant := 0
-	if s.granted >= streamWindow/2 {
+	// No credit back once the far end finished sending: it will not use it.
+	if s.granted >= streamWindow/2 && s.rclose == nil {
 		grant, s.granted = s.granted, 0
 	}
 	s.mu.Unlock()
@@ -579,15 +675,17 @@ func (s *Stream) Read(b []byte) (int, error) {
 
 // Write sends b, waiting for credit. A datagram stream sends b as one
 // datagram, or drops it when it does not fit the credit (as udp would).
+// The far end's CloseWrite does not stop this end's writes (a half-closed
+// tcp connection still carries the reply); its Close (reset) does.
 func (s *Stream) Write(b []byte) (int, error) {
 	if s.datagram {
 		if len(b) > maxChunk {
 			return 0, fmt.Errorf("isolation: a datagram of %d bytes is over the %d limit", len(b), maxChunk)
 		}
 		s.mu.Lock()
-		if s.lclose != nil {
+		if err := s.writeErr(); err != nil {
 			s.mu.Unlock()
-			return 0, s.lclose
+			return 0, err
 		}
 		if s.credit < len(b) {
 			s.mu.Unlock()
@@ -600,16 +698,12 @@ func (s *Stream) Write(b []byte) (int, error) {
 	n := 0
 	for n < len(b) {
 		s.mu.Lock()
-		for s.credit == 0 && s.lclose == nil && s.rclose == nil {
+		for s.credit == 0 && s.writeErr() == nil {
 			s.cond.Wait()
 		}
-		if s.lclose != nil {
+		if err := s.writeErr(); err != nil {
 			s.mu.Unlock()
-			return n, s.lclose
-		}
-		if s.credit == 0 { // the far end closed and grants nothing more
-			s.mu.Unlock()
-			return n, io.ErrClosedPipe
+			return n, err
 		}
 		c := min(len(b)-n, s.credit, maxChunk)
 		s.credit -= c
@@ -622,26 +716,58 @@ func (s *Stream) Write(b []byte) (int, error) {
 	return n, nil
 }
 
+// writeErr: with s.mu held.
+func (s *Stream) writeErr() error {
+	switch {
+	case s.lclose != nil:
+		return s.lclose
+	case s.wclosed:
+		return io.ErrClosedPipe
+	case s.reset:
+		return io.ErrClosedPipe // the far end reads no more
+	}
+	return nil
+}
+
 // CloseWrite ends this end's sending (the far end reads io.EOF), and
-// CloseWithError ends it with an error the far end reads.
+// CloseWithError ends it with an error the far end reads. Reading goes on.
 func (s *Stream) CloseWrite() error { return s.CloseWithError(nil) }
 
 // CloseWithError: see CloseWrite.
-func (s *Stream) CloseWithError(err error) error {
-	m := streamMsg{ID: s.id}
-	if err != nil {
-		m.Err = err.Error()
+func (s *Stream) CloseWithError(err error) error { return s.sendClose(err, false) }
+
+func (s *Stream) sendClose(err error, reset bool) error {
+	s.mu.Lock()
+	already := s.wclosed && !reset
+	s.wclosed = true
+	forget := s.rclose != nil || reset
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	var nerr error
+	if !already {
+		m := streamMsg{ID: s.id, Reset: reset}
+		if err != nil {
+			m.Err = err.Error()
+		}
+		nerr = s.p.Notify("stream.close", m)
 	}
-	return s.p.Notify("stream.close", m)
+	if forget {
+		s.p.forget(s)
+	}
+	return nerr
 }
 
-// Close ends both directions and forgets the stream.
+// Close ends both directions: the far end reads EOF, its writes fail, and
+// both ends forget the stream.
 func (s *Stream) Close() error {
-	_ = s.CloseWrite()
+	s.mu.Lock()
+	done := s.lclose != nil
+	s.mu.Unlock()
+	if done {
+		return nil
+	}
+	_ = s.sendClose(nil, true)
 	s.closeLocal(io.ErrClosedPipe)
-	s.p.smu.Lock()
-	delete(s.p.streams, s.id)
-	s.p.smu.Unlock()
 	return nil
 }
 

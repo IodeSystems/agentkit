@@ -85,26 +85,37 @@ type outSink struct {
 	start   int64 // offset of ring[0]
 	end     int64 // all bytes ever written
 	last    time.Time
-	attach  []io.Writer
+	attach  []*attachment
+	cond    *sync.Cond // on mu: wakes viewers
 	errOnly bool
+	// ended: the job's output is complete; a later attach gets the replay
+	// and ends.
+	ended bool
 }
 
+// write keeps b and hands it on. Nothing is written under s.mu: a writer
+// that blocks (a link stream out of credit, a viewer that stopped reading)
+// must not freeze Jobs, attach or detach. The caller's own writers
+// (ExecSpec.Stdout/Stderr) are written in line: they are the process's
+// pipe, and a slow one slows the process, as a pipe would. An attached
+// viewer (Job) is a cursor into the ring with its own goroutine
+// (attachment): it never slows the job.
 func (s *outSink) write(stream int, b []byte) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.last = time.Now()
-	if s.ring != nil || s.attach != nil {
+	if s.ring != nil || len(s.attach) > 0 {
 		s.keep(b)
 	}
 	w := s.stdout
 	if stream == 2 {
 		w = s.stderr
 	}
+	if s.cond != nil {
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
 	if w != nil {
 		_, _ = w.Write(b)
-	}
-	for _, a := range s.attach {
-		_, _ = a.Write(b)
 	}
 }
 
@@ -120,35 +131,102 @@ func (s *outSink) keep(b []byte) {
 	}
 }
 
-// replayAttach writes the ring from offset from to w and attaches it,
-// atomically: nothing is missed or doubled between replay and live.
-func (s *outSink) replayAttach(from int64, w io.Writer) {
+// replayAttach starts a viewer at offset from: it writes the ring from
+// there, then live output, with nothing missed or doubled.
+func (s *outSink) replayAttach(from int64, w io.Writer) *attachment {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if from < s.start {
-		from = s.start
+	if s.cond == nil {
+		s.cond = sync.NewCond(&s.mu)
 	}
-	if from < s.end {
-		_, _ = w.Write(s.ring[from-s.start:])
-	}
-	s.attach = append(s.attach, w)
+	a := &attachment{s: s, w: w, off: from, done: make(chan struct{})}
+	s.attach = append(s.attach, a)
+	s.mu.Unlock()
+	go a.run()
+	return a
 }
 
-func (s *outSink) detach(w io.Writer) {
+func (s *outSink) detach(a *attachment) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i, a := range s.attach {
-		if a == w {
+	a.stopped = true
+	s.drop(a)
+	s.cond.Broadcast()
+	s.mu.Unlock()
+}
+
+// drop: with s.mu held.
+func (s *outSink) drop(a *attachment) {
+	for i, x := range s.attach {
+		if x == a {
 			s.attach = append(s.attach[:i], s.attach[i+1:]...)
 			return
 		}
 	}
 }
 
+// finish marks the output complete: viewers write what is left and end.
+func (s *outSink) finish() {
+	s.mu.Lock()
+	s.ended = true
+	if s.cond != nil {
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
+}
+
 func (s *outSink) detachAll() {
 	s.mu.Lock()
+	for _, a := range s.attach {
+		a.stopped = true
+	}
 	s.stdout, s.stderr, s.attach = nil, nil, nil
+	if s.cond != nil {
+		s.cond.Broadcast()
+	}
 	s.mu.Unlock()
+}
+
+// attachment is one viewer: a cursor (off) into the sink's ring, written
+// by its own goroutine, so a viewer that stops reading holds only its
+// cursor. A viewer that falls more than a ring behind skips to the oldest
+// byte still kept (Skipped counts what it missed), as a reattach from that
+// offset would; JobInfo's RingStart/RingEnd let a careful viewer see it.
+type attachment struct {
+	s       *outSink
+	w       io.Writer
+	off     int64
+	stopped bool // under s.mu
+	Skipped int64
+	done    chan struct{}
+}
+
+func (a *attachment) run() {
+	defer close(a.done)
+	s := a.s
+	for {
+		s.mu.Lock()
+		for !a.stopped && a.off >= s.end && !s.ended {
+			s.cond.Wait()
+		}
+		if a.stopped || (a.off >= s.end && s.ended) {
+			s.drop(a)
+			s.mu.Unlock()
+			return
+		}
+		if a.off < s.start {
+			a.Skipped += s.start - a.off
+			a.off = s.start
+		}
+		chunk := append([]byte(nil), s.ring[a.off-s.start:]...)
+		a.off += int64(len(chunk))
+		s.mu.Unlock()
+		if _, err := a.w.Write(chunk); err != nil {
+			s.mu.Lock()
+			a.stopped = true
+			s.drop(a)
+			s.mu.Unlock()
+			return
+		}
+	}
 }
 
 // Exec starts spec. A command that cannot start is not an error: it is a
@@ -180,12 +258,13 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 	if dir == "" {
 		dir = "/"
 	}
-	if reason := bootstrapCheck(spec.Argv[0], dir, env); reason != "" {
+	bin, reason := lookArgv0(spec.Argv[0], dir, env)
+	if reason != "" {
 		p.finish(ExitStatus{Code: ExitBootstrap, Bootstrap: true, Reason: reason})
 		e.register(p)
 		return p, nil
 	}
-	cmd := exec.Command(spec.Argv[0], spec.Argv[1:]...)
+	cmd := commandAt(bin, spec.Argv)
 	cmd.Env = env
 	cmd.Dir = dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -337,14 +416,19 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 	return p, nil
 }
 
-// bootstrapCheck says why argv0 cannot start in dir, or "": the answers
-// that make an exit ExitBootstrap rather than the command's own.
-func bootstrapCheck(argv0, dir string, env []string) string {
+// lookArgv0 finds argv0 the way the exec's own environment would: on ITS
+// PATH, relative entries against its dir. It returns the path to run, or
+// why it cannot start (a bootstrap failure, not the command's). The binary
+// found here is the one run (commandAt): exec.Command would look a bare
+// name up again on the AGENT's PATH, which is neither the contract (nothing
+// of the agent's environment applies) nor, often, the same file
+// (node_modules/.bin on the exec's PATH only).
+func lookArgv0(argv0, dir string, env []string) (string, string) {
 	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
-		return "no such working directory in the box: " + dir
+		return "", "no such working directory in the box: " + dir
 	}
 	if filepath.IsAbs(argv0) || filepathHasSep(argv0) {
-		return ""
+		return argv0, "" // a path: exec resolves a relative one against Dir
 	}
 	path := ""
 	for _, kv := range env {
@@ -361,10 +445,17 @@ func bootstrapCheck(argv0, dir string, env []string) string {
 			p = filepath.Join(dir, p)
 		}
 		if fi, err := os.Stat(p); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
-			return ""
+			return p, ""
 		}
 	}
-	return fmt.Sprintf("%s: not found on the exec's PATH (%q)", argv0, path)
+	return "", fmt.Sprintf("%s: not found on the exec's PATH (%q)", argv0, path)
+}
+
+// commandAt runs bin with argv (argv[0] kept as the caller spelled it), and
+// never consults the agent's PATH.
+func commandAt(bin string, argv []string) *exec.Cmd {
+	cmd := &exec.Cmd{Path: bin, Args: append([]string(nil), argv...)}
+	return cmd
 }
 
 func filepathHasSep(s string) bool {
@@ -412,6 +503,7 @@ func (p *localProc) finish(st ExitStatus) {
 	p.status = &st
 	bg := p.background
 	p.mu.Unlock()
+	p.sink.finish()
 	close(p.done)
 	if bg {
 		info := p.info()
@@ -521,9 +613,9 @@ func (e *execEngine) Job(ctx context.Context, id string, from int64, out io.Writ
 	if p == nil || !p.isBackground() {
 		return nil, fmt.Errorf("isolation: job %s: %w", id, ErrNotFound)
 	}
-	h := &jobHandle{localProc: p, out: out}
+	h := &jobHandle{localProc: p}
 	if out != nil {
-		p.sink.replayAttach(from, out)
+		h.att = p.sink.replayAttach(from, out)
 	}
 	return h, nil
 }
@@ -537,14 +629,24 @@ func (p *localProc) isBackground() bool {
 // jobHandle is one attachment to a job: Detach drops only its writer.
 type jobHandle struct {
 	*localProc
-	out io.Writer
+	att *attachment
 }
 
 func (h *jobHandle) Detach() error {
-	if h.out != nil {
-		h.sink.detach(h.out)
+	if h.att != nil {
+		h.sink.detach(h.att)
 	}
 	return nil
+}
+
+// Wait returns once the job ended AND this viewer's queue is written, so a
+// caller that closes its writer after Wait loses nothing.
+func (h *jobHandle) Wait() (ExitStatus, error) {
+	st, err := h.localProc.Wait()
+	if h.att != nil {
+		<-h.att.done
+	}
+	return st, err
 }
 
 // Jobs lists the background jobs, running and ended.

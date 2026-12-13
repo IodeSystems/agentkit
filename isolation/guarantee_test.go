@@ -49,8 +49,9 @@ func TestAPreferMissRunsWithAHintNamingTheFix(t *testing.T) {
 }
 
 // Nothing meets Require: refuse, naming each missing guarantee.
-// aw4Baseline is what aw4's sandbox guarantees today: aw4's to declare, in
-// aw4; the test only needs a strict policy.
+// aw4Baseline is what aw4's sandbox claims: aw4's to declare, in aw4; the
+// test only needs a strict policy. (net.policy is not met by bwrap here
+// until the netns firewall exists: the LAN is reachable.)
 var aw4Baseline = Policy{
 	Require: []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GEnvClean},
 	Prefer:  []Guarantee{GLimitsCgroup},
@@ -103,7 +104,8 @@ func TestAnUnknownGuaranteeIsRefused(t *testing.T) {
 // The one-shot path records what it ran under.
 func TestACommandRecordsItsProviderVersionArchAndGuarantees(t *testing.T) {
 	needBwrap(t, NetEgress)
-	one, err := Command(t.Context(), Spec{Policy: &aw4Baseline}, ExecSpec{Argv: []string{"true"}})
+	fsOnly := Policy{Require: []Guarantee{GFSWriteScoped, GFSHideHostData, GProcPidNS, GProcReap, GEnvClean}}
+	one, err := Command(t.Context(), Spec{Policy: &fsOnly}, ExecSpec{Argv: []string{"true"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,5 +136,16 @@ func TestAnImplementorsInstallTableReplacesTheDefault(t *testing.T) {
 		[]Probe{landlockHere, bwrapMissing}, ubuntu2404, steps)
 	if len(r.Hints) != 1 || len(r.Hints[0].Install) != 1 || r.Hints[0].Install[0] != "our-installer bwrap" {
 		t.Errorf("%+v", r.Hints)
+	}
+}
+
+// A policy that requires net.policy must fail closed on bwrap while bwrap's
+// egress leaves the LAN open, not run with the promise unkept.
+func TestRequiringNetPolicyFailsClosedOnBwrapToday(t *testing.T) {
+	needBwrap(t, NetEgress)
+	_, err := Command(t.Context(), Spec{Policy: &aw4Baseline}, ExecSpec{Argv: []string{"true"}})
+	var ue *UnmetError
+	if !errors.As(err, &ue) || !slices.Contains(ue.Missing, GNetPolicy) {
+		t.Errorf("got %v", err)
 	}
 }

@@ -30,12 +30,16 @@ type ServeConfig struct {
 	}
 	// Box names the scope in Access and events.
 	Box string
-	// Owner is the Identity.ID that owns the scope; a caller with another
-	// id is Sideways. Empty: every caller is the owner (a box agent, whose
-	// only link is its host agent, which decided already).
+	// Owner is the Identity.ID of the session that owns the scope. A link
+	// owns the scope (owns) when it is that session, when it is the host's
+	// owner (Identity.Owner: the person owns every box on their host), or
+	// when Owner is empty (a box agent, whose only link is its host agent,
+	// which decided already). Every other link is Sideways: each of its
+	// calls goes to the Authorizer, and owner-only calls are refused.
 	Owner string
-	// Root marks the host's root box: Exec and FS run unconfined, so they
-	// need an owner link or the Authorizer's allow (OpRootExec).
+	// Root marks the host's root box: Exec and FS run unconfined. The root
+	// box is the PERSON's, not a session's, so only Identity.Owner passes;
+	// anything else is OpRootExec, Sideways, for the Authorizer.
 	Root       bool
 	Labels     map[string]string
 	Guarantees []Guarantee
@@ -73,10 +77,20 @@ var recordedOps = map[string]bool{
 // ownerOnly ops change configuration.
 var ownerOnly = map[string]bool{"mcp.set": true}
 
+// owns is the ONE ownership predicate (ServeConfig.Owner).
+func (s *server) owns(id Identity) bool {
+	return id.Owner || s.cfg.Owner == "" || id.ID == s.cfg.Owner
+}
+
+// gate decides one call. Every method that reads or changes the scope goes
+// through it, listings and the event record included (they name paths,
+// argv and peers). Only calls on a link's OWN handles skip it: procs,
+// exposures and streams belong to the link that made them (per-link maps),
+// so another link cannot name them.
 func (s *server) gate(ctx context.Context, p *Peer, op, target string, extra func(*Access)) error {
 	a := Access{Who: p.Identity, Labels: s.cfg.Labels, Op: op, Box: s.cfg.Box, Target: target,
 		Owner: s.cfg.Owner, TargetGuarantees: s.cfg.Guarantees}
-	a.Sideways = s.cfg.Owner != "" && p.Identity.ID != s.cfg.Owner
+	a.Sideways = !s.owns(p.Identity)
 	unconfined := false
 	if s.cfg.Root && isRootOp(op) {
 		unconfined = true
@@ -88,7 +102,7 @@ func (s *server) gate(ctx context.Context, p *Peer, op, target string, extra fun
 		extra(&a)
 	}
 	var err error
-	if ownerOnly[op] && !p.Identity.Owner {
+	if ownerOnly[op] && !s.owns(p.Identity) {
 		err = fmt.Errorf("%w: %s is the owner's", ErrDenied, op)
 	} else {
 		err = authorize(ctx, s.cfg.Authorizer, s.cfg.Decisions, a)
@@ -172,8 +186,10 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 		}
 		spec := in.Spec
 		var outs []*Stream
+		var stdin *Stream
 		if in.Stdin != 0 {
-			spec.Stdin = p.AcceptStream(in.Stdin, false)
+			stdin = p.AcceptStream(in.Stdin, false)
+			spec.Stdin = stdin
 		}
 		if in.Stdout != 0 {
 			st := p.AcceptStream(in.Stdout, false)
@@ -190,6 +206,11 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 			return nil, err
 		}
 		h := s.keep(proc, outs)
+		if stdin != nil {
+			s.mu.Lock()
+			s.procs[h].ins = append(s.procs[h].ins, stdin)
+			s.mu.Unlock()
+		}
 		if in.Keyboard != 0 {
 			s.keyboard(p, in.Keyboard, proc, spec.Pty == nil)
 		}
@@ -234,6 +255,9 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 		for _, o := range proc.outs {
 			_ = o.CloseWrite()
 		}
+		for _, in := range proc.ins {
+			_ = in.Close() // the process is done reading it
+		}
 		s.mu.Lock()
 		delete(s.procs, proc.handle)
 		s.mu.Unlock()
@@ -260,6 +284,9 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 		}
 
 	case "exec.jobs":
+		if err := s.gate(ctx, p, method, "", nil); err != nil {
+			return nil, err
+		}
 		return s.cfg.Scope.Jobs(ctx)
 
 	case "fs.read", "fs.write", "fs.stat", "fs.readdir", "fs.remove", "fs.put", "fs.get", "fs.edit", "fs.watch":
@@ -377,7 +404,7 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 		}
 		return map[string]string{"expose": xid, "addr": addr}, nil
 
-	case "net.unexpose":
+	case "net.unexpose": // the link's own handle: no gate (see gate)
 		var in netParams
 		_ = json.Unmarshal(raw, &in)
 		s.mu.Lock()
@@ -389,11 +416,14 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 		}
 		return nil, x.Close()
 
-	case "net.listeners":
+	case "net.listeners", "mcp.servers":
+		if err := s.gate(ctx, p, method, "", nil); err != nil {
+			return nil, err
+		}
+		if method == "mcp.servers" {
+			return s.cfg.Scope.MCPServers(ctx)
+		}
 		return s.cfg.Scope.Listeners(ctx)
-
-	case "mcp.servers":
-		return s.cfg.Scope.MCPServers(ctx)
 
 	case "mcp.set":
 		var in struct {
@@ -460,6 +490,9 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 		if err := json.Unmarshal(raw, &in); err != nil {
 			return nil, err
 		}
+		if err := s.gate(ctx, p, method, "", nil); err != nil {
+			return nil, err
+		}
 		st := p.AcceptStream(in.Stream, false)
 		defer st.CloseWrite()
 		enc := json.NewEncoder(st)
@@ -472,6 +505,7 @@ type servedProc struct {
 	p      Process
 	handle string
 	outs   []*Stream
+	ins    []*Stream
 }
 
 func (s *server) keep(p Process, outs []*Stream) string {
@@ -510,6 +544,7 @@ func (s *server) keyboard(p *Peer, id uint64, proc Process, closeAtEOF bool) {
 		return
 	}
 	go func() {
+		defer st.Close()
 		r := bufio.NewReader(st)
 		_, _ = io.Copy(w, r)
 		if closeAtEOF {

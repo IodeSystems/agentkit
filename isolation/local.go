@@ -168,12 +168,20 @@ func (s *LocalScope) MCP(ctx context.Context, name string) (MCPConn, error) {
 		}
 		return MCPConn{URL: m.URL, Dial: func(ctx context.Context) (Conn, error) { return localDial(ctx, "tcp", host) }}, nil
 	}
-	cmd := exec.Command(m.Command[0], m.Command[1:]...)
-	cmd.Env = append(append([]string(nil), s.exec.env...), m.Env...)
-	cmd.Dir = m.Dir
-	if cmd.Dir == "" {
-		cmd.Dir = s.exec.dir
+	env := append(append([]string(nil), s.exec.env...), m.Env...)
+	dir := m.Dir
+	if dir == "" {
+		dir = s.exec.dir
 	}
+	if dir == "" {
+		dir = "/"
+	}
+	bin, reason := lookArgv0(m.Command[0], dir, env)
+	if reason != "" {
+		return MCPConn{}, fmt.Errorf("isolation: start MCP server %q: %s", name, reason)
+	}
+	cmd := commandAt(bin, m.Command)
+	cmd.Env, cmd.Dir = env, dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	in, err := cmd.StdinPipe()
 	if err != nil {

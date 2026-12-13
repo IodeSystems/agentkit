@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -66,6 +67,7 @@ func gitTree(t *testing.T) string {
 			t.Fatal(err)
 		}
 	}
+	os.WriteFile(filepath.Join(tree, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644)
 	return tree
 }
 
@@ -117,6 +119,7 @@ func TestAWorktreeGitdirIsWritableAndItsCommonDirIsNot(t *testing.T) {
 	os.WriteFile(filepath.Join(gitdir, "commondir"), []byte("../..\n"), 0o644)
 	tree := t.TempDir()
 	os.WriteFile(filepath.Join(tree, ".git"), []byte("gitdir: "+gitdir+"\n"), 0o644)
+	os.WriteFile(filepath.Join(gitdir, "gitdir"), []byte(filepath.Join(tree, ".git")+"\n"), 0o644)
 	out, errb, _ := box(t, Spec{Kind: KindBwrap, Tree: tree, Hide: []string{main}}, `
 		touch `+gitdir+`/index && echo gitdir-writable
 		touch `+main+`/.git/objects/ab/x && echo objects-writable
@@ -128,6 +131,86 @@ func TestAWorktreeGitdirIsWritableAndItsCommonDirIsNot(t *testing.T) {
 	if strings.Contains(out, "HOOK-WRITABLE") {
 		t.Errorf("the common dir's hooks were writable:\n%s", out)
 	}
+}
+
+// A box can write its tree's .git file, and the next box's binds are read
+// from it: "gitdir: $HOME" must not become a read-write bind of the home
+// directory. Only a gitdir git's own records vouch for is bound.
+func TestAGitFileTheBoxWroteCannotBindAHostDirectory(t *testing.T) {
+	victim := t.TempDir() // stands in for $HOME
+	os.WriteFile(filepath.Join(victim, ".bashrc"), []byte("host\n"), 0o644)
+	os.MkdirAll(filepath.Join(victim, "worktrees", "w"), 0o755)
+	os.Mkdir(filepath.Join(victim, "objects"), 0o755)
+	os.WriteFile(filepath.Join(victim, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644)
+	tree := t.TempDir()
+	for _, gitdir := range []string{victim, filepath.Join(victim, "worktrees", "w"), "../" + filepath.Base(victim)} {
+		os.WriteFile(filepath.Join(tree, ".git"), []byte("gitdir: "+gitdir+"\n"), 0o644)
+		if a := gitBinds(tree); len(a) != 0 {
+			t.Errorf("gitdir %s: binds %v", gitdir, a)
+		}
+	}
+	// No back-link to this tree: a real worktree of another checkout.
+	other := t.TempDir()
+	os.WriteFile(filepath.Join(victim, "worktrees", "w", "gitdir"), []byte(filepath.Join(other, ".git")+"\n"), 0o644)
+	os.WriteFile(filepath.Join(victim, "worktrees", "w", "commondir"), []byte("../..\n"), 0o644)
+	os.WriteFile(filepath.Join(tree, ".git"), []byte("gitdir: "+filepath.Join(victim, "worktrees", "w")+"\n"), 0o644)
+	if a := gitBinds(tree); len(a) != 0 {
+		t.Errorf("another tree's worktree: binds %v", a)
+	}
+	// With the back-link it is this tree's worktree: bound.
+	os.WriteFile(filepath.Join(victim, "worktrees", "w", "gitdir"), []byte(filepath.Join(tree, ".git")+"\n"), 0o644)
+	if a := gitBinds(tree); len(a) == 0 {
+		t.Error("a vouched-for worktree got no binds")
+	}
+	// A symlinked .git is not a worktree file.
+	os.Remove(filepath.Join(tree, ".git"))
+	os.Symlink(filepath.Join(victim, "HEAD"), filepath.Join(tree, ".git"))
+	if a := gitBinds(tree); len(a) != 0 {
+		t.Errorf("symlinked .git: binds %v", a)
+	}
+}
+
+// net.policy promises the LAN and the host's own addresses are denied. A
+// probe that reports it must mean it: if an egress box reaches a listener
+// on one of this host's LAN addresses, the guarantee must not be claimed.
+func TestEgressDoesNotClaimNetPolicyWhileTheLANIsReachable(t *testing.T) {
+	needBwrap(t, NetEgress)
+	b, err := os.ReadFile("/proc/net/route")
+	if err != nil {
+		t.Skip("no /proc/net/route")
+	}
+	var gw net.IP
+	for _, l := range strings.Split(string(b), "\n")[1:] {
+		f := strings.Fields(l)
+		if len(f) > 2 && f[1] == "00000000" {
+			if ip, _, ok := parseProcAddr(f[2]+":0000", false); ok {
+				gw = ip
+			}
+			break
+		}
+	}
+	if gw == nil {
+		t.Skip("no default gateway")
+	}
+	// A port the host itself reaches on the gateway.
+	port := ""
+	for _, p := range []string{"53", "80", "443", "22"} {
+		if c, err := net.DialTimeout("tcp", net.JoinHostPort(gw.String(), p), time.Second); err == nil {
+			c.Close()
+			port = p
+			break
+		}
+	}
+	if port == "" {
+		t.Skip("the gateway answers none of 53, 80, 443, 22")
+	}
+	out, _, _ := box(t, Spec{Kind: KindBwrap}, `(exec 3<>/dev/tcp/`+gw.String()+`/`+port+`) 2>/dev/null && echo reached || echo refused`)
+	reached := strings.TrimSpace(out) == "reached"
+	claimed := slices.Contains((bwrapDriver{}).Probe().Guarantees, GNetPolicy)
+	if reached && claimed {
+		t.Errorf("an egress box reached the LAN gateway %s:%s, and the probe claims net.policy", gw, port)
+	}
+	t.Logf("gateway %s:%s reached: %v, net.policy claimed: %v", gw, port, reached, claimed)
 }
 
 func TestABoxTmpIsItsOwnAndEmpty(t *testing.T) {

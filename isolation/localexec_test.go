@@ -3,7 +3,9 @@ package isolation
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -246,5 +248,73 @@ func TestOnlyOneMainJobPerBoxAndItsExitIsAnEvent(t *testing.T) {
 	defer mu.Unlock()
 	if strings.Join(events, ",") != "job.end,job.main-exit" {
 		t.Errorf("%v", events)
+	}
+}
+
+// stallWriter blocks every Write until released: a viewer (a frozen tab)
+// that stopped reading.
+type stallWriter struct{ release chan struct{} }
+
+func (w stallWriter) Write(b []byte) (int, error) { <-w.release; return len(b), nil }
+
+// A viewer that stops reading must not freeze the job, the job list or
+// another viewer; once it falls a ring behind it is dropped.
+func TestAStalledViewerFreezesNeitherTheJobNorTheJobList(t *testing.T) {
+	e := newExecEngine([]string{"PATH=" + os.Getenv("PATH")}, t.TempDir(), func(Event) {})
+	e.ring = 64 << 10
+	defer e.killAll()
+	p, err := e.Exec(t.Context(), ExecSpec{Argv: []string{"sh", "-c", "read x; head -c 1000000 /dev/zero; echo done"}, Background: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stall := stallWriter{release: make(chan struct{})}
+	defer close(stall.release)
+	if _, err := e.Job(t.Context(), p.ID(), 0, stall); err != nil {
+		t.Fatal(err)
+	}
+	var tail syncBuf
+	h, err := e.Job(t.Context(), p.ID(), 0, &tail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.WriteString(p.Stdin(), "go\n")
+	done := make(chan struct{})
+	go func() {
+		for range 50 {
+			e.Jobs(t.Context())
+		}
+		h.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("a stalled viewer froze the job or the job list")
+	}
+	if !strings.HasSuffix(tail.String(), "done\n") {
+		t.Errorf("the live viewer missed the end: %d bytes", len(tail.String()))
+	}
+}
+
+// The binary run is the one found on the EXEC's PATH, not the agent's:
+// node_modules/.bin on the workspace's PATH only.
+func TestABareNameRunsFromTheExecsPathNotTheAgents(t *testing.T) {
+	bin := t.TempDir()
+	os.WriteFile(filepath.Join(bin, "only-here-tool"), []byte("#!/bin/sh\necho from-exec-path\n"), 0o755)
+	e := newExecEngine([]string{"PATH=" + bin + ":/usr/bin:/bin"}, t.TempDir(), func(Event) {})
+	var out syncBuf
+	p, err := e.Exec(t.Context(), ExecSpec{Argv: []string{"only-here-tool"}, Stdout: &out})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := p.Wait(); st.Code != 0 || out.String() != "from-exec-path\n" {
+		t.Errorf("%+v %q", st, out.String())
+	}
+	// And an agent-PATH-only binary is not found from an exec whose PATH
+	// lacks it.
+	e2 := newExecEngine([]string{"PATH=" + t.TempDir()}, t.TempDir(), func(Event) {})
+	p, _ = e2.Exec(t.Context(), ExecSpec{Argv: []string{"sh", "-c", "true"}})
+	if st, _ := p.Wait(); !st.Bootstrap {
+		t.Errorf("ran sh from the agent's PATH: %+v", st)
 	}
 }

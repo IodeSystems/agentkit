@@ -134,3 +134,32 @@ func TestEventsReplayFromASeqThenStream(t *testing.T) {
 	}
 	cancel()
 }
+
+// A client that half-closes after its request (nc -N, HTTP/1.0 clients)
+// still gets the reply, in process and over a link.
+func TestAHalfClosedConnectionStillGetsItsReply(t *testing.T) {
+	eachScope(t, func(t *testing.T, s Scope, _ *LocalScope) {
+		srv, _ := net.Listen("tcp", "127.0.0.1:0")
+		defer srv.Close()
+		go func() {
+			c, err := srv.Accept()
+			if err != nil {
+				return
+			}
+			req, _ := io.ReadAll(c) // reads to the client's half close
+			io.WriteString(c, "reply-to:"+string(req))
+			c.Close()
+		}()
+		c, err := s.Dial(t.Context(), "tcp", srv.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		io.WriteString(c, "req")
+		c.(interface{ CloseWrite() error }).CloseWrite()
+		got, _ := io.ReadAll(c)
+		if string(got) != "reply-to:req" {
+			t.Errorf("%q", got)
+		}
+	})
+}

@@ -97,11 +97,19 @@ func (r *RemoteScope) Exec(ctx context.Context, spec ExecSpec) (Process, error) 
 		go func() { _, _ = io.Copy(stdin, spec.Stdin); _ = stdin.CloseWrite() }()
 	}
 	if !(spec.Background || spec.Main) {
-		// A foreground exec ends with its caller's ctx, as locally.
+		// A foreground exec ends with its caller's ctx, as locally, until
+		// it is promoted to a job.
+		rp.promoted, rp.ctx = make(chan struct{}), ctx
 		go func() {
 			select {
 			case <-ctx.Done():
-				_ = rp.Signal(syscall.SIGKILL)
+				rp.pmu.Lock()
+				promoted := rp.isPromoted
+				rp.pmu.Unlock()
+				if !promoted {
+					_ = rp.Signal(syscall.SIGKILL)
+				}
+			case <-rp.promoted:
 			case <-rp.waited():
 			}
 		}()
@@ -138,6 +146,13 @@ type remoteProc struct {
 	keys    *Stream
 	copiers sync.WaitGroup
 	streams []*Stream
+
+	// promoted is closed once Background succeeds: the caller's ctx no
+	// longer ends the process.
+	promoted   chan struct{}
+	ctx        context.Context // the foreground caller's
+	pmu        sync.Mutex
+	isPromoted bool
 
 	once   sync.Once
 	done   chan struct{}
@@ -218,7 +233,32 @@ func (k keyboard) Write(b []byte) (int, error) { return k.s.Write(b) }
 func (k keyboard) Close() error                { return k.s.CloseWrite() }
 
 func (p *remoteProc) Background(name string) error {
-	return p.r.p.Call(context.Background(), "exec.background", procParams{Proc: p.id, Name: name}, nil)
+	// Mark first: a ctx cancel racing the call must not kill what is being
+	// promoted. If the promotion fails and the caller's ctx ended meanwhile,
+	// the kill the watcher skipped is done here.
+	p.pmu.Lock()
+	p.isPromoted = true
+	p.pmu.Unlock()
+	err := p.r.p.Call(context.Background(), "exec.background", procParams{Proc: p.id, Name: name}, nil)
+	if err != nil {
+		p.pmu.Lock()
+		p.isPromoted = false
+		p.pmu.Unlock()
+		if p.ctx != nil && p.ctx.Err() != nil {
+			_ = p.Signal(syscall.SIGKILL)
+		}
+		return err
+	}
+	if p.promoted != nil {
+		p.pmu.Lock()
+		select {
+		case <-p.promoted:
+		default:
+			close(p.promoted)
+		}
+		p.pmu.Unlock()
+	}
+	return nil
 }
 
 func (p *remoteProc) Detach() error {
@@ -263,6 +303,11 @@ func (r *RemoteScope) Put(ctx context.Context, path string, src io.Reader, perm 
 	}()
 	var sum Sum
 	err := r.p.Call(ctx, "fs.put", fsParams{Path: path, Perm: perm, Stream: st.ID()}, &sum)
+	if err != nil {
+		// Refused (a deny, a bad path) before the far end took the stream:
+		// the copier waits on credit that will never come. Closing wakes it.
+		st.Close()
+	}
 	if cerr := <-errc; err == nil && cerr != nil {
 		err = cerr
 	}
