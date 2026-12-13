@@ -155,6 +155,9 @@ type hostFacts struct {
 	// resolv is where /etc/resolv.conf really is.
 	resolv string
 	hidden []string
+	// tmpfsSize is each tmpfs's --size (0: unsized: no --size here, or
+	// TmpfsMax negative).
+	tmpfsSize int64
 	// dnsConf, when set, makes a box with domain rules: pasta whatever the
 	// preset, and the box resolver (the agent's dns mode, with this config
 	// file) between the table's load and bwrap (dnsguard.go).
@@ -289,39 +292,32 @@ func findNft() string {
 	return ""
 }
 
-// scratch is a box's own directory on the host: its /tmp, resolv.conf and
-// the egress firewall rules.
-// It lives in the user's cache dir, not /tmp, which a box per command would
-// otherwise fill with the very directory it hides.
-func newScratch(table string) (string, error) {
-	base, err := os.UserCacheDir()
+// newScratch is a box's own directory on the host: its /tmp, its
+// overlay uppers, resolv.conf and the egress firewall rules, under root
+// (scratch.go: on disk, with its lock held for the box's life).
+func newScratch(root, table string) (string, *os.File, error) {
+	dir, lock, err := makeScratch(root)
 	if err != nil {
-		base = os.TempDir()
+		return "", nil, err
 	}
-	base = filepath.Join(base, "agentkit-isolation")
-	if err := os.MkdirAll(base, 0o700); err != nil {
-		return "", err
-	}
-	dir, err := os.MkdirTemp(base, "box-")
-	if err != nil {
-		return "", err
+	fail := func(err error) (string, *os.File, error) {
+		lock.Close()
+		_ = os.RemoveAll(dir)
+		return "", nil, err
 	}
 	// The box's /tmp, with BaseEnv's HOME and its cache dir made here, on
 	// the host's disk: a bwrap --dir would do the same, but only for a box
 	// whose /tmp no Mount replaces, and a failed one is a bootstrap failure.
 	if err := os.MkdirAll(filepath.Join(dir, "tmp", strings.TrimPrefix(boxCache, "/tmp/")), 0o700); err != nil {
-		_ = os.RemoveAll(dir)
-		return "", err
+		return fail(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "egress.nft"), []byte(table), 0o600); err != nil {
-		_ = os.RemoveAll(dir)
-		return "", err
+		return fail(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "resolv.conf"), []byte("nameserver "+dnsAddr+"\n"), 0o600); err != nil {
-		_ = os.RemoveAll(dir)
-		return "", err
+		return fail(err)
 	}
-	return dir, nil
+	return dir, lock, nil
 }
 
 func (d bwrapDriver) Command(ctx context.Context, spec Spec, ex ExecSpec) (*OneShot, error) {
@@ -370,6 +366,8 @@ type prepared struct {
 	scratch string
 	cg      *boxCgroup
 	marks   *boxMarks
+	// lock is the scratch's lock, held until it is removed (scratch.go).
+	lock *os.File
 	// events is the box resolver's event FIFO ("" without domain rules),
 	// evf the host's end of it, held open read-write from before the box
 	// starts (so the resolver's open never waits, and a read never sees
@@ -467,10 +465,14 @@ func (b *prepared) release(started bool) (Usage, CleanupReport, error) {
 		if b.evf != nil {
 			_ = b.evf.Close()
 		}
-		if err := os.RemoveAll(b.scratch); err != nil {
+		scratchBytes := dirBytes(b.scratch)
+		if err := removeScratch(b.scratch); err != nil {
 			errs = append(errs, err)
 		}
-		r := CleanupReport{Killed: b.killed, Reaped: len(left) == 0}
+		if b.lock != nil {
+			b.lock.Close()
+		}
+		r := CleanupReport{Killed: b.killed, Reaped: len(left) == 0, ScratchBytes: scratchBytes}
 		if _, err := os.Lstat(b.scratch); errors.Is(err, os.ErrNotExist) {
 			r.ScratchRemoved = true
 		} else {
@@ -565,14 +567,16 @@ func (d bwrapDriver) prepareWith(spec Spec, ex ExecSpec, agent string, o bwrapNe
 	if dp != nil {
 		table = domainTable([]string{upstream}, allow, dp)
 	}
-	scratch, err := newScratch(table)
+	scratch, lock, err := newScratch(scratchRootOf(spec), table)
 	if err != nil {
 		return nil, fmt.Errorf("isolation: box scratch: %w", err)
 	}
-	b := &prepared{scratch: scratch, marks: newBoxMarks()}
+	b := &prepared{scratch: scratch, lock: lock, marks: newBoxMarks()}
+	unlock := func() { lock.Close() }
 	if dp != nil {
 		if b.events, err = writeGuardScratch(scratch, dp, upstream, h.nft); err != nil {
 			_ = os.RemoveAll(scratch)
+			unlock()
 			return nil, fmt.Errorf("isolation: box resolver: %w", err)
 		}
 		h.dnsConf = filepath.Join(scratch, "dns.json")
@@ -581,23 +585,44 @@ func (d bwrapDriver) prepareWith(spec Spec, ex ExecSpec, agent string, o bwrapNe
 	case spec.Cgroup != "":
 		if spec.CgroupParent != "" || !spec.Limits.IsZero() {
 			_ = os.RemoveAll(scratch)
+			unlock()
 			return nil, &UnavailableError{Kind: KindBwrap, Reason: "Cgroup places the box in a cgroup the caller owns: it takes no CgroupParent, and no Limits (set them on that cgroup)"}
 		}
 		if b.cg, err = adoptCgroup(KindBwrap, spec.Cgroup); err != nil {
 			_ = os.RemoveAll(scratch)
+			unlock()
 			return nil, err
 		}
 	case spec.CgroupParent != "" || !spec.Limits.IsZero():
 		if spec.CgroupParent == "" {
 			_ = os.RemoveAll(scratch)
+			unlock()
 			return nil, &UnavailableError{Kind: KindBwrap, Reason: "limits were asked and no cgroup parent was given to apply them under"}
 		}
 		if b.cg, err = newCgroup(KindBwrap, spec.CgroupParent, spec.Limits); err != nil {
 			_ = os.RemoveAll(scratch)
+			unlock()
 			return nil, err
 		}
 	}
 	b.marks.cg = b.cg
+	// Each overlay's upper and work dir, on the scratch's disk (scratch.go:
+	// never an unsized tmpfs in RAM).
+	for i := range spec.Overlays {
+		for _, sub := range []string{"upper", "work"} {
+			if err == nil {
+				err = os.MkdirAll(filepath.Join(scratch, "ovl", strconv.Itoa(i), sub), 0o700)
+			}
+		}
+	}
+	if err != nil {
+		_, _, _ = b.release(false)
+		return nil, err
+	}
+	h.tmpfsSize = 0
+	if bwrapHasSize() {
+		h.tmpfsSize = tmpfsSize(spec)
+	}
 	if spec.gpu, err = planOf(spec); err != nil {
 		_, _, _ = b.release(false)
 		return nil, err
@@ -677,10 +702,11 @@ func (d bwrapDriver) startWith(ctx context.Context, spec Spec, agentPath string,
 		// The agent's first bytes mean the box's command runs: its
 		// namespaces are learned then, so a box that later ends on its
 		// own still has them named for the release check.
-		Link:     &pipeLink{r: outR, w: inW, first: func() { go b.marks.learn() }},
-		Provided: pv,
-		Wait:     func() error { <-waited; return werr },
-		Kill:     func() error { return b.end() },
+		Link:       &pipeLink{r: outR, w: inW, first: func() { go b.marks.learn() }},
+		Provided:   pv,
+		scratchDir: b.scratch,
+		Wait:       func() error { <-waited; return werr },
+		Kill:       func() error { return b.end() },
 		Usage: func() (Usage, error) {
 			if b.cg == nil {
 				return Usage{}, nil
@@ -922,16 +948,31 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 		"--die-with-parent", "--new-session",
 		"--ro-bind", "/", "/",
 		"--dev", "/dev", "--proc", "/proc")
-	a = append(a, bwrapGPUArgs(spec.gpu)...)
+	tmpfs := func(d string) {
+		if h.tmpfsSize > 0 {
+			a = append(a, "--size", strconv.FormatInt(h.tmpfsSize, 10))
+		}
+		a = append(a, "--tmpfs", d)
+	}
+	// The GPU card list's tmpfs is the box's to write too: sized like
+	// every other (design §15), its binds as they are.
+	for g := bwrapGPUArgs(spec.gpu); len(g) > 0; g = g[1:] {
+		if g[0] == "--tmpfs" && len(g) > 1 {
+			tmpfs(g[1])
+			g = g[1:]
+			continue
+		}
+		a = append(a, g[0])
+	}
 	if spec.Network == NetNone && h.dnsConf == "" {
 		a = append(a, "--unshare-net")
 	}
 	for _, d := range h.hidden {
-		a = append(a, "--tmpfs", d)
+		tmpfs(d)
 	}
-	a = append(a, "--tmpfs", h.home)
+	tmpfs(h.home)
 	for _, d := range spec.Hide {
-		a = append(a, "--tmpfs", d)
+		tmpfs(d)
 	}
 	if within(h.resolv, "/run") || within(h.resolv, "/tmp") {
 		a = append(a, "--dir", filepath.Dir(h.resolv))
@@ -946,7 +987,7 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 	if h.agent != "" {
 		a = append(a, "--ro-bind", h.agent, agentInBox)
 	}
-	a = append(a, orderedBinds(spec)...)
+	a = append(a, orderedBindsIn(spec, scratch)...)
 	a = append(a, "--clearenv")
 	env := append(append(append([]string(nil), spec.Env...), ex.Env...), ex.Secrets...)
 	for _, kv := range env {
@@ -983,7 +1024,12 @@ func redactKV(kv string) string {
 // Tree's bind (aw4), and a read-only Mount CONTAINING the Tree hid its
 // writable bind (dun's go.mod replace siblings). The scratch /tmp is bound
 // before these, so a Mount on /tmp replaces it (aw4 keeps a shared /tmp).
-func orderedBinds(spec Spec) []string {
+func orderedBinds(spec Spec) []string { return orderedBindsIn(spec, "") }
+
+// orderedBindsIn is orderedBinds with each overlay's upper on disk in
+// scratch (<scratch>/ovl/<i>/upper, prepare made it); "" keeps bwrap's
+// --tmp-overlay (a tmpfs upper).
+func orderedBindsIn(spec Spec, scratch string) []string {
 	type bind struct {
 		dst  string
 		args []string
@@ -1000,8 +1046,13 @@ func orderedBinds(spec Spec) []string {
 		}
 		bs = append(bs, bind{dst, []string{flag, m.Src, dst}})
 	}
-	for _, o := range spec.Overlays {
-		bs = append(bs, bind{o.Dst, []string{"--overlay-src", o.Lower, "--tmp-overlay", o.Dst}})
+	for i, o := range spec.Overlays {
+		if scratch == "" {
+			bs = append(bs, bind{o.Dst, []string{"--overlay-src", o.Lower, "--tmp-overlay", o.Dst}})
+			continue
+		}
+		ovl := filepath.Join(scratch, "ovl", strconv.Itoa(i))
+		bs = append(bs, bind{o.Dst, []string{"--overlay-src", o.Lower, "--overlay", filepath.Join(ovl, "upper"), filepath.Join(ovl, "work"), o.Dst}})
 	}
 	if spec.Tree != "" {
 		bs = append(bs, bind{spec.Tree, []string{"--bind", spec.Tree, spec.Tree}})

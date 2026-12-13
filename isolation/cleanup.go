@@ -53,6 +53,11 @@ type CleanupReport struct {
 	// which still holds the caller's own processes.
 	Reaped         bool `json:"reaped"`
 	ScratchRemoved bool `json:"scratch_removed"`
+	// ScratchBytes is the box's on-disk scratch (bwrap: its /tmp and
+	// overlay uppers) measured at release, before it was removed. 0 for a
+	// kind whose scratch is a tmpfs (docker) or a guest's (lima): gone
+	// with the box, never measured on the host.
+	ScratchBytes int64 `json:"scratch_bytes,omitempty"`
 	// CgroupRemoved is only for a cgroup the box owns (made under a
 	// CgroupParent); it is not part of Clean for a borrowed Spec.Cgroup, or
 	// for a box with no cgroup, where it stays false. An owned cgroup that

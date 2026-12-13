@@ -145,6 +145,12 @@ func Command(ctx context.Context, spec Spec, ex ExecSpec, opts ...CommandOptions
 		return nil, err
 	}
 	spec.Kind = res.Kind
+	// A bwrap one-shot's scratch is on disk: below the floor of its file
+	// system it is refused (*AtCapacityError, ErrAtCapacity), statfs only
+	// (diskhost.go).
+	if err := oneShotDiskCheck(res.Kind, spec); err != nil {
+		return nil, err
+	}
 	runCtx, stop := ctx, context.CancelFunc(func() {})
 	if ex.Timeout > 0 {
 		runCtx, stop = context.WithTimeoutCause(ctx, ex.Timeout, errOneShotTimeout)

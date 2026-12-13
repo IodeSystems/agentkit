@@ -431,11 +431,11 @@ func TestABoxWithoutDomainRulesIsByteIdentical(t *testing.T) {
 	if got := strings.Join(argv, " "); got != wantArgv {
 		t.Errorf("argv:\n%s\nwant:\n%s", got, wantArgv)
 	}
-	dir, err := newScratch(egressRules)
+	dir, lock, err := newScratch(t.TempDir(), egressRules)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(dir)
+	defer lock.Close()
 	if b, _ := os.ReadFile(dir + "/resolv.conf"); string(b) != "nameserver 169.254.53.53\n" {
 		t.Errorf("resolv.conf: %q", b)
 	}
