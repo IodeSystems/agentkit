@@ -81,13 +81,15 @@ func TestASecretOverTheUnixLinkWaitsThenArrives(t *testing.T) {
 	c := l.dialUnix(t, l.hk)
 	var pendingID string
 	got := make(chan error, 1)
+	told := make(chan struct{})
 	var s Secret
 	go func() {
 		var err error
-		s, err = c.Secret(t.Context(), SecretAsk{Ref: "GITHUB/token", Ctx: ctxBox, OnPending: func(id, url string) { pendingID = id }})
+		s, err = c.Secret(t.Context(), SecretAsk{Ref: "GITHUB/token", Ctx: ctxBox, OnPending: func(id, url string) { pendingID = id; close(told) }})
 		got <- err
 	}()
 	r := l.note(t)
+	<-told // decide once the asker heard it is pending
 	if r.Requester.Name != "hz" || r.Requester.Kind != RequesterHost {
 		t.Fatalf("the request is not the link's host: %+v", r.Requester)
 	}
