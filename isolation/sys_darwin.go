@@ -6,6 +6,8 @@ package isolation
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -100,4 +102,150 @@ func openPty() (master, slave *os.File, err error) {
 // watchNative: kqueue is the macOS way, not built yet.
 func watchNative(ctx context.Context, path string, fn func(FileEvent)) error {
 	return fmt.Errorf("isolation: watch on macOS: %w", ErrNotImplemented)
+}
+
+// The process table, for the stray code (stray.go): sysctl(3), as
+// golang.org/x/sys does it, with the stdlib only. kern.proc.pid.<pid> is
+// one struct kinfo_proc, kern.proc.all every one; kern.procargs2.<pid> is
+// argc, the exec path and the argv strings.
+const (
+	ctlKern       = 1
+	kernArgmax    = 8
+	kernProc      = 14
+	kernProcAll   = 0
+	kernProcPID   = 1
+	kernProcargs2 = 49
+
+	// struct kinfo_proc (sys/sysctl.h), the same on amd64 and arm64: 648
+	// bytes, the offsets x/sys's ztypes_darwin_{amd64,arm64}.go give
+	// (KinfoProc{Proc ExternProc; Eproc Eproc}). A length the kernel
+	// returns that is not a multiple of it is a layout this code does not
+	// know: an error, never a misread.
+	kinfoProcSize  = 648
+	kpStartSec     = 0   // kp_proc.p_starttime.tv_sec (int64)
+	kpStartUsec    = 8   // kp_proc.p_starttime.tv_usec (int32)
+	kpStat         = 36  // kp_proc.p_stat (int8)
+	kpPID          = 40  // kp_proc.p_pid (int32)
+	kpEproc        = 296 // kp_eproc
+	kpPPID         = kpEproc + 264
+	kpPGID         = kpEproc + 268
+	sZomb          = 5 // p_stat SZOMB (sys/proc.h)
+	errKinfoLayout = "isolation: sysctl kern.proc returned %d bytes, not a multiple of struct kinfo_proc's %d: a layout this build does not know"
+)
+
+// sysctlMIB is __sysctl(mib, buf): the bytes written, or, with buf nil, the
+// size needed.
+func sysctlMIB(mib []int32, buf []byte) (int, error) {
+	n := uintptr(len(buf))
+	var p unsafe.Pointer
+	if len(buf) > 0 {
+		p = unsafe.Pointer(&buf[0])
+	}
+	if _, _, e := syscall.Syscall6(syscall.SYS___SYSCTL, uintptr(unsafe.Pointer(&mib[0])), uintptr(len(mib)),
+		uintptr(p), uintptr(unsafe.Pointer(&n)), 0, 0); e != 0 {
+		return int(n), e
+	}
+	return int(n), nil
+}
+
+func kinfoEntry(b []byte) procEntry {
+	le := binary.LittleEndian // both darwin arches
+	sec := int64(le.Uint64(b[kpStartSec:]))
+	usec := int32(le.Uint32(b[kpStartUsec:]))
+	return procEntry{
+		pid:    int(int32(le.Uint32(b[kpPID:]))),
+		ppid:   int(int32(le.Uint32(b[kpPPID:]))),
+		pgid:   int(int32(le.Uint32(b[kpPGID:]))),
+		start:  uint64(sec)*1_000_000 + uint64(usec),
+		zombie: int8(b[kpStat]) == sZomb,
+	}
+}
+
+// procInfo is one process from kern.proc.pid: start is its p_starttime in
+// microseconds, and with the pid it names one process.
+func procInfo(pid int) (procEntry, bool) {
+	var b [kinfoProcSize]byte
+	n, err := sysctlMIB([]int32{ctlKern, kernProc, kernProcPID, int32(pid)}, b[:])
+	if err != nil || n != kinfoProcSize {
+		return procEntry{}, false // gone (n == 0), or a layout not ours
+	}
+	e := kinfoEntry(b[:])
+	return e, e.pid == pid
+}
+
+// listProcs is every process, from kern.proc.all.
+func listProcs() ([]procEntry, error) {
+	mib := []int32{ctlKern, kernProc, kernProcAll, 0}
+	for range 8 {
+		need, err := sysctlMIB(mib, nil)
+		if err != nil {
+			return nil, os.NewSyscallError("sysctl kern.proc.all", err)
+		}
+		buf := make([]byte, need+need/8+kinfoProcSize) // room for a few new processes
+		n, err := sysctlMIB(mib, buf)
+		if errors.Is(err, syscall.ENOMEM) {
+			continue // more processes than the probe said: probe again
+		}
+		if err != nil {
+			return nil, os.NewSyscallError("sysctl kern.proc.all", err)
+		}
+		if n%kinfoProcSize != 0 {
+			return nil, fmt.Errorf(errKinfoLayout, n, kinfoProcSize)
+		}
+		out := make([]procEntry, 0, n/kinfoProcSize)
+		for off := 0; off < n; off += kinfoProcSize {
+			out = append(out, kinfoEntry(buf[off:off+kinfoProcSize]))
+		}
+		return out, nil
+	}
+	return nil, errors.New("isolation: sysctl kern.proc.all: the process table kept growing")
+}
+
+// procArgv is pid's argv from kern.procargs2 (nil when it cannot be read:
+// another user's process, or gone).
+func procArgv(pid int) []string {
+	var argmax [4]byte
+	if n, err := sysctlMIB([]int32{ctlKern, kernArgmax}, argmax[:]); err != nil || n != 4 {
+		return nil
+	}
+	buf := make([]byte, binary.LittleEndian.Uint32(argmax[:]))
+	n, err := sysctlMIB([]int32{ctlKern, kernProcargs2, int32(pid)}, buf)
+	if err != nil || n < 4 {
+		return nil
+	}
+	b := buf[:n]
+	argc := int(int32(binary.LittleEndian.Uint32(b)))
+	b = b[4:]
+	i := 0
+	for i < len(b) && b[i] != 0 { // the exec path
+		i++
+	}
+	for i < len(b) && b[i] == 0 { // its padding
+		i++
+	}
+	var argv []string
+	for len(argv) < argc && i < len(b) {
+		j := i
+		for j < len(b) && b[j] != 0 {
+			j++
+		}
+		argv = append(argv, string(b[i:j]))
+		i = j + 1
+	}
+	return argv
+}
+
+// strayCheck says whether ExecSpec.KeepBackground can work here: this
+// process's own kinfo_proc must read back at the size and with the pid
+// this build expects.
+func strayCheck() error {
+	var b [kinfoProcSize]byte
+	n, err := sysctlMIB([]int32{ctlKern, kernProc, kernProcPID, int32(os.Getpid())}, b[:])
+	if err != nil {
+		return fmt.Errorf("isolation: KeepBackground: sysctl kern.proc.pid: %v: %w", err, ErrNotImplemented)
+	}
+	if n != kinfoProcSize || kinfoEntry(b[:]).pid != os.Getpid() {
+		return fmt.Errorf("isolation: KeepBackground: "+errKinfoLayout+": %w", n, kinfoProcSize, ErrNotImplemented)
+	}
+	return nil
 }

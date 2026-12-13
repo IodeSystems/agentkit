@@ -149,6 +149,9 @@ func (m *clientMux) handle(ctx context.Context, p *Peer, method string, raw json
 }
 
 func (r *RemoteScope) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
+	if c := r.c(); spec.KeepBackground && c.err == nil && !c.p.offers("keep-background") {
+		return nil, fmt.Errorf("isolation: exec.start: KeepBackground: the far end does not offer it: %w", ErrNotImplemented)
+	}
 	in := execStartParams{Spec: spec}
 	in.Spec.Stdin, in.Spec.Stdout, in.Spec.Stderr = nil, nil, nil
 	rp := &remoteProc{r: r}

@@ -20,7 +20,8 @@ import (
 //   - every exec is its own session and process group (setsid). When the
 //     command exits, or its time bound ends, or its ctx is done, the whole
 //     group is killed: nothing a foreground exec started outlives it
-//     (Background is the explicit exception).
+//     (Background is the explicit exception, and KeepBackground hands
+//     what is left to the box as stray jobs instead: stray.go).
 //   - KillGrace 0 is SIGKILL at once (aw4's behaviour); above 0, SIGTERM to
 //     the group, then SIGKILL after the grace.
 //   - OutputGrace bounds how long Wait waits for stdout/stderr to close after
@@ -96,6 +97,17 @@ type ExecSpec struct {
 	// bring back), the host agent releases the box; otherwise the engine
 	// releases it (bringing the changes back). At most one per box.
 	Main bool `json:"main,omitempty"`
+	// KeepBackground lets what a foreground exec started outlive it (a
+	// `server &` an agent starts, then tests): at the exit nothing is
+	// killed, Wait returns at once (no OutputGrace on the pipes the
+	// leftovers hold), and each leftover process group becomes a job of
+	// the box's, Kind "stray", whose output keeps being read into its
+	// ring. Its members are signalled one pid at a time, never by group,
+	// and the box's release ends them (stray.go has the rules). False is
+	// the group kill above. ErrNotImplemented where the process table
+	// gives no start times, and with Pty (the terminal's hangup at the
+	// session leader's exit would end them anyway).
+	KeepBackground bool `json:"keep_background,omitempty"`
 }
 
 // PtySize is a terminal's size.
@@ -136,6 +148,10 @@ type ExitStatus struct {
 	// Reason says why. A command that itself exits 125 has Bootstrap false.
 	Bootstrap bool   `json:"bootstrap,omitempty"`
 	Reason    string `json:"reason,omitempty"`
+	// Unknown: nobody this agent could ask reaped the process, so Code
+	// (-1) and Signal say nothing. A stray job (stray.go) whose leader the
+	// agent did not reap itself ends so.
+	Unknown bool `json:"unknown,omitempty"`
 	// TimedOut is set when Timeout (not ctx) ended it.
 	TimedOut bool  `json:"timed_out,omitempty"`
 	Usage    Usage `json:"usage"`
@@ -160,4 +176,12 @@ type JobInfo struct {
 	LastOutput time.Time `json:"last_output,omitzero"`
 	// Exit is nil while it runs.
 	Exit *ExitStatus `json:"exit,omitempty"`
+	// Kind is "" for a job an exec made (Background, Main, a promotion) and
+	// "stray" for one adopted from a KeepBackground exec's leftovers
+	// (stray.go): From is that exec's id, PIDs its members still running,
+	// and Argv its group leader's (or, the leader gone, its oldest member's)
+	// as the process table shows it.
+	Kind string `json:"kind,omitempty"`
+	From string `json:"from,omitempty"`
+	PIDs []int  `json:"pids,omitempty"`
 }

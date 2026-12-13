@@ -11,7 +11,8 @@ package isolation
 // are "MAJOR.MINOR": a different MAJOR closes the link with an error naming
 // both, a lower MINOR on either side disables features the other lacks
 // (features lists them: "pty", "jobs", "watch", "expose", "mcp",
-// "tree.gzip" since 1.1).
+// "tree.gzip" since 1.1, "keep-background": exec.start's
+// spec.keep_background, and stray jobs in exec.jobs with kind "stray").
 //
 // Methods. Every box-level call carries "box" when spoken to a host agent
 // (which multiplexes its boxes on one link) and "ws" when aimed at a

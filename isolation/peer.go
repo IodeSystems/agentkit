@@ -105,8 +105,10 @@ type rpcErrorDetail struct {
 }
 
 // Features this build offers. "tree.gzip": tree.push and tree.changes
-// take encoding "gzip" (treewire.go).
-var features = []string{"pty", "jobs", "expose", "udp", "workspaces", "edit", "tree.gzip"}
+// take encoding "gzip" (treewire.go). "keep-background": exec.start honors
+// ExecSpec.KeepBackground (stray.go); a far end without it would drop the
+// field and kill what the caller asked to keep, so the client refuses.
+var features = []string{"pty", "jobs", "expose", "udp", "workspaces", "edit", "tree.gzip", "keep-background"}
 
 // peerConfig is what one end states in its Hello and enforces: its link
 // limits, and (for the tests that play an older end) its version and

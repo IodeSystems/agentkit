@@ -15,12 +15,6 @@ import (
 	"testing"
 )
 
-// sentSignal is one kill(2) a release asked for.
-type sentSignal struct {
-	pid int
-	sig syscall.Signal
-}
-
 // recordKills routes every signal through killHook (still delivered) and
 // returns what was sent so far. Other tests' boxes may signal meanwhile:
 // assertions filter by pid.
