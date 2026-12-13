@@ -236,6 +236,7 @@ func (h *LocalHost) Decisions() *Decisions { return h.cfg.Decisions }
 func (h *LocalHost) Reprobe() []Probe {
 	clearProbes()
 	h.docker.clearProbe()
+	h.bwrap.clearProbe()
 	return h.probes()
 }
 
@@ -244,9 +245,12 @@ func (h *LocalHost) Reprobe() []Probe {
 func (h *LocalHost) probes() []Probe {
 	ps := Probes()
 	for i := range ps {
-		if ps[i].Kind == KindDocker {
+		switch ps[i].Kind {
+		case KindDocker:
 			ps[i] = h.docker.cachedProbe() // this host's config, not the process's
 			ps[i].Kind = KindDocker
+		case KindBwrap:
+			ps[i] = h.bwrap.cachedProbe() // with this host's net.domains
 		}
 		ps[i] = declare(ps[i], h.cfg.Declared)
 	}
@@ -266,6 +270,9 @@ type LocalHost struct {
 	// probe cache, its instance lock and the reaper of dead instances'
 	// containers.
 	docker *dockerDriver
+	// bwrap is the registered bwrap with this host's net.domains claim
+	// (dnsprobe.go: measured with the host's agent).
+	bwrap *bwrapHost
 
 	mu     sync.Mutex
 	boxes  map[string]*localBox
@@ -342,6 +349,7 @@ func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
 	root.relay = newMCPRelayHost(cfg.MCPAuth, root.rec)
 	h := &LocalHost{cfg: cfg, root: root, leases: leases, boxes: map[string]*localBox{}, taints: taints,
 		docker:   newDockerDriver(cfg.Docker, cfg.AgentPath),
+		bwrap:    &bwrapHost{agent: cfg.AgentPath},
 		instance: crand.Text()[:16], clk: realClock{}, rq: map[string]*resQueue{}}
 	if cfg.StateDir != "" {
 		if h.state, err = openResState(cfg.StateDir, h.instance); err != nil {
@@ -355,7 +363,9 @@ func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
 
 // drivers is the host's own drivers (hostRules.drivers): its docker, which
 // probes and starts with this host's DockerConfig and instance.
-func (h *LocalHost) drivers() map[Kind]Driver { return map[Kind]Driver{KindDocker: h.docker} }
+func (h *LocalHost) drivers() map[Kind]Driver {
+	return map[Kind]Driver{KindDocker: h.docker, KindBwrap: h.bwrap}
+}
 
 func rootProvided() Provided { return Provided{Kind: KindHost, Arch: runtime.GOARCH} }
 
@@ -471,6 +481,9 @@ func (h *LocalHost) applyPolicy(ctx context.Context, who Identity, spec Spec, cr
 	box, verified, err := resolveNamed(pol, who.ID, spec, create)
 	if err != nil {
 		return Spec{}, Spec{}, nil, err
+	}
+	if (box.Kind == "" || box.Kind == KindBwrap) && wantsDomains(box, pol.Floor) {
+		h.bwrap.ensureMeasured(ctx) // once: a host that never asks starts no measuring box
 	}
 	return spec, box, &hostRules{floor: pol.Floor, declared: h.cfg.Declared, verified: verified, drivers: h.drivers()}, nil
 }
@@ -655,6 +668,12 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	b := &localBox{h: h, id: id, spec: spec, pv: pv, owner: who.ID, created: time.Now(), hostname: st.Hostname,
 		st: st, scope: scope, pushed: map[TreeRef]bool{}, handles: 1,
 		ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}, res: newBoxResHost()}
+	if st.OnNetEvent != nil {
+		st.OnNetEvent(func(ev Event) {
+			ev.Access = &Access{Box: id}
+			h.event(ev)
+		})
+	}
 	// From here the box's release gives the prestart resources back.
 	h.adoptPrestart(b, pre)
 	adopted = true

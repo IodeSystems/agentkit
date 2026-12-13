@@ -258,7 +258,8 @@ type Event struct {
 	// Cleanup), and, as v0.50 builds them, "box.preempted" (Deadline),
 	// "host.taint-cleared", "resource.usage" (and the other resource.*
 	// events, resource.go: ResourceNotice), "secret.use",
-	// "mcp.auth-needed" and "mcp.auth-done" (MCPAuth).
+	// "mcp.auth-needed" and "mcp.auth-done" (MCPAuth), "net.dns-deny"
+	// (DNS: a name the box's resolver refused, rate-limited per name).
 	Kind   string  `json:"kind"`
 	Access *Access `json:"access,omitempty"`
 	Denied string  `json:"denied,omitempty"`
@@ -272,6 +273,8 @@ type Event struct {
 	// BytesIn and BytesOut are a ferry's, at its end.
 	BytesIn  int64 `json:"bytes_in,omitempty"`
 	BytesOut int64 `json:"bytes_out,omitempty"`
+	// DNS is a net.dns-deny's name, query type and reason.
+	DNS *DNSDenial `json:"dns,omitempty"`
 	// Cleanup is a box.release's report (cleanup.go).
 	Cleanup *CleanupReport `json:"cleanup,omitempty"`
 	// Deadline is a box.preempted's: when the member's machine goes away.

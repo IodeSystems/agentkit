@@ -135,6 +135,11 @@ type dockerDriver struct {
 	env []string
 	// stateDir holds the instance lock ("" = dockerStateDir()).
 	stateDir string
+	// holderNet and dnsUpstream are the tests' and the net.domains
+	// measurement's: the holder's docker network ("" = bridge) and the box
+	// resolver's upstream ("" = the container's resolvers).
+	holderNet   string
+	dnsUpstream string
 
 	pmu    sync.Mutex
 	cached *Probe
@@ -468,15 +473,22 @@ func (d *dockerDriver) probe(measure bool) Probe {
 		p.Guarantees = append(p.Guarantees, GNetPolicy)
 	}
 	p.Provenance = probedAll(p.Guarantees)
-	return p
+	why := nf.domainsWhy
+	if why == "" {
+		why = "not measured (it needs the egress measurement first)"
+	}
+	return claimDomains(p, &domainMeasure{ok: nf.domains, why: why})
 }
 
 // dockerNet is what the probe measured of the network walls.
 type dockerNet struct {
 	egress, none bool
-	target       string // the host address the connects aimed at
-	why          string // why net.policy is not claimed (in full or part)
-	missing      string
+	// domains is net.domains measured (measureDomains), domainsWhy why not.
+	domains    bool
+	domainsWhy string
+	target     string // the host address the connects aimed at
+	why        string // why net.policy is not claimed (in full or part)
+	missing    string
 }
 
 func (n dockerNet) detail() map[string]string {
@@ -638,8 +650,89 @@ func (d *dockerDriver) measure(ctx context.Context, cli dockerCLI) dockerNet {
 	nf.egress = !reach(sc)
 	if !nf.egress {
 		nf.why = fmt.Sprintf("the egress table did not refuse %s", target)
+		return nf
+	}
+	if err := d.measureDomains(ctx, cli, inst, agent, addr); err != nil {
+		nf.domainsWhy = err.Error()
+	} else {
+		nf.domains = true
 	}
 	return nf
+}
+
+// measureDomains is net.domains measured on a real box (dnsprobe.go): a
+// NetNone box allowing dnsProbeName on port 9, its resolver's upstream a
+// probeUpstream on the host's private address (reachable from the bridge
+// only by the resolver's marked socket). dnsProbeAddr is not reachable
+// from a container, so the connect is not tried; the allow set is read
+// back instead: the address is in it after the answer, and was refused
+// before.
+func (d *dockerDriver) measureDomains(ctx context.Context, cli dockerCLI, inst *dockerInstance, agent, hostAddr string) error {
+	up, err := newProbeUpstream(hostAddr)
+	if err != nil {
+		return err
+	}
+	defer up.Close()
+	spec := Spec{Kind: KindDocker, Image: d.cfg.NetHelper, Network: NetNone,
+		Rules: []Rule{{Dir: "egress", Action: "allow", To: dnsProbeName, Ports: []PortRange{{From: 9}}, Proto: "tcp"}}}
+	b, err := d.startBoxWith(ctx, cli, inst, spec, agent, "probe", true, true, net.JoinHostPort(hostAddr, strconv.Itoa(up.port)))
+	if err != nil {
+		return fmt.Errorf("the measuring box did not start: %w", err)
+	}
+	defer b.release()
+	sc, err := Connect(ctx, b.link)
+	if err != nil {
+		return fmt.Errorf("the measuring box did not answer: %w", err)
+	}
+	defer sc.Close()
+	if err := measureDomainBox(ctx, sc, dnsProbeAddr+":9", false, nil); err != nil {
+		return err
+	}
+	out, err := b.nft(ctx, nil, "list", "set", "inet", "box", "d4_0")
+	if err != nil {
+		return fmt.Errorf("read the allow set back: %w", err)
+	}
+	if !strings.Contains(string(out), dnsProbeAddr) {
+		return errors.New("the allowed name's address is not in the allow set after its answer")
+	}
+	before, err := b.setHits(ctx, "d4_0")
+	if err != nil {
+		return err
+	}
+	if before != 0 {
+		return errors.New("a connect passed the allow set before its name resolved")
+	}
+	dctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	if c, err := sc.Dial(dctx, "tcp", dnsProbeAddr+":9"); err == nil {
+		c.Close()
+	}
+	cancel()
+	if after, err := b.setHits(ctx, "d4_0"); err != nil {
+		return err
+	} else if after == 0 {
+		return errors.New("a connect to the allowed name's address did not pass the allow set")
+	}
+	return nil
+}
+
+// setHits is the packet counter of the chain's accept through set.
+func (b *dockerBox) setHits(ctx context.Context, set string) (int, error) {
+	out, err := b.nft(ctx, nil, "list", "chain", "inet", "box", "out")
+	if err != nil {
+		return 0, fmt.Errorf("read the chain back: %w", err)
+	}
+	for _, l := range strings.Split(string(out), "\n") {
+		if !strings.Contains(l, "@"+set+" ") {
+			continue
+		}
+		f := strings.Fields(l)
+		for i := 0; i+1 < len(f); i++ {
+			if f[i] == "packets" {
+				return strconv.Atoi(f[i+1])
+			}
+		}
+	}
+	return 0, fmt.Errorf("no counter on the %s accept", set)
 }
 
 // ---- per box ----------------------------------------------------------
@@ -689,7 +782,7 @@ func (d *dockerDriver) narrowBox(p Probe, spec Spec) Probe {
 			p.Provenance = prov
 		}
 	}
-	return p
+	return narrowDomains(p, spec)
 }
 
 // dockerRefuse is the first Spec field a docker box cannot honor. Each is
@@ -727,10 +820,18 @@ func dockerRefuse(spec Spec, cfg DockerConfig) error {
 	default:
 		return no("network %q is not none, egress or full", spec.Network)
 	}
-	if _, err := nftAllow(spec.Rules); err != nil {
+	ipRules, domRules := splitRules(spec.Rules)
+	if _, err := nftAllow(ipRules); err != nil {
 		return no("%v", err)
 	}
-	if len(spec.Rules) > 0 && n != NetEgress {
+	dp, err := planDomains(domRules, ipRules, n)
+	if err != nil {
+		return no("%v", err)
+	}
+	switch {
+	case dp != nil && cfg.NetHelper == "":
+		return no("domain rules need DockerConfig.NetHelper (the nft image: it loads the table and runs the box's resolver)")
+	case dp == nil && len(spec.Rules) > 0 && n != NetEgress:
 		return no("network rules apply to the egress preset only (none has no route; full has no firewall)")
 	}
 	if spec.CgroupParent != "" {
@@ -1050,9 +1151,18 @@ type dockerBox struct {
 	inst   *dockerInstance
 	name   string
 	holder string // "" without one (NetNone, NetFull)
-	helper string
-	spec   Spec
-	marks  *boxMarks
+	// guard is the box resolver's sidecar ("" without domain rules), its
+	// attach, and the events it reports on stdout.
+	guard    string
+	guardCmd *exec.Cmd
+	ev       netEvents
+	// agent is the box agent's host path (the resolver is its dns mode);
+	// dnsUpstream overrides the resolver's upstream (the measurement's).
+	agent       string
+	dnsUpstream string
+	helper      string
+	spec        Spec
+	marks       *boxMarks
 
 	link   *pipeLink
 	cmd    *exec.Cmd
@@ -1072,12 +1182,24 @@ type dockerBox struct {
 	rerr     error
 }
 
+// onNetEvent is Started.OnNetEvent: set only with a resolver.
+func (b *dockerBox) onNetEvent() func(func(Event)) {
+	if b.guard == "" {
+		return nil
+	}
+	return b.ev.set
+}
+
 // names is the containers this box started, the box first.
 func (b *dockerBox) names() []string {
-	if b.holder == "" {
-		return []string{b.name}
+	n := []string{b.name}
+	if b.guard != "" {
+		n = append(n, b.guard)
 	}
-	return []string{b.name, b.holder}
+	if b.holder != "" {
+		n = append(n, b.holder)
+	}
+	return n
 }
 
 // common is the hardening every container of the box gets.
@@ -1088,8 +1210,11 @@ func (b *dockerBox) common(role string) []string {
 
 // startHolder starts the holder: the box's netns and hostname, on the
 // default bridge (rootlesskit's network).
-func (b *dockerBox) startHolder(ctx context.Context) error {
-	args := append([]string{"run", "-d", "--rm", "--pull", "never", "--name", b.holder, "--hostname", b.name, "--network", "bridge"},
+func (b *dockerBox) startHolder(ctx context.Context, network string) error {
+	if network == "" {
+		network = "bridge"
+	}
+	args := append([]string{"run", "-d", "--rm", "--pull", "never", "--name", b.holder, "--hostname", b.name, "--network", network},
 		b.common("holder")...)
 	args = append(args, "--entrypoint", "sleep", b.helper, dockerHolderSleep)
 	_, err := b.cli.run(ctx, nil, args...)
@@ -1140,34 +1265,180 @@ func dnsAccept(ns []string) []string {
 // loadEgress loads the egress table into the holder's netns, then reads
 // it back and compares: what the box runs behind is what was written.
 func (b *dockerBox) loadEgress(ctx context.Context, rules []Rule) error {
-	allow, err := nftAllow(rules)
+	ipRules, domRules := splitRules(rules)
+	allow, err := nftAllow(ipRules)
 	if err != nil {
 		return err
 	}
-	ns, err := b.resolvers(ctx)
+	dp, err := planDomains(domRules, ipRules, netOf(b.spec))
 	if err != nil {
 		return err
+	}
+	var ns []string
+	if dp == nil || b.dnsUpstream == "" {
+		if ns, err = b.resolvers(ctx); err != nil {
+			return err
+		}
+	}
+	if dp != nil {
+		// The box's resolver forwards to the container's resolvers (or the
+		// measurement's); the box itself reaches none of them.
+		ups := []string{b.dnsUpstream}
+		if b.dnsUpstream == "" {
+			ups = nil
+			for _, s := range ns {
+				ups = append(ups, net.JoinHostPort(s, "53"))
+			}
+		}
+		if len(ups) == 0 {
+			return errors.New("the box's network has no resolver for its own to forward to")
+		}
+		if _, err := b.nft(ctx, []byte(domainTable(ups, allow, dp)), "-f", "-"); err != nil {
+			return fmt.Errorf("load the egress table: %w", err)
+		}
+		out, err := b.nft(ctx, nil, "list", "table", "inet", "box")
+		if err != nil {
+			return fmt.Errorf("read the egress table back: %w", err)
+		}
+		if err := compareDomainTable(string(out), dp.sets, domainChain(ups, allow, dp)); err != nil {
+			return err
+		}
+		return b.startGuard(ctx, guardConfig(dp, ups[0], "nft", ""), ups)
 	}
 	pass := dnsAccept(ns)
-	nft := func(stdin []byte, args ...string) ([]byte, error) {
-		a := append([]string{"run", "-i", "--rm", "--pull", "never", "--network", "container:" + b.holder,
-			"--cap-add", "NET_ADMIN", "--user", "0:0"}, b.common("loader")...)
-		a = append(a, "--entrypoint", "nft", b.helper)
-		return b.cli.run(ctx, stdin, append(a, args...)...)
-	}
-	if _, err := nft([]byte(egressTableWith(pass, allow)), "-f", "-"); err != nil {
+	if _, err := b.nft(ctx, []byte(egressTableWith(pass, allow)), "-f", "-"); err != nil {
 		return fmt.Errorf("load the egress table: %w", err)
 	}
-	out, err := nft(nil, "list", "table", "inet", "box")
+	out, err := b.nft(ctx, nil, "list", "table", "inet", "box")
 	if err != nil {
 		return fmt.Errorf("read the egress table back: %w", err)
 	}
 	return compareEgress(string(out), egressChain(pass, allow))
 }
 
+// nft runs the NetHelper's nft in the holder's netns with NET_ADMIN.
+func (b *dockerBox) nft(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
+	a := append([]string{"run", "-i", "--rm", "--pull", "never", "--network", "container:" + b.holder,
+		"--cap-add", "NET_ADMIN", "--user", "0:0"}, b.common("loader")...)
+	a = append(a, "--entrypoint", "nft", b.helper)
+	return b.cli.run(ctx, stdin, append(a, args...)...)
+}
+
+// startGuard runs the box's resolver (dnsguard.go): a sidecar of the
+// NetHelper image in the holder's netns, with NET_ADMIN (it writes the
+// sets) and NET_BIND_SERVICE (port 53) only, the agent binary bound in as
+// its entrypoint, its config on argv. Its stdout is a "ready" line once
+// it serves, then the denial events. The box starts only after ready.
+func (b *dockerBox) startGuard(ctx context.Context, cfg dnsGuardConfig, ups []string) error {
+	cfg.Upstreams = ups
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	b.guard = b.name + "-dns"
+	args := []string{"run", "-i", "--rm", "--pull", "never", "--name", b.guard, "--network", "container:" + b.holder,
+		"--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--cap-add", "NET_BIND_SERVICE", "--security-opt", "no-new-privileges",
+		"--log-driver", "none", "--user", "0:0"}
+	args = append(args, b.inst.labels(b.name, "dns")...)
+	args = append(args, "--mount", "type=bind,src="+b.agent+",dst="+dockerAgentInBox+",readonly",
+		"--entrypoint", dockerAgentInBox, b.helper, "dns", string(raw))
+	a := b.cli.argv(args...)
+	cmd := exec.Command(a[0], a[1:]...) // not ctx's: it lives with the box
+	cmd.Env = slices.Clone(b.cli.env)
+	cmd.Dir = "/"
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	errb := &tailBuf{max: 4 << 10}
+	cmd.Stderr = errb
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	b.guardCmd = cmd
+	ready := make(chan error, 1)
+	br := bufio.NewReaderSize(out, 4096)
+	go func() {
+		line, err := br.ReadString('\n')
+		if err != nil || strings.TrimSpace(line) != "ready" {
+			ready <- fmt.Errorf("the box's resolver did not start: %s", strings.TrimSpace(line+" "+errb.String()))
+			return
+		}
+		ready <- nil
+		b.ev.read(br)
+	}()
+	select {
+	case err := <-ready:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(dockerStartTimeout):
+		return fmt.Errorf("the box's resolver was not ready after %s", dockerStartTimeout)
+	}
+}
+
+// guardResolv is the resolv.conf every box with domain rules gets, bound
+// read-only over /etc/resolv.conf: the box's own resolver, nothing else.
+// One file for every box (its content never varies), in the state dir.
+func (b *dockerBox) guardResolv() (string, error) {
+	p := filepath.Join(filepath.Dir(b.inst.lock), "resolv-dns.conf")
+	want := "nameserver " + dnsGuardIP + "\n"
+	if raw, err := os.ReadFile(p); err == nil && string(raw) == want {
+		return p, nil
+	}
+	tmp := p + ".tmp" + strconv.Itoa(os.Getpid())
+	if err := os.WriteFile(tmp, []byte(want), 0o644); err != nil {
+		return "", err
+	}
+	return p, os.Rename(tmp, p)
+}
+
+// compareDomainTable is compareEgress for a table with sets: each set
+// written is listed once with its type and the timeout flag, and nothing
+// else is; the chain compares as compareEgress does.
+func compareDomainTable(listing string, sets []string, want []string) error {
+	var rest []string
+	found := map[string]bool{}
+	lines := strings.Split(listing, "\n")
+	for i := 0; i < len(lines); i++ {
+		l := strings.TrimSpace(lines[i])
+		name, ok := strings.CutPrefix(l, "set ")
+		if !ok {
+			rest = append(rest, lines[i])
+			continue
+		}
+		name = strings.TrimSuffix(name, " {")
+		typ, timeout := "", false
+		for i++; i < len(lines) && strings.TrimSpace(lines[i]) != "}"; i++ {
+			f := strings.TrimSpace(strings.SplitN(lines[i], "#", 2)[0])
+			if t, ok := strings.CutPrefix(f, "type "); ok {
+				typ = t
+			}
+			if f == "flags timeout" {
+				timeout = true
+			}
+		}
+		wantTyp := "ipv4_addr"
+		if strings.HasPrefix(name, "d6_") {
+			wantTyp = "ipv6_addr"
+		}
+		if !slices.Contains(sets, name) || found[name] || typ != wantTyp || !timeout {
+			return fmt.Errorf("the egress table read back is not the one loaded: set %s (type %q, timeout %v)", name, typ, timeout)
+		}
+		found[name] = true
+	}
+	if len(found) != len(sets) {
+		return fmt.Errorf("the egress table read back is not the one loaded: %d sets, %d written", len(found), len(sets))
+	}
+	return compareEgress(strings.Join(rest, "\n"), want)
+}
+
 var (
 	nftSet  = regexp.MustCompile(`\{ ([^{}]*) \}`)
 	nftMask = regexp.MustCompile(`(\d+\.\d+\.\d+\.\d+)/32\b|([0-9a-f:]*:[0-9a-f:]*)/128\b`)
+	// nftCounter is a counter as listed, its numbers dropped.
+	nftCounter = regexp.MustCompile(`counter packets \d+ bytes \d+`)
 )
 
 // normNft is a rule as nft lists it, from either side: one space between
@@ -1176,6 +1447,7 @@ var (
 // was written.
 func normNft(s string) string {
 	s = strings.Join(strings.Fields(s), " ")
+	s = nftCounter.ReplaceAllString(s, "counter")
 	s = nftMask.ReplaceAllString(s, "$1$2")
 	return nftSet.ReplaceAllStringFunc(s, func(m string) string {
 		els := strings.Split(nftSet.FindStringSubmatch(m)[1], ", ")
@@ -1241,17 +1513,23 @@ func compareEgress(listing string, want []string) error {
 // one: it measures before loading it), then the box's container, running,
 // with its namespaces held and its limits read back.
 func (d *dockerDriver) startBox(ctx context.Context, cli dockerCLI, inst *dockerInstance, spec Spec, agent, role string, holder, table bool) (*dockerBox, error) {
+	return d.startBoxWith(ctx, cli, inst, spec, agent, role, holder, table, d.dnsUpstream)
+}
+
+// startBoxWith is startBox with the box resolver's upstream ("" = the
+// container's resolvers).
+func (d *dockerDriver) startBoxWith(ctx context.Context, cli dockerCLI, inst *dockerInstance, spec Spec, agent, role string, holder, table bool, upstream string) (*dockerBox, error) {
 	n := d.seq.Add(1)
 	name := "agentkit-" + inst.id + "-" + role + strconv.FormatInt(n, 10)
 	b := &dockerBox{cli: cli, inst: inst, name: name, helper: d.cfg.NetHelper, spec: spec, marks: newBoxMarks(),
-		waited: make(chan struct{}), stderr: &tailBuf{max: 8 << 10}}
+		waited: make(chan struct{}), stderr: &tailBuf{max: 8 << 10}, agent: agent, dnsUpstream: upstream}
 	fail := func(err error) (*dockerBox, error) {
 		_, _ = b.release()
 		return nil, err
 	}
 	if holder {
 		b.holder = name + "-net"
-		if err := b.startHolder(ctx); err != nil {
+		if err := b.startHolder(ctx, d.holderNet); err != nil {
 			return fail(&BootstrapError{Kind: KindDocker, Exit: ExitBootstrap, Reason: "the box's network holder: " + err.Error()})
 		}
 	}
@@ -1259,6 +1537,15 @@ func (d *dockerDriver) startBox(ctx context.Context, cli dockerCLI, inst *docker
 		if err := b.loadEgress(ctx, spec.Rules); err != nil {
 			return fail(&BootstrapError{Kind: KindDocker, Exit: ExitBootstrap, Reason: err.Error()})
 		}
+	}
+	if b.guard != "" {
+		// Over the resolv.conf the holder's network gave: the box's own
+		// resolver alone (a user mount there replaces docker's).
+		resolv, err := b.guardResolv()
+		if err != nil {
+			return fail(err)
+		}
+		spec.Mounts = append(slices.Clone(spec.Mounts), Mount{Src: resolv, Dst: "/etc/resolv.conf"})
 	}
 	args, err := dockerCreateArgs(spec, name, b.holder, agent, b.inst.labels(name, role))
 	if err != nil {
@@ -1517,6 +1804,17 @@ func (b *dockerBox) release() (CleanupReport, error) {
 				<-b.waited
 			}
 		}
+		if b.guardCmd != nil {
+			// The sidecar was killed above; its attach ends with it.
+			gw := make(chan struct{})
+			go func() { _ = b.guardCmd.Wait(); close(gw) }()
+			select {
+			case <-gw:
+			case <-time.After(10 * time.Second):
+				_ = b.guardCmd.Process.Kill()
+				<-gw
+			}
+		}
 		for _, n := range b.names() {
 			if _, err := b.cli.run(ctx, nil, "rm", "-f", n); err != nil && !noSuch(err) &&
 				!strings.Contains(strings.ToLower(err.Error()), "already in progress") {
@@ -1654,8 +1952,9 @@ func (d *dockerDriver) Start(ctx context.Context, spec Spec, agentPath string) (
 	if err != nil {
 		return nil, err
 	}
-	egress := spec.Network == NetEgress
-	b, err := d.startBox(ctx, cli, inst, spec, agent, "box", egress, egress)
+	// A holder and its table: egress, or any preset with domain rules.
+	fenced := spec.Network == NetEgress || hasDomainRules(spec)
+	b, err := d.startBox(ctx, cli, inst, spec, agent, "box", fenced, fenced)
 	if err != nil {
 		return nil, err
 	}
@@ -1672,9 +1971,10 @@ func (d *dockerDriver) Start(ctx context.Context, spec Spec, agentPath string) (
 		SetLimits: func(l Limits) error {
 			return b.setLimits(l)
 		},
-		Release:  b.release,
-		Stderr:   b.stderr.String,
-		Hostname: b.name,
+		Release:    b.release,
+		Stderr:     b.stderr.String,
+		Hostname:   b.name,
+		OnNetEvent: b.onNetEvent(),
 		Bootstrap: func() error {
 			<-b.waited
 			b.mu.Lock()

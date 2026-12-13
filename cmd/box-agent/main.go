@@ -7,6 +7,10 @@
 //	                        binary as its boxes' agent) on a unix socket;
 //	                        identity by the peer's uid. SIGTERM or SIGINT
 //	                        releases every box before it exits.
+//	box-agent dns <config> [-- cmd...]
+//	                        a box's filtering resolver (isolation's domain
+//	                        rules): run by the bwrap and docker drivers
+//	                        beside a box, never inside it. Not by hand.
 //	box-agent dial <sock>   joins stdin/stdout to that socket: the far end
 //	                        of `ssh host limactl shell vm -- box-agent dial`
 //	box-agent connect --manager host:port --manager-key <b64> --key <path>
@@ -36,6 +40,8 @@ func main() {
 		err = isolation.BoxAgentMain()
 	case len(os.Args) == 3 && os.Args[1] == "serve":
 		err = serve(os.Args[2])
+	case len(os.Args) >= 3 && os.Args[1] == "dns":
+		isolation.DNSGuardMain(os.Args[2:]) // does not return
 	case len(os.Args) == 3 && os.Args[1] == "dial":
 		err = isolation.HostAgentDial(os.Args[2], 10*time.Second)
 	case len(os.Args) >= 2 && os.Args[1] == "connect":

@@ -297,6 +297,7 @@ func pickOnce(spec Spec, hr *hostRules) (Resolution, Probe, error) {
 		return Resolution{}, Probe{}, &UnmetError{Require: uniqueG(a.require), Closest: res.Kind, Missing: missing, Floor: floor, Unaccepted: unacc}
 	}
 	res.Delivered = slices.Clone(fresh.Guarantees)
+	res.Warnings = RuleWarnings(spec.Rules)
 	return res, fresh, nil
 }
 
