@@ -133,7 +133,7 @@ func (a *Authority) signal(id string) {
 
 func (a *Authority) audit(ctx context.Context, r Request, action string, d *Decision) {
 	e := Event{RequestID: r.ID, Kind: r.Kind, Action: action, Requester: r.Requester, Box: r.Ctx.Box, For: r.Ctx.For,
-		Ref: r.Ref, Aud: r.Aud, Path: r.Path, Time: a.now()}
+		Ref: r.Ref, Aud: r.Aud, Path: r.Path, Vouched: r.Vouched, Time: a.now()}
 	if d != nil {
 		e.Verdict, e.Reason, e.Narrowed, e.By = d.Verdict, d.Reason, d.Narrowed, d.By
 	}
@@ -782,6 +782,11 @@ type RunClaim struct {
 	// securelink link and never touch the Store or Audit; trust exec
 	// refuses a claim whose names differ from the signed grant's.
 	Secrets map[string]string `json:"secrets,omitempty"`
+	// SecretsOutOfBand says the claim carries NO secret values on purpose:
+	// a vouched claim (ClaimRunVouched), whose target is the old exec that
+	// reads its own secrets_dir and matches the names against the signed
+	// grant itself. An empty Secrets with this unset means the run has none.
+	SecretsOutOfBand bool `json:"secrets_out_of_band,omitempty"`
 }
 
 // ClaimRun is the target's claim of run id: h must answer to the run's
@@ -790,12 +795,105 @@ type RunClaim struct {
 // only to the claimer.
 func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string) (RunClaim, error) {
 	who := HostRequester(h)
+	// The values first, so a claim that cannot have them claims nothing;
+	// they are held only here and in the reply.
+	fetch := func(pre Request) (map[string]string, error) {
+		secrets := map[string]string{}
+		for _, name := range pre.Run.Secrets {
+			vals, _, err := a.h.Secrets.Get(ctx, name, who, "")
+			if err != nil {
+				return nil, fmt.Errorf("trust: run %s: secret %s: %w", id, name, err)
+			}
+			v, ok := vals[name]
+			if !ok && len(vals) == 1 {
+				for _, only := range vals {
+					v, ok = only, true
+				}
+			}
+			if !ok {
+				return nil, fmt.Errorf("trust: run %s: secret %s has no single value", id, name)
+			}
+			secrets[name] = v
+		}
+		return secrets, nil
+	}
+	return a.claimRun(ctx, h.Name, h.answersTo, "", fetch, id)
+}
+
+// MaxVouchHow caps ClaimRunVouched's how: it is a label in the Store and
+// every Audit event of the run, not a document.
+const MaxVouchHow = 200
+
+// vouchedMarker checks how and makes the marker a vouched claim carries.
+func vouchedMarker(how string) (string, error) {
+	if how == "" || len(how) > MaxVouchHow {
+		return "", fmt.Errorf("%w: how a vouched host was authenticated must be 1..%d bytes", ErrInvalid, MaxVouchHow)
+	}
+	for _, c := range how {
+		if c < 0x20 || c == 0x7f {
+			return "", fmt.Errorf("%w: how a vouched host was authenticated has a control character", ErrInvalid)
+		}
+	}
+	return "vouched: " + how, nil
+}
+
+// ClaimRunVouched is the CUT-OVER claim: the embedder states it
+// authenticated host name (answering to names too) by its own means, how
+// (e.g. "ed25519 host key (cut-over)"), because hz still runs the OLD
+// trust exec, which proves itself with an Ed25519 host key, not a
+// securelink key. TODO(cut-over): delete this, ReportRunVouched and
+// RunClaim.SecretsOutOfBand once hz runs agentkit's cmd/trust.
+//
+// It takes no HostRecord and no key ON PURPOSE: a made-up Pub would be
+// stored and audited as if it were a pinned identity. The claim is
+// recorded as ClaimedBy name with Vouched "vouched: <how>" on the request
+// and in every Audit event, so a reader sees whose word it rests on.
+//
+// Every other check is ClaimRun's, by the same code: the run's host must
+// be name or one of names, the run approved and unexpired, and the claim
+// one Store.Update, once. It returns NO secret values and never calls the
+// SecretStore (SecretsOutOfBand): the old exec reads its own secrets and
+// matches them against the signed grant, so a SecretStore that cannot
+// supply a run's secrets does not block a vouched claim.
+func (a *Authority) ClaimRunVouched(ctx context.Context, name string, names []string, how string, id string) (RunClaim, error) {
+	marker, err := vouchedMarker(how)
+	if err != nil {
+		return RunClaim{}, err
+	}
+	if !ValidHostName(name) || !HostNameRE.MatchString(name) {
+		return RunClaim{}, fmt.Errorf("%w: host name %q", ErrInvalid, name)
+	}
+	if len(names) > MaxCtxHosts {
+		return RunClaim{}, fmt.Errorf("%w: at most %d more names", ErrInvalid, MaxCtxHosts)
+	}
+	for _, n := range names {
+		if !ValidHostName(n) || !HostNameRE.MatchString(n) {
+			return RunClaim{}, fmt.Errorf("%w: host name %q", ErrInvalid, n)
+		}
+	}
+	answers := HostRecord{Name: name, Names: slices.Clone(names)}.answersTo
+	c, err := a.claimRun(ctx, name, answers, marker, nil, id)
+	if err != nil {
+		return RunClaim{}, err
+	}
+	c.SecretsOutOfBand = true
+	return c, nil
+}
+
+// claimRun is both claims: claimer is the name recorded as ClaimedBy,
+// answers whether it answers to a run's host, vouched the marker of a
+// vouched claim ("" for a securelink one), fetch the secret values (nil:
+// none are sent). The host match is checked twice: before fetch, so a
+// stranger's claim never reads a secret, and inside the Update, so the
+// check and the claim are one compare-and-swap.
+func (a *Authority) claimRun(ctx context.Context, claimer string, answers func(string) bool, vouched string,
+	fetch func(Request) (map[string]string, error), id string) (RunClaim, error) {
 	pre, err := a.get(ctx, id)
 	if err != nil || pre.Kind != KindRun {
 		return RunClaim{}, ErrNotFound
 	}
-	if !h.answersTo(pre.Run.Host) {
-		return RunClaim{}, fmt.Errorf("%w: run %s is for host %s; %s does not answer to it", ErrForbidden, id, pre.Run.Host, h.Name)
+	if !answers(pre.Run.Host) {
+		return RunClaim{}, fmt.Errorf("%w: run %s is for host %s; %s does not answer to it", ErrForbidden, id, pre.Run.Host, claimer)
 	}
 	if pre.State != StateApproved {
 		if pre.State == StateExpired {
@@ -803,30 +901,17 @@ func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string) (RunC
 		}
 		return RunClaim{}, fmt.Errorf("%w: run %s is %s: a grant is claimed once, once approved", ErrConflict, id, pre.State)
 	}
-	// The values first, so a claim that cannot have them claims nothing;
-	// they are held only here and in the reply.
-	secrets := map[string]string{}
-	for _, name := range pre.Run.Secrets {
-		vals, _, err := a.h.Secrets.Get(ctx, name, who, "")
-		if err != nil {
-			return RunClaim{}, fmt.Errorf("trust: run %s: secret %s: %w", id, name, err)
+	var secrets map[string]string
+	if fetch != nil {
+		if secrets, err = fetch(pre); err != nil {
+			return RunClaim{}, err
 		}
-		v, ok := vals[name]
-		if !ok && len(vals) == 1 {
-			for _, only := range vals {
-				v, ok = only, true
-			}
-		}
-		if !ok {
-			return RunClaim{}, fmt.Errorf("trust: run %s: secret %s has no single value", id, name)
-		}
-		secrets[name] = v
 	}
 	token := randomHex(32)
 	th := sha256.Sum256([]byte(token))
 	var out Request
 	err = a.h.Store.Update(ctx, id, func(r *Request) error {
-		if r.Kind != KindRun || !h.answersTo(r.Run.Host) {
+		if r.Kind != KindRun || !answers(r.Run.Host) {
 			return ErrNotFound
 		}
 		if settle(r, a.now()) {
@@ -836,7 +921,8 @@ func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string) (RunC
 		if r.State != StateApproved {
 			return fmt.Errorf("%w: run %s is %s: a grant is claimed once, once approved", ErrConflict, id, r.State)
 		}
-		r.State, r.Claimed, r.ClaimedBy, r.TokenHash = StateRunning, a.now(), h.Name, hex.EncodeToString(th[:])
+		r.State, r.Claimed, r.ClaimedBy, r.TokenHash = StateRunning, a.now(), claimer, hex.EncodeToString(th[:])
+		r.Vouched = vouched
 		out = *r
 		return nil
 	})
@@ -858,13 +944,39 @@ func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string) (RunC
 }
 
 // ReportRun is the target's result for run id, with the token its claim
-// returned (finish-once).
+// returned (finish-once). It keys on the claimer's NAME and the token, so
+// it also takes the result of a vouched claim by that name: the token,
+// handed only to the claimer, is the proof either way.
 func (a *Authority) ReportRun(ctx context.Context, h HostRecord, id, token string, res LiftResult) error {
+	return a.report(ctx, h.Name, "", id, token, res)
+}
+
+// ReportRunVouched is the result of a vouched claim (ClaimRunVouched),
+// for an embedder whose old-exec host has no HostRecord: name and the
+// token, as ReportRun, and how, which must be the claim's own (the same
+// "vouched: <how>" marker), so the report rests on the same word the
+// claim did and a securelink claim is never reported this way.
+// TODO(cut-over): delete with ClaimRunVouched once hz runs agentkit's
+// cmd/trust.
+func (a *Authority) ReportRunVouched(ctx context.Context, name, how, id, token string, res LiftResult) error {
+	marker, err := vouchedMarker(how)
+	if err != nil {
+		return err
+	}
+	return a.report(ctx, name, marker, id, token, res)
+}
+
+// report checks the claimer's name and token, and with vouched the
+// claim's marker, then finishes the run once.
+func (a *Authority) report(ctx context.Context, name, vouched, id, token string, res LiftResult) error {
 	th := sha256.Sum256([]byte(token))
 	want := hex.EncodeToString(th[:])
 	return a.finish(ctx, id, res, func(r *Request) error {
-		if r.ClaimedBy != h.Name || subtle.ConstantTimeCompare([]byte(r.TokenHash), []byte(want)) != 1 {
+		if r.ClaimedBy != name || subtle.ConstantTimeCompare([]byte(r.TokenHash), []byte(want)) != 1 {
 			return fmt.Errorf("%w: not the result token of run %s's claim", ErrForbidden, id)
+		}
+		if vouched != "" && r.Vouched != vouched {
+			return fmt.Errorf("%w: run %s was not claimed as %q", ErrForbidden, id, vouched)
 		}
 		return nil
 	})

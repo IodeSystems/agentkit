@@ -325,6 +325,10 @@ type Request struct {
 	RunnerID     string    `json:"runner_id,omitempty"`
 	Claimed      time.Time `json:"claimed,omitzero"`
 	ClaimedBy    string    `json:"claimed_by,omitempty"`
+	// Vouched is "vouched: <how>" when the claim rested on the embedder's
+	// word (ClaimRunVouched, the cut-over) rather than a pinned securelink
+	// key; "" for every other claim.
+	Vouched string `json:"vouched,omitempty"`
 	// TokenHash is the hex SHA-256 of the result token claim handed out.
 	TokenHash string      `json:"token_hash,omitempty"`
 	Result    *LiftResult `json:"result,omitempty"`
