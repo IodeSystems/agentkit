@@ -1,0 +1,522 @@
+package isolation
+
+// Serving a Scope on a link: the wire methods (wire.go) mapped onto a Scope,
+// with the decisions the serving side owns: who the caller is (the link's
+// Identity), owner-only operations, the Authorizer for anything sideways,
+// and the record of what was allowed or denied.
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"strconv"
+	"sync"
+	"syscall"
+)
+
+// ServeConfig is a served scope's decisions.
+type ServeConfig struct {
+	Scope Scope
+	// Tree, when the scope has trees (a Box or LocalScope), serves
+	// tree.push and tree.changes.
+	Tree interface {
+		PushTree(ctx context.Context, dir string, r io.Reader) error
+		Changes(ctx context.Context, dir string, w io.Writer) ([]string, error)
+	}
+	// Box names the scope in Access and events.
+	Box string
+	// Owner is the Identity.ID that owns the scope; a caller with another
+	// id is Sideways. Empty: every caller is the owner (a box agent, whose
+	// only link is its host agent, which decided already).
+	Owner string
+	// Root marks the host's root box: Exec and FS run unconfined, so they
+	// need an owner link or the Authorizer's allow (OpRootExec).
+	Root       bool
+	Labels     map[string]string
+	Guarantees []Guarantee
+	Authorizer Authorizer
+	Decisions  *Decisions
+	// Record receives access events (nil: none kept).
+	Record func(Event) Event
+	// Init, for a box agent, takes the host agent's box.init.
+	Init func(ctx context.Context, params json.RawMessage) error
+}
+
+// ServeScope answers a link's calls from cfg.Scope. It returns at once; the
+// link serves until it closes.
+func ServeScope(rw io.ReadWriteCloser, role string, id Identity, cfg ServeConfig) *Peer {
+	s := &server{cfg: cfg, procs: map[string]*servedProc{}, exposes: map[string]io.Closer{}}
+	return Accept(rw, role, id, s.handle)
+}
+
+type server struct {
+	cfg     ServeConfig
+	mu      sync.Mutex
+	procs   map[string]*servedProc
+	exposes map[string]io.Closer
+	nextX   int
+}
+
+// recorded ops: what the record keeps an access event for (not every
+// stat, or the record is noise).
+var recordedOps = map[string]bool{
+	"exec.start": true, "exec.job": true, "fs.write": true, "fs.remove": true, "fs.put": true,
+	"fs.get": true, "fs.edit": true, "tree.push": true, "tree.changes": true,
+	"net.dial": true, "net.expose": true, "mcp.open": true, "mcp.set": true,
+}
+
+// ownerOnly ops change configuration.
+var ownerOnly = map[string]bool{"mcp.set": true}
+
+func (s *server) gate(ctx context.Context, p *Peer, op, target string, extra func(*Access)) error {
+	a := Access{Who: p.Identity, Labels: s.cfg.Labels, Op: op, Box: s.cfg.Box, Target: target,
+		Owner: s.cfg.Owner, TargetGuarantees: s.cfg.Guarantees}
+	a.Sideways = s.cfg.Owner != "" && p.Identity.ID != s.cfg.Owner
+	unconfined := false
+	if s.cfg.Root && isRootOp(op) {
+		unconfined = true
+		if !p.Identity.Owner {
+			a.Op, a.Sideways = OpRootExec, true
+		}
+	}
+	if extra != nil {
+		extra(&a)
+	}
+	var err error
+	if ownerOnly[op] && !p.Identity.Owner {
+		err = fmt.Errorf("%w: %s is the owner's", ErrDenied, op)
+	} else {
+		err = authorize(ctx, s.cfg.Authorizer, s.cfg.Decisions, a)
+	}
+	if s.cfg.Record != nil && (recordedOps[op] || err != nil) {
+		ev := Event{Kind: "access", Access: &a, Unconfined: unconfined}
+		if err != nil {
+			ev.Denied = err.Error()
+		}
+		s.cfg.Record(ev)
+	}
+	return err
+}
+
+func isRootOp(op string) bool {
+	switch op {
+	case "exec.start", "exec.job", "fs.read", "fs.write", "fs.stat", "fs.readdir", "fs.remove",
+		"fs.put", "fs.get", "fs.edit", "fs.watch", "tree.push", "tree.changes":
+		return true
+	}
+	return false
+}
+
+type execStartParams struct {
+	Spec   ExecSpec `json:"spec"`
+	Stdin  uint64   `json:"stdin,omitempty"`
+	Stdout uint64   `json:"stdout,omitempty"`
+	Stderr uint64   `json:"stderr,omitempty"`
+	// Keyboard is a stdin stream for Process.Stdin (no ExecSpec.Stdin).
+	Keyboard uint64 `json:"keyboard,omitempty"`
+}
+
+type procParams struct {
+	Proc string  `json:"proc"`
+	Sig  int     `json:"sig,omitempty"`
+	Size PtySize `json:"size,omitzero"`
+	Name string  `json:"name,omitempty"`
+	ID   string  `json:"id,omitempty"`
+	From int64   `json:"from,omitempty"`
+	Out  uint64  `json:"out,omitempty"`
+	Keys uint64  `json:"keys,omitempty"`
+}
+
+type fsParams struct {
+	Path      string      `json:"path"`
+	Off       int64       `json:"off,omitempty"`
+	Limit     int64       `json:"limit,omitempty"`
+	Data      []byte      `json:"data,omitempty"`
+	Perm      fs.FileMode `json:"perm,omitempty"`
+	Recursive bool        `json:"recursive,omitempty"`
+	Stream    uint64      `json:"stream,omitempty"`
+	Edits     []Edit      `json:"edits,omitempty"`
+	Expect    string      `json:"expect,omitempty"`
+}
+
+type netParams struct {
+	Network string `json:"network"`
+	Addr    string `json:"addr"`
+	Stream  uint64 `json:"stream,omitempty"`
+	Expose  string `json:"expose,omitempty"`
+}
+
+func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.RawMessage) (any, error) {
+	switch method {
+	case "box.init":
+		if s.cfg.Init == nil {
+			return nil, fmt.Errorf("%w: box.init", ErrNotImplemented)
+		}
+		return nil, s.cfg.Init(ctx, raw)
+
+	case "exec.start":
+		var in execStartParams
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		if len(in.Spec.Argv) == 0 {
+			return nil, errors.New("isolation: no command")
+		}
+		if err := s.gate(ctx, p, method, in.Spec.Argv[0], nil); err != nil {
+			return nil, err
+		}
+		spec := in.Spec
+		var outs []*Stream
+		if in.Stdin != 0 {
+			spec.Stdin = p.AcceptStream(in.Stdin, false)
+		}
+		if in.Stdout != 0 {
+			st := p.AcceptStream(in.Stdout, false)
+			spec.Stdout, outs = st, append(outs, st)
+		}
+		if in.Stderr != 0 {
+			st := p.AcceptStream(in.Stderr, false)
+			spec.Stderr, outs = st, append(outs, st)
+		}
+		// The exec outlives this call (Wait is its own), so its ctx is the
+		// link's, not the call's.
+		proc, err := s.cfg.Scope.Exec(linkCtx(p), spec)
+		if err != nil {
+			return nil, err
+		}
+		h := s.keep(proc, outs)
+		if in.Keyboard != 0 {
+			s.keyboard(p, in.Keyboard, proc, spec.Pty == nil)
+		}
+		return map[string]string{"proc": h}, nil
+
+	case "exec.job":
+		var in procParams
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		if err := s.gate(ctx, p, method, in.ID, nil); err != nil {
+			return nil, err
+		}
+		var out io.Writer
+		var outs []*Stream
+		if in.Out != 0 {
+			st := p.AcceptStream(in.Out, false)
+			out, outs = st, []*Stream{st}
+		}
+		proc, err := s.cfg.Scope.Job(ctx, in.ID, in.From, out)
+		if err != nil {
+			return nil, err
+		}
+		h := s.keep(proc, outs)
+		if in.Keys != 0 {
+			pty := false
+			if js, err := s.cfg.Scope.Jobs(ctx); err == nil {
+				for _, j := range js {
+					pty = pty || (j.ID == in.ID && j.Pty)
+				}
+			}
+			s.keyboard(p, in.Keys, proc, !pty)
+		}
+		return map[string]string{"proc": h}, nil
+
+	case "exec.wait":
+		proc, _, err := s.proc(raw)
+		if err != nil {
+			return nil, err
+		}
+		st, err := proc.p.Wait()
+		for _, o := range proc.outs {
+			_ = o.CloseWrite()
+		}
+		s.mu.Lock()
+		delete(s.procs, proc.handle)
+		s.mu.Unlock()
+		return st, err
+
+	case "exec.signal", "exec.resize", "exec.background", "exec.detach":
+		proc, in, err := s.proc(raw)
+		if err != nil {
+			return nil, err
+		}
+		switch method {
+		case "exec.signal":
+			return nil, proc.p.Signal(syscall.Signal(in.Sig))
+		case "exec.resize":
+			return nil, proc.p.Resize(in.Size)
+		case "exec.background":
+			return nil, proc.p.Background(in.Name)
+		default:
+			err := proc.p.Detach()
+			for _, o := range proc.outs {
+				_ = o.CloseWrite()
+			}
+			return nil, err
+		}
+
+	case "exec.jobs":
+		return s.cfg.Scope.Jobs(ctx)
+
+	case "fs.read", "fs.write", "fs.stat", "fs.readdir", "fs.remove", "fs.put", "fs.get", "fs.edit", "fs.watch":
+		var in fsParams
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		if err := s.gate(ctx, p, method, in.Path, nil); err != nil {
+			return nil, err
+		}
+		sc := s.cfg.Scope
+		switch method {
+		case "fs.read":
+			b, err := sc.ReadFile(ctx, in.Path, in.Off, in.Limit)
+			return map[string][]byte{"data": b}, err
+		case "fs.write":
+			return nil, sc.WriteFile(ctx, in.Path, in.Data, in.Perm)
+		case "fs.stat":
+			return sc.Stat(ctx, in.Path)
+		case "fs.readdir":
+			return sc.ReadDir(ctx, in.Path)
+		case "fs.remove":
+			return nil, sc.Remove(ctx, in.Path, in.Recursive)
+		case "fs.put":
+			st := p.AcceptStream(in.Stream, false)
+			defer st.Close()
+			return sc.Put(ctx, in.Path, st, in.Perm)
+		case "fs.get":
+			st := p.AcceptStream(in.Stream, false)
+			sum, err := sc.Get(ctx, in.Path, st)
+			_ = st.CloseWithError(err)
+			return sum, err
+		case "fs.edit":
+			return sc.Edit(ctx, in.Path, in.Edits, in.Expect)
+		default: // fs.watch: events as JSON lines on the stream until canceled
+			st := p.AcceptStream(in.Stream, false)
+			defer st.CloseWrite()
+			enc := json.NewEncoder(st)
+			return nil, sc.Watch(ctx, in.Path, func(e FileEvent) { _ = enc.Encode(e) })
+		}
+
+	case "tree.push", "tree.changes":
+		var in struct {
+			Dir    string `json:"dir"`
+			Stream uint64 `json:"stream"`
+		}
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		if s.cfg.Tree == nil {
+			return nil, fmt.Errorf("%w: %s", ErrNotImplemented, method)
+		}
+		if err := s.gate(ctx, p, method, in.Dir, nil); err != nil {
+			return nil, err
+		}
+		st := p.AcceptStream(in.Stream, false)
+		if method == "tree.push" {
+			defer st.Close()
+			return nil, s.cfg.Tree.PushTree(ctx, in.Dir, st)
+		}
+		deleted, err := s.cfg.Tree.Changes(ctx, in.Dir, st)
+		_ = st.CloseWithError(err)
+		return map[string][]string{"deleted": deleted}, err
+
+	case "net.dial":
+		var in netParams
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		if err := s.gate(ctx, p, method, in.Network+":"+in.Addr, nil); err != nil {
+			return nil, err
+		}
+		c, err := s.cfg.Scope.Dial(ctx, in.Network, in.Addr)
+		if err != nil {
+			return nil, err
+		}
+		st := p.AcceptStream(in.Stream, in.Network == "udp")
+		go pipe(c, st)
+		return nil, nil
+
+	case "net.expose":
+		var in netParams
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		if err := s.gate(ctx, p, method, in.Network+":"+in.Addr, nil); err != nil {
+			return nil, err
+		}
+		xid := in.Expose
+		s.mu.Lock()
+		if xid == "" || s.exposes[xid] != nil {
+			s.nextX++
+			xid = "x" + strconv.Itoa(s.nextX)
+		}
+		s.mu.Unlock()
+		dial := func(ctx context.Context) (Conn, error) {
+			st := p.OpenStream(in.Network == "udp")
+			if err := p.Call(ctx, "net.accept", netParams{Expose: xid, Stream: st.ID(), Network: in.Network}, nil); err != nil {
+				st.Close()
+				return nil, err
+			}
+			return streamConn{st}, nil
+		}
+		x, err := s.cfg.Scope.Expose(linkCtx(p), in.Network, in.Addr, dial)
+		if err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		s.exposes[xid] = x
+		s.mu.Unlock()
+		go func() { <-p.Done(); x.Close() }()
+		addr := in.Addr
+		if a, ok := x.(interface{ Addr() net.Addr }); ok {
+			addr = a.Addr().String()
+		}
+		return map[string]string{"expose": xid, "addr": addr}, nil
+
+	case "net.unexpose":
+		var in netParams
+		_ = json.Unmarshal(raw, &in)
+		s.mu.Lock()
+		x := s.exposes[in.Expose]
+		delete(s.exposes, in.Expose)
+		s.mu.Unlock()
+		if x == nil {
+			return nil, ErrNotFound
+		}
+		return nil, x.Close()
+
+	case "net.listeners":
+		return s.cfg.Scope.Listeners(ctx)
+
+	case "mcp.servers":
+		return s.cfg.Scope.MCPServers(ctx)
+
+	case "mcp.set":
+		var in struct {
+			Servers []MCPServer `json:"servers"`
+		}
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		if err := s.gate(ctx, p, method, "", nil); err != nil {
+			return nil, err
+		}
+		return nil, s.cfg.Scope.SetMCPServers(ctx, in.Servers)
+
+	case "mcp.open", "mcp.dial":
+		var in struct {
+			Name   string `json:"name"`
+			Stream uint64 `json:"stream"`
+		}
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		project := false
+		if list, err := s.cfg.Scope.MCPServers(ctx); err == nil {
+			for _, m := range list {
+				if m.Name == in.Name && m.Source == "project" {
+					project = true
+				}
+			}
+		}
+		if err := s.gate(ctx, p, "mcp.open", in.Name, func(a *Access) {
+			if project {
+				a.Op, a.Sideways = OpProjectMCP, true
+			}
+		}); err != nil {
+			return nil, err
+		}
+		conn, err := s.cfg.Scope.MCP(linkCtx(p), in.Name)
+		if err != nil {
+			return nil, err
+		}
+		if conn.Stdio != nil {
+			if method == "mcp.dial" {
+				conn.Stdio.Close()
+				return nil, fmt.Errorf("isolation: %s is a stdio server", in.Name)
+			}
+			go pipe(conn.Stdio, p.AcceptStream(in.Stream, false))
+			return map[string]string{"transport": "stdio"}, nil
+		}
+		if method == "mcp.open" {
+			return map[string]string{"transport": "http", "url": conn.URL}, nil
+		}
+		c, err := conn.Dial(ctx)
+		if err != nil {
+			return nil, err
+		}
+		go pipe(c, p.AcceptStream(in.Stream, false))
+		return nil, nil
+
+	case "box.events":
+		var in struct {
+			From   int64  `json:"from"`
+			Stream uint64 `json:"stream"`
+		}
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		st := p.AcceptStream(in.Stream, false)
+		defer st.CloseWrite()
+		enc := json.NewEncoder(st)
+		return nil, s.cfg.Scope.Events(ctx, in.From, func(e Event) { _ = enc.Encode(e) })
+	}
+	return nil, fmt.Errorf("%w: %s", ErrNotImplemented, method)
+}
+
+type servedProc struct {
+	p      Process
+	handle string
+	outs   []*Stream
+}
+
+func (s *server) keep(p Process, outs []*Stream) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h := p.ID()
+	for i := 2; s.procs[h] != nil; i++ {
+		h = p.ID() + "." + strconv.Itoa(i) // a second attachment to one job
+	}
+	s.procs[h] = &servedProc{p: p, handle: h, outs: outs}
+	return h
+}
+
+func (s *server) proc(raw json.RawMessage) (*servedProc, procParams, error) {
+	var in procParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, in, err
+	}
+	s.mu.Lock()
+	p := s.procs[in.Proc]
+	s.mu.Unlock()
+	if p == nil {
+		return nil, in, fmt.Errorf("isolation: proc %s: %w", in.Proc, ErrNotFound)
+	}
+	return p, in, nil
+}
+
+// keyboard pumps a client's stdin stream into the process's Stdin. At the
+// stream's end a pipe stdin is closed (the command reads EOF); a pty is
+// kept for the next attachment to type into.
+func (s *server) keyboard(p *Peer, id uint64, proc Process, closeAtEOF bool) {
+	st := p.AcceptStream(id, false)
+	w := proc.Stdin()
+	if w == nil {
+		st.Close()
+		return
+	}
+	go func() {
+		r := bufio.NewReader(st)
+		_, _ = io.Copy(w, r)
+		if closeAtEOF {
+			_ = w.Close()
+		}
+	}()
+}
+
+// linkCtx is a ctx that ends with the link.
+func linkCtx(p *Peer) context.Context { return p.ctx }

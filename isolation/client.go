@@ -1,0 +1,456 @@
+package isolation
+
+// RemoteScope is a Scope spoken over a link (serve.go is the far end): the
+// same calls, the same errors (errors.Is/As hold), the same streaming.
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"strconv"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// RemoteScope is a client of a served Scope.
+type RemoteScope struct {
+	p *Peer
+
+	mu      sync.Mutex
+	exposes map[string]func(context.Context) (Conn, error)
+	nextX   int
+}
+
+// Connect dials a served scope over rw and does the handshake.
+func Connect(ctx context.Context, rw io.ReadWriteCloser) (*RemoteScope, error) {
+	r := &RemoteScope{exposes: map[string]func(context.Context) (Conn, error){}}
+	p, err := Dial(ctx, rw, r.handle)
+	if err != nil {
+		return nil, err
+	}
+	r.p = p
+	return r, nil
+}
+
+// Peer is the link, for calls this type does not wrap (box.init).
+func (r *RemoteScope) Peer() *Peer { return r.p }
+
+// Close ends the link.
+func (r *RemoteScope) Close() error { return r.p.Close() }
+
+// handle serves the far end's calls back to us: an Expose connection.
+func (r *RemoteScope) handle(ctx context.Context, p *Peer, method string, raw json.RawMessage) (any, error) {
+	if method != "net.accept" {
+		return nil, fmt.Errorf("%w: %s", ErrNotImplemented, method)
+	}
+	var in netParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	dial := r.exposes[in.Expose]
+	r.mu.Unlock()
+	if dial == nil {
+		return nil, ErrNotFound
+	}
+	st := p.AcceptStream(in.Stream, in.Network == "udp")
+	c, err := dial(ctx)
+	if err != nil {
+		st.Close()
+		return nil, err
+	}
+	go pipe(c, st)
+	return nil, nil
+}
+
+func (r *RemoteScope) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
+	in := execStartParams{Spec: spec}
+	in.Spec.Stdin, in.Spec.Stdout, in.Spec.Stderr = nil, nil, nil
+	rp := &remoteProc{r: r}
+	var stdin *Stream
+	if spec.Stdin != nil {
+		stdin = r.p.OpenStream(false)
+		in.Stdin = stdin.ID()
+	} else if spec.Background || spec.Main || spec.Pty != nil {
+		rp.keys = r.p.OpenStream(false)
+		in.Keyboard = rp.keys.ID()
+	}
+	if spec.Stdout != nil {
+		in.Stdout = rp.copyOut(spec.Stdout)
+	}
+	if spec.Stderr != nil {
+		in.Stderr = rp.copyOut(spec.Stderr)
+	}
+	var out struct{ Proc string }
+	if err := r.p.Call(ctx, "exec.start", in, &out); err != nil {
+		rp.abort()
+		return nil, err
+	}
+	rp.id = out.Proc
+	if stdin != nil {
+		go func() { _, _ = io.Copy(stdin, spec.Stdin); _ = stdin.CloseWrite() }()
+	}
+	if !(spec.Background || spec.Main) {
+		// A foreground exec ends with its caller's ctx, as locally.
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = rp.Signal(syscall.SIGKILL)
+			case <-rp.waited():
+			}
+		}()
+	}
+	return rp, nil
+}
+
+func (r *RemoteScope) Job(ctx context.Context, id string, from int64, out io.Writer) (Process, error) {
+	rp := &remoteProc{r: r}
+	in := procParams{ID: id, From: from}
+	if out != nil {
+		in.Out = rp.copyOut(out)
+	}
+	rp.keys = r.p.OpenStream(false)
+	in.Keys = rp.keys.ID()
+	var res struct{ Proc string }
+	if err := r.p.Call(ctx, "exec.job", in, &res); err != nil {
+		rp.abort()
+		return nil, err
+	}
+	rp.id = res.Proc
+	return rp, nil
+}
+
+func (r *RemoteScope) Jobs(ctx context.Context) ([]JobInfo, error) {
+	var out []JobInfo
+	return out, r.p.Call(ctx, "exec.jobs", nil, &out)
+}
+
+// remoteProc is a Process over the link.
+type remoteProc struct {
+	r       *RemoteScope
+	id      string
+	keys    *Stream
+	copiers sync.WaitGroup
+	streams []*Stream
+
+	once   sync.Once
+	done   chan struct{}
+	status ExitStatus
+	err    error
+	dmu    sync.Mutex
+}
+
+func (p *remoteProc) copyOut(w io.Writer) uint64 {
+	st := p.r.p.OpenStream(false)
+	p.streams = append(p.streams, st)
+	p.copiers.Add(1)
+	go func() {
+		defer p.copiers.Done()
+		_, _ = io.Copy(w, st)
+	}()
+	return st.ID()
+}
+
+func (p *remoteProc) abort() {
+	for _, s := range p.streams {
+		s.Close()
+	}
+	if p.keys != nil {
+		p.keys.Close()
+	}
+}
+
+func (p *remoteProc) waited() chan struct{} {
+	p.dmu.Lock()
+	defer p.dmu.Unlock()
+	if p.done == nil {
+		p.done = make(chan struct{})
+	}
+	return p.done
+}
+
+func (p *remoteProc) ID() string { return p.id }
+
+// Wait asks the far end, then drains the output streams (the far end
+// closes them before it answers).
+func (p *remoteProc) Wait() (ExitStatus, error) {
+	done := p.waited()
+	p.once.Do(func() {
+		p.err = p.r.p.Call(context.Background(), "exec.wait", procParams{Proc: p.id}, &p.status)
+		p.copiers.Wait()
+		for _, s := range p.streams {
+			s.Close()
+		}
+		if p.keys != nil {
+			p.keys.Close()
+		}
+		close(done)
+	})
+	<-done
+	return p.status, p.err
+}
+
+func (p *remoteProc) Signal(sig syscall.Signal) error {
+	return p.r.p.Call(context.Background(), "exec.signal", procParams{Proc: p.id, Sig: int(sig)}, nil)
+}
+
+func (p *remoteProc) Resize(size PtySize) error {
+	return p.r.p.Call(context.Background(), "exec.resize", procParams{Proc: p.id, Size: size}, nil)
+}
+
+func (p *remoteProc) Stdin() io.WriteCloser {
+	if p.keys == nil {
+		return nil
+	}
+	return keyboard{p.keys}
+}
+
+// keyboard's Close is CloseWrite: the far end decides what EOF means.
+type keyboard struct{ s *Stream }
+
+func (k keyboard) Write(b []byte) (int, error) { return k.s.Write(b) }
+func (k keyboard) Close() error                { return k.s.CloseWrite() }
+
+func (p *remoteProc) Background(name string) error {
+	return p.r.p.Call(context.Background(), "exec.background", procParams{Proc: p.id, Name: name}, nil)
+}
+
+func (p *remoteProc) Detach() error {
+	return p.r.p.Call(context.Background(), "exec.detach", procParams{Proc: p.id}, nil)
+}
+
+func (r *RemoteScope) ReadFile(ctx context.Context, path string, off, limit int64) ([]byte, error) {
+	var out struct{ Data []byte }
+	return out.Data, r.p.Call(ctx, "fs.read", fsParams{Path: path, Off: off, Limit: limit}, &out)
+}
+
+func (r *RemoteScope) WriteFile(ctx context.Context, path string, data []byte, perm fs.FileMode) error {
+	return r.p.Call(ctx, "fs.write", fsParams{Path: path, Data: data, Perm: perm}, nil)
+}
+
+func (r *RemoteScope) Stat(ctx context.Context, path string) (FileInfo, error) {
+	var out FileInfo
+	return out, r.p.Call(ctx, "fs.stat", fsParams{Path: path}, &out)
+}
+
+func (r *RemoteScope) ReadDir(ctx context.Context, path string) ([]FileInfo, error) {
+	var out []FileInfo
+	return out, r.p.Call(ctx, "fs.readdir", fsParams{Path: path}, &out)
+}
+
+func (r *RemoteScope) Remove(ctx context.Context, path string, recursive bool) error {
+	return r.p.Call(ctx, "fs.remove", fsParams{Path: path, Recursive: recursive}, nil)
+}
+
+func (r *RemoteScope) Put(ctx context.Context, path string, src io.Reader, perm fs.FileMode) (Sum, error) {
+	st := r.p.OpenStream(false)
+	defer st.Close()
+	errc := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(st, ctxReader{ctx, src})
+		if err != nil {
+			_ = st.CloseWithError(err)
+		} else {
+			_ = st.CloseWrite()
+		}
+		errc <- err
+	}()
+	var sum Sum
+	err := r.p.Call(ctx, "fs.put", fsParams{Path: path, Perm: perm, Stream: st.ID()}, &sum)
+	if cerr := <-errc; err == nil && cerr != nil {
+		err = cerr
+	}
+	return sum, err
+}
+
+func (r *RemoteScope) Get(ctx context.Context, path string, w io.Writer) (Sum, error) {
+	st := r.p.OpenStream(false)
+	defer st.Close()
+	copied := make(chan error, 1)
+	go func() { _, err := io.Copy(w, st); copied <- err }()
+	var sum Sum
+	err := r.p.Call(ctx, "fs.get", fsParams{Path: path, Stream: st.ID()}, &sum)
+	if err != nil {
+		return Sum{}, err
+	}
+	if err := <-copied; err != nil {
+		return Sum{}, err
+	}
+	return sum, nil
+}
+
+func (r *RemoteScope) Edit(ctx context.Context, path string, edits []Edit, expectSHA string) (EditResult, error) {
+	var out EditResult
+	return out, r.p.Call(ctx, "fs.edit", fsParams{Path: path, Edits: edits, Expect: expectSHA}, &out)
+}
+
+func (r *RemoteScope) Watch(ctx context.Context, path string, fn func(FileEvent)) error {
+	st := r.p.OpenStream(false)
+	defer st.Close()
+	go func() {
+		dec := json.NewDecoder(bufio.NewReader(st))
+		for {
+			var e FileEvent
+			if dec.Decode(&e) != nil {
+				return
+			}
+			fn(e)
+		}
+	}()
+	err := r.p.Call(ctx, "fs.watch", fsParams{Path: path, Stream: st.ID()}, nil)
+	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+// PushTree and Changes: the box-level tree operations, on a scope that
+// serves them.
+func (r *RemoteScope) PushTree(ctx context.Context, dir string, tar io.Reader) error {
+	st := r.p.OpenStream(false)
+	defer st.Close()
+	go func() {
+		if _, err := io.Copy(st, ctxReader{ctx, tar}); err != nil {
+			_ = st.CloseWithError(err)
+			return
+		}
+		_ = st.CloseWrite()
+	}()
+	return r.p.Call(ctx, "tree.push", map[string]any{"dir": dir, "stream": st.ID()}, nil)
+}
+
+func (r *RemoteScope) Changes(ctx context.Context, dir string, tar io.Writer) ([]string, error) {
+	st := r.p.OpenStream(false)
+	defer st.Close()
+	copied := make(chan error, 1)
+	go func() { _, err := io.Copy(tar, st); copied <- err }()
+	var out struct{ Deleted []string }
+	if err := r.p.Call(ctx, "tree.changes", map[string]any{"dir": dir, "stream": st.ID()}, &out); err != nil {
+		return nil, err
+	}
+	return out.Deleted, <-copied
+}
+
+func (r *RemoteScope) Dial(ctx context.Context, network, addr string) (Conn, error) {
+	st := r.p.OpenStream(network == "udp")
+	if err := r.p.Call(ctx, "net.dial", netParams{Network: network, Addr: addr, Stream: st.ID()}, nil); err != nil {
+		st.Close()
+		return nil, err
+	}
+	return streamConn{st}, nil
+}
+
+func (r *RemoteScope) Expose(ctx context.Context, network, addr string, dial func(context.Context) (Conn, error)) (io.Closer, error) {
+	// The client names the exposure and registers it BEFORE the call: the
+	// first connection can beat the call's answer.
+	r.mu.Lock()
+	r.nextX++
+	id := "c" + strconv.Itoa(r.nextX)
+	r.exposes[id] = dial
+	r.mu.Unlock()
+	var out struct{ Expose, Addr string }
+	if err := r.p.Call(ctx, "net.expose", netParams{Network: network, Addr: addr, Expose: id}, &out); err != nil {
+		r.mu.Lock()
+		delete(r.exposes, id)
+		r.mu.Unlock()
+		return nil, err
+	}
+	return &remoteExposure{r: r, id: id, addr: out.Addr}, nil
+}
+
+type remoteExposure struct {
+	r    *RemoteScope
+	id   string
+	addr string
+}
+
+// Addr is where the far end listens.
+func (x *remoteExposure) Addr() net.Addr { return strAddr(x.addr) }
+
+func (x *remoteExposure) Close() error {
+	x.r.mu.Lock()
+	delete(x.r.exposes, x.id)
+	x.r.mu.Unlock()
+	return x.r.p.Call(context.Background(), "net.unexpose", netParams{Expose: x.id}, nil)
+}
+
+type strAddr string
+
+func (a strAddr) Network() string { return "isolation" }
+func (a strAddr) String() string  { return string(a) }
+
+func (r *RemoteScope) Listeners(ctx context.Context) ([]Listener, error) {
+	var out []Listener
+	return out, r.p.Call(ctx, "net.listeners", nil, &out)
+}
+
+func (r *RemoteScope) MCPServers(ctx context.Context) ([]MCPServerInfo, error) {
+	var out []MCPServerInfo
+	return out, r.p.Call(ctx, "mcp.servers", nil, &out)
+}
+
+func (r *RemoteScope) SetMCPServers(ctx context.Context, servers []MCPServer) error {
+	return r.p.Call(ctx, "mcp.set", map[string]any{"servers": servers}, nil)
+}
+
+func (r *RemoteScope) MCP(ctx context.Context, name string) (MCPConn, error) {
+	st := r.p.OpenStream(false)
+	var out struct{ Transport, URL string }
+	if err := r.p.Call(ctx, "mcp.open", map[string]any{"name": name, "stream": st.ID()}, &out); err != nil {
+		st.Close()
+		return MCPConn{}, err
+	}
+	if out.Transport == "stdio" {
+		return MCPConn{Stdio: streamRWC{st}}, nil
+	}
+	st.Close()
+	return MCPConn{URL: out.URL, Dial: func(ctx context.Context) (Conn, error) {
+		s := r.p.OpenStream(false)
+		if err := r.p.Call(ctx, "mcp.dial", map[string]any{"name": name, "stream": s.ID()}, nil); err != nil {
+			s.Close()
+			return nil, err
+		}
+		return streamConn{s}, nil
+	}}, nil
+}
+
+func (r *RemoteScope) Events(ctx context.Context, from int64, fn func(Event)) error {
+	st := r.p.OpenStream(false)
+	defer st.Close()
+	go func() {
+		dec := json.NewDecoder(bufio.NewReader(st))
+		for {
+			var e Event
+			if dec.Decode(&e) != nil {
+				return
+			}
+			fn(e)
+		}
+	}()
+	err := r.p.Call(ctx, "box.events", map[string]any{"from": from, "stream": st.ID()}, nil)
+	if ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+var _ Scope = (*RemoteScope)(nil)
+
+// streamRWC is a stream as an io.ReadWriteCloser whose Close ends both ways.
+type streamRWC struct{ *Stream }
+
+// streamConn is a stream as a net.Conn. Deadlines are not supported: the
+// link has its own (ctx on each call).
+type streamConn struct{ *Stream }
+
+func (c streamConn) LocalAddr() net.Addr                { return strAddr("isolation-stream") }
+func (c streamConn) RemoteAddr() net.Addr               { return strAddr("isolation-stream") }
+func (c streamConn) SetDeadline(t time.Time) error      { return ErrNotImplemented }
+func (c streamConn) SetReadDeadline(t time.Time) error  { return ErrNotImplemented }
+func (c streamConn) SetWriteDeadline(t time.Time) error { return ErrNotImplemented }
