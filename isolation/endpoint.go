@@ -19,7 +19,18 @@ package isolation
 // ResourceProvider: shared, exclusive, fork) and rules may name
 // "endpoint:<name>". Ferry is closed ([]) unless the owner, or a box
 // endpoint's Visible, opens it; every ferry is an event on both host
-// agents. The cross-host ferry lands with the remote transport; credential
+// agents.
+//
+// Box to box (§6b): a box or workspace USES another's endpoint, declared
+// (Spec.Uses, WorkspaceSpec.Uses) or leased at runtime, and gets a local
+// port, a name (db.<box>.dun) and config. Same box: loopback. Same host:
+// the host agent bridges the two network namespaces. Another host:
+// ferried. Wait blocks the acquire until the endpoint is published
+// (compose's depends_on). The host itself is a box, <host>/root, so a host
+// endpoint and a box endpoint are one model; ids are <host>/<box>/<name>.
+// The host agent that OWNS the endpoint checks both sides: the publisher's
+// Visible must admit the consumer's session or host, and the consumer's
+// rules must allow endpoint:<name>. The cross-host ferry lands with the remote transport; credential
 // proxies (postgres, http) come later.
 
 import (
@@ -97,4 +108,32 @@ type BoxEndpoints interface {
 	Publish(ctx context.Context, p Publish) (Endpoint, error)
 	Unpublish(ctx context.Context, name string) error
 	Endpoints(ctx context.Context) ([]EndpointInfo, error)
+}
+
+// Use is one endpoint a box or workspace consumes.
+type Use struct {
+	// Endpoint is its id, "<host>/<box>/<name>" ("hz/root/db-staging",
+	// "hz/sess-42/db"); a bare "<box>/<name>" is this host's.
+	Endpoint string `json:"endpoint"`
+	// As is the local name (default: the endpoint's name): the env prefix
+	// and the DNS name inside, <as>.<box>.dun.
+	As string `json:"as,omitempty"`
+	// Port is the local loopback port inside; 0 leases one.
+	Port int       `json:"port,omitempty"`
+	Mode LeaseMode `json:"mode,omitempty"` // default Shared
+	// Wait blocks the acquire until the endpoint is published, up to this
+	// long; 0 fails at once when it is not.
+	Wait time.Duration `json:"wait,omitempty"`
+}
+
+// UseInfo is a held use: an edge in the box graph.
+type UseInfo struct {
+	Use
+	Workspace string `json:"workspace,omitempty"`
+	// Path is how it is carried: "loopback", "bridge", "ferry:<host>".
+	Path string `json:"path"`
+	// Addr is what the box sees (127.0.0.1:<port>).
+	Addr string `json:"addr"`
+	// Gone is set once the endpoint went away ("endpoint.gone").
+	Gone bool `json:"gone,omitempty"`
 }

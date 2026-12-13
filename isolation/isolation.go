@@ -89,6 +89,9 @@ type Spec struct {
 	Rules   []Rule  `json:"rules,omitempty"`
 	// Expose is box endpoints published at start (as Box.Publish).
 	Expose []Publish `json:"expose,omitempty"`
+	// Uses is other boxes' (or hosts') endpoints this box consumes, each
+	// a local port, a name and config inside (endpoint.go).
+	Uses []Use `json:"uses,omitempty"`
 	// HostPorts are host loopback TCP ports the box reaches at 127.0.0.1:
 	// shorthand for egress allow rules to loopback. Only with NetEgress.
 	HostPorts []int `json:"host_ports,omitempty"`
@@ -161,6 +164,10 @@ type BoxInfo struct {
 	Attached   bool  `json:"attached"`
 	Workspaces int   `json:"workspaces"`
 	Usage      Usage `json:"usage"`
+	// Uses and Published are the box's edges in the graph List draws:
+	// boxes are nodes, uses (leases on endpoints) are edges.
+	Uses      []UseInfo `json:"uses,omitempty"`
+	Published []string  `json:"published,omitempty"`
 }
 
 // Usage is what a box, workspace or run used.
@@ -238,11 +245,15 @@ type Host interface {
 	// opts.Discard. A box that is gone is not an error.
 	Release(ctx context.Context, id string, opts ReleaseOptions) error
 
-	// The host's own network-local MCP servers (a VPN-only service, a LAN
-	// database), run under the host agent's policy with no box.
-	MCPHost
-	// The host's named endpoints with their probed reach, and the box
-	// endpoints its boxes published (endpoint.go).
+	// Root is the host itself as a box, "<host>/root" (model §6b: one
+	// model, not two): kind host, no guarantees, living as long as the
+	// agent. The host's network-local MCP servers (a VPN-only service, a
+	// LAN database) and its owner-declared endpoints are the root box's.
+	// Its Exec and FS run UNCONFINED on the host, so they are refused
+	// (ErrDenied) to every link but the owner's.
+	Root(ctx context.Context) (Box, error)
+	// Endpoints is every endpoint on this host, the root box's and those
+	// its boxes published, with probed reach (endpoint.go).
 	HostEndpoints
 
 	Close() error

@@ -128,6 +128,8 @@ type WorkspaceSpec struct {
 	Dir string `json:"dir,omitempty"`
 	// Env is on top of the box's, under the leases' config.
 	Env []string `json:"env,omitempty"`
+	// Uses is endpoints this workspace consumes (as Spec.Uses).
+	Uses []Use `json:"uses,omitempty"`
 	// MCP is the workspace's own servers (the project's, once trusted).
 	MCP []MCPServer `json:"mcp,omitempty"`
 	// Orphan as Spec.Orphan, for the workspace's owner link.
