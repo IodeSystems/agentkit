@@ -87,6 +87,8 @@ type Spec struct {
 	// match wins, the preset is the tail (network.go).
 	Network Network `json:"network,omitempty"`
 	Rules   []Rule  `json:"rules,omitempty"`
+	// Expose is box endpoints published at start (as Box.Publish).
+	Expose []Publish `json:"expose,omitempty"`
 	// HostPorts are host loopback TCP ports the box reaches at 127.0.0.1:
 	// shorthand for egress allow rules to loopback. Only with NetEgress.
 	HostPorts []int `json:"host_ports,omitempty"`
@@ -239,6 +241,9 @@ type Host interface {
 	// The host's own network-local MCP servers (a VPN-only service, a LAN
 	// database), run under the host agent's policy with no box.
 	MCPHost
+	// The host's named endpoints with their probed reach, and the box
+	// endpoints its boxes published (endpoint.go).
+	HostEndpoints
 
 	Close() error
 }
@@ -267,6 +272,9 @@ type Box interface {
 	// one agent's slice of the box: its leases acquired all or none.
 	Workspace(ctx context.Context, spec WorkspaceSpec) (Workspace, error)
 	Workspaces(ctx context.Context) ([]WorkspaceInfo, error)
+
+	// Publish, Unpublish, Endpoints: the box's own endpoints (endpoint.go).
+	BoxEndpoints
 
 	// PushTree unpacks a tar stream at dir (created when missing) and
 	// records a manifest; Changes writes a tar of the regular files and

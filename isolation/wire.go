@@ -29,6 +29,7 @@ package isolation
 //	net.dial {network, addr, stream}  net.expose {network, addr}
 //	  → (agent calls) net.accept {expose, stream}
 //	net.listeners
+//	ep.list  ep.publish {publish}  ep.unpublish {name}
 //
 // Notifications:
 //

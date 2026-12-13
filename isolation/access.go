@@ -42,14 +42,21 @@ type Authorizer func(ctx context.Context, a Access) error
 type Event struct {
 	Seq  int64     `json:"seq"`
 	Time time.Time `json:"time"`
-	// Kind: "access" (allowed or denied), "job.end", "job.main-exit", "lease.acquire",
-	// "lease.release", "edit", "workspace.start", "workspace.end".
+	// Kind: "access" (allowed or denied), "job.end", "job.main-exit",
+	// "lease.acquire", "lease.release", "edit", "workspace.start",
+	// "workspace.end", "endpoint.publish", "endpoint.unpublish",
+	// "endpoint.gone", "endpoint.ferry" (who, which box, which endpoint,
+	// bytes in and out; on both host agents).
 	Kind      string     `json:"kind"`
 	Access    *Access    `json:"access,omitempty"`
 	Denied    string     `json:"denied,omitempty"`
 	Job       *JobInfo   `json:"job,omitempty"`
 	Lease     *LeaseInfo `json:"lease,omitempty"`
 	Workspace string     `json:"workspace,omitempty"`
+	Endpoint  *Endpoint  `json:"endpoint,omitempty"`
+	// BytesIn and BytesOut are a ferry's, at its end.
+	BytesIn  int64 `json:"bytes_in,omitempty"`
+	BytesOut int64 `json:"bytes_out,omitempty"`
 }
 
 // Conn is a proxied connection: a net.Conn whose addresses are the box

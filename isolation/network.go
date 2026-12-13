@@ -32,8 +32,9 @@ type Rule struct {
 	Dir    string `json:"dir"`    // "egress" | "ingress"
 	Action string `json:"action"` // "allow" | "deny"
 	// To is a CIDR, host:port, a domain ("github.com", "*.golang.org"),
-	// "loopback" (the host's), "lan" (RFC 1918, RFC 4193, link-local) or
-	// "box:<id>".
+	// "loopback" (the host's), "lan" (RFC 1918, RFC 4193, link-local),
+	// "box:<id>", or "endpoint:<name>" (the ferried port inside the box, or
+	// the real address when the box is placed near it).
 	To    string      `json:"to"`
 	Ports []PortRange `json:"ports,omitempty"`
 	Proto string      `json:"proto,omitempty"` // "tcp" | "udp" | "" (both)
