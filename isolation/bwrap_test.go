@@ -173,8 +173,10 @@ func TestAGitFileTheBoxWroteCannotBindAHostDirectory(t *testing.T) {
 // net.policy promises the LAN and the host's own addresses are denied. A
 // probe that reports it must mean it: if an egress box reaches a listener
 // on one of this host's LAN addresses, the guarantee must not be claimed.
-func TestEgressDoesNotClaimNetPolicyWhileTheLANIsReachable(t *testing.T) {
-	needBwrap(t, NetEgress)
+// lanGateway is the default gateway and a tcp port the HOST reaches on
+// it: a LAN destination a box must not reach. It skips when there is none.
+func lanGateway(t *testing.T) (net.IP, string) {
+	t.Helper()
 	b, err := os.ReadFile("/proc/net/route")
 	if err != nil {
 		t.Skip("no /proc/net/route")
@@ -192,18 +194,19 @@ func TestEgressDoesNotClaimNetPolicyWhileTheLANIsReachable(t *testing.T) {
 	if gw == nil {
 		t.Skip("no default gateway")
 	}
-	// A port the host itself reaches on the gateway.
-	port := ""
 	for _, p := range []string{"53", "80", "443", "22"} {
 		if c, err := net.DialTimeout("tcp", net.JoinHostPort(gw.String(), p), time.Second); err == nil {
 			c.Close()
-			port = p
-			break
+			return gw, p
 		}
 	}
-	if port == "" {
-		t.Skip("the gateway answers none of 53, 80, 443, 22")
-	}
+	t.Skip("the gateway answers none of 53, 80, 443, 22")
+	return nil, ""
+}
+
+func TestEgressDoesNotClaimNetPolicyWhileTheLANIsReachable(t *testing.T) {
+	needBwrap(t, NetEgress)
+	gw, port := lanGateway(t)
 	out, _, _ := box(t, Spec{Kind: KindBwrap}, `(exec 3<>/dev/tcp/`+gw.String()+`/`+port+`) 2>/dev/null && echo reached || echo refused`)
 	reached := strings.TrimSpace(out) == "reached"
 	claimed := slices.Contains((bwrapDriver{}).Probe().Guarantees, GNetPolicy)
@@ -211,6 +214,70 @@ func TestEgressDoesNotClaimNetPolicyWhileTheLANIsReachable(t *testing.T) {
 		t.Errorf("an egress box reached the LAN gateway %s:%s, and the probe claims net.policy", gw, port)
 	}
 	t.Logf("gateway %s:%s reached: %v, net.policy claimed: %v", gw, port, reached, claimed)
+}
+
+// The firewall is loaded by root of pasta's user namespace; bwrap's is a
+// child of it, so the box holds no CAP_NET_ADMIN over the netns and cannot
+// flush the table. After its try, the LAN is still refused.
+func TestABoxCannotFlushItsFirewall(t *testing.T) {
+	needBwrap(t, NetEgress)
+	nft := findNft()
+	if nft == "" {
+		t.Skip("no nft")
+	}
+	gw, port := lanGateway(t)
+	out, _, _ := box(t, Spec{Kind: KindBwrap}, nft+` flush ruleset 2>/dev/null && echo FLUSHED; (exec 3<>/dev/tcp/`+gw.String()+`/`+port+`) 2>/dev/null && echo LAN-REACHED; echo end`)
+	if strings.Contains(out, "FLUSHED") || strings.Contains(out, "LAN-REACHED") {
+		t.Errorf("the box changed or passed its firewall:\n%s", out)
+	}
+}
+
+// A firewall that does not load must not leave the command running
+// unfenced: the shell exits 125 before bwrap, and that is a bootstrap
+// failure, not the command's.
+func TestAFirewallThatFailsToLoadIsABootstrapFailure(t *testing.T) {
+	needBwrap(t, NetEgress)
+	h, err := readHostFacts(NetEgress)
+	if err != nil {
+		t.Skip(err)
+	}
+	h.nft = "/bin/false" // a load that fails
+	scratch, err := newScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(scratch)
+	marker := filepath.Join(t.TempDir(), "ran")
+	argv, err := bwrapArgv(h, Spec{Kind: KindBwrap, Network: NetEgress, Mounts: []Mount{{Src: filepath.Dir(marker), RW: true}}}, ExecSpec{Argv: []string{"touch", marker}}, scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	_ = cmd.Run()
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the command ran although the firewall did not load")
+	}
+	if err := bootstrapOf(cmd.ProcessState, filepath.Join(scratch, "status")); !errors.Is(err, ErrBootstrap) {
+		t.Errorf("got %v", err)
+	}
+}
+
+func TestEgressArgvLoadsTheFirewallBeforeBwrap(t *testing.T) {
+	a, err := bwrapArgv(hostFacts{pasta: "pasta", bwrap: "bwrap", nft: "/usr/sbin/nft", home: "/home/u", resolv: "/etc/resolv.conf"},
+		Spec{Kind: KindBwrap, Network: NetEgress}, ExecSpec{Argv: []string{"true"}}, "/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	i, j := slices.Index(a, "/usr/sbin/nft"), slices.Index(a, "bwrap")
+	if i < 0 || j < i || !slices.Contains(a, "/s/egress.nft") {
+		t.Errorf("%v", a)
+	}
+	for _, r := range []string{"192.168.0.0/16", "10.0.0.0/8", "fc00::/7", dnsAddr} {
+		if !strings.Contains(egressRules, r) {
+			t.Errorf("rules lack %s", r)
+		}
+	}
 }
 
 func TestABoxTmpIsItsOwnAndEmpty(t *testing.T) {

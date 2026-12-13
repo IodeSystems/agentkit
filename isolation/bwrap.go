@@ -82,13 +82,21 @@ func (bwrapDriver) probe(userns bool) Probe {
 	}
 	p.Available = true
 	p.Guarantees = []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GEnvClean, GLinuxSame}
-	// net.policy is NOT claimed: pasta's egress denies the host's loopback
-	// and does not publish the box's listeners, but it carries the box's
-	// connections out through host sockets, so the LAN (the router, a VPN's
-	// subnet) is reachable. It is claimed once the deny set is enforced in
-	// the box's netns (nftables); until then a policy that requires it
-	// fails closed, with this reason.
-	p.Detail = map[string]string{"net.policy": "egress does not block the LAN yet: the netns firewall is not built"}
+	// net.policy needs pasta (the netns, no route to the host's loopback,
+	// no published listeners) AND nft: pasta carries the box's connections
+	// out through host sockets, so without the netns firewall (egressRules)
+	// the LAN (the router, a VPN's subnet) is reachable. Without nft egress
+	// still runs, and a policy that requires net.policy fails closed.
+	_, perr := exec.LookPath("pasta")
+	_, terr := os.Stat("/dev/net/tun")
+	switch {
+	case perr != nil || terr != nil:
+		p.Detail = map[string]string{"net.policy": "needs pasta (passt) and /dev/net/tun"}
+	case findNft() == "":
+		p.Detail = map[string]string{"net.policy": "needs nft (nftables): without it egress leaves the LAN reachable"}
+	default:
+		p.Guarantees = append(p.Guarantees, GNetPolicy)
+	}
 	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err == nil {
 		p.Guarantees = append(p.Guarantees, GLimitsCgroup)
 	}
@@ -99,8 +107,11 @@ func (bwrapDriver) probe(userns bool) Probe {
 // a test can set them.
 type hostFacts struct {
 	bwrap, pasta string
-	home         string
-	uid, gid     int
+	// nft is the netns firewall; "" leaves egress with the LAN open (and
+	// the probe then does not claim net.policy).
+	nft      string
+	home     string
+	uid, gid int
 	// resolv is where /etc/resolv.conf really is.
 	resolv string
 	hidden []string
@@ -120,6 +131,7 @@ func readHostFacts(net Network) (hostFacts, error) {
 		if _, err := os.Stat("/dev/net/tun"); err != nil {
 			return h, gap("pasta needs /dev/net/tun")
 		}
+		h.nft = findNft()
 	}
 	if h.home, err = os.UserHomeDir(); err != nil {
 		return h, gap("no home directory to hide: " + err.Error())
@@ -135,7 +147,39 @@ func readHostFacts(net Network) (hostFacts, error) {
 	return h, nil
 }
 
-// scratch is a box's own directory on the host: its /tmp and resolv.conf.
+// egressRules is the box netns's firewall for NetEgress (prototyped in aw4,
+// 2026-12-12): loopback (pasta's -T forwards) and pasta's DNS address pass;
+// private, CGNAT and link-local destinations are refused, v4 and v6; the
+// rest (the internet) passes. Measured: the router and the office VPN
+// hosts refused, 1.1.1.1:443 open, a forwarded 127.0.0.1 port open. A
+// rules FILE: nft's one-line form of this did not parse.
+const egressRules = `table inet box {
+	chain out {
+		type filter hook output priority 0; policy accept;
+		oif "lo" accept
+		ip daddr ` + dnsAddr + ` accept
+		ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } reject
+		ip6 daddr { fc00::/7, fe80::/10 } reject
+	}
+}
+`
+
+// findNft is nft on PATH, or where distros install it (sbin is often not
+// on a user's PATH).
+func findNft() string {
+	if p, err := exec.LookPath("nft"); err == nil {
+		return p
+	}
+	for _, p := range []string{"/usr/sbin/nft", "/sbin/nft"} {
+		if fi, err := os.Stat(p); err == nil && fi.Mode()&0o111 != 0 {
+			return p
+		}
+	}
+	return ""
+}
+
+// scratch is a box's own directory on the host: its /tmp, resolv.conf and
+// the egress firewall rules.
 // It lives in the user's cache dir, not /tmp, which a box per command would
 // otherwise fill with the very directory it hides.
 func newScratch() (string, error) {
@@ -152,6 +196,10 @@ func newScratch() (string, error) {
 		return "", err
 	}
 	if err := os.Mkdir(filepath.Join(dir, "tmp"), 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "egress.nft"), []byte(egressRules), 0o600); err != nil {
 		_ = os.RemoveAll(dir)
 		return "", err
 	}
@@ -377,7 +425,20 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 	// that never started the command (OneShot.Bootstrap). pasta closes
 	// inherited fds above 2, so a one-line shell opens fd 3 for bwrap,
 	// then execs it: no extra process remains.
-	a = append(a, "/bin/sh", "-c", `exec 3>"$1"; shift; exec "$@"`, "sh", filepath.Join(scratch, "status"))
+	//
+	// For egress with nft, the same shell first loads egressRules into the
+	// box's netns: it runs as root of pasta's user namespace, which owns
+	// the netns. bwrap's own user namespace is a CHILD of that one, so
+	// nothing in the box holds CAP_NET_ADMIN over the netns and the box
+	// cannot flush the table. A load that fails exits 125 before bwrap
+	// runs: no status, a bootstrap failure, the command never ran unfenced.
+	status := filepath.Join(scratch, "status")
+	if spec.Network == NetEgress && h.nft != "" {
+		a = append(a, "/bin/sh", "-c", `exec 3>"$1"; "$2" -f "$3" || exit 125; shift 3; exec "$@"`,
+			"sh", status, h.nft, filepath.Join(scratch, "egress.nft"))
+	} else {
+		a = append(a, "/bin/sh", "-c", `exec 3>"$1"; shift; exec "$@"`, "sh", status)
+	}
 	a = append(a, h.bwrap,
 		"--json-status-fd", "3",
 		"--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts",

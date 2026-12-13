@@ -504,7 +504,7 @@ func (p *localProc) finish(st ExitStatus) {
 	bg := p.background
 	p.mu.Unlock()
 	p.sink.finish()
-	close(p.done)
+	// The events before done: a Wait that returned sees them recorded.
 	if bg {
 		info := p.info()
 		p.e.onEvent(Event{Kind: "job.end", Job: &info})
@@ -512,6 +512,7 @@ func (p *localProc) finish(st ExitStatus) {
 			p.e.onEvent(Event{Kind: "job.main-exit", Job: &info})
 		}
 	}
+	close(p.done)
 	if !bg {
 		p.e.mu.Lock()
 		delete(p.e.procs, p.id)

@@ -20,8 +20,8 @@ type Network string
 const (
 	// NetEgress (the default): allow the internet; deny the host's loopback
 	// and its own addresses, and the LAN; allow Spec.HostPorts. bwrap
-	// enforces the loopback part today and NOT the LAN part, so it does not
-	// claim net.policy (bwrap.go probe).
+	// enforces the LAN part with nft in the box's netns (egressRules), and
+	// claims net.policy only where nft is installed.
 	NetEgress Network = "egress"
 	// NetNone: deny all; a loopback of its own only.
 	NetNone Network = "none"

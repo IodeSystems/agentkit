@@ -139,13 +139,19 @@ func TestAnImplementorsInstallTableReplacesTheDefault(t *testing.T) {
 	}
 }
 
-// A policy that requires net.policy must fail closed on bwrap while bwrap's
-// egress leaves the LAN open, not run with the promise unkept.
-func TestRequiringNetPolicyFailsClosedOnBwrapToday(t *testing.T) {
+// net.policy is claimed exactly where the firewall can be loaded: with
+// nft, a policy that requires it runs; without, it fails closed.
+func TestRequiringNetPolicyRunsOnlyWhereNftIs(t *testing.T) {
 	needBwrap(t, NetEgress)
 	_, err := Command(t.Context(), Spec{Policy: &aw4Baseline}, ExecSpec{Argv: []string{"true"}})
 	var ue *UnmetError
-	if !errors.As(err, &ue) || !slices.Contains(ue.Missing, GNetPolicy) {
-		t.Errorf("got %v", err)
+	if findNft() == "" {
+		if !errors.As(err, &ue) || !slices.Contains(ue.Missing, GNetPolicy) {
+			t.Errorf("no nft: got %v", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Errorf("with nft: %v", err)
 	}
 }
