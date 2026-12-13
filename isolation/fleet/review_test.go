@@ -251,8 +251,38 @@ func TestADropMidExecFailsTheExecAndTheBoxComesBack(t *testing.T) {
 // An Acquire whose caller gives up while the member is still starting the
 // box returns at once; the box, once the member has it, is released there
 // (box.reap), and the slot is free again: nothing is left on the member.
+// The slot is free BY the box.reap, not some time after it: the reap was
+// sent before the slot was given back, so an Acquire made on the event
+// found the member full (about 3 in 40 under -race). What the member
+// counts is read inside the event's delivery, so the order is pinned, not
+// sampled.
 func TestACanceledAcquireLeavesNoBoxOnTheMember(t *testing.T) {
-	f, att := staticFixture(t, nil)
+	var mgr *Manager
+	var mmu sync.Mutex
+	atReap := make(chan [2]int, 1) // used, inflight as box.reap is delivered
+	f, att := staticFixture(t, func(c *Config) {
+		events := c.Events
+		c.Events = func(ev Event) {
+			mmu.Lock()
+			m := mgr
+			mmu.Unlock()
+			if ev.Kind == "box.reap" && m != nil {
+				if mb := m.member(ev.Member); mb != nil {
+					m.mu.Lock()
+					n := [2]int{mb.used, mb.inflight}
+					m.mu.Unlock()
+					select {
+					case atReap <- n:
+					default:
+					}
+				}
+			}
+			events(ev)
+		}
+	})
+	mmu.Lock()
+	mgr = f.m
+	mmu.Unlock()
 	started, gate := make(chan struct{}), make(chan struct{})
 	var tm *testMember
 	tm = f.enroll(att, "s-1", memberOpt{pool: "s", fake: isolation.KindLandlock, slots: 1, served: func(h isolation.Host) isolation.Host {
@@ -279,6 +309,9 @@ func TestACanceledAcquireLeavesNoBoxOnTheMember(t *testing.T) {
 	}
 	close(gate) // the member finishes starting the box now
 	f.ev.waitFor(t, from, "box.reap", "s-1")
+	if n := recv(t, atReap, "the member's count at box.reap"); n != [2]int{0, 0} {
+		t.Errorf("at box.reap the member still counted the box: used %d, inflight %d", n[0], n[1])
+	}
 	if bs, _ := tm.host.List(t.Context(), isolation.ListOptions{}); len(bs) != 0 {
 		t.Errorf("a canceled Acquire left a box on the member: %+v", bs)
 	}
