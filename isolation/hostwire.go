@@ -250,6 +250,23 @@ func (s *hostServer) forwarding() bool {
 	return s.cfg.Forwarded && s.link.Owner && (s.link.Kind == SecureKey || s.cfg.ForwardedAnyLink)
 }
 
+// visibleBoxes is what of all who may read: every box for the owner, else
+// its own. A session sees its own boxes: another's labels, spec, usage and
+// workspaces are not its to read. host.list and host.capacity's Held both
+// answer through it, so the two cannot disagree.
+func visibleBoxes(who Identity, all []BoxInfo) []BoxInfo {
+	if who.Owner {
+		return all
+	}
+	var mine []BoxInfo
+	for _, bi := range all {
+		if bi.Owner == who.ID {
+			mine = append(mine, bi)
+		}
+	}
+	return mine
+}
+
 // who is the identity a call acts as.
 func (s *hostServer) who(as string) (Identity, error) {
 	if as == "" {
@@ -404,9 +421,21 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 		}
 		return nil, s.clearTaint(hctx, th, who, in.ID)
 	case "host.capacity":
-		return s.h.Capacity(hctx)
+		c, err := s.h.Capacity(hctx)
+		if err != nil {
+			return nil, err
+		}
+		// Held is boxes, filtered as host.list filters them: a Host's
+		// Capacity (a LocalHost's, a fleet Manager's) holds every owner's.
+		c.Held = visibleBoxes(who, c.Held)
+		return c, nil
 	case "host.health":
-		return s.h.Health(hctx)
+		h, err := s.h.Health(hctx)
+		if err != nil || who.Owner {
+			return h, err
+		}
+		// The owner's disk paths, caches and warnings are not another's.
+		return h.Redacted(), nil
 	case "host.endpoints":
 		return s.h.Endpoints(hctx)
 	case "host.resolve":
@@ -454,17 +483,7 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 		if err != nil {
 			return nil, err
 		}
-		if who.Owner {
-			return all, nil
-		}
-		// A session sees its own boxes: another's labels are not its to read.
-		var mine []BoxInfo
-		for _, bi := range all {
-			if bi.Owner == who.ID {
-				mine = append(mine, bi)
-			}
-		}
-		return mine, nil
+		return visibleBoxes(who, all), nil
 	case "host.release":
 		opts := ReleaseOptions{Discard: in.Discard}
 		if in.Apply != "" {
@@ -516,8 +535,17 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 			return nil, fmt.Errorf("isolation: handle %s: %w", in.Handle, ErrNotFound)
 		}
 		// Decided as the handle's opener, as its scope's calls are; the
-		// host gates each (OpHostResource).
-		rctx := withLink(WithIdentity(ctx, hh.who), s.link)
+		// host gates each (OpHostResource). Its link is the opener's too:
+		// the forwarded caller's on a fleet manager's link (keep recorded
+		// it), with the manager's as Via, not the manager's own link.
+		link := s.link
+		if hh.srv.cfg.link != nil {
+			link = *hh.srv.cfg.link
+		}
+		rctx := withLink(WithIdentity(ctx, hh.who), link)
+		if hh.srv.cfg.via != nil {
+			rctx = withVia(rctx, *hh.srv.cfg.via)
+		}
 		switch method {
 		case "box.resource-acquire":
 			return hh.box.AcquireResource(rctx, in.Name, ResourceAcquireOptions{Params: in.Params, TTL: in.TTL, NoWait: in.NoWait, Medium: in.Medium})
@@ -541,12 +569,22 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 			}
 			return nil, fmt.Errorf("isolation: handle %s: %w", in.Handle, ErrNotFound)
 		}
+		// box.info and box.usage are not gated: they read the box the
+		// handle's opener was let open, and open's answer is its BoxInfo
+		// already (info is that again, current; usage is its counters).
+		// box.setlimits CHANGES the box: a Sideways opener (granted open
+		// on another's box) could shrink its memory to an OOM, so it is
+		// its own op, decided as the box's other calls are (the owner's
+		// is not Sideways; anyone else's goes to the Authorizer).
 		switch method {
 		case "box.info":
 			return hh.box.Info(hctx)
 		case "box.usage":
 			return hh.box.Usage(hctx)
 		case "box.setlimits":
+			if err := hh.srv.gate(hctx, p, OpSetLimits, in.Limits.String(), nil); err != nil {
+				return nil, err
+			}
 			return nil, hh.box.SetLimits(hctx, in.Limits)
 		default:
 			s.mu.Lock()

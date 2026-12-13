@@ -571,7 +571,7 @@ func (d *diskManager) measure(c *diskCache) {
 	defer c.end()
 	var hours map[int64]hourBucket
 	var insts []instanceUsage
-	var bytes int64
+	var bytes, other int64
 	var entries int
 	var errs []string
 	for _, inst := range d.instances(c) {
@@ -582,7 +582,7 @@ func (d *diskManager) measure(c *diskCache) {
 		}
 		if c.budget.Kind.wholeKind() {
 			_, _ = emptyTrash(root) // a crash's renamed-aside entries
-			s, n, t, err := wholeMeasure(root, d.step)
+			s, n, t, err := wholeMeasure(root, d.now(), d.step)
 			root.close()
 			if errors.Is(err, errDiskStopped) {
 				return
@@ -592,7 +592,10 @@ func (d *diskManager) measure(c *diskCache) {
 			entries += n
 			continue
 		}
-		m, err := measureEntries(c.budget.Kind, root, d.step)
+		// A per-entry kind never renames aside: any trash name is a
+		// box's, cleared before it is measured (emptyTrash).
+		_, _ = emptyTrash(root)
+		m, err := measureEntries(c.budget.Kind, root, d.now(), d.step)
 		root.close()
 		if errors.Is(err, errDiskStopped) {
 			return
@@ -610,8 +613,15 @@ func (d *diskManager) measure(c *diskCache) {
 				hours[h] = x
 			}
 		}
-		bytes += m.bytes
+		// The whole instance counts against the budget (MaxBytes, the
+		// pressure floor), the bytes the kind never trims included: a box
+		// that writes outside the entry pattern still fills the disk.
+		bytes += m.bytes + m.other
 		entries += m.entries
+		other += m.other
+	}
+	if b := c.budget.MaxBytes; b > 0 && other > b {
+		errs = append(errs, fmt.Sprintf("%d bytes outside the %s entries the trimmer may delete: over MaxBytes whatever it trims", other, c.budget.Kind))
 	}
 	c.mu.Lock()
 	c.measured, c.bytes, c.entries, c.hours, c.instances = d.now(), bytes, entries, hours, insts

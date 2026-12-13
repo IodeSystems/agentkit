@@ -627,7 +627,10 @@ func TestTheCeilingCapsEveryCallWhateverTheManagerDecided(t *testing.T) {
 	kp, _ := securelink.GenerateKeypair()
 	att.add(kp.Public, "s-1")
 	fa.startMember(memberOpt{pool: "s", key: &kp, fake: isolation.KindLandlock, dial: dial, ceiling: ceiling,
-		links: []ManagerLink{{Addr: "a", Key: fa.key.Public, Name: "mgr-a", HostAdmin: true}, {Addr: "b", Key: fb.key.Public, Name: "mgr-b"}}})
+		// Both host admins: the root box's MCP servers are an admin's only
+		// (TestAManagerWithoutHostAdminCannotReachTheMembersRootMCP), and
+		// this is the Ceiling's call to make between two that may.
+		links: []ManagerLink{{Addr: "a", Key: fa.key.Public, Name: "mgr-a", HostAdmin: true}, {Addr: "b", Key: fb.key.Public, Name: "mgr-b", HostAdmin: true}}})
 	fa.ev.waitFor(t, 0, "member.enroll", "s-1")
 	fb.ev.waitFor(t, 0, "member.enroll", "s-1")
 

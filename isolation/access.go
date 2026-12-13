@@ -148,6 +148,11 @@ const (
 	// The owner is never asked; anyone else is Sideways, so it fails
 	// closed without a grant. Tightening needs only the box.
 	OpSyscallsLoosen = "box.syscalls-loosen"
+	// OpSetLimits: a box.setlimits on a served handle (Target the limits
+	// asked, Limits.String). Sideways for anyone but the box's owner, so a
+	// link granted only open on another's box cannot resize it (shrink its
+	// memory to an OOM) unless the Authorizer allows this op too.
+	OpSetLimits = "box.setlimits"
 )
 
 // Verdict is an Authorizer's answer.
