@@ -112,6 +112,10 @@ type localProc struct {
 	// or neither).
 	outMu sync.Mutex
 	out   *outSink
+	// ptyIdle is ptyIdleFlush for a pty exec, 0 otherwise; idleTimer is
+	// its timer, under outMu (armIdle).
+	ptyIdle   time.Duration
+	idleTimer *time.Timer
 	// seen is a KeepBackground exec's descendants, recorded while it runs
 	// (pid → start time; stray.go).
 	seenMu sync.Mutex
@@ -186,6 +190,12 @@ func (s *outSink) write(stream int, b []byte) {
 			return
 		}
 	}
+	s.pass(stream, b)
+}
+
+// pass keeps b and hands it to stream's writer: with s.mu held, which it
+// releases (the writer is written outside it, see write).
+func (s *outSink) pass(stream int, b []byte) {
 	if s.ring != nil || len(s.attach) > 0 {
 		s.keep(b)
 	}
@@ -200,6 +210,35 @@ func (s *outSink) write(stream int, b []byte) {
 	if w != nil {
 		_, _ = w.Write(b)
 	}
+}
+
+// pending is whether stream's masking holds a carry-over back.
+func (s *outSink) pending(stream int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ms := s.masks[stream]
+	return !s.ended && ms != nil && ms.Pending()
+}
+
+// flushIdle writes stream's held carry-over, masked as final, if no write
+// came for after (secretmask's Stream.Idle), and says whether a carry is
+// still held (a write came meanwhile). After finish it does nothing
+// (finish flushed the carry; a timer may still fire after it).
+func (s *outSink) flushIdle(stream int, after time.Duration) (pending bool) {
+	s.mu.Lock()
+	ms := s.masks[stream]
+	if s.ended || ms == nil {
+		s.mu.Unlock()
+		return false
+	}
+	b := ms.Idle(after)
+	pending = ms.Pending()
+	if len(b) == 0 {
+		s.mu.Unlock()
+		return pending
+	}
+	s.pass(stream, b)
+	return pending
 }
 
 func (s *outSink) keep(b []byte) {
@@ -518,6 +557,7 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 		parentEnds = append(parentEnds, slave)
 		p.pty = master
 		p.stdin = master
+		p.ptyIdle = ptyIdleFlush
 		copyOut(master, 1)
 		if spec.Stdin != nil {
 			go func() { _, _ = io.Copy(master, spec.Stdin) }()
@@ -734,7 +774,41 @@ func statusOf(ps *os.ProcessState, err error) ExitStatus {
 func (p *localProc) write(stream int, b []byte) {
 	p.outMu.Lock()
 	p.out.write(stream, b)
+	if p.ptyIdle > 0 && p.out.pending(stream) {
+		p.armIdle(stream)
+	}
 	p.outMu.Unlock()
+}
+
+// ptyIdleFlush is how long a pty exec's output may hold a possible start
+// of a secret back (the masker's carry-over) with nothing more arriving
+// before it is written anyway. A pipe holds it until the next write or
+// the exit: free there, nothing waits on it. A terminal does wait: a
+// prompt that ends in what could start a value ("$ " for a value that
+// starts so, a "-" for a PEM) would not show until the user typed blind.
+// 50ms is under what a person notices and over the gap between the writes
+// of one print. The cost (secretmask's Stream.Idle): a value printed with
+// a pause of 50ms or more inside it goes out in two parts, neither caught,
+// e.g. a value typed at an echoing prompt, one key at a time.
+const ptyIdleFlush = 50 * time.Millisecond
+
+// armIdle (re)starts the pty's idle timer: with p.outMu held. Its flush
+// takes p.outMu too, so it is ordered with the copier's writes and never
+// writes the caller's writer at the same time.
+func (p *localProc) armIdle(stream int) {
+	if p.idleTimer != nil {
+		p.idleTimer.Reset(p.ptyIdle)
+		return
+	}
+	p.idleTimer = time.AfterFunc(p.ptyIdle, func() {
+		p.outMu.Lock()
+		defer p.outMu.Unlock()
+		if p.out.flushIdle(stream, p.ptyIdle) {
+			// A write came meanwhile (Idle found it too recent):
+			// wait for a quiet after it.
+			p.idleTimer.Reset(p.ptyIdle)
+		}
+	})
 }
 
 func (e *execEngine) register(p *localProc) {

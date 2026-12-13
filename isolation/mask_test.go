@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -364,5 +365,52 @@ func TestBoxRecordReturnsTheMaskedEvent(t *testing.T) {
 	got := s.Record(Event{Kind: "net.dns-deny", DNS: &DNSDenial{Name: v + ".exfil.example", QType: "A"}})
 	if got.DNS == nil || strings.Contains(got.DNS.Name, v) {
 		t.Errorf("box.record's copy: %+v", got.DNS)
+	}
+}
+
+// Review (trust): a pty prompt that ends in a possible start of a value
+// was held by the masker's carry-over until more output came, and a shell
+// waiting for input sends none: the prompt showed only after the user
+// typed blind. The idle flush (ptyIdleFlush) writes it after a quiet.
+func TestAPtyPromptThatCouldStartASecretShowsWhileTheExecWaits(t *testing.T) {
+	e := engine()
+	v := "$ " + genSecret(t)
+	var out syncBuf
+	p, err := e.Exec(t.Context(), ExecSpec{
+		Argv:    []string{"sh", "-c", `printf 'ready\n$ '; read x; printf '%s\n' "$T"`},
+		Secrets: []string{"T=" + v}, Pty: &PtySize{Rows: 24, Cols: 80}, Stdout: &out, Background: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shown := make(chan struct{})
+	go func() { out.waitFor("ready\r\n$ "); close(shown) }()
+	select {
+	case <-shown:
+	case <-time.After(10 * time.Second):
+		p.Signal(syscall.SIGKILL)
+		t.Fatalf("the prompt was held back while the exec waited for input: %q", out.String())
+	}
+	p.Stdin().Write([]byte("\n"))
+	p.Wait()
+	if strings.Contains(out.String(), v[2:]) || !strings.Contains(out.String(), secretmask.Mask) {
+		t.Errorf("the value printed after the prompt is not masked: %q", out.String())
+	}
+}
+
+func TestAnIdleFlushWritesTheCarryToTheWriterAndTheRing(t *testing.T) {
+	v := genSecret(t)
+	var out bytes.Buffer
+	s := &outSink{stdout: &out, cap: 1 << 16, ring: []byte{}}
+	s.setMasker(secretmask.New([]string{v}))
+	s.write(1, []byte("x "+v[:6]))
+	if !s.pending(1) {
+		t.Fatal("a possible start of the value is not held")
+	}
+	if s.flushIdle(1, 0) || out.String() != "x "+v[:6] || string(s.ring) != out.String() {
+		t.Fatalf("the idle flush did not write the carry to the writer and the ring: %q, ring %q", out.String(), s.ring)
+	}
+	if s.pending(1) {
+		t.Error("the carry is still held after the idle flush wrote it")
 	}
 }
