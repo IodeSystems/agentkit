@@ -130,6 +130,11 @@ func (*limaDriver) Kind() Kind { return KindLima }
 // boxScratch: a lima box's /tmp is its inner bwrap box's own.
 func (*limaDriver) boxScratch() string { return "/tmp" }
 
+// boxFacts (resourcehost.go's boxFacter, on the isolation branch): a lima
+// box is a bwrap box in the guest, whose /run is a tmpfs of its own, so its
+// ResourcesDir is the box's, as bwrap's is.
+func (*limaDriver) boxFacts() bool { return true }
+
 func (d *limaDriver) hostOS() string {
 	if d.goos != "" {
 		return d.goos
