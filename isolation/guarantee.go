@@ -168,6 +168,11 @@ type Resolution struct {
 	Delivered  []Guarantee `json:"delivered"`
 	// Missed is the Prefer items the pick does not meet.
 	Missed []Guarantee `json:"missed,omitempty"`
+	// Unaccepted is the Missed items the pick DOES claim, under a provenance
+	// the policy does not accept (a declared fs.hide-host-data with Accept
+	// nil): the miss is the policy's choice, not the provider's lack, and
+	// Accept is its fix. Each maps to the provenance it is claimed with.
+	Unaccepted map[Guarantee]Provenance `json:"unaccepted,omitempty"`
 	// Hints say which other provider would meet some of Missed, and how to
 	// get it. Empty when none would.
 	Hints []Hint `json:"hints,omitempty"`
@@ -182,7 +187,15 @@ type UnmetError struct {
 	// Missing what it lacks.
 	Closest Kind
 	Missing []Guarantee
-	Hints   []Hint
+	// Floor is the Missing items the HOST OWNER requires (HostPolicy.Floor),
+	// so the refusal names the rule that asked for them: a caller cannot
+	// drop them from its own Policy.
+	Floor []Guarantee `json:",omitempty"`
+	// Unaccepted is the Missing items Closest claims under a provenance the
+	// policy (or the floor) does not accept: Accept, not an install, is
+	// what would meet them.
+	Unaccepted map[Guarantee]Provenance `json:",omitempty"`
+	Hints      []Hint
 }
 
 func (e *UnmetError) Error() string {
@@ -192,6 +205,14 @@ func (e *UnmetError) Error() string {
 		fmt.Fprintf(&b, "; the closest, %s, lacks %s", e.Closest, joinG(e.Missing))
 	} else {
 		fmt.Fprintf(&b, "; none is available (%s required)", joinG(e.Require))
+	}
+	if len(e.Floor) > 0 {
+		fmt.Fprintf(&b, "; the host's floor requires %s (HostPolicy.Floor)", joinG(e.Floor))
+	}
+	for _, g := range e.Missing {
+		if pv := e.Unaccepted[g]; pv != "" {
+			fmt.Fprintf(&b, "; %s is %s there, a provenance the policy does not accept (Policy.Accept)", g, pv)
+		}
 	}
 	// Facts only (Hints is the data a host words): kind, what it adds,
 	// what it lacks here.
@@ -221,24 +242,110 @@ func Resolve(pol Policy, probes []Probe, distro Distro) (Resolution, error) {
 
 // ResolveWith is Resolve with the implementor's install table.
 func ResolveWith(pol Policy, probes []Probe, distro Distro, steps []InstallStep) (Resolution, error) {
+	if err := checkPolicy(pol); err != nil {
+		return Resolution{}, err
+	}
+	return resolve(ask{require: needsOf(pol.Require, pol.Accept, false), prefer: needsOf(pol.Prefer, pol.Accept, false),
+		providers: pol.Providers}, probes, distro, steps)
+}
+
+// checkPolicy refuses a guarantee or a provenance that is not one: a typo
+// in a Require would otherwise be a requirement nothing meets, or worse, in
+// an Accept, one that silently accepts nothing more.
+func checkPolicy(pol Policy) error {
 	for _, g := range append(slices.Clone(pol.Require), pol.Prefer...) {
 		if !slices.Contains(AllGuarantees, g) {
-			return Resolution{}, fmt.Errorf("isolation: %q is not a guarantee (%s)", g, joinG(AllGuarantees))
+			return fmt.Errorf("isolation: %q is not a guarantee (%s)", g, joinG(AllGuarantees))
 		}
 	}
 	for _, pv := range pol.Accept {
 		if pv != Probed && pv != Declared && pv != Attested {
-			return Resolution{}, fmt.Errorf("isolation: %q is not a provenance (probed, declared, attested)", pv)
+			return fmt.Errorf("isolation: %q is not a provenance (probed, declared, attested)", pv)
 		}
 	}
-	acc := pol.Accept
+	return nil
+}
+
+// need is one guarantee a pick must meet (or prefers), with the
+// provenances that may meet it. A Require carries its OWN policy's Accept:
+// the host owner's floor (HostPolicy.Floor) is met under the floor's
+// Accept, the caller's under the caller's, so a caller that accepts
+// declared claims for its own needs never makes a declared claim meet the
+// owner's. A guarantee both ask for is two needs, and must meet both.
+type need struct {
+	g      Guarantee
+	accept []Provenance
+	floor  bool
+}
+
+func needsOf(gs []Guarantee, accept []Provenance, floor bool) []need {
+	out := make([]need, 0, len(gs))
+	for _, g := range gs {
+		out = append(out, need{g, accept, floor})
+	}
+	return out
+}
+
+func (n need) metBy(p Probe) bool { return p.MeetsAccepting(n.g, n.accept) }
+
+// ask is what resolve decides on: the needs, and the providers it may pick
+// from (in order, unranked) when set.
+type ask struct {
+	require, prefer []need
+	providers       []Kind
+}
+
+// claimedAs is the provenance p claims g with when p is available and
+// claims it at all, else "": what a need p does not meet was refused on.
+func claimedAs(p Probe, g Guarantee) Provenance {
+	if !p.Available || !slices.Contains(p.Guarantees, g) {
+		return ""
+	}
+	return p.Provenance[g]
+}
+
+func uniqueG(ns []need) []Guarantee {
+	var out []Guarantee
+	for _, n := range ns {
+		if !slices.Contains(out, n.g) {
+			out = append(out, n.g)
+		}
+	}
+	return out
+}
+
+// unmet is the needs p does not meet, as the UnmetError fields: Missing,
+// the floor's share of it, and what p claims under an unaccepted
+// provenance.
+func unmet(p Probe, ns []need) (missing, floor []Guarantee, unacc map[Guarantee]Provenance) {
+	for _, n := range ns {
+		if n.metBy(p) {
+			continue
+		}
+		if !slices.Contains(missing, n.g) {
+			missing = append(missing, n.g)
+		}
+		if n.floor && !slices.Contains(floor, n.g) {
+			floor = append(floor, n.g)
+		}
+		if pv := claimedAs(p, n.g); pv != "" {
+			if unacc == nil {
+				unacc = map[Guarantee]Provenance{}
+			}
+			unacc[n.g] = pv
+		}
+	}
+	return missing, floor, unacc
+}
+
+func resolve(a ask, probes []Probe, distro Distro, steps []InstallStep) (Resolution, error) {
 	byKind := map[Kind]Probe{}
 	for _, p := range probes {
 		byKind[p.Kind] = p
 	}
 	var cands []Probe
-	if len(pol.Providers) > 0 {
-		for _, k := range pol.Providers {
+	if len(a.providers) > 0 {
+		for _, k := range a.providers {
 			if p, ok := byKind[k]; ok {
 				cands = append(cands, p)
 			}
@@ -252,7 +359,7 @@ func ResolveWith(pol Policy, probes []Probe, distro Distro, steps []InstallStep)
 		// Ranked: Prefer met, then start cost; stable, so probe order breaks
 		// the remaining ties.
 		sort.SliceStable(cands, func(i, j int) bool {
-			ni, nj := countMet(cands[i], pol.Prefer, acc), countMet(cands[j], pol.Prefer, acc)
+			ni, nj := countMet(cands[i], a.prefer), countMet(cands[j], a.prefer)
 			if ni != nj {
 				return ni > nj
 			}
@@ -260,48 +367,44 @@ func ResolveWith(pol Policy, probes []Probe, distro Distro, steps []InstallStep)
 		})
 	}
 	for _, p := range cands {
-		if !p.Available || countMet(p, pol.Require, acc) < len(pol.Require) {
+		if !p.Available || countMet(p, a.require) < len(a.require) {
 			continue
 		}
 		r := Resolution{Kind: p.Kind, Delivered: slices.Clone(p.Guarantees)}
-		for _, g := range append(slices.Clone(pol.Require), pol.Prefer...) {
-			if p.MeetsAccepting(g, acc) && !slices.Contains(r.Guarantees, g) {
-				r.Guarantees = append(r.Guarantees, g)
+		for _, n := range append(slices.Clone(a.require), a.prefer...) {
+			if n.metBy(p) && !slices.Contains(r.Guarantees, n.g) {
+				r.Guarantees = append(r.Guarantees, n.g)
 			}
 		}
-		for _, g := range pol.Prefer {
-			if !p.MeetsAccepting(g, acc) {
-				r.Missed = append(r.Missed, g)
-			}
-		}
+		r.Missed, _, r.Unaccepted = unmet(p, a.prefer)
 		r.Hints = hintsFor(p.Kind, r.Missed, probes, distro, steps)
 		return r, nil
 	}
-	e := &UnmetError{Require: slices.Clone(pol.Require)}
+	e := &UnmetError{Require: uniqueG(a.require)}
 	best := -1
 	for _, p := range cands {
-		if n := countMet(p, pol.Require, acc); p.Available && n > best {
+		if n := countMet(p, a.require); p.Available && n > best {
 			best, e.Closest = n, p.Kind
-			e.Missing = nil
-			for _, g := range pol.Require {
-				if !p.MeetsAccepting(g, acc) {
-					e.Missing = append(e.Missing, g)
-				}
-			}
+			e.Missing, e.Floor, e.Unaccepted = unmet(p, a.require)
 		}
 	}
 	want := e.Missing
 	if e.Closest == "" {
-		want = pol.Require
+		want = e.Require
+		for _, n := range a.require {
+			if n.floor && !slices.Contains(e.Floor, n.g) {
+				e.Floor = append(e.Floor, n.g)
+			}
+		}
 	}
 	e.Hints = hintsFor(e.Closest, want, probes, distro, steps)
 	return Resolution{}, e
 }
 
-func countMet(p Probe, gs []Guarantee, accept []Provenance) int {
+func countMet(p Probe, ns []need) int {
 	n := 0
-	for _, g := range gs {
-		if p.MeetsAccepting(g, accept) {
+	for _, x := range ns {
+		if x.metBy(p) {
 			n++
 		}
 	}

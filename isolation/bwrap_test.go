@@ -431,7 +431,7 @@ func TestLimitsWithNoCgroupParentFailClosed(t *testing.T) {
 }
 
 func TestTheStubKindsFailClosed(t *testing.T) {
-	for _, k := range []Kind{KindDocker, KindLima, KindHost, "nope"} {
+	for _, k := range []Kind{KindDocker, KindLima, "nope"} {
 		_, err := Command(context.Background(), Spec{Kind: k}, ExecSpec{Argv: []string{"true"}})
 		var ue *UnavailableError
 		if !errors.As(err, &ue) {

@@ -63,6 +63,9 @@ type LocalHostConfig struct {
 	// (the default) refuses every lease, naming its unknown provider.
 	Leases []LeaseProvider
 
+	// Of the design v0.50 fields below, those not built yet (unbuiltConfig
+	// lists them) make NewLocalHost fail with ErrNotImplemented, naming
+	// the field, so a setting is never accepted and silently ignored.
 	// AllowWhenTainted lets a host whose cleanup failed keep taking boxes.
 	// The default (false) refuses Acquire, naming the tainting boxes: named
 	// as an opt-out so Go's zero value is the safe one (design §2).
@@ -73,10 +76,6 @@ type LocalHostConfig struct {
 	// taking boxes as if it were not.
 	Taints TaintStore
 
-	// The fields below are design v0.50's and are NOT BUILT yet: setting
-	// any of them makes NewLocalHost fail with ErrNotImplemented, naming
-	// it, so a setting is never accepted and silently ignored (a Floor
-	// that did not bind, a Declared that was never checked).
 	// Docker configures KindDocker (design §4).
 	Docker DockerConfig
 	// ResourceSample is the box resources' usage sample period; 0 = 60 s
@@ -84,10 +83,13 @@ type LocalHostConfig struct {
 	ResourceSample time.Duration
 	// Lima configures KindLima (design §5).
 	Lima LimaConfig
-	// Policy is the host owner's rules for every Acquire (design §6).
+	// Policy is the host owner's rules for every Acquire (design §6,
+	// policy.go): the Floor, named mounts, the Filter. Checked at
+	// NewLocalHost; its Resources (§4b) are not built yet.
 	Policy HostPolicy
-	// Declared is what KindHost claims, and who stands behind it (design
-	// §7). nil: KindHost claims nothing.
+	// Declared is what KindHost claims beyond what it measures, and who
+	// stands behind it (design §7): each guarantee Declared, its Basis
+	// "declared by <By>". nil: KindHost claims only env.clean (probed).
 	Declared *Declaration
 	// Secrets resolves SecretRefs (design §9). nil: any ref is refused.
 	Secrets SecretResolver
@@ -136,10 +138,6 @@ func unbuiltConfig(cfg LocalHostConfig) error {
 		return set("ResourceSample", "§4b")
 	case cfg.Lima != LimaConfig{}:
 		return set("Lima", "§5")
-	case !cfg.Policy.IsZero():
-		return set("Policy", "§6")
-	case cfg.Declared != nil:
-		return set("Declared", "§7")
 	case cfg.Secrets != nil:
 		return set("Secrets", "§9")
 	case cfg.MCPAuth != nil:
@@ -161,8 +159,6 @@ func unbuiltSpec(spec Spec) error {
 		return set("Image", "§4")
 	case len(spec.Resources) > 0:
 		return set("Resources", "§4b")
-	case len(spec.Named) > 0:
-		return set("Named", "§6")
 	case len(spec.SecretRefs) > 0:
 		return set("SecretRefs", "§9")
 	case spec.Reattach:
@@ -212,8 +208,22 @@ func (h *LocalHost) authorizer() (Authorizer, *Decisions) { return h.cfg.Authori
 // the new probes.
 func (h *LocalHost) Reprobe() []Probe {
 	clearProbes()
-	return Probes()
+	return h.probes()
 }
+
+// probes is every probe as THIS host reports it: KindHost's with the
+// host's Declaration (policy.go: declare).
+func (h *LocalHost) probes() []Probe {
+	ps := Probes()
+	for i := range ps {
+		ps[i] = declare(ps[i], h.cfg.Declared)
+	}
+	return ps
+}
+
+// provided is a copy of the box's Provided for an Access: an Authorizer
+// that keeps or changes it never reaches the box's record.
+func (b *localBox) provided() *Provided { return (&b.pv).copy() }
 
 // LocalHost implements Host.
 type LocalHost struct {
@@ -237,6 +247,17 @@ type LocalHost struct {
 func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
 	if err := unbuiltConfig(cfg); err != nil {
 		return nil, err
+	}
+	if err := checkHostPolicy(cfg.Policy); err != nil {
+		return nil, err
+	}
+	if err := checkDeclaration(cfg.Declared); err != nil {
+		return nil, err
+	}
+	if cfg.Declared != nil {
+		d := *cfg.Declared
+		d.Guarantees = slices.Clone(d.Guarantees) // the host's, not the caller's to change later
+		cfg.Declared = &d
 	}
 	leases, err := leaseProviders(cfg.Leases)
 	if err != nil {
@@ -308,8 +329,77 @@ func (h *LocalHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) 
 	if spec.CgroupParent == "" && spec.Cgroup == "" {
 		spec.CgroupParent = h.cfg.CgroupParent
 	}
-	res, _, err := pick(spec)
+	_, box, hr, err := h.applyPolicy(ctx, IdentityFrom(ctx), spec, false)
+	if err != nil {
+		return Resolution{}, err
+	}
+	res, _, err := pick(box, hr)
 	return res, err
+}
+
+// applyPolicy is the host owner's policy on spec (policy.go), in its
+// order: the Filter (which may rewrite or refuse it), the rewrite checked
+// again like the caller's, then the named mounts as binds. It returns the
+// Spec as filtered (the box's record: Named, not their paths), the Spec the
+// box starts with (named mounts bound), and the rules the pick adds: the
+// Floor, which the Filter never saw, and the declaration. create makes the
+// keyed directories (Acquire; Resolve makes nothing).
+func (h *LocalHost) applyPolicy(ctx context.Context, who Identity, spec Spec, create bool) (Spec, Spec, *hostRules, error) {
+	pol := h.cfg.Policy
+	if pol.Filter != nil {
+		spec = cloneForFilter(spec)
+		if err := pol.Filter(ctx, who, &spec); err != nil {
+			return Spec{}, Spec{}, nil, &HostPolicyError{Rule: "Filter", Reason: "refused", Err: err}
+		}
+		if err := unbuiltSpec(spec); err != nil {
+			return Spec{}, Spec{}, nil, err
+		}
+		if spec.Workspace != nil {
+			if err := checkWorkspaceSpec(*spec.Workspace); err != nil {
+				return Spec{}, Spec{}, nil, err
+			}
+		}
+	}
+	box, verified, err := resolveNamed(pol, who.ID, spec, create)
+	if err != nil {
+		return Spec{}, Spec{}, nil, err
+	}
+	return spec, box, &hostRules{floor: pol.Floor, declared: h.cfg.Declared, verified: verified}, nil
+}
+
+// cloneForFilter copies what a Filter may change in place, so its rewrite
+// never reaches the caller's Spec (slices, maps, the Policy pointer).
+func cloneForFilter(s Spec) Spec {
+	s.Mounts = slices.Clone(s.Mounts)
+	s.Overlays = slices.Clone(s.Overlays)
+	s.Hide = slices.Clone(s.Hide)
+	s.Rules = slices.Clone(s.Rules)
+	s.HostPorts = slices.Clone(s.HostPorts)
+	s.Env = slices.Clone(s.Env)
+	s.Named = slices.Clone(s.Named)
+	s.MCP = slices.Clone(s.MCP)
+	s.Expose = slices.Clone(s.Expose)
+	s.Uses = slices.Clone(s.Uses)
+	s.Resources = slices.Clone(s.Resources)
+	s.SecretRefs = slices.Clone(s.SecretRefs)
+	if s.Labels != nil {
+		l := make(map[string]string, len(s.Labels))
+		for k, v := range s.Labels {
+			l[k] = v
+		}
+		s.Labels = l
+	}
+	if s.Policy != nil {
+		p := *s.Policy
+		p.Require, p.Prefer = slices.Clone(p.Require), slices.Clone(p.Prefer)
+		p.Providers, p.Accept = slices.Clone(p.Providers), slices.Clone(p.Accept)
+		s.Policy = &p
+	}
+	if s.Workspace != nil {
+		w := *s.Workspace
+		s.Workspace = &w
+	}
+	return s
 }
 
 // Acquire starts a box and returns its first handle.
@@ -326,7 +416,8 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 		return nil, Resolution{}, errors.New("isolation: LocalHostConfig.AgentPath is not set")
 	}
 	who := IdentityFrom(ctx)
-	if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Op: OpAcquire, Policy: spec.Policy, TargetLabels: spec.Labels}); err != nil {
+	asked := spec.Redacted()
+	if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Op: OpAcquire, Policy: spec.Policy, TargetLabels: spec.Labels, Spec: &asked}); err != nil {
 		return nil, Resolution{}, err
 	}
 	if err := h.refuseTainted(); err != nil {
@@ -335,11 +426,18 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	if spec.CgroupParent == "" && spec.Cgroup == "" {
 		spec.CgroupParent = h.cfg.CgroupParent // before pick: it decides limits.cgroup
 	}
-	res, fresh, err := pick(spec)
+	// The owner's policy: spec becomes the Filter's rewrite (the box's
+	// record), bound the same with its named mounts as binds (what starts).
+	spec, bound, hr, err := h.applyPolicy(ctx, who, spec, true)
+	if err != nil {
+		return nil, Resolution{}, err
+	}
+	res, fresh, err := pick(bound, hr)
 	if err != nil {
 		return nil, Resolution{}, err
 	}
 	spec.Kind = res.Kind
+	bound.Kind = res.Kind
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -352,7 +450,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	// The initial workspace's leases come FIRST, all or none: their
 	// mounts must be the box's binds (a running box takes no new one).
 	// Every failure from here gives them back, after the box is gone.
-	start := spec
+	start := bound
 	var held *heldGrants
 	if spec.Workspace != nil {
 		g, lerr := h.acquireLeases(ctx, id, *spec.Workspace)
@@ -372,7 +470,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 		}
 		// The box starts with them; its Spec (the recovery key, BoxInfo)
 		// stays the caller's: a fork's path is this box's, not a recipe.
-		start.Mounts = append(slices.Clone(spec.Mounts), grantMounts(g)...)
+		start.Mounts = append(slices.Clone(bound.Mounts), grantMounts(g)...)
 	}
 
 	st, err := driverOf(res.Kind).Start(ctx, start, h.cfg.AgentPath)
@@ -483,7 +581,7 @@ func (h *LocalHost) owns(ctx context.Context, b *localBox, op string) error {
 	}
 	return authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions,
 		Access{Who: who, Link: linkFrom(ctx), Op: o, Box: b.id, Target: op, Owner: b.owner, Sideways: sideways,
-			TargetLabels: b.spec.Labels, TargetGuarantees: b.pv.Guarantees})
+			TargetLabels: b.spec.Labels, TargetGuarantees: b.pv.Guarantees, TargetProvided: b.provided()})
 }
 
 func (h *LocalHost) List(ctx context.Context, opts ListOptions) ([]BoxInfo, error) {
@@ -713,7 +811,7 @@ func (h *LocalHost) Endpoints(ctx context.Context) ([]EndpointInfo, error) { ret
 func (h *LocalHost) Capacity(ctx context.Context) (Capacity, error) {
 	mi := meminfo()
 	return Capacity{Arch: runtime.GOARCH, OS: runtime.GOOS, Distro: hostDistro(), Cores: runtime.NumCPU(),
-		MemTotal: mi["MemTotal"], Kinds: Probes()}, nil
+		MemTotal: mi["MemTotal"], Kinds: h.probes()}, nil
 }
 
 func (h *LocalHost) Health(ctx context.Context) (Health, error) {

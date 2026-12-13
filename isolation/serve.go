@@ -46,6 +46,9 @@ type ServeConfig struct {
 	// Labels are the scope's box's labels (Access.TargetLabels).
 	Labels     map[string]string
 	Guarantees []Guarantee
+	// Provided is the scope's box's Provided, with provenance
+	// (Access.TargetProvided): nil when the server does not know it.
+	Provided   *Provided
 	Authorizer Authorizer
 	Decisions  *Decisions
 	// Events is the record access events are kept in (nil: none kept): it
@@ -121,7 +124,7 @@ func (s *server) gate(ctx context.Context, p *Peer, op, target string, extra fun
 		id = *s.who
 	}
 	a := Access{Who: id, Link: p.Identity, TargetLabels: s.cfg.Labels, Op: op, Box: s.cfg.Box, Target: target,
-		Owner: s.cfg.Owner, TargetGuarantees: s.cfg.Guarantees, Workspace: s.cfg.wsName}
+		Owner: s.cfg.Owner, TargetGuarantees: s.cfg.Guarantees, TargetProvided: s.cfg.Provided.copy(), Workspace: s.cfg.wsName}
 	a.Sideways = !s.owns(id)
 	unconfined := false
 	if s.cfg.Root && isRootOp(op) {

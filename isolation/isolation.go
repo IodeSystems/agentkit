@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"time"
 )
 
@@ -26,8 +28,10 @@ const (
 	KindLima Kind = "lima"
 	// KindSeatbelt: macOS sandbox-exec. Not Linux inside.
 	KindSeatbelt Kind = "seatbelt"
-	// KindHost: no isolation, the owner's explicit choice. Resolve never
-	// picks it unless Policy.Providers names it.
+	// KindHost: no isolation, the owner's explicit choice: the box agent as
+	// a plain child (hostdriver.go), claiming env.clean and what the host's
+	// Declaration says. Resolve never picks it unless a Spec's Kind, its
+	// Policy.Providers or the host owner's Floor.Providers names it.
 	KindHost Kind = "host"
 )
 
@@ -139,8 +143,9 @@ type Spec struct {
 	Resources []Resource `json:"resources,omitempty"`
 	// Named are mounts by NAME from the host owner's HostPolicy.Mounts,
 	// never by path: the owner decides what a name reaches and how it is
-	// keyed (shared, per owner, per label). Not built yet (design §6): any
-	// is ErrNotImplemented.
+	// keyed (shared, per owner, per label; policy.go). A name the host's
+	// policy does not have is refused, naming it; Command refuses any (a
+	// one-shot has no host). The box's record keeps the names, not paths.
 	Named []string `json:"named,omitempty"`
 	// SecretRefs are secrets for the box's lifetime, by reference: resolved
 	// at the first host agent toward the client that has a SecretResolver,
@@ -231,6 +236,19 @@ type Provided struct {
 	// Image is the digest that ran (docker), so a box's root filesystem is
 	// on its record.
 	Image string `json:"image,omitempty"`
+}
+
+// copy is p deep-copied (nil stays nil): what an Access carries, so an
+// Authorizer that changes it never reaches the record.
+func (p *Provided) copy() *Provided {
+	if p == nil {
+		return nil
+	}
+	c := *p
+	c.Guarantees = slices.Clone(p.Guarantees)
+	c.Provenance = maps.Clone(p.Provenance)
+	c.Basis = maps.Clone(p.Basis)
+	return &c
 }
 
 // BoxInfo is what a host says about one of its boxes. Spec is

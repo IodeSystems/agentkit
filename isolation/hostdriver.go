@@ -1,0 +1,228 @@
+package isolation
+
+// KindHost (design §7): no isolation, the owner's explicit choice. The box
+// agent runs as a plain child of the host agent, in a process group of its
+// own, with the Spec's environment and nothing else. That is the one wall
+// it has, so env.clean is the one guarantee it MEASURES (Probed); anything
+// more is what the deployment around the host stands behind
+// (LocalHostConfig.Declared: a raw host in a VM or a pod), claimed Declared
+// with its Basis, and meeting a Require only under Accept: [declared].
+//
+// It is never picked by ranking: only a Spec's Kind, a Policy's Providers,
+// or the host owner's Floor.Providers name it (guarantee.go). A Spec field
+// asking for a wall it does not have is refused, never quietly dropped: no
+// mounts, overlays, hidden directories, network rules, host ports, a
+// network other than the host's own, limits or a cgroup. Its box is
+// destroyed at release like every box; its CleanupReport checks nothing
+// (NotChecked: a process that left the group with setsid is out of reach,
+// and nothing here could say it is gone).
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+type hostDriver struct{}
+
+func init() { Register(hostDriver{}) }
+
+func (hostDriver) Kind() Kind { return KindHost }
+
+// Probe: always available (it needs nothing), and env.clean measured by
+// construction (exec.Cmd.Env is the Spec's alone).
+func (hostDriver) Probe() Probe {
+	gs := []Guarantee{GEnvClean}
+	return Probe{Kind: KindHost, Available: true, Implemented: true, Guarantees: gs, Provenance: probedAll(gs),
+		Version: runtime.GOOS, StartCost: 5 * time.Millisecond, Detail: map[string]string{"walls": "none"}}
+}
+
+// refuse is the first Spec field asking for a wall a plain child lacks.
+// Network "" is the host's own network, as the deployment around it has
+// it (so a declared net.policy is the deployment's); NetFull says so too.
+func (hostDriver) refuse(spec Spec) error {
+	no := func(field string) error {
+		return &UnavailableError{Kind: KindHost, Reason: "the host provider has no walls: Spec." + field + " cannot be applied"}
+	}
+	switch {
+	case len(spec.Mounts) > 0:
+		return no("Mounts")
+	case len(spec.Overlays) > 0:
+		return no("Overlays")
+	case len(spec.Hide) > 0:
+		return no("Hide")
+	case spec.Network != "" && spec.Network != NetFull:
+		return no("Network " + string(spec.Network) + " (the box is on the host's network)")
+	case len(spec.Rules) > 0:
+		return no("Rules")
+	case len(spec.HostPorts) > 0:
+		return no("HostPorts")
+	case !spec.Limits.IsZero():
+		return no("Limits")
+	case spec.Cgroup != "":
+		return no("Cgroup")
+	}
+	return nil
+}
+
+// cmd is the plain child: its argv, the environment env and nothing else,
+// in its own process group, at dir (the Tree, else /).
+func hostCmd(ctx context.Context, argv, env []string, dir string) (*exec.Cmd, error) {
+	for _, kv := range env {
+		if k, _, ok := strings.Cut(kv, "="); !ok || k == "" {
+			return nil, fmt.Errorf("isolation: env entry %q is not KEY=VALUE", redactKV(kv))
+		}
+	}
+	var cmd *exec.Cmd
+	if ctx != nil {
+		cmd = exec.CommandContext(ctx, argv[0], argv[1:]...)
+	} else {
+		cmd = exec.Command(argv[0], argv[1:]...)
+	}
+	cmd.Env = slices.Clone(env)
+	if cmd.Env == nil {
+		cmd.Env = []string{} // nil would inherit the host agent's
+	}
+	cmd.Dir = dir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return cmd, nil
+}
+
+func hostDir(dir, tree string) string {
+	if dir == "" {
+		dir = tree
+	}
+	if dir == "" {
+		dir = "/"
+	}
+	return dir
+}
+
+// killGroup SIGKILLs cmd's process group, while its leader is not reaped
+// (until then the kernel keeps the group's id from another).
+func killGroup(cmd *exec.Cmd, reaped func() bool) error {
+	if cmd.Process == nil || reaped() {
+		return nil
+	}
+	err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	if errors.Is(err, syscall.ESRCH) {
+		return nil
+	}
+	return err
+}
+
+func (d hostDriver) Command(ctx context.Context, spec Spec, ex ExecSpec) (*OneShot, error) {
+	if err := d.refuse(spec); err != nil {
+		return nil, err
+	}
+	if len(ex.Argv) == 0 || ex.Argv[0] == "" {
+		return nil, errors.New("isolation: no command")
+	}
+	env := append(append(append([]string(nil), spec.Env...), ex.Env...), ex.Secrets...)
+	cmd, err := hostCmd(ctx, ex.Argv, env, hostDir(ex.Dir, spec.Tree))
+	if err != nil {
+		return nil, err
+	}
+	reaped := func() bool { return cmd.ProcessState != nil }
+	cmd.Cancel = func() error { return killGroup(cmd, reaped) }
+	var once sync.Once
+	one := &OneShot{Cmd: cmd,
+		Kill:      func() error { return killGroup(cmd, reaped) },
+		Bootstrap: func() error { return nil }, // a plain child has no box to fail first
+	}
+	one.Release = func() (Usage, CleanupReport, error) {
+		once.Do(func() { _ = killGroup(cmd, reaped) })
+		return Usage{}, notChecked(""), nil
+	}
+	return one, nil
+}
+
+// Start runs `agentPath box` as the plain child; its stdio is the link.
+// Kill closes the link first (the agent kills what it started when it
+// reads EOF: its jobs are in groups of their own), gives it a moment, then
+// SIGKILLs the agent's group.
+func (d hostDriver) Start(ctx context.Context, spec Spec, agentPath string) (*Started, error) {
+	if agentPath == "" || !filepath.IsAbs(agentPath) {
+		return nil, fmt.Errorf("isolation: the box agent path %q is not absolute", agentPath)
+	}
+	if err := d.refuse(spec); err != nil {
+		return nil, err
+	}
+	if spec.Tree != "" {
+		if fi, err := os.Stat(spec.Tree); err != nil || !fi.IsDir() {
+			return nil, fmt.Errorf("isolation: tree %q is not a directory", spec.Tree)
+		}
+	}
+	cmd, err := hostCmd(nil, []string{agentPath, "box"}, spec.Env, hostDir("", spec.Tree))
+	if err != nil {
+		return nil, err
+	}
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		inR.Close()
+		inW.Close()
+		return nil, err
+	}
+	stderr := &tailBuf{max: 8 << 10}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, stderr
+	if err := cmd.Start(); err != nil {
+		inR.Close()
+		inW.Close()
+		outR.Close()
+		outW.Close()
+		return nil, &BootstrapError{Kind: KindHost, Exit: ExitBootstrap, Reason: err.Error()}
+	}
+	inR.Close()
+	outW.Close()
+	waited := make(chan struct{})
+	var werr error
+	go func() { werr = cmd.Wait(); close(waited) }()
+	reaped := func() bool {
+		select {
+		case <-waited:
+			return true
+		default:
+			return false
+		}
+	}
+	link := &pipeLink{r: outR, w: inW}
+	return &Started{
+		Link:     link,
+		Provided: provided(d.Probe()),
+		Wait:     func() error { <-waited; return werr },
+		Kill: func() error {
+			link.Close()
+			t := time.NewTimer(2 * time.Second)
+			defer t.Stop()
+			select {
+			case <-waited:
+				return nil
+			case <-t.C:
+				return killGroup(cmd, reaped)
+			}
+		},
+		Usage: func() (Usage, error) { return Usage{}, nil },
+		SetLimits: func(Limits) error {
+			return &UnavailableError{Kind: KindHost, Reason: "the host provider has no cgroup to set limits on"}
+		},
+		Release: func() (CleanupReport, error) {
+			_ = killGroup(cmd, reaped)
+			return notChecked(""), nil
+		},
+		Stderr:    stderr.String,
+		Bootstrap: func() error { return nil },
+	}, nil
+}
