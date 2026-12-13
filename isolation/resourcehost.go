@@ -71,6 +71,7 @@ type heldRes struct {
 	handle   ResourceHandle
 	facts    ResourceFacts // Secrets included: delivered into the box only
 	ready    bool
+	dataDir  string // the library's (resourcedata.go); "" none
 	acquired time.Time
 
 	// Under the box's res.mu:
@@ -409,6 +410,15 @@ func (h *LocalHost) makeResource(ctx context.Context, t resTarget, r Resource) (
 		req.Config = reg.Config
 		regName = r.Name
 	}
+	if req.Medium, err = dataMedium(r, prov); err != nil {
+		return nil, err
+	}
+	if req.Medium != "" {
+		if req.DataDir, err = h.makeDataDir(t, r, req.Key, req.Medium); err != nil {
+			return nil, err
+		}
+	}
+	gone := &heldRes{boxRun: r.Manifest != nil, dataDir: req.DataDir}
 	// A provider that can name its handle before Acquire runs (the
 	// manifest provider: its handle is the request) has it persisted
 	// first, so an Acquire killed midway, host and all, is a handle the
@@ -418,7 +428,8 @@ func (h *LocalHost) makeResource(ctx context.Context, t resTarget, r Resource) (
 	var pre ResourceHandle
 	if ph, ok := prov.(ResourcePreHandler); ok && r.Manifest == nil && h.state != nil {
 		pre = ph.PreHandle(req)
-		if err := h.state.put(t.id, t.owner, t.labels, resEntry{Name: r.Name, Reg: regName, Handle: pre, Phase: r.Phase}); err != nil {
+		if err := h.state.put(t.id, t.owner, t.labels, resEntry{Name: r.Name, Reg: regName, Handle: pre, Phase: r.Phase, DataDir: req.DataDir}); err != nil {
+			h.dropData(t.b, gone)
 			return nil, fmt.Errorf("isolation: resource %s: persist its handle: %w", r.Name, err)
 		}
 	}
@@ -433,9 +444,13 @@ func (h *LocalHost) makeResource(ctx context.Context, t resTarget, r Resource) (
 			}
 			_ = h.state.drop(t.id, r.Name)
 		}
+		// Destroyed, or never made (no handle to destroy): its data dir is
+		// the library's and goes too. One whose Destroy failed stays, with
+		// its Left entry, for the reaper or ClearTaint.
+		h.dropData(t.b, gone)
 		return nil, err
 	}
-	hr := &heldRes{name: r.Name, reg: regName, phase: r.Phase, prov: prov, boxRun: r.Manifest != nil, handle: hd, facts: facts,
+	hr := &heldRes{name: r.Name, reg: regName, phase: r.Phase, prov: prov, boxRun: r.Manifest != nil, handle: hd, facts: facts, dataDir: req.DataDir,
 		acquired: h.clk.Now(), ttl: ttl, onExpire: OnExpireTaint, grace: DefaultResourceGrace}
 	if reg != nil {
 		hr.maxTTL = reg.MaxTTL
@@ -459,6 +474,7 @@ func (h *LocalHost) makeResource(ctx context.Context, t resTarget, r Resource) (
 			return errors.Join(cause, fmt.Errorf("isolation: resource %s: destroy: %w", r.Name, derr))
 		}
 		_ = h.state.drop(t.id, r.Name)
+		h.dropData(t.b, hr)
 		return cause
 	}
 	if !hr.boxRun {
@@ -467,7 +483,7 @@ func (h *LocalHost) makeResource(ctx context.Context, t resTarget, r Resource) (
 		if h.state == nil {
 			return nil, destroy(fmt.Errorf("isolation: resource %s: no StateDir to persist its handle", r.Name))
 		}
-		if err := h.state.put(t.id, t.owner, t.labels, resEntry{Name: r.Name, Reg: regName, Handle: hd, Expires: hr.expires, Phase: r.Phase}); err != nil {
+		if err := h.state.put(t.id, t.owner, t.labels, resEntry{Name: r.Name, Reg: regName, Handle: hd, Expires: hr.expires, Phase: r.Phase, DataDir: hr.dataDir}); err != nil {
 			return nil, destroy(fmt.Errorf("isolation: resource %s: persist its handle: %w", r.Name, err))
 		}
 	}
@@ -637,6 +653,9 @@ func (h *LocalHost) finish(b *localBox, hr *heldRes, end func(context.Context, R
 		} else {
 			_ = h.state.drop(b.id, hr.name)
 		}
+	}
+	if !left {
+		h.dropData(b, hr)
 	}
 	b.res.mu.Lock()
 	if b.res.held[hr.name] == hr {
@@ -1181,6 +1200,7 @@ func (h *LocalHost) destroyPrestart(t resTarget, hs []*heldRes) error {
 			continue
 		}
 		_ = h.state.drop(t.id, hr.name)
+		h.dropData(nil, hr)
 		if hr.reg != "" {
 			h.heldFor(hr.reg, h.clk.Now().Sub(hr.acquired))
 		}
@@ -1227,7 +1247,7 @@ func (h *LocalHost) adoptPrestart(b *localBox, hs []*heldRes) {
 func (x *boxHandle) AcquireResource(ctx context.Context, name string, opts ResourceAcquireOptions) (ResourceFacts, error) {
 	b := x.b
 	params := opts.Params
-	r := Resource{Name: name, Params: params, TTL: opts.TTL, NoWait: opts.NoWait}
+	r := Resource{Name: name, Params: params, TTL: opts.TTL, NoWait: opts.NoWait, Medium: opts.Medium}
 	if err := checkName("resource", name); err != nil {
 		return ResourceFacts{}, err
 	}

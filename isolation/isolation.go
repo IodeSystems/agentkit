@@ -241,22 +241,37 @@ type Spec struct {
 	// RECOVERY KEY: an engine that lost a box's id finds it with Host.List.
 	Labels map[string]string `json:"labels,omitempty"`
 
-	// ScratchMax bounds the box's on-disk scratch (bwrap: its /tmp and
-	// overlay uppers; docker: its /tmp tmpfs), in bytes (scratch.go). 0:
-	// the host's LocalHostConfig.ScratchMax; negative: none. A bwrap box's
-	// is MEASURED by its LocalHost, which releases a box found over it
-	// (event disk.scratch-over); docker's is a hard tmpfs size. Command
-	// refuses one (no host samples it), and so does a lima box (its
-	// scratch is the guest's).
+	// ScratchMax bounds the box's scratch (bwrap: its /tmp and overlay
+	// uppers; docker: its /tmp), in bytes (scratch.go). 0: the host's
+	// LocalHostConfig.ScratchMax; negative: none. On disk (the default)
+	// it is MEASURED by the LocalHost, which releases a box found over it
+	// (event disk.scratch-over); a memory scratch (ScratchMedium) is a
+	// tmpfs of exactly this size, a hard limit. Command refuses a disk one
+	// (no host samples it), and so does a lima box (its disk scratch is
+	// the guest's); lima takes a memory one (the guest sizes its tmpfs).
 	ScratchMax int64 `json:"scratch_max,omitempty"`
 	// TmpfsMax is the size of each tmpfs the box gets ($HOME, /run, the
 	// hidden dirs, Spec.Hide; a docker box's /run/isolation), in RAM. 0:
 	// the host's LocalHostConfig.TmpfsMax, else min(ScratchMax, 1 GiB),
 	// else 1 GiB; negative: unsized.
 	TmpfsMax int64 `json:"tmpfs_max,omitempty"`
+	// ScratchMedium is where the box's /tmp (and overlay uppers) live
+	// (medium.go): "" or MediumDisk, the default, on disk as above;
+	// MediumMemory, a tmpfs of the box's own with a hard size (ScratchMax,
+	// else TmpfsMax), in RAM, gone with the box: ENOSPC at the size, and
+	// with Limits.MemoryMax the size must leave max(256 MiB, 10%) of it.
+	// bwrap and docker size it on the host, lima in the guest (guest
+	// RAM); host and landlock, a bwrap box with Overlays (bwrap cannot
+	// size a memory upper) and an unsized one are refused, never put on
+	// disk instead.
+	ScratchMedium Medium `json:"scratch_medium,omitempty"`
 	// scratchRoot is the host's ScratchDir, set by a LocalHost on the Spec
 	// a driver starts ("" = the default): never on the wire.
 	scratchRoot string
+	// hostTmp is a docker box's disk /tmp on the host (its Start sets it);
+	// "" keeps the container's tmpfs (a memory scratch, the driver's own
+	// probe boxes).
+	hostTmp string
 }
 
 // Redacted is s without what a listing must not show: Env, SecretRefs
@@ -392,6 +407,13 @@ type Usage struct {
 	// be measured NotMeasured says "gpu.memory" and GPUs is empty: never
 	// a 0 for unknown.
 	GPUs []GPUUsage `json:"gpus,omitempty"`
+	// Media is the box's bytes per medium (Box.Usage only; medium.go):
+	// disk, its on-disk scratch as walked now (bwrap, docker); memory,
+	// its cgroup's memory.stat shmem (the tmpfs and shm pages charged to
+	// it: its memory scratch, its /run, a memory workspace). NotMeasured
+	// (Prov "") where there is no such scratch or no memory cgroup. A
+	// memory named mount is the host's (Health.Media), never a box's.
+	Media map[Medium]Metric `json:"media,omitempty"`
 }
 
 // Capacity is what a host offers. Placement reads it; this package does not
@@ -436,6 +458,11 @@ type Health struct {
 	// lists is there with Missing set, and its UUID in GPUsMissing.
 	GPUs        []GPUState `json:"gpus,omitempty"`
 	GPUsMissing []string   `json:"gpus_missing,omitempty"`
+	// Media is the bytes the host's own stores hold per medium, at their
+	// last measure: every budgeted cache by its medium, a memory named
+	// mount's counted against the HOST (medium.go: its pages may still be
+	// charged to the zombie cgroup of the box that first wrote them).
+	Media map[Medium]int64 `json:"media,omitempty"`
 }
 
 // Host is one machine's isolations: capacity, then boxes. A host agent

@@ -283,6 +283,8 @@ type hostParams struct {
 	TTL    time.Duration     `json:"ttl,omitempty"`
 	NoWait bool              `json:"no_wait,omitempty"`
 	Extend time.Duration     `json:"extend,omitempty"`
+	// Medium is an acquire's data dir medium (ResourceAcquireOptions).
+	Medium Medium `json:"medium,omitempty"`
 }
 
 type openResult struct {
@@ -518,7 +520,7 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 		rctx := withLink(WithIdentity(ctx, hh.who), s.link)
 		switch method {
 		case "box.resource-acquire":
-			return hh.box.AcquireResource(rctx, in.Name, ResourceAcquireOptions{Params: in.Params, TTL: in.TTL, NoWait: in.NoWait})
+			return hh.box.AcquireResource(rctx, in.Name, ResourceAcquireOptions{Params: in.Params, TTL: in.TTL, NoWait: in.NoWait, Medium: in.Medium})
 		case "box.resource-release":
 			return nil, hh.box.ReleaseResource(rctx, in.Name, ResourceReleaseOptions{Force: in.Force})
 		case "box.resource-clean":
@@ -1150,7 +1152,7 @@ func (b *remoteBox) SetLimits(ctx context.Context, l Limits) error {
 // Secrets (they never cross a link to a client).
 func (b *remoteBox) AcquireResource(ctx context.Context, name string, opts ResourceAcquireOptions) (ResourceFacts, error) {
 	var out ResourceFacts
-	return out, b.hostCall(ctx, "box.resource-acquire", hostParams{Name: name, Params: opts.Params, TTL: opts.TTL, NoWait: opts.NoWait}, &out)
+	return out, b.hostCall(ctx, "box.resource-acquire", hostParams{Name: name, Params: opts.Params, TTL: opts.TTL, NoWait: opts.NoWait, Medium: opts.Medium}, &out)
 }
 func (b *remoteBox) ReleaseResource(ctx context.Context, name string, opts ResourceReleaseOptions) error {
 	return b.hostCall(ctx, "box.resource-release", hostParams{Name: name, Force: opts.Force}, nil)

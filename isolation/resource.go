@@ -115,6 +115,28 @@ type ResourceRequest struct {
 	Config map[string]any
 	// Params are the caller's, already checked against AllowParams.
 	Params map[string]string
+	// DataDir is the resource's own directory, made by the library on
+	// Medium before Acquire and removed after Release or Destroy, for a
+	// provider that asks for one (ResourceDataProvider, Manifest.DataDir);
+	// "" otherwise. A box manifest's is a path in the box.
+	DataDir string
+	Medium  Medium
+}
+
+// ResourceData is a provider's data directory declaration (medium.go).
+type ResourceData struct {
+	// Medium is the provider's default; "" is disk. The caller's
+	// Resource.Medium (ResourceAcquireOptions.Medium) overrides it.
+	Medium Medium
+	// DiskOnly refuses a caller's memory (a durable store).
+	DiskOnly bool
+}
+
+// ResourceDataProvider is an optional ResourceProvider method: the
+// provider wants a data directory, made by the library on a medium
+// (ResourceRequest.DataDir). ok false: none.
+type ResourceDataProvider interface {
+	DataDir() (d ResourceData, ok bool)
 }
 
 // ResourcePreHandler is an optional ResourceProvider method: the handle
@@ -258,6 +280,10 @@ type Resource struct {
 	NoWait bool `json:"no_wait,omitempty"`
 	// TTL 0 = the registration's DefaultTTL; capped at its MaxTTL.
 	TTL time.Duration `json:"ttl,omitempty"`
+	// Medium overrides the provider's data directory medium
+	// (ResourceData): refused when the provider is disk-only or wants no
+	// data dir, and memory is refused for a host provider (medium.go).
+	Medium Medium `json:"medium,omitempty"`
 }
 
 // Resource.Phase values.
@@ -323,6 +349,8 @@ type ResourceAcquireOptions struct {
 	// NoWait: at capacity, an *AtCapacityError at once instead of a place
 	// in the queue.
 	NoWait bool `json:"no_wait,omitempty"`
+	// Medium is as Resource.Medium.
+	Medium Medium `json:"medium,omitempty"`
 }
 
 // HeldResource is a resource a box holds, or is waiting for, as
@@ -424,6 +452,18 @@ type Manifest struct {
 	// environment plus these: the agent's own (perhaps a credential) never
 	// reaches a script by default.
 	Env []string `json:"env,omitempty"`
+	// DataDir asks the library for a data directory per acquire (verb
+	// input data_dir and medium, the same on every verb): on a host, made
+	// (0700) before acquire runs; in the box, placed on the medium's
+	// tmpfs or disk and made by the verb itself (mkdir -p: box code, in
+	// the box). Removed after release and destroy (resourcedata.go).
+	DataDir bool `json:"data_dir,omitempty"`
+	// DataMedium is the data dir's default medium ("" = disk); a caller's
+	// Resource.Medium overrides it unless DataDiskOnly.
+	DataMedium Medium `json:"data_medium,omitempty"`
+	// DataDiskOnly refuses memory (a durable store): a caller asking for
+	// it gets an error naming disk-only.
+	DataDiskOnly bool `json:"data_disk_only,omitempty"`
 }
 
 // The manifest's verbs.
@@ -486,6 +526,15 @@ func checkManifest(m Manifest) error {
 	}
 	if err := checkEnv("manifest env", m.Env); err != nil {
 		return err
+	}
+	if err := checkMedium("the manifest's DataMedium", m.DataMedium); err != nil {
+		return err
+	}
+	if !m.DataDir && (m.DataMedium != "" || m.DataDiskOnly) {
+		return errors.New("isolation: a manifest's DataMedium and DataDiskOnly need DataDir")
+	}
+	if m.DataDiskOnly && mediumOf(m.DataMedium) == MediumMemory {
+		return errors.New("isolation: a manifest cannot be DataDiskOnly with DataMedium memory")
 	}
 	return nil
 }

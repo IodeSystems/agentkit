@@ -7,8 +7,10 @@ package isolation
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -105,6 +107,14 @@ func (h *LocalHost) scratchFor(kind Kind, spec *Spec) error {
 		if spec.ScratchMax == 0 {
 			spec.ScratchMax = h.cfg.ScratchMax
 		}
+	case KindLima:
+		// A lima box's memory scratch is a tmpfs the guest's bwrap sizes
+		// (a hard size, in guest RAM); its disk scratch is not the
+		// host's to measure.
+		if mediumOf(spec.ScratchMedium) == MediumMemory {
+			break
+		}
+		fallthrough
 	default:
 		if spec.ScratchMax > 0 {
 			return &UnavailableError{Kind: kind, Reason: fmt.Sprintf("Spec.ScratchMax: a %s box's scratch is not the host's to measure or size (bwrap and docker bound it)", kind)}
@@ -114,7 +124,16 @@ func (h *LocalHost) scratchFor(kind Kind, spec *Spec) error {
 	if spec.ScratchMax < 0 {
 		spec.ScratchMax = 0
 	}
-	return nil
+	return checkSpecMedia(kind, *spec, h.cfg.Policy)
+}
+
+// diskScratchOf is a box's disk scratch in its own namespace: its /tmp
+// unless that is memory; "" for a kind with none.
+func diskScratchOf(kind Kind, spec Spec) string {
+	if mediumOf(spec.ScratchMedium) == MediumMemory {
+		return ""
+	}
+	return boxScratchOf(kind)
 }
 
 // watchScratch samples b's scratch every scratchEvery while it lives, and
@@ -159,7 +178,15 @@ func (h *LocalHost) diskHealth(hl *Health) {
 		return
 	}
 	hl.Disk = h.disk.usage()
+	hl.Media = h.disk.media()
 	hl.Warnings = append(hl.Warnings, diskWarnings(h.cfg)...)
+	if len(namedMemory(h.cfg.Policy, slices.Sorted(maps.Keys(h.cfg.Policy.Mounts)))) > 0 {
+		if rd, err := runtimeDir(); err != nil {
+			hl.Warnings = append(hl.Warnings, "memory named mounts: "+err.Error())
+		} else if rd.Linger != "yes" {
+			hl.Warnings = append(hl.Warnings, lingerHint)
+		}
+	}
 	if p := probeOf(KindBwrap); p.Available && !bwrapHasSize() {
 		hl.Warnings = append(hl.Warnings, "bwrap here has no --size: a bwrap box's $HOME and hidden dirs are UNSIZED tmpfs in RAM (TmpfsMax is not applied; bubblewrap 0.9+ has it)")
 	}
@@ -175,7 +202,7 @@ func oneShotDiskCheck(kind Kind, spec Spec) error {
 	if kind != KindBwrap {
 		return nil
 	}
-	if spec.ScratchMax > 0 {
+	if spec.ScratchMax > 0 && mediumOf(spec.ScratchMedium) != MediumMemory {
 		return &UnavailableError{Kind: KindBwrap, Reason: "Spec.ScratchMax: a one-shot has no host to measure its scratch (Host.Acquire a box; TmpfsMax applies here)"}
 	}
 	d := &diskManager{minPct: defaultFloorPct, statfs: oneShotStatfs, watch: []string{scratchRootOf(spec)}}
