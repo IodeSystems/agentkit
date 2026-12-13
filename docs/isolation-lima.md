@@ -120,6 +120,13 @@ b, _, err := h.Acquire(ctx, isolation.Spec{Kind: isolation.KindLima, Tree: "/Use
 - **Refused**: `HostPorts` (a box's loopback is the guest's, and nothing of
   the Mac's loopback reaches it: the egress table refuses
   `host.lima.internal`, which is a private address), `Image` (docker's).
+  The test that pins it is `TestALimaBoxOnARealInstance` (isolation/lima_test.go),
+  on a Mac with `ISOLATION_LIMA_INSTANCE=<inst>` and `ISOLATION_LIMA_AGENT=<guest
+  box-agent path>`: it listens on the Mac's 127.0.0.1, requires the GUEST to
+  reach it at host.lima.internal first (so a refusal is the box's, not a dead
+  path), then requires a NetNone and a NetEgress box to be refused. Run it
+  against an instance before an agent on macOS drives it: the Mac's loopback
+  is where a relay or a package proxy lives.
 - **Cgroups**: `CgroupParent` and `Cgroup` name the GUEST's cgroup tree.
   `SetLimits` is refused after start, and `Usage` is not measured: the cgroup
   is the guest's.
