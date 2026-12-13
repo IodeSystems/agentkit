@@ -9,7 +9,13 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"regexp"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/iodesystems/agentkit/securelink"
 )
 
 // Trust is what a host agent may ask for. Every call carries a Context
@@ -205,7 +211,20 @@ const (
 	KindRun     Kind = "run"
 	KindGrant   Kind = "grant"
 	KindEnroll  Kind = "enroll"  // a new host key
-	KindReplace Kind = "replace" // a new key for an enrolled host name: shown loudly
+	KindReplace Kind = "replace" // a new key (or names) for an enrolled host name: shown loudly
+	// KindSign is RESERVED: a signing request (product, file sha256,
+	// comment), iodesystems/trust's minisign signatures. Defined so the
+	// kinds are one list; nothing in this package files or decides one
+	// yet (open refuses it). Its planned shape (docs/trust.md):
+	//   - signed by a PER-PRODUCT key, never the trust key, which signs
+	//     grants and permits only;
+	//   - a Signers.For(product) hook, where a split-key product's signer
+	//     is a two-round session the person's device takes part in: an
+	//     interactive signer, not a plain crypto.Signer;
+	//   - per-product rules for what a comment may say;
+	//   - the minisign format, which needs BLAKE2b-512 (not in the stdlib:
+	//     about 200 lines of our own, later).
+	KindSign Kind = "sign"
 )
 
 // State is where a request is. The run states and their names are trust's
@@ -265,9 +284,10 @@ type Request struct {
 	ID    string `json:"id"`
 	Kind  Kind   `json:"kind"`
 	State State  `json:"state"`
-	// Host is who asked: the link's authenticated host.
-	Host HostRecord `json:"host"`
-	Ctx  Context    `json:"context"`
+	// Requester is who asked, as the embedder authenticated them: a host
+	// over a pinned link, or a token the embedder checked.
+	Requester Requester `json:"requester"`
+	Ctx       Context   `json:"context"`
 	// Askers is every asker merged into this request (a deduplicated run),
 	// the first included: each may watch it, and the person sees them all.
 	Askers     []Asker   `json:"askers,omitempty"`
@@ -316,10 +336,55 @@ type Request struct {
 
 // Asker is one asker of a request: its host (name and key) and context.
 type Asker struct {
-	Host string   `json:"host"`
-	Pub  [32]byte `json:"pub"`
-	Ctx  Context  `json:"context"`
+	Requester Requester `json:"requester"`
+	Ctx       Context   `json:"context"`
 }
+
+// RequesterKind is how a requester was authenticated.
+type RequesterKind string
+
+// RequesterKinds.
+const (
+	// RequesterHost: a securelink-pinned host (its static key is its
+	// identity). Only a host may claim a run or enroll.
+	RequesterHost RequesterKind = "host"
+	// RequesterToken: a bearer or proposer token the EMBEDDER checked
+	// (iodesystems/trust's `trust enroll` tokens). Never a host.
+	RequesterToken RequesterKind = "token"
+)
+
+// Requester is who asked. Limits, dedupe and visibility key on ID, and a
+// page shows Label, never a host the requester is not.
+type Requester struct {
+	Kind RequesterKind `json:"kind"`
+	// ID: a host's securelink.KeyID; a token's id as the embedder keeps it.
+	ID   string `json:"id"`
+	Name string `json:"name"` // a host's enrolled name; a token's name
+	// Host is the host's record (RequesterHost only).
+	Host *HostRecord `json:"host,omitempty"`
+}
+
+// HostRequester is host h as a requester.
+func HostRequester(h HostRecord) Requester {
+	hc := h
+	return Requester{Kind: RequesterHost, ID: securelink.KeyID(h.Pub[:]), Name: h.Name, Host: &hc}
+}
+
+// TokenRequester is a token the embedder authenticated, as a requester.
+func TokenRequester(id, name string) Requester {
+	return Requester{Kind: RequesterToken, ID: "token:" + id, Name: name}
+}
+
+// Label is the requester as a page shows it: "host: hz", "proposer: name".
+func (r Requester) Label() string {
+	if r.Kind == RequesterToken {
+		return "proposer: " + r.Name
+	}
+	return "host: " + r.Name
+}
+
+// owner reports whether the requester is an enrolled owner host.
+func (r Requester) owner() bool { return r.Kind == RequesterHost && r.Host != nil && r.Host.Owner }
 
 // Pending is a request that waits for a person: its id and page.
 type Pending struct {
@@ -327,54 +392,182 @@ type Pending struct {
 	URL string `json:"url"`
 }
 
-// checkContext validates the asker's context: it is shown to a person,
-// so it must not be able to lie about where a link goes. A link is http
-// or https with a host and no userinfo (https://trust.example@evil/ reads
-// as trust.example), and no label or URL holds spaces, backslashes,
-// control characters or bidi controls (which reorder what the person
-// reads). Rendering a link as "label (real host)" is RenderLink; opening
-// it with rel=noopener is the embedder's page's job.
-func checkContext(c Context) error {
-	for _, l := range c.Links {
-		if bad := badText(l.Label, false); bad != "" {
-			return fmt.Errorf("%w: link label %q: %s", ErrInvalid, l.Label, bad)
+// Context limits (iodesystems/trust's context.go): one ask must not be
+// able to put megabytes into the Store or onto a page.
+const (
+	MaxCtxName   = 80
+	MaxCtxHosts  = 6 // nesting depth: host, vm, box, ...
+	MaxCtxIPs    = 8 // per host
+	MaxCtxLinks  = 8
+	MaxLinkLabel = 80
+	MaxLinkURL   = 2048
+	MaxReason    = 1000 // characters (4 bytes each at most)
+	MaxCtxField  = 128  // Box, For, Exec
+	MaxRef       = 256
+)
+
+var ctxKindRE = regexp.MustCompile(`^[a-z][a-z0-9-]{0,23}$`)
+
+// printable: valid UTF-8 with no control characters, no non-ASCII spaces
+// and no bidi controls (newlines and tabs only when newlines).
+func printable(s string, newlines bool) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, c := range s {
+		if (c == '\n' || c == '\t') && newlines {
+			continue
 		}
-		if bad := badText(l.URL, true); bad != "" {
-			return fmt.Errorf("%w: link %q: %s", ErrInvalid, l.URL, bad)
-		}
-		u, err := url.Parse(l.URL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
-			return fmt.Errorf("%w: link %q: http or https, with a host and no userinfo", ErrInvalid, l.URL)
+		if unicode.IsControl(c) || c == '\u2028' || c == '\u2029' || c == '\u00a0' || c == '\u3000' || c == '\u2007' || c == '\u202f' || unicode.Is(unicode.Bidi_Control, c) {
+			return false
 		}
 	}
-	for _, t := range []string{c.Name, c.Box, c.For} {
-		if bad := badText(t, false); bad != "" && bad != "a space" {
-			return fmt.Errorf("%w: context %q: %s", ErrInvalid, t, bad)
-		}
-	}
-	for _, h := range c.Hosts {
-		if bad := badText(h.Kind+h.Name, true); bad != "" {
-			return fmt.Errorf("%w: context host %q: %s", ErrInvalid, h.Name, bad)
-		}
-	}
-	return nil
+	return true
 }
 
-// badText names what is wrong with s for a person to read, or "".
-func badText(s string, noSpace bool) string {
-	for _, r := range s {
-		switch {
-		case r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0):
-			return "a control character"
-		case r == '\\':
-			return "a backslash"
-		case noSpace && (r == ' ' || r == 0xa0 || r == 0x3000):
-			return "a space"
-		case (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) || r == 0x200e || r == 0x200f || r == 0x061c:
-			return "a bidi control"
+// ValidHostName: RFC 1123 labels, dot separated, 253 bytes at most.
+func ValidHostName(n string) bool {
+	if n == "" || len(n) > 253 {
+		return false
+	}
+	for _, l := range strings.Split(strings.TrimSuffix(n, "."), ".") {
+		if l == "" || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+			return false
+		}
+		for _, c := range l {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
 		}
 	}
-	return ""
+	return true
+}
+
+// checkLinkURL is u if it is an absolute http(s) URL with a host and no
+// user part (which could pass for the host: https://ci.example@evil.example).
+func checkLinkURL(u string) (*url.URL, error) {
+	if u == "" || len(u) > MaxLinkURL || !printable(u, false) || strings.ContainsAny(u, " \\") {
+		return nil, fmt.Errorf("an http or https URL of at most %d bytes, no spaces or backslashes", MaxLinkURL)
+	}
+	p, err := url.Parse(u)
+	if err != nil {
+		return nil, err
+	}
+	if s := strings.ToLower(p.Scheme); s != "http" && s != "https" {
+		return nil, fmt.Errorf("scheme %q: http or https only", p.Scheme)
+	}
+	if p.User != nil {
+		return nil, errors.New("no user@ part: it hides where the link goes")
+	}
+	h := p.Hostname()
+	if h == "" {
+		return nil, errors.New("no host")
+	}
+	if _, err := netip.ParseAddr(h); err != nil && !ValidHostName(h) {
+		return nil, fmt.Errorf("host %q: a host name or an IP address", h)
+	}
+	return p, nil
+}
+
+// checkLine is s trimmed, if it is one printable line of at most n bytes.
+// A control character anywhere (a trailing newline included) is refused,
+// not trimmed: what the requester sent is what a person reads.
+func checkLine(what, s string, n int) (string, error) {
+	raw := s
+	s = strings.TrimSpace(s)
+	if len(s) > n || !printable(raw, false) {
+		return "", fmt.Errorf("%w: %s: one line of at most %d bytes", ErrInvalid, what, n)
+	}
+	return s, nil
+}
+
+// CheckReason is a reason trimmed: optional free text, newlines allowed,
+// at most MaxReason characters.
+func CheckReason(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if utf8.RuneCountInString(s) > MaxReason || len(s) > 4*MaxReason || !printable(s, true) {
+		return "", fmt.Errorf("%w: reason: text of at most %d characters", ErrInvalid, MaxReason)
+	}
+	return s, nil
+}
+
+// checkContext validates the asker's context and returns its clean form
+// (trimmed, IPs canonical). It is shown to a person, so it must not be
+// able to lie about where a link goes: a link is http or https with a
+// host (a name or an address) and no userinfo, and no label or URL holds
+// spaces (URLs), backslashes, control characters or bidi controls (which
+// reorder what the person reads). RenderLink shows "label (real host)";
+// opening it with rel=noopener is the embedder's page's job. All of it is
+// the requester's claim: checked for shape, never for truth.
+func checkContext(c Context) (Context, error) {
+	var err error
+	out := Context{}
+	if out.Name, err = checkLine("context name", c.Name, MaxCtxName); err != nil {
+		return out, err
+	}
+	if out.Box, err = checkLine("context box", c.Box, MaxCtxField); err != nil {
+		return out, err
+	}
+	if out.For, err = checkLine("context for", c.For, MaxCtxField); err != nil {
+		return out, err
+	}
+	if len(c.Hosts) > MaxCtxHosts {
+		return out, fmt.Errorf("%w: context hosts: at most %d levels", ErrInvalid, MaxCtxHosts)
+	}
+	for i, h := range c.Hosts {
+		if !ValidHostName(h.Name) {
+			return out, fmt.Errorf("%w: context host %d: %q is not a host name", ErrInvalid, i+1, h.Name)
+		}
+		if h.Kind != "" && !ctxKindRE.MatchString(h.Kind) {
+			return out, fmt.Errorf("%w: context host %d: kind %q: lowercase letters, digits, dashes", ErrInvalid, i+1, h.Kind)
+		}
+		if len(h.IPs) > MaxCtxIPs {
+			return out, fmt.Errorf("%w: context host %d: at most %d IPs", ErrInvalid, i+1, MaxCtxIPs)
+		}
+		ch := HostRef{Kind: h.Kind, Name: h.Name}
+		for _, ip := range h.IPs {
+			if !ip.IsValid() || ip.Zone() != "" {
+				return out, fmt.Errorf("%w: context host %d: %v is not an IP address", ErrInvalid, i+1, ip)
+			}
+			ch.IPs = append(ch.IPs, ip.Unmap())
+		}
+		out.Hosts = append(out.Hosts, ch)
+	}
+	if len(c.Links) > MaxCtxLinks {
+		return out, fmt.Errorf("%w: context links: at most %d", ErrInvalid, MaxCtxLinks)
+	}
+	for i, l := range c.Links {
+		label := strings.TrimSpace(l.Label)
+		if label == "" || len(label) > MaxLinkLabel || !printable(l.Label, false) {
+			return out, fmt.Errorf("%w: context link %d: a label of 1..%d bytes, one line", ErrInvalid, i+1, MaxLinkLabel)
+		}
+		u, err := checkLinkURL(l.URL)
+		if err != nil {
+			return out, fmt.Errorf("%w: context link %d: %v", ErrInvalid, i+1, err)
+		}
+		out.Links = append(out.Links, Link{Label: label, URL: u.String()})
+	}
+	return out, nil
+}
+
+// innermostMatches reports whether the context's innermost host is host
+// (by name, or one of its IPs); true with no hosts in the context.
+func (c Context) innermostMatches(host string) bool {
+	if len(c.Hosts) == 0 {
+		return true
+	}
+	in := c.Hosts[len(c.Hosts)-1]
+	if strings.EqualFold(strings.TrimSuffix(in.Name, "."), strings.TrimSuffix(host, ".")) {
+		return true
+	}
+	if a, err := netip.ParseAddr(host); err == nil {
+		for _, ip := range in.IPs {
+			if ip == a.Unmap() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // RenderLink is a link as a page should show it: its label and, beside
@@ -392,17 +585,20 @@ func RenderLink(l Link) string {
 // is authenticated or signed, say so.
 func Explain(r Request) []string {
 	var out []string
-	if r.Run != nil && len(r.Ctx.Hosts) > 0 {
+	if r.Run != nil && !r.Ctx.innermostMatches(r.Run.Host) {
 		inner := r.Ctx.Hosts[len(r.Ctx.Hosts)-1]
-		if inner.Name != r.Run.Host {
-			out = append(out, fmt.Sprintf("the run is for host %s, but the requester's innermost claimed host is %s %s: only the run's host counts", r.Run.Host, inner.Kind, inner.Name))
-		}
+		out = append(out, fmt.Sprintf("the run is for host %s, but the requester's innermost claimed host is %s %s: only the run's host counts", r.Run.Host, inner.Kind, inner.Name))
 	}
 	if r.Ctx.For != "" {
-		out = append(out, fmt.Sprintf("for %q is %s's statement, not proof of who asked", r.Ctx.For, r.Host.Name))
+		out = append(out, fmt.Sprintf("for %q is %s's statement, not proof of who asked", r.Ctx.For, r.Requester.Label()))
 	}
 	if r.Kind == KindReplace && r.Enroll != nil {
-		out = append(out, fmt.Sprintf("REPLACEMENT: %s's key %s replaces %s", r.Enroll.Name, r.Enroll.Fingerprint(), r.Enroll.Previous))
+		out = append(out, fmt.Sprintf("REPLACEMENT: %s's key %s replaces %s; it answers to %s", r.Enroll.Name, r.Enroll.Fingerprint(),
+			r.Enroll.Previous, strings.Join(append([]string{r.Enroll.Name}, r.Enroll.Names...), ", ")))
+	}
+	if r.Kind == KindEnroll && r.Enroll != nil {
+		out = append(out, fmt.Sprintf("ENROLL %s, key %s: it will answer to %s, and claim runs for each", r.Enroll.Name, r.Enroll.Fingerprint(),
+			strings.Join(append([]string{r.Enroll.Name}, r.Enroll.Names...), ", ")))
 	}
 	return out
 }

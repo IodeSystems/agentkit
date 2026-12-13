@@ -205,14 +205,14 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 	if aerr != nil {
 		return nil, aerr
 	}
-	h := p.Host
+	who := HostRequester(p.Host)
 	if !p.Enrolled {
 		if !s.AllowEnroll {
 			// Unknown now: replaced, or removed, since the handshake.
 			return nil, fmt.Errorf("%w: this key is not enrolled", ErrUnknown)
 		}
 		// An unenrolled key (AllowEnroll) may enroll and follow that.
-		h = HostRecord{Name: "unenrolled " + securelink.Fingerprint(pub[:]), Pub: pub}
+		who = Requester{Kind: RequesterHost, ID: securelink.KeyID(pub[:]), Name: "unenrolled " + securelink.Fingerprint(pub[:]), Host: &HostRecord{Pub: pub}}
 		switch method {
 		case mHostEnroll, mRequestStatus, mRequestWait, mTrustKeys:
 		default:
@@ -227,28 +227,28 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 		if err != nil {
 			return nil, err
 		}
-		v, pd, err := a.AskSecret(ctx, h, q.Ask, q.Request)
+		v, pd, err := a.AskSecret(ctx, who, q.Ask, q.Request)
 		return answer(v, pd, err)
 	case mPermitAsk:
 		q, err := decode[askParams[PermitAsk]](raw)
 		if err != nil {
 			return nil, err
 		}
-		v, pd, err := a.AskPermit(ctx, h, q.Ask, q.Request)
+		v, pd, err := a.AskPermit(ctx, who, q.Ask, q.Request)
 		return answer(v, pd, err)
 	case mGrantAsk:
 		q, err := decode[askParams[GrantAsk]](raw)
 		if err != nil {
 			return nil, err
 		}
-		v, pd, err := a.AskGrant(ctx, h, q.Ask, q.Request)
+		v, pd, err := a.AskGrant(ctx, who, q.Ask, q.Request)
 		return answer(v, pd, err)
 	case mRunRequest:
 		q, err := decode[LiftAsk](raw)
 		if err != nil {
 			return nil, err
 		}
-		r, err := a.RequestRun(ctx, h, q)
+		r, err := a.RequestRun(ctx, who, q)
 		if err != nil {
 			return nil, err
 		}
@@ -258,7 +258,7 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 		if err != nil {
 			return nil, err
 		}
-		r, err := a.Status(ctx, h, q.ID)
+		r, err := a.Status(ctx, who, q.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -268,7 +268,7 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 		if err != nil {
 			return nil, err
 		}
-		r, err := a.Wait(ctx, h, q.ID, q.From, time.Duration(q.WithinMS)*time.Millisecond)
+		r, err := a.Wait(ctx, who, q.ID, q.From, time.Duration(q.WithinMS)*time.Millisecond)
 		if err != nil {
 			return nil, err
 		}
@@ -278,13 +278,13 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 		if err != nil {
 			return nil, err
 		}
-		return a.ClaimRun(ctx, h, q.ID)
+		return a.ClaimRun(ctx, p.Host, q.ID)
 	case mRunReport:
 		q, err := decode[reportParams](raw)
 		if err != nil {
 			return nil, err
 		}
-		return struct{}{}, a.ReportRun(ctx, h, q.ID, q.Token, q.Result)
+		return struct{}{}, a.ReportRun(ctx, p.Host, q.ID, q.Token, q.Result)
 	case mHostEnroll:
 		q, err := decode[enrollParams](raw)
 		if err != nil {
@@ -293,13 +293,14 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 		if p.Enrolled && !q.Replace {
 			return nil, fmt.Errorf("%w: this key is enrolled already", ErrConflict)
 		}
-		r, err := a.Enroll(ctx, HostRecord{Name: q.Name, Names: q.Names, Pub: pub}, q.Replace)
+		// The key is the link's, never the body's.
+		r, err := a.Enroll(ctx, pub, q.Name, q.Names, q.Replace)
 		if err != nil {
 			return nil, err
 		}
 		return a.View(r), nil
 	case mRequestList:
-		if !h.Owner {
+		if !who.owner() {
 			return nil, fmt.Errorf("%w: %s is for the owner", ErrForbidden, method)
 		}
 		q, err := decode[listParams](raw)

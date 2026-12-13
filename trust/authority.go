@@ -23,6 +23,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/iodesystems/agentkit/securelink"
 )
 
 // Limits and lifetimes.
@@ -31,6 +33,10 @@ const (
 	// (wire §9): a box can use up its host's slots, which is denial of
 	// service only.
 	MaxWaitingPerHost = 8
+	// MaxPendingEnrolls bounds pending enroll and replace requests across
+	// ALL requesters: a key is free to make, so a per-key count would let
+	// N fresh keys file N requests.
+	MaxPendingEnrolls = 3
 	// PendingTTL is how long a request waits for a person.
 	PendingTTL = 30 * time.Minute
 	// GrantTTL is how long an approved run's grant is valid (trust's 10m).
@@ -126,7 +132,7 @@ func (a *Authority) signal(id string) {
 }
 
 func (a *Authority) audit(ctx context.Context, r Request, action string, d *Decision) {
-	e := Event{RequestID: r.ID, Kind: r.Kind, Action: action, Host: r.Host, Box: r.Ctx.Box, For: r.Ctx.For,
+	e := Event{RequestID: r.ID, Kind: r.Kind, Action: action, Requester: r.Requester, Box: r.Ctx.Box, For: r.Ctx.For,
 		Ref: r.Ref, Aud: r.Aud, Path: r.Path, Time: a.now()}
 	if d != nil {
 		e.Verdict, e.Reason, e.Narrowed, e.By = d.Verdict, d.Reason, d.Narrowed, d.By
@@ -225,7 +231,10 @@ func sameAsk(a, b Request) bool {
 		return x.Host == y.Host && x.RunAs == y.RunAs && x.ScriptSHA256 == y.ScriptSHA256 &&
 			sameStrings(x.Args, y.Args) && sameStrings(x.Secrets, y.Secrets)
 	}
-	if a.Host.Pub != b.Host.Pub || a.Ctx.Box != b.Ctx.Box || a.Ctx.For != b.Ctx.For {
+	if a.Kind == KindEnroll || a.Kind == KindReplace {
+		return a.Enroll.Name == b.Enroll.Name && a.Enroll.Pub == b.Enroll.Pub && slices.Equal(a.Enroll.Names, b.Enroll.Names)
+	}
+	if a.Requester.ID != b.Requester.ID || a.Ctx.Box != b.Ctx.Box || a.Ctx.For != b.Ctx.For {
 		return false
 	}
 	switch a.Kind {
@@ -239,21 +248,36 @@ func sameAsk(a, b Request) bool {
 	return false
 }
 
-// open files r for host h: refused unasked, answered by a standing
-// policy, merged into an identical waiting one, or created and shown to a
-// person. The returned request is pending, or already decided.
-func (a *Authority) open(ctx context.Context, h HostRecord, r Request) (Request, error) {
+// errMerge is CreateIf's check saying "merge into this one instead".
+type errMerge struct{ id string }
+
+func (e errMerge) Error() string { return "trust: merge into " + e.id }
+
+// open files r for who: refused unasked, answered by a standing policy,
+// merged into an identical waiting one, or created and shown to a person.
+// The returned request is pending, or already decided.
+func (a *Authority) open(ctx context.Context, who Requester, r Request) (Request, error) {
+	if who.ID == "" || (who.Kind != RequesterHost && who.Kind != RequesterToken) {
+		return r, fmt.Errorf("%w: no requester", ErrInvalid)
+	}
+	if r.Kind == KindSign {
+		return r, fmt.Errorf("%w: signing requests are reserved, not served by this package yet", ErrInvalid)
+	}
 	now := a.now()
-	r.ID, r.State, r.Host, r.Created, r.Expires = randomHex(16), StatePending, h, now, now.Add(PendingTTL)
-	r.Askers = []Asker{{Host: h.Name, Pub: h.Pub, Ctx: r.Ctx}}
-	if err := checkContext(r.Ctx); err != nil {
+	r.ID, r.State, r.Requester, r.Created, r.Expires = randomHex(16), StatePending, who, now, now.Add(PendingTTL)
+	var err error
+	if r.Ctx, err = checkContext(r.Ctx); err != nil {
 		return r, err
 	}
+	if r.Reason, err = CheckReason(r.Reason); err != nil {
+		return r, err
+	}
+	r.Askers = []Asker{{Requester: who, Ctx: r.Ctx}}
 	if r.ResubmitOf != "" {
 		prev, err := a.get(ctx, r.ResubmitOf)
 		// The SAME requester (not a merged asker of a shared run): one
-		// host cannot refine, and so reopen, another's denied request.
-		if err != nil || prev.State != StateResubmit || prev.Kind != r.Kind || prev.Host.Pub != h.Pub {
+		// requester cannot refine, and so reopen, another's denied request.
+		if err != nil || prev.State != StateResubmit || prev.Kind != r.Kind || prev.Requester.ID != who.ID {
 			return r, fmt.Errorf("%w: resubmit_of %s: not a request of yours denied for refining", ErrInvalid, r.ResubmitOf)
 		}
 	}
@@ -261,63 +285,100 @@ func (a *Authority) open(ctx context.Context, h HostRecord, r Request) (Request,
 		a.audit(ctx, r, "refused", &Decision{Verdict: Deny, Reason: err.Error(), By: "policy"})
 		return r, &Denied{Reason: err.Error()}
 	}
-	if d, ok := a.h.Policy.Standing(ctx, r); ok {
-		if d.By == "" {
-			d.By = "policy"
-		}
-		if err := a.h.Store.Create(ctx, r); err != nil {
-			return r, err
-		}
-		a.audit(ctx, r, "asked", nil)
-		if err := a.decide(ctx, r.ID, d, "standing"); err != nil {
-			return r, err
-		}
-		return a.get(ctx, r.ID)
-	}
-	waiting, err := a.h.Store.List(ctx, Filter{State: StatePending})
-	if err != nil {
-		return r, err
-	}
-	mine := 0
-	for _, w := range waiting {
-		if settle(&w, now) {
-			continue // expired: the next read persists it
-		}
-		if sameAsk(w, r) {
-			merged := w
-			err := a.h.Store.Update(ctx, w.ID, func(cur *Request) error {
-				if cur.State != StatePending {
-					return ErrConflict
-				}
-				if !cur.visibleTo(h) {
-					cur.Askers = append(cur.Askers, Asker{Host: h.Name, Pub: h.Pub, Ctx: r.Ctx})
-				}
-				merged = *cur
-				return nil
-			})
-			if err == nil {
-				a.audit(ctx, merged, "merged", nil)
-				return merged, nil
+	// A standing policy never enrolls: a new key, or new names, always
+	// reach a person, whatever the embedder's Policy says.
+	if r.Kind != KindEnroll && r.Kind != KindReplace {
+		if d, ok := a.h.Policy.Standing(ctx, r); ok {
+			if d.By == "" {
+				d.By = "policy"
 			}
-			if !errors.Is(err, ErrConflict) {
+			if err := a.h.Store.CreateIf(ctx, r, nil); err != nil {
 				return r, err
 			}
-		}
-		if w.Host.Pub == h.Pub {
-			mine++
+			a.audit(ctx, r, "asked", nil)
+			if err := a.decide(ctx, r.ID, d, "standing"); err != nil {
+				return r, err
+			}
+			return a.get(ctx, r.ID)
 		}
 	}
-	if mine >= MaxWaitingPerHost {
-		return r, fmt.Errorf("%w: %d waiting from %s", ErrTooMany, mine, h.Name)
-	}
-	if err := a.h.Store.Create(ctx, r); err != nil {
-		return r, err
+	for attempt := 0; ; attempt++ {
+		err := a.h.Store.CreateIf(ctx, r, func(pending []Request) error {
+			mine, enrolls := 0, 0
+			for _, w := range pending {
+				if settle(&w, now) {
+					continue // expired: the next read persists it
+				}
+				if sameAsk(w, r) {
+					return errMerge{w.ID}
+				}
+				isEnroll := w.Kind == KindEnroll || w.Kind == KindReplace
+				if isEnroll {
+					enrolls++
+				}
+				if isEnroll && r.Enroll != nil && w.Enroll.Name == r.Enroll.Name {
+					return fmt.Errorf("%w: an enrollment of %s is waiting already", ErrConflict, r.Enroll.Name)
+				}
+				if w.Requester.ID == who.ID {
+					mine++
+				}
+			}
+			if mine >= MaxWaitingPerHost {
+				return fmt.Errorf("%w: %d waiting from %s", ErrTooMany, mine, who.Label())
+			}
+			if r.Enroll != nil && enrolls >= MaxPendingEnrolls {
+				return fmt.Errorf("%w: %d enrollments waiting", ErrTooMany, enrolls)
+			}
+			return nil
+		})
+		var m errMerge
+		if errors.As(err, &m) {
+			merged, err := a.merge(ctx, m.id, who, r.Ctx)
+			if errors.Is(err, ErrConflict) && attempt < 3 {
+				continue // decided meanwhile: ask afresh
+			}
+			return merged, err
+		}
+		if err != nil {
+			return r, err
+		}
+		break
 	}
 	a.audit(ctx, r, "asked", nil)
 	if err := a.h.Approver.Notify(ctx, r); err != nil {
+		// Nobody was told: the request must not hold a slot or wait for a
+		// decision that cannot come.
+		_ = a.h.Store.Update(ctx, r.ID, func(cur *Request) error {
+			if cur.State == StatePending {
+				cur.State, cur.Ended = StateExpired, a.now()
+			}
+			return nil
+		})
+		a.signal(r.ID)
+		a.audit(ctx, r, "unnotified", &Decision{Reason: err.Error()})
 		return r, fmt.Errorf("trust: the approver could not be told: %w", err)
 	}
 	return a.get(ctx, r.ID)
+}
+
+// merge adds who to waiting request id's askers.
+func (a *Authority) merge(ctx context.Context, id string, who Requester, c Context) (Request, error) {
+	var merged Request
+	err := a.h.Store.Update(ctx, id, func(cur *Request) error {
+		if cur.State != StatePending {
+			return ErrConflict
+		}
+		if !cur.visibleTo(who) {
+			cur.Askers = append(cur.Askers, Asker{Requester: who, Ctx: c})
+		}
+		merged = *cur
+		return nil
+	})
+	if err != nil {
+		return merged, err
+	}
+	a.audit(ctx, merged, "merged", nil)
+	return merged, nil
 }
 
 // granted is the approved value of dimension dim, or def.
@@ -330,13 +391,13 @@ func (r Request) granted(dim, def string) string {
 	return def
 }
 
-// visibleTo reports whether h asked r (or was merged into it).
-func (r Request) visibleTo(h HostRecord) bool {
-	if r.Host.Pub == h.Pub {
+// visibleTo reports whether who asked r (or was merged into it).
+func (r Request) visibleTo(who Requester) bool {
+	if r.Requester.ID == who.ID {
 		return true
 	}
 	for _, x := range r.Askers {
-		if x.Pub == h.Pub {
+		if x.Requester.ID == who.ID {
 			return true
 		}
 	}
@@ -387,7 +448,7 @@ func (a *Authority) decide(ctx context.Context, id string, d Decision, action st
 		if err := checkNarrowing(r.asked(), d.Narrowed); err != nil {
 			return err
 		}
-		if d.Verdict == Approve && action != "standing" && !d.Fresh && a.h.Policy.FreshRequired(ctx, *r) {
+		if d.Verdict == Approve && action != "standing" && !d.Fresh && a.h.Policy.NeedsFresh(ctx, *r) {
 			return fmt.Errorf("%w: %s", ErrNeedFresh, id)
 		}
 		r.Decision, r.Decided = &d, now
@@ -413,6 +474,11 @@ func (a *Authority) decide(ctx context.Context, id string, d Decision, action st
 				}
 				r.GrantCanon, r.GrantSig, r.GrantExpires = canon, sig, now.Add(GrantTTL)
 			case KindEnroll, KindReplace:
+				// Re-checked NOW: a stale request must not enroll a name or
+				// key taken since, nor replace a key that changed since.
+				if err := a.checkEnroll(ctx, *r.Enroll, r.Kind == KindReplace); err != nil {
+					return err
+				}
 				r.State, r.Ended = StateClaimed, now // the Put below is the whole effect
 			}
 		}
@@ -432,7 +498,7 @@ func (a *Authority) decide(ctx context.Context, id string, d Decision, action st
 		switch out.Kind {
 		case KindEnroll, KindReplace:
 			rec := *out.Enroll
-			rec.Enrolled = a.now()
+			rec.Enrolled, rec.Owner = a.now(), false
 			if err := a.h.Hosts.Put(ctx, rec); err != nil {
 				return fmt.Errorf("trust: storing the host: %w", err)
 			}
@@ -448,17 +514,17 @@ func (a *Authority) decide(ctx context.Context, id string, d Decision, action st
 
 // ── claiming an approval (secret, permit, grant) ──
 
-// claim is the follow-up: request id must be h's, ask the same as want
+// claim is the follow-up: request id must be who's, ask the same as want
 // (else ErrConflict: an approval for one ask never claims another), be
 // approved and unclaimed; it becomes claimed, once.
-func (a *Authority) claim(ctx context.Context, h HostRecord, id string, want Request) (Request, error) {
+func (a *Authority) claim(ctx context.Context, who Requester, id string, want Request) (Request, error) {
 	var out Request
 	err := a.h.Store.Update(ctx, id, func(r *Request) error {
-		if r.Host.Pub != h.Pub {
+		if r.Requester.ID != who.ID {
 			return ErrNotFound // not yours: as if absent
 		}
 		probe := want
-		probe.Host = h
+		probe.Requester = who
 		if !sameAsk(*r, probe) {
 			return fmt.Errorf("%w: the follow-up does not match request %s", ErrConflict, id)
 		}
@@ -503,11 +569,14 @@ func (a *Authority) outcome(r Request) (Pending, error) {
 
 // ask is the shared shape of AskSecret, AskPermit and AskGrant: open (or
 // follow up on request), and once claimed, fulfil.
-func (a *Authority) ask(ctx context.Context, h HostRecord, want Request, request string) (Request, Pending, error) {
+func (a *Authority) ask(ctx context.Context, who Requester, want Request, request string) (Request, Pending, error) {
 	var r Request
 	var err error
+	if want.Ctx, err = checkContext(want.Ctx); err != nil {
+		return r, Pending{}, err
+	}
 	if request == "" {
-		if r, err = a.open(ctx, h, want); err != nil {
+		if r, err = a.open(ctx, who, want); err != nil {
 			return r, Pending{}, err
 		}
 		if r.State == StatePending {
@@ -515,7 +584,7 @@ func (a *Authority) ask(ctx context.Context, h HostRecord, want Request, request
 		}
 		request = r.ID
 	}
-	r, err = a.claim(ctx, h, request, want)
+	r, err = a.claim(ctx, who, request, want)
 	if err != nil {
 		return r, Pending{}, err
 	}
@@ -530,15 +599,15 @@ func (a *Authority) ask(ctx context.Context, h HostRecord, want Request, request
 // AskSecret asks for a secret for host h, or, with request, claims the
 // approved one. A Pending with an ID means wait (Wait) and ask again with
 // the same q and that id.
-func (a *Authority) AskSecret(ctx context.Context, h HostRecord, q SecretAsk, request string) (Secret, Pending, error) {
-	if q.Ref == "" {
-		return Secret{}, Pending{}, fmt.Errorf("%w: a secret ask needs a ref", ErrInvalid)
+func (a *Authority) AskSecret(ctx context.Context, who Requester, q SecretAsk, request string) (Secret, Pending, error) {
+	if q.Ref == "" || len(q.Ref) > MaxRef || !printable(q.Ref, false) || len(q.Exec) > MaxCtxField || !printable(q.Exec, false) {
+		return Secret{}, Pending{}, fmt.Errorf("%w: a secret ask needs a ref of at most %d bytes (and an exec of at most %d)", ErrInvalid, MaxRef, MaxCtxField)
 	}
-	r, p, err := a.ask(ctx, h, Request{Kind: KindSecret, Ref: q.Ref, Exec: q.Exec, Ctx: q.Ctx}, request)
+	r, p, err := a.ask(ctx, who, Request{Kind: KindSecret, Ref: q.Ref, Exec: q.Exec, Ctx: q.Ctx}, request)
 	if err != nil || p.ID != "" {
 		return Secret{}, p, err
 	}
-	vals, exp, err := a.h.Secrets.Get(ctx, r.Ref, h, r.Ctx.Box)
+	vals, exp, err := a.h.Secrets.Get(ctx, r.Ref, who, r.Ctx.Box)
 	if err != nil {
 		return Secret{}, Pending{}, fmt.Errorf("trust: secret %s: %w", r.Ref, err)
 	}
@@ -546,7 +615,7 @@ func (a *Authority) AskSecret(ctx context.Context, h HostRecord, q SecretAsk, re
 }
 
 // AskPermit asks for a permit for host h (see AskSecret for request).
-func (a *Authority) AskPermit(ctx context.Context, h HostRecord, q PermitAsk, request string) (Permit, Pending, error) {
+func (a *Authority) AskPermit(ctx context.Context, who Requester, q PermitAsk, request string) (Permit, Pending, error) {
 	aud, err := NormalizeAud(q.Aud)
 	if err != nil {
 		return Permit{}, Pending{}, err
@@ -560,7 +629,7 @@ func (a *Authority) AskPermit(ctx context.Context, h HostRecord, q PermitAsk, re
 	if q.TTL <= 0 || q.TTL > MaxPermitTTL {
 		return Permit{}, Pending{}, fmt.Errorf("%w: ttl %v: 0 < ttl <= %v", ErrInvalid, q.TTL, MaxPermitTTL)
 	}
-	r, p, err := a.ask(ctx, h, Request{Kind: KindPermit, Aud: aud, Method: q.Method, Path: q.Path, TTL: q.TTL, Ctx: q.Ctx}, request)
+	r, p, err := a.ask(ctx, who, Request{Kind: KindPermit, Aud: aud, Method: q.Method, Path: q.Path, TTL: q.TTL, Ctx: q.Ctx}, request)
 	if err != nil || p.ID != "" {
 		return Permit{}, p, err
 	}
@@ -584,19 +653,19 @@ func (a *Authority) AskPermit(ctx context.Context, h HostRecord, q PermitAsk, re
 
 // AskGrant asks for a profile grant for host h (see AskSecret for
 // request).
-func (a *Authority) AskGrant(ctx context.Context, h HostRecord, q GrantAsk, request string) (Grant, Pending, error) {
-	if len(q.Diff) == 0 || q.Expiry <= 0 {
+func (a *Authority) AskGrant(ctx context.Context, who Requester, q GrantAsk, request string) (Grant, Pending, error) {
+	if len(q.Diff) == 0 || len(q.Diff) > 64 || q.Expiry <= 0 {
 		return Grant{}, Pending{}, fmt.Errorf("%w: a grant ask needs a diff and an expiry", ErrInvalid)
 	}
 	diff := make([]Change, len(q.Diff))
 	for i, c := range q.Diff {
-		if c.Dimension == "" || c.Dimension == "ttl" || c.Kind == "" {
+		if c.Dimension == "" || c.Dimension == "ttl" || c.Kind == "" || len(c.Dimension)+len(c.Ask) > MaxRef || !printable(c.Dimension+c.Ask, false) {
 			return Grant{}, Pending{}, fmt.Errorf("%w: change %d: a dimension (not ttl) and a kind", ErrInvalid, i)
 		}
 		c.Approved = ""
 		diff[i] = c
 	}
-	r, p, err := a.ask(ctx, h, Request{Kind: KindGrant, Diff: diff, Expiry: q.Expiry, Reason: q.Reason, ResubmitOf: q.ResubmitOf, Ctx: q.Ctx}, request)
+	r, p, err := a.ask(ctx, who, Request{Kind: KindGrant, Diff: diff, Expiry: q.Expiry, Reason: q.Reason, ResubmitOf: q.ResubmitOf, Ctx: q.Ctx}, request)
 	if err != nil || p.ID != "" {
 		return Grant{}, p, err
 	}
@@ -615,10 +684,10 @@ func (a *Authority) AskGrant(ctx context.Context, h HostRecord, q GrantAsk, requ
 
 // ── runs ──
 
-// RequestRun files a run request for host h (or merges it into an
+// RequestRun files a run request for who (or merges it into an
 // identical waiting one, whoever asked: every asker is listed). It
 // returns at once; Wait follows it.
-func (a *Authority) RequestRun(ctx context.Context, h HostRecord, q LiftAsk) (Request, error) {
+func (a *Authority) RequestRun(ctx context.Context, who Requester, q LiftAsk) (Request, error) {
 	if q.Args == nil {
 		q.Args = []string{}
 	}
@@ -628,17 +697,17 @@ func (a *Authority) RequestRun(ctx context.Context, h HostRecord, q LiftAsk) (Re
 	if err := CheckRunFields(q.Script, q.Host, q.RunAs, q.Args, q.Secrets); err != nil {
 		return Request{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
-	return a.open(ctx, h, Request{Kind: KindRun, Reason: q.Reason, ResubmitOf: q.ResubmitOf, Ctx: q.Ctx,
+	return a.open(ctx, who, Request{Kind: KindRun, Reason: q.Reason, ResubmitOf: q.ResubmitOf, Ctx: q.Ctx,
 		Run: &RunSpec{Host: q.Host, RunAs: q.RunAs, Script: q.Script, ScriptSHA256: ScriptSHA256(q.Script), Args: q.Args, Secrets: q.Secrets}})
 }
 
-// Status is request id as host h may see it.
-func (a *Authority) Status(ctx context.Context, h HostRecord, id string) (Request, error) {
+// Status is request id as who may see it.
+func (a *Authority) Status(ctx context.Context, who Requester, id string) (Request, error) {
 	r, err := a.get(ctx, id)
 	if err != nil {
 		return r, err
 	}
-	if !h.Owner && !r.visibleTo(h) {
+	if !who.owner() && !r.visibleTo(who) {
 		return Request{}, ErrNotFound
 	}
 	return r, nil
@@ -646,7 +715,7 @@ func (a *Authority) Status(ctx context.Context, h HostRecord, id string) (Reques
 
 // Wait blocks until request id is no longer in state from, or max passes
 // (at most MaxWait; 0 is MaxWait), or ctx ends, and returns it as it is.
-func (a *Authority) Wait(ctx context.Context, h HostRecord, id string, from State, within time.Duration) (Request, error) {
+func (a *Authority) Wait(ctx context.Context, who Requester, id string, from State, within time.Duration) (Request, error) {
 	if within <= 0 || within > MaxWait {
 		within = MaxWait
 	}
@@ -654,24 +723,33 @@ func (a *Authority) Wait(ctx context.Context, h HostRecord, id string, from Stat
 	defer t.Stop()
 	for {
 		ch := a.watch(id)
-		r, err := a.Status(ctx, h, id)
+		r, err := a.Status(ctx, who, id)
 		if err != nil || r.State != from {
 			return r, err
 		}
 		// Wake at the request's own deadline too, so an expiry is seen.
+		// Each iteration's timer is stopped at its end, never deferred to
+		// the function's.
+		var dt *time.Timer
 		var dl <-chan time.Time
 		if d := r.deadline(); !d.IsZero() {
-			dt := time.NewTimer(max(d.Sub(a.now())+time.Millisecond, time.Millisecond))
-			defer dt.Stop()
+			dt = time.NewTimer(max(d.Sub(a.now())+time.Millisecond, time.Millisecond))
 			dl = dt.C
 		}
+		var done bool
 		select {
 		case <-ch:
 		case <-dl:
 		case <-t.C:
-			return r, nil
+			done = true
 		case <-ctx.Done():
-			return r, ctx.Err()
+			err = ctx.Err()
+		}
+		if dt != nil {
+			dt.Stop()
+		}
+		if done || err != nil {
+			return r, err
 		}
 	}
 }
@@ -699,6 +777,11 @@ type RunClaim struct {
 	Signature   string `json:"signature"` // base64
 	Script      string `json:"script"`
 	ResultToken string `json:"result_token"`
+	// Secrets is the run's secrets by name, fetched from SecretStore for
+	// the claiming host at claim time. They travel only inside the
+	// securelink link and never touch the Store or Audit; trust exec
+	// refuses a claim whose names differ from the signed grant's.
+	Secrets map[string]string `json:"secrets,omitempty"`
 }
 
 // ClaimRun is the target's claim of run id: h must answer to the run's
@@ -706,15 +789,45 @@ type RunClaim struct {
 // and its grant unexpired; it becomes running, once. The result token goes
 // only to the claimer.
 func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string) (RunClaim, error) {
+	who := HostRequester(h)
+	pre, err := a.get(ctx, id)
+	if err != nil || pre.Kind != KindRun {
+		return RunClaim{}, ErrNotFound
+	}
+	if !h.answersTo(pre.Run.Host) {
+		return RunClaim{}, fmt.Errorf("%w: run %s is for host %s; %s does not answer to it", ErrForbidden, id, pre.Run.Host, h.Name)
+	}
+	if pre.State != StateApproved {
+		if pre.State == StateExpired {
+			return RunClaim{}, fmt.Errorf("%w: run %s's grant expired before it was claimed", ErrExpired, id)
+		}
+		return RunClaim{}, fmt.Errorf("%w: run %s is %s: a grant is claimed once, once approved", ErrConflict, id, pre.State)
+	}
+	// The values first, so a claim that cannot have them claims nothing;
+	// they are held only here and in the reply.
+	secrets := map[string]string{}
+	for _, name := range pre.Run.Secrets {
+		vals, _, err := a.h.Secrets.Get(ctx, name, who, "")
+		if err != nil {
+			return RunClaim{}, fmt.Errorf("trust: run %s: secret %s: %w", id, name, err)
+		}
+		v, ok := vals[name]
+		if !ok && len(vals) == 1 {
+			for _, only := range vals {
+				v, ok = only, true
+			}
+		}
+		if !ok {
+			return RunClaim{}, fmt.Errorf("trust: run %s: secret %s has no single value", id, name)
+		}
+		secrets[name] = v
+	}
 	token := randomHex(32)
 	th := sha256.Sum256([]byte(token))
 	var out Request
-	err := a.h.Store.Update(ctx, id, func(r *Request) error {
-		if r.Kind != KindRun {
+	err = a.h.Store.Update(ctx, id, func(r *Request) error {
+		if r.Kind != KindRun || !h.answersTo(r.Run.Host) {
 			return ErrNotFound
-		}
-		if !h.answersTo(r.Run.Host) {
-			return fmt.Errorf("%w: run %s is for host %s; %s does not answer to it", ErrForbidden, id, r.Run.Host, h.Name)
 		}
 		if settle(r, a.now()) {
 			out = *r
@@ -736,8 +849,12 @@ func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string) (RunC
 		return RunClaim{}, fmt.Errorf("%w: run %s's grant expired before it was claimed", ErrExpired, id)
 	}
 	a.audit(ctx, out, "claimed", nil)
-	return RunClaim{Grant: base64.StdEncoding.EncodeToString(out.GrantCanon), Signature: base64.StdEncoding.EncodeToString(out.GrantSig),
-		Script: out.Run.Script, ResultToken: token}, nil
+	c := RunClaim{Grant: base64.StdEncoding.EncodeToString(out.GrantCanon), Signature: base64.StdEncoding.EncodeToString(out.GrantSig),
+		Script: out.Run.Script, ResultToken: token}
+	if len(secrets) > 0 {
+		c.Secrets = secrets
+	}
+	return c, nil
 }
 
 // ReportRun is the target's result for run id, with the token its claim
@@ -804,39 +921,76 @@ func (a *Authority) finish(ctx context.Context, id string, res LiftResult, check
 
 // ── enrollment ──
 
-// Enroll files a request to enroll rec (a new key under a new name), or,
-// with replace, to give an enrolled name a new key: a separate kind the
-// approver must show as a REPLACEMENT of the old fingerprint, never a
-// quiet enrollment. A key enrolled already, or a name enrolled already
-// (without replace), is refused.
-func (a *Authority) Enroll(ctx context.Context, rec HostRecord, replace bool) (Request, error) {
-	if !HostNameRE.MatchString(rec.Name) {
-		return Request{}, fmt.Errorf("%w: host name %q", ErrInvalid, rec.Name)
+// Enroll files a request to enroll the link's key linkPub as host name
+// (answering to names too), or, with replace, to give an enrolled name a
+// new key or new names: a separate kind the approver must show as a
+// REPLACEMENT of the old fingerprint and names, never a quiet enrollment.
+// The key is the link's authenticated static key, never a field a body
+// could set. A key or a name (or alias) held by another host is refused,
+// now and again at approval.
+func (a *Authority) Enroll(ctx context.Context, linkPub [32]byte, name string, names []string, replace bool) (Request, error) {
+	if !ValidHostName(name) || !HostNameRE.MatchString(name) {
+		return Request{}, fmt.Errorf("%w: host name %q", ErrInvalid, name)
 	}
-	for _, n := range rec.Names {
-		if !HostNameRE.MatchString(n) {
+	if len(names) > MaxCtxHosts {
+		return Request{}, fmt.Errorf("%w: at most %d more names", ErrInvalid, MaxCtxHosts)
+	}
+	for _, n := range names {
+		if !ValidHostName(n) || !HostNameRE.MatchString(n) || n == name {
 			return Request{}, fmt.Errorf("%w: host name %q", ErrInvalid, n)
 		}
 	}
-	rec.Owner = false // ownership is never asked for over a link
-	if _, err := a.h.Hosts.Lookup(ctx, rec.Pub); err == nil {
-		return Request{}, fmt.Errorf("%w: this key is enrolled already", ErrConflict)
-	}
-	old, err := a.h.Hosts.LookupName(ctx, rec.Name)
-	switch {
-	case err == nil && !replace:
-		return Request{}, fmt.Errorf("%w: %s is enrolled with another key (%s); a new key is a replacement", ErrConflict, rec.Name, old.Fingerprint())
-	case err != nil && replace:
-		return Request{}, fmt.Errorf("%w: %s is not enrolled: nothing to replace", ErrNotFound, rec.Name)
-	case err == nil:
+	rec := HostRecord{Name: name, Names: slices.Clone(names), Pub: linkPub} // never an owner over a link
+	if replace {
+		old, err := a.h.Hosts.LookupName(ctx, name)
+		if err != nil || old.Name != name {
+			return Request{}, fmt.Errorf("%w: %s is not enrolled: nothing to replace", ErrNotFound, name)
+		}
 		rec.Previous = old.Fingerprint()
+		if old.Pub == linkPub && slices.Equal(old.Names, rec.Names) {
+			return Request{}, fmt.Errorf("%w: %s has this key and these names already", ErrConflict, name)
+		}
+	}
+	if err := a.checkEnroll(ctx, rec, replace); err != nil {
+		return Request{}, err
 	}
 	kind := KindEnroll
 	if replace {
 		kind = KindReplace
 	}
+	who := Requester{Kind: RequesterHost, ID: securelink.KeyID(linkPub[:]), Name: name + " (unenrolled " + rec.Fingerprint() + ")", Host: &HostRecord{Pub: linkPub}}
+	if known, err := a.h.Hosts.Lookup(ctx, linkPub); err == nil {
+		who = HostRequester(known)
+	}
 	r := rec
-	return a.open(ctx, rec, Request{Kind: kind, Enroll: &r, Ctx: Context{Name: "enroll " + rec.Name + " " + rec.Fingerprint()}})
+	return a.open(ctx, who, Request{Kind: kind, Enroll: &r, Ctx: Context{Name: string(kind) + " " + name + " " + rec.Fingerprint()}})
+}
+
+// checkEnroll is whether rec can be stored now: for an enrollment, its
+// key and every name it answers to are free; for a replacement, the
+// name's current key is still the one rec.Previous names, the new key is
+// no other host's, and every alias is free or already this name's.
+func (a *Authority) checkEnroll(ctx context.Context, rec HostRecord, replace bool) error {
+	if other, err := a.h.Hosts.Lookup(ctx, rec.Pub); err == nil && (!replace || other.Name != rec.Name) {
+		return fmt.Errorf("%w: this key is enrolled already, as %s", ErrConflict, other.Name)
+	}
+	if replace {
+		cur, err := a.h.Hosts.LookupName(ctx, rec.Name)
+		if err != nil || cur.Name != rec.Name {
+			return fmt.Errorf("%w: %s is not enrolled now: nothing to replace", ErrConflict, rec.Name)
+		}
+		if cur.Fingerprint() != rec.Previous {
+			return fmt.Errorf("%w: %s's key is %s now, not %s: this replacement is stale", ErrConflict, rec.Name, cur.Fingerprint(), rec.Previous)
+		}
+	} else if other, err := a.h.Hosts.LookupName(ctx, rec.Name); err == nil {
+		return fmt.Errorf("%w: %s is held by %s (%s); a new key is a replacement", ErrConflict, rec.Name, other.Name, other.Fingerprint())
+	}
+	for _, n := range rec.Names {
+		if other, err := a.h.Hosts.LookupName(ctx, n); err == nil && other.Name != rec.Name {
+			return fmt.Errorf("%w: the name %s is held by host %s", ErrConflict, n, other.Name)
+		}
+	}
+	return nil
 }
 
 // List is the requests matching f, deadlines settled (an owner's

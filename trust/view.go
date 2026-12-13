@@ -42,8 +42,22 @@ type View struct {
 	Box    string   `json:"box,omitempty"`
 	For    string   `json:"for,omitempty"`
 	Diff   []Change `json:"diff,omitempty"`
-	// Askers names every host merged into a run request.
+	// Askers names every requester merged into a run request.
 	Askers []string `json:"askers,omitempty"`
+	// Enroll is an enrollment's or replacement's host, its names first
+	// and prominent: each is a name it will claim runs for.
+	Enroll *EnrollView `json:"enroll,omitempty"`
+	// Warnings is Explain: where the requester's claims disagree with
+	// what is authenticated.
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+// EnrollView is the host an enrollment would store.
+type EnrollView struct {
+	Name        string   `json:"name"`
+	Names       []string `json:"names"` // every name it will answer to
+	Fingerprint string   `json:"fingerprint"`
+	Previous    string   `json:"previous,omitempty"` // a replacement: the key it replaces
 }
 
 // unusual counts characters in a script that are not printable ASCII, tab
@@ -67,7 +81,7 @@ func rfc(t time.Time) string {
 
 // ViewOf is r as its asker sees it, its page at url.
 func ViewOf(r Request, url string) View {
-	v := View{ID: r.ID, URL: url, State: r.State, Kind: r.Kind, From: r.Host.Name, Reason: r.Reason,
+	v := View{ID: r.ID, URL: url, State: r.State, Kind: r.Kind, From: r.Requester.Label(), Reason: r.Reason,
 		Args: []string{}, Secrets: []string{}, Created: rfc(r.Created), Expires: rfc(r.Expires),
 		GrantExpires: rfc(r.GrantExpires), ClaimedFrom: r.ClaimedBy, HostKeyed: true, Result: r.Result,
 		ResubmitOf: r.ResubmitOf, Ref: r.Ref, Aud: r.Aud, Method: r.Method, Path: r.Path, Box: r.Ctx.Box, For: r.Ctx.For, Diff: r.Diff}
@@ -87,8 +101,13 @@ func ViewOf(r Request, url string) View {
 		}
 	}
 	for _, a := range r.Askers {
-		v.Askers = append(v.Askers, a.Host)
+		v.Askers = append(v.Askers, a.Requester.Label())
 	}
+	if r.Enroll != nil {
+		v.Enroll = &EnrollView{Name: r.Enroll.Name, Names: append([]string{r.Enroll.Name}, r.Enroll.Names...),
+			Fingerprint: r.Enroll.Fingerprint(), Previous: r.Enroll.Previous}
+	}
+	v.Warnings = Explain(r)
 	return v
 }
 

@@ -84,8 +84,9 @@ func (h HostRecord) answersTo(name string) bool {
 type Hosts interface {
 	// Lookup is the host with this key, or ErrUnknown.
 	Lookup(ctx context.Context, pub [32]byte) (HostRecord, error)
-	// LookupName is the host enrolled under name, or ErrUnknown: a name is
-	// enrolled once, and a new key for it is a replacement.
+	// LookupName is the host that answers to name (its Name, or one of its
+	// Names), or ErrUnknown: a name is held by one host, and a new key or
+	// new names for it are a replacement.
 	LookupName(ctx context.Context, name string) (HostRecord, error)
 	// Put stores h under h.Name, replacing that name's key if it had one.
 	Put(ctx context.Context, h HostRecord) error
@@ -93,19 +94,23 @@ type Hosts interface {
 
 // Filter selects requests for List. Zero fields match everything.
 type Filter struct {
-	Host  *[32]byte
-	State State
-	Kind  Kind
+	Requester string // Requester.ID
+	State     State
+	Kind      Kind
 }
 
 func (f Filter) match(r Request) bool {
-	return (f.Host == nil || *f.Host == r.Host.Pub) && (f.State == "" || f.State == r.State) && (f.Kind == "" || f.Kind == r.Kind)
+	return (f.Requester == "" || f.Requester == r.Requester.ID) && (f.State == "" || f.State == r.State) && (f.Kind == "" || f.Kind == r.Kind)
 }
 
 // Store keeps requests. A pending decision lives here, so it survives a
 // restart of an embedder whose Store does.
 type Store interface {
-	Create(ctx context.Context, r Request) error
+	// CreateIf stores r if check, run under the store's lock with every
+	// pending request, returns nil (check nil: always). The per-requester
+	// and global limits and the merge decision are this check, so two
+	// asks racing cannot both slip under a limit.
+	CreateIf(ctx context.Context, r Request, check func(pending []Request) error) error
 	// Get is the request, or ErrNotFound.
 	Get(ctx context.Context, id string) (Request, error)
 	// Update is compare-and-swap under the store's lock: f sees the
@@ -122,11 +127,11 @@ type Policy interface {
 	Standing(ctx context.Context, r Request) (Decision, bool)
 	// Askable refuses r unasked: outside the floor, nobody is shown it.
 	Askable(ctx context.Context, r Request) error
-	// FreshRequired reports whether approving r needs fresh proof that
+	// NeedsFresh reports whether approving r needs fresh proof that
 	// the person is the person (a passkey tap, a TOTP code just entered):
 	// Decide refuses an Approve without Decision.Fresh then. A Deny never
 	// needs it: refusing is always safe.
-	FreshRequired(ctx context.Context, r Request) bool
+	NeedsFresh(ctx context.Context, r Request) bool
 }
 
 // Approver pushes a request to a person (a page, a push, a terminal) and
@@ -138,10 +143,12 @@ type Approver interface {
 	Notify(ctx context.Context, r Request) error
 }
 
-// SecretStore resolves a ref for a host's box. Values never reach the
-// Store or Audit (TestNoSecretValueReachesTheStoreOrTheAudit).
+// SecretStore resolves a ref for a requester's box. Values never reach
+// the Store or Audit (TestNoSecretValueReachesTheStoreOrTheAudit). A run's
+// secrets are refs too (their names), fetched at claim time for the host
+// that claims the run.
 type SecretStore interface {
-	Get(ctx context.Context, ref string, host HostRecord, box string) (values map[string]string, expires time.Time, err error)
+	Get(ctx context.Context, ref string, who Requester, box string) (values map[string]string, expires time.Time, err error)
 }
 
 // Runner hands an approved run on (a push to the target, a queue); the
@@ -158,18 +165,18 @@ type Audit interface {
 
 // Event is one audited step.
 type Event struct {
-	RequestID string     `json:"request_id"`
-	Kind      Kind       `json:"kind"`
-	Action    string     `json:"action"` // asked, merged, standing, refused, decided, claimed, finished, expired, enrolled
-	Host      HostRecord `json:"host"`
-	Box       string     `json:"box,omitempty"`
-	For       string     `json:"for,omitempty"`
-	Ref       string     `json:"ref,omitempty"`
-	Aud       string     `json:"aud,omitempty"`
-	Path      string     `json:"path,omitempty"`
-	Verdict   Verdict    `json:"verdict,omitempty"`
-	Reason    string     `json:"reason,omitempty"`
-	Narrowed  []Change   `json:"narrowed,omitempty"`
-	By        string     `json:"by,omitempty"` // the embedder vouches for it; recorded, not verified
-	Time      time.Time  `json:"time"`
+	RequestID string    `json:"request_id"`
+	Kind      Kind      `json:"kind"`
+	Action    string    `json:"action"` // asked, merged, standing, refused, decided, claimed, finished, expired, enrolled, unnotified
+	Requester Requester `json:"requester"`
+	Box       string    `json:"box,omitempty"`
+	For       string    `json:"for,omitempty"`
+	Ref       string    `json:"ref,omitempty"`
+	Aud       string    `json:"aud,omitempty"`
+	Path      string    `json:"path,omitempty"`
+	Verdict   Verdict   `json:"verdict,omitempty"`
+	Reason    string    `json:"reason,omitempty"`
+	Narrowed  []Change  `json:"narrowed,omitempty"`
+	By        string    `json:"by,omitempty"` // the embedder vouches for it; recorded, not verified
+	Time      time.Time `json:"time"`
 }

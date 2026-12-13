@@ -37,11 +37,23 @@ func clone(r Request) Request {
 	return out
 }
 
-func (m *MemStore) Create(_ context.Context, r Request) error {
+func (m *MemStore) CreateIf(_ context.Context, r Request, check func([]Request) error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.rs[r.ID]; ok {
 		return fmt.Errorf("%w: request %s exists", ErrConflict, r.ID)
+	}
+	if check != nil {
+		var pending []Request
+		for _, w := range m.rs {
+			if w.State == StatePending {
+				pending = append(pending, clone(w))
+			}
+		}
+		sort.Slice(pending, func(i, j int) bool { return pending[i].Created.Before(pending[j].Created) })
+		if err := check(pending); err != nil {
+			return err
+		}
 	}
 	r.Version = 1
 	m.rs[r.ID] = clone(r)
@@ -118,11 +130,15 @@ func (m *MemHosts) Lookup(_ context.Context, pub [32]byte) (HostRecord, error) {
 func (m *MemHosts) LookupName(_ context.Context, name string) (HostRecord, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	h, ok := m.hs[name]
-	if !ok {
-		return HostRecord{}, ErrUnknown
+	if h, ok := m.hs[name]; ok {
+		return h, nil
 	}
-	return h, nil
+	for _, h := range m.hs {
+		if h.answersTo(name) {
+			return h, nil
+		}
+	}
+	return HostRecord{}, ErrUnknown
 }
 
 func (m *MemHosts) Put(_ context.Context, h HostRecord) error {

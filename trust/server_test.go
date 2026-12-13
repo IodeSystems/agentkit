@@ -88,8 +88,8 @@ func TestASecretOverTheUnixLinkWaitsThenArrives(t *testing.T) {
 		got <- err
 	}()
 	r := l.note(t)
-	if r.Host.Name != "hz" {
-		t.Fatalf("the request is not the link's host: %+v", r.Host)
+	if r.Requester.Name != "hz" || r.Requester.Kind != RequesterHost {
+		t.Fatalf("the request is not the link's host: %+v", r.Requester)
 	}
 	l.a.Decide(t.Context(), r.ID, Decision{Verdict: Approve})
 	if err := <-got; err != nil || s.Values["token"] == "" || pendingID != r.ID {
@@ -211,7 +211,7 @@ func TestAReplacedKeyStopsWorkingOnALinkAlreadyOpen(t *testing.T) {
 	l := newLinked(t, false)
 	c := l.dialUnix(t, l.hk)
 	nk, _ := securelink.GenerateKeypair()
-	r, err := l.a.Enroll(t.Context(), HostRecord{Name: "hz", Pub: nk.PublicKey()}, true)
+	r, err := l.a.Enroll(t.Context(), nk.PublicKey(), "hz", nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}

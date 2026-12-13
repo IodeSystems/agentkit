@@ -109,10 +109,10 @@ func liftOutcome(v View) (LiftResult, error) {
 	return LiftResult{}, fmt.Errorf("trust: run %s ended %s", v.ID, v.State)
 }
 
-// hostReq is the requester of an in-process host.
+// hostReq is an in-process requester.
 type hostReq struct {
 	a *Authority
-	h HostRecord
+	h Requester
 }
 
 func (r hostReq) askSecret(ctx context.Context, q SecretAsk, id string) (Secret, Pending, error) {
@@ -141,4 +141,8 @@ func (r hostReq) wait(ctx context.Context, id string, from State, within time.Du
 
 // Host is an in-process Trust whose asks are host h's: an embedded
 // authority's own host agent.
-func (a *Authority) Host(h HostRecord) Trust { return loop{hostReq{a, h}} }
+func (a *Authority) Host(h HostRecord) Trust { return a.As(HostRequester(h)) }
+
+// As is an in-process Trust whose asks are who's (a token requester the
+// embedder authenticated, say).
+func (a *Authority) As(who Requester) Trust { return loop{hostReq{a, who}} }

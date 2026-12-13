@@ -54,13 +54,13 @@ func TestTheWrongSigningKeyIsRefusedBeforeSigningNamingBothKeyIDs(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, _ := a.RequestRun(t.Context(), w.h, LiftAsk{Host: "hz", RunAs: "root", Script: "true", Ctx: ctxBox})
+	r, _ := a.RequestRun(t.Context(), HostRequester(w.h), LiftAsk{Host: "hz", RunAs: "root", Script: "true", Ctx: ctxBox})
 	w.note(t)
 	sw.other = pinned
 	if err := a.Decide(t.Context(), r.ID, Decision{Verdict: Approve}); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "key ID") {
 		t.Fatalf("%v", err)
 	}
-	if got, _ := a.Status(t.Context(), w.h, r.ID); got.State != StatePending || got.GrantSig != nil {
+	if got, _ := a.Status(t.Context(), HostRequester(w.h), r.ID); got.State != StatePending || got.GrantSig != nil {
 		t.Fatalf("a grant was signed with the wrong key: %+v", got.State)
 	}
 }
@@ -80,7 +80,7 @@ func (s *swapKeys) Signer() crypto.Signer {
 func TestAnApproveNeedsFreshProofWhenPolicySaysButADenyNever(t *testing.T) {
 	w := newWorld(t)
 	w.pol.fresh = true
-	_, p, _ := w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
+	_, p, _ := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
 	w.note(t)
 	if err := w.a.Decide(t.Context(), p.ID, Decision{Verdict: Approve}); !errors.Is(err, ErrNeedFresh) {
 		t.Fatalf("an approve without fresh proof: %v", err)
@@ -88,7 +88,7 @@ func TestAnApproveNeedsFreshProofWhenPolicySaysButADenyNever(t *testing.T) {
 	if err := w.a.Decide(t.Context(), p.ID, Decision{Verdict: Approve, Fresh: true}); err != nil {
 		t.Fatal(err)
 	}
-	_, p, _ = w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB/token", Ctx: ctxBox}, "")
+	_, p, _ = w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB/token", Ctx: ctxBox}, "")
 	w.note(t)
 	if err := w.a.Decide(t.Context(), p.ID, Decision{Verdict: Deny}); err != nil {
 		t.Fatalf("a deny needed fresh proof: %v", err)
@@ -110,7 +110,7 @@ func TestLinksThatCouldLieToThePersonAreRefused(t *testing.T) {
 	} {
 		c := ctxBox
 		c.Links = []Link{l}
-		if _, _, err := w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB", Ctx: c}, ""); !errors.Is(err, ErrInvalid) {
+		if _, _, err := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: c}, ""); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%+v: %v", l, err)
 		}
 	}
@@ -120,7 +120,7 @@ func TestLinksThatCouldLieToThePersonAreRefused(t *testing.T) {
 }
 
 func TestExplainFlagsARunWhoseHostIsNotTheInnermostClaimedHost(t *testing.T) {
-	r := Request{Kind: KindRun, Run: &RunSpec{Host: "hz"}, Host: HostRecord{Name: "laptop"},
+	r := Request{Kind: KindRun, Run: &RunSpec{Host: "hz"}, Requester: HostRequester(HostRecord{Name: "laptop"}),
 		Ctx: Context{Hosts: []HostRef{{Kind: "host", Name: "laptop"}, {Kind: "box", Name: "box-7"}}}}
 	if got := strings.Join(Explain(r), "\n"); !strings.Contains(got, "innermost claimed host is box box-7") {
 		t.Fatalf("%q", got)
@@ -152,12 +152,12 @@ func TestATimeoutIsExpiredNeverDenied(t *testing.T) {
 func TestADeniedEnrollmentKeepsItsReasonForTheAsker(t *testing.T) {
 	w := newWorld(t)
 	nk := hostRec(t, "laptop")
-	r, _ := w.a.Enroll(t.Context(), nk, false)
+	r, _ := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nk.Names, false)
 	w.note(t)
 	w.a.Decide(t.Context(), r.ID, Decision{Verdict: Deny, Reason: "not a host of mine"})
 	w.clk.add(48 * time.Hour)
 	w.a.Sweep(t.Context())
-	got, err := w.a.Status(t.Context(), nk, r.ID)
+	got, err := w.a.Status(t.Context(), HostRequester(nk), r.ID)
 	if err != nil || got.State != StateRejected || got.Decision.Reason != "not a host of mine" {
 		t.Fatalf("%+v %v", got, err)
 	}
@@ -166,21 +166,21 @@ func TestADeniedEnrollmentKeepsItsReasonForTheAsker(t *testing.T) {
 func TestExpiryNeverRemovesWhatALaterFlowRefersTo(t *testing.T) {
 	w := newWorld(t)
 	ask := LiftAsk{Host: "hz", RunAs: "root", Script: "true\n", Ctx: ctxBox}
-	r, _ := w.a.RequestRun(t.Context(), w.h, ask)
+	r, _ := w.a.RequestRun(t.Context(), HostRequester(w.h), ask)
 	w.note(t)
 	w.a.Decide(t.Context(), r.ID, Decision{Verdict: Resubmit, Reason: "add --arg"})
 	// Everything that could expire has, and a sweep ran.
 	w.clk.add(PendingTTL + ResultWait + 48*time.Hour)
 	w.a.Sweep(t.Context())
 	ask.ResubmitOf, ask.Args = r.ID, []string{"x"}
-	r2, err := w.a.RequestRun(t.Context(), w.h, ask)
+	r2, err := w.a.RequestRun(t.Context(), HostRequester(w.h), ask)
 	if err != nil || r2.ResubmitOf != r.ID {
 		t.Fatalf("a resubmit after its original's deadlines: %v", err)
 	}
 	// An expired request is still there to be told about, as expired.
 	w.note(t)
 	w.clk.add(PendingTTL + time.Second)
-	if got, err := w.a.Status(t.Context(), w.h, r2.ID); err != nil || got.State != StateExpired {
+	if got, err := w.a.Status(t.Context(), HostRequester(w.h), r2.ID); err != nil || got.State != StateExpired {
 		t.Fatalf("%v %v", got.State, err)
 	}
 }

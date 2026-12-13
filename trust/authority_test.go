@@ -54,7 +54,7 @@ type policy struct {
 	fresh    bool
 }
 
-func (p *policy) FreshRequired(context.Context, Request) bool {
+func (p *policy) NeedsFresh(context.Context, Request) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.fresh
@@ -83,7 +83,7 @@ func (a approver) Notify(_ context.Context, r Request) error { a.ch <- r; return
 
 type secrets map[string]map[string]string
 
-func (s secrets) Get(_ context.Context, ref string, _ HostRecord, _ string) (map[string]string, time.Time, error) {
+func (s secrets) Get(_ context.Context, ref string, _ Requester, _ string) (map[string]string, time.Time, error) {
 	name, key, _ := strings.Cut(ref, "/")
 	v, ok := s[name]
 	if !ok {
@@ -155,7 +155,7 @@ func newWorld(t testing.TB) *world {
 	t.Helper()
 	w := &world{clk: &clock{t: time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)}, keys: newTestKeys(t), store: NewMemStore(),
 		pol: &policy{}, notes: make(chan Request, 64), audit: &audit{}, runner: &runner{},
-		sec: secrets{"GITHUB": {"token": "ghp-s3cr3t-value-0123456789", "user": "carl"}}}
+		sec: secrets{"GITHUB": {"token": "ghp-s3cr3t-value-0123456789", "user": "carl"}, "TOKEN": {"TOKEN": "run-s3cr3t-value-9876543210"}}}
 	w.h, w.h2 = hostRec(t, "hz"), hostRec(t, "box7")
 	w.hosts = NewMemHosts(w.h, w.h2)
 	a, err := NewAuthority(Hooks{Keys: w.keys, Hosts: w.hosts, Store: w.store, Policy: w.pol, Approver: approver{w.notes},
@@ -216,6 +216,7 @@ func TestASecretWaitsForAPersonThenIsClaimedOnce(t *testing.T) {
 	var pendings []string
 	var mu sync.Mutex
 	got := make(chan error, 1)
+	told := make(chan struct{}, 1)
 	var sec Secret
 	go func() {
 		var err error
@@ -223,10 +224,14 @@ func TestASecretWaitsForAPersonThenIsClaimedOnce(t *testing.T) {
 			mu.Lock()
 			pendings = append(pendings, id+" "+url)
 			mu.Unlock()
+			told <- struct{}{}
 		}})
 		got <- err
 	}()
 	r := w.note(t)
+	// Decide after the asker heard it is pending: a decision inside the
+	// Notify itself is answered with no pending phase at all.
+	<-told
 	if r.Kind != KindSecret || r.Ref != "GITHUB/token" || r.Ctx.Box != "box-7a2" {
 		t.Fatalf("%+v", r)
 	}
@@ -243,14 +248,14 @@ func TestASecretWaitsForAPersonThenIsClaimedOnce(t *testing.T) {
 		t.Fatalf("OnPending: %q", pendings)
 	}
 	// The approval was claimed: a second follow-up is refused.
-	if _, _, err := w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB/token", Ctx: ctxBox}, r.ID); !errors.Is(err, ErrConflict) {
+	if _, _, err := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB/token", Ctx: ctxBox}, r.ID); !errors.Is(err, ErrConflict) {
 		t.Fatalf("a second claim of one approval: %v", err)
 	}
 }
 
 func TestAFollowUpClaimThatDoesNotMatchTheAskIsAConflict(t *testing.T) {
 	w := newWorld(t)
-	_, p, err := w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB/token", Ctx: ctxBox}, "")
+	_, p, err := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB/token", Ctx: ctxBox}, "")
 	if err != nil || p.ID == "" {
 		t.Fatal(p, err)
 	}
@@ -268,22 +273,22 @@ func TestAFollowUpClaimThatDoesNotMatchTheAskIsAConflict(t *testing.T) {
 		"another for": {Ref: "GITHUB/token", Ctx: forOther},
 		"an exec":     {Ref: "GITHUB/token", Exec: "e1", Ctx: ctxBox},
 	} {
-		if _, _, err := w.a.AskSecret(t.Context(), w.h, q, p.ID); !errors.Is(err, ErrConflict) {
+		if _, _, err := w.a.AskSecret(t.Context(), HostRequester(w.h), q, p.ID); !errors.Is(err, ErrConflict) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	if _, _, err := w.a.AskSecret(t.Context(), w.h2, SecretAsk{Ref: "GITHUB/token", Ctx: ctxBox}, p.ID); !errors.Is(err, ErrNotFound) {
+	if _, _, err := w.a.AskSecret(t.Context(), HostRequester(w.h2), SecretAsk{Ref: "GITHUB/token", Ctx: ctxBox}, p.ID); !errors.Is(err, ErrNotFound) {
 		t.Errorf("another host's follow-up: %v", err)
 	}
 	// The real follow-up still works: the mismatches claimed nothing.
-	if s, _, err := w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB/token", Ctx: ctxBox}, p.ID); err != nil || s.Values["token"] == "" {
+	if s, _, err := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB/token", Ctx: ctxBox}, p.ID); err != nil || s.Values["token"] == "" {
 		t.Fatal(s, err)
 	}
 }
 
 func TestClaimOnceHoldsUnderConcurrentFollowUps(t *testing.T) {
 	w := newWorld(t)
-	_, p, _ := w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
+	_, p, _ := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
 	w.note(t)
 	w.a.Decide(t.Context(), p.ID, Decision{Verdict: Approve})
 	var wg sync.WaitGroup
@@ -293,7 +298,7 @@ func TestClaimOnceHoldsUnderConcurrentFollowUps(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, _, err := w.a.AskSecret(context.Background(), w.h, SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, p.ID); err == nil {
+			if _, _, err := w.a.AskSecret(context.Background(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, p.ID); err == nil {
 				mu.Lock()
 				wins++
 				mu.Unlock()
@@ -308,7 +313,7 @@ func TestClaimOnceHoldsUnderConcurrentFollowUps(t *testing.T) {
 
 func TestARequestIsDecidedOnce(t *testing.T) {
 	w := newWorld(t)
-	_, p, _ := w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
+	_, p, _ := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
 	w.note(t)
 	if err := w.a.Decide(t.Context(), p.ID, Decision{Verdict: Deny, Reason: "no"}); err != nil {
 		t.Fatal(err)
@@ -316,7 +321,7 @@ func TestARequestIsDecidedOnce(t *testing.T) {
 	if err := w.a.Decide(t.Context(), p.ID, Decision{Verdict: Approve}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("a second decision: %v", err)
 	}
-	_, _, err := w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, p.ID)
+	_, _, err := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, p.ID)
 	var d *Denied
 	if !errors.As(err, &d) || d.Resubmit || d.Reason != "no" || !errors.Is(err, ErrDenied) {
 		t.Fatalf("%v", err)
@@ -325,7 +330,7 @@ func TestARequestIsDecidedOnce(t *testing.T) {
 
 func TestAResubmitWithoutAReasonIsRefused(t *testing.T) {
 	w := newWorld(t)
-	_, p, _ := w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
+	_, p, _ := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
 	w.note(t)
 	if err := w.a.Decide(t.Context(), p.ID, Decision{Verdict: Resubmit}); !errors.Is(err, ErrNeedReason) {
 		t.Fatalf("a resubmit with no reason: %v", err)
@@ -333,7 +338,7 @@ func TestAResubmitWithoutAReasonIsRefused(t *testing.T) {
 	if err := w.a.Decide(t.Context(), p.ID, Decision{Verdict: Resubmit, Reason: "ask for GITHUB/token only"}); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err := w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, p.ID)
+	_, _, err := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, p.ID)
 	var d *Denied
 	if !errors.As(err, &d) || !d.Resubmit || d.Reason != "ask for GITHUB/token only" || d.Request != p.ID {
 		t.Fatalf("%#v", err)
@@ -343,18 +348,18 @@ func TestAResubmitWithoutAReasonIsRefused(t *testing.T) {
 func TestAResubmitOfMustNameARequestOfYoursWaitingToBeRefined(t *testing.T) {
 	w := newWorld(t)
 	ask := LiftAsk{Host: "hz", RunAs: "root", Script: "echo hi\n", Ctx: ctxBox}
-	r, _ := w.a.RequestRun(t.Context(), w.h, ask)
+	r, _ := w.a.RequestRun(t.Context(), HostRequester(w.h), ask)
 	w.note(t)
 	ask.ResubmitOf = r.ID
-	if _, err := w.a.RequestRun(t.Context(), w.h, ask); !errors.Is(err, ErrInvalid) {
+	if _, err := w.a.RequestRun(t.Context(), HostRequester(w.h), ask); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("resubmit_of a pending request: %v", err)
 	}
 	w.a.Decide(t.Context(), r.ID, Decision{Verdict: Resubmit, Reason: "use --arg"})
-	if _, err := w.a.RequestRun(t.Context(), w.h2, ask); !errors.Is(err, ErrInvalid) {
+	if _, err := w.a.RequestRun(t.Context(), HostRequester(w.h2), ask); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("resubmit_of another host's request: %v", err)
 	}
 	ask.Args = []string{"x"}
-	r2, err := w.a.RequestRun(t.Context(), w.h, ask)
+	r2, err := w.a.RequestRun(t.Context(), HostRequester(w.h), ask)
 	if err != nil || r2.ResubmitOf != r.ID {
 		t.Fatal(r2, err)
 	}
@@ -363,7 +368,7 @@ func TestAResubmitOfMustNameARequestOfYoursWaitingToBeRefined(t *testing.T) {
 func TestAWideningNarrowingIsRefused(t *testing.T) {
 	w := newWorld(t)
 	q := PermitAsk{Aud: "https://API.example.com", Method: "GET", Path: "/v1/thing/", TTL: 5 * time.Minute, Ctx: ctxBox}
-	_, p, err := w.a.AskPermit(t.Context(), w.h, q, "")
+	_, p, err := w.a.AskPermit(t.Context(), HostRequester(w.h), q, "")
 	if err != nil || p.ID == "" {
 		t.Fatal(p, err)
 	}
@@ -391,7 +396,7 @@ func TestAWideningNarrowingIsRefused(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	pm, _, err := w.a.AskPermit(t.Context(), w.h, q, p.ID)
+	pm, _, err := w.a.AskPermit(t.Context(), HostRequester(w.h), q, p.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,7 +444,7 @@ func TestAGrantIsNarrowedPerChangeAndNeverWidened(t *testing.T) {
 	w := newWorld(t)
 	q := GrantAsk{Diff: []Change{{Dimension: "net.domains", Kind: Subset, Ask: "github.com,pypi.org"}, {Dimension: "mount./src", Kind: Access, Ask: "rw"}},
 		Expiry: time.Hour, Ctx: ctxBox}
-	_, p, _ := w.a.AskGrant(t.Context(), w.h, q, "")
+	_, p, _ := w.a.AskGrant(t.Context(), HostRequester(w.h), q, "")
 	w.note(t)
 	if err := w.a.Decide(t.Context(), p.ID, Decision{Verdict: Approve, Narrowed: []Change{{Dimension: "net.domains", Kind: Subset, Ask: "github.com,pypi.org", Approved: "github.com,evil.com"}}}); !errors.Is(err, ErrWidening) {
 		t.Fatal(err)
@@ -448,7 +453,7 @@ func TestAGrantIsNarrowedPerChangeAndNeverWidened(t *testing.T) {
 		{Dimension: "mount./src", Kind: Access, Ask: "rw", Approved: "ro"}, {Dimension: "ttl", Kind: Duration, Ask: "1h0m0s", Approved: "10m"}}}); err != nil {
 		t.Fatal(err)
 	}
-	g, _, err := w.a.AskGrant(t.Context(), w.h, q, p.ID)
+	g, _, err := w.a.AskGrant(t.Context(), HostRequester(w.h), q, p.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -460,25 +465,25 @@ func TestAGrantIsNarrowedPerChangeAndNeverWidened(t *testing.T) {
 func TestEveryWaitingStateExpires(t *testing.T) {
 	w := newWorld(t)
 	// Pending past PendingTTL.
-	_, p, _ := w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
+	_, p, _ := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
 	w.note(t)
 	w.clk.add(PendingTTL + time.Second)
 	if err := w.a.Decide(t.Context(), p.ID, Decision{Verdict: Approve}); !errors.Is(err, ErrExpired) {
 		t.Fatalf("deciding an expired request: %v", err)
 	}
-	if r, _ := w.a.Status(t.Context(), w.h, p.ID); r.State != StateExpired {
+	if r, _ := w.a.Status(t.Context(), HostRequester(w.h), p.ID); r.State != StateExpired {
 		t.Fatalf("%s", r.State)
 	}
 	// Approved but never claimed.
-	_, p, _ = w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
+	_, p, _ = w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
 	w.note(t)
 	w.a.Decide(t.Context(), p.ID, Decision{Verdict: Approve})
 	w.clk.add(ClaimWindow + time.Second)
-	if _, _, err := w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, p.ID); !errors.Is(err, ErrExpired) {
+	if _, _, err := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, p.ID); !errors.Is(err, ErrExpired) {
 		t.Fatalf("claiming an expired approval: %v", err)
 	}
 	// A run approved and never claimed: its grant expired.
-	r, _ := w.a.RequestRun(t.Context(), w.h, LiftAsk{Host: "hz", RunAs: "root", Script: "true", Ctx: ctxBox})
+	r, _ := w.a.RequestRun(t.Context(), HostRequester(w.h), LiftAsk{Host: "hz", RunAs: "root", Script: "true", Ctx: ctxBox})
 	w.note(t)
 	w.a.Decide(t.Context(), r.ID, Decision{Verdict: Approve})
 	w.clk.add(GrantTTL + time.Second)
@@ -486,7 +491,7 @@ func TestEveryWaitingStateExpires(t *testing.T) {
 		t.Fatalf("claiming an expired grant: %v", err)
 	}
 	// A run claimed and never reported.
-	r, _ = w.a.RequestRun(t.Context(), w.h, LiftAsk{Host: "hz", RunAs: "root", Script: "true\n", Ctx: ctxBox})
+	r, _ = w.a.RequestRun(t.Context(), HostRequester(w.h), LiftAsk{Host: "hz", RunAs: "root", Script: "true\n", Ctx: ctxBox})
 	w.note(t)
 	w.a.Decide(t.Context(), r.ID, Decision{Verdict: Approve})
 	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID); err != nil {
@@ -496,7 +501,7 @@ func TestEveryWaitingStateExpires(t *testing.T) {
 	if err := w.a.Sweep(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if s, _ := w.a.Status(t.Context(), w.h, r.ID); s.State != StateError || s.Result == nil || s.Result.ExitCode != -1 {
+	if s, _ := w.a.Status(t.Context(), HostRequester(w.h), r.ID); s.State != StateError || s.Result == nil || s.Result.ExitCode != -1 {
 		t.Fatalf("%+v", s)
 	}
 	if !strings.Contains(strings.Join(w.audit.actions(), " "), "secret:expired") {
@@ -507,28 +512,28 @@ func TestEveryWaitingStateExpires(t *testing.T) {
 func TestIdenticalRunsMergeAcrossAskersButSecretsNeverMergeAcrossBoxes(t *testing.T) {
 	w := newWorld(t)
 	ask := LiftAsk{Host: "hz", RunAs: "root", Script: "systemctl restart x\n", Args: []string{"a"}, Ctx: ctxBox}
-	r1, _ := w.a.RequestRun(t.Context(), w.h, ask)
+	r1, _ := w.a.RequestRun(t.Context(), HostRequester(w.h), ask)
 	w.note(t)
-	r2, err := w.a.RequestRun(t.Context(), w.h2, ask)
+	r2, err := w.a.RequestRun(t.Context(), HostRequester(w.h2), ask)
 	if err != nil || r2.ID != r1.ID || len(r2.Askers) != 2 {
 		t.Fatalf("%+v %v", r2, err)
 	}
-	if _, err := w.a.Status(t.Context(), w.h2, r1.ID); err != nil {
+	if _, err := w.a.Status(t.Context(), HostRequester(w.h2), r1.ID); err != nil {
 		t.Fatalf("a merged asker cannot see the run: %v", err)
 	}
 	ask.Args = []string{"b"}
-	if r3, _ := w.a.RequestRun(t.Context(), w.h, ask); r3.ID == r1.ID {
+	if r3, _ := w.a.RequestRun(t.Context(), HostRequester(w.h), ask); r3.ID == r1.ID {
 		t.Fatal("other args merged")
 	}
 	w.note(t)
-	_, p1, _ := w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
+	_, p1, _ := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
 	w.note(t)
-	_, p2, _ := w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
+	_, p2, _ := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
 	other := ctxBox
 	other.Box = "box-9"
-	_, p3, _ := w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB", Ctx: other}, "")
+	_, p3, _ := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: other}, "")
 	w.note(t)
-	_, p4, _ := w.a.AskSecret(t.Context(), w.h2, SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
+	_, p4, _ := w.a.AskSecret(t.Context(), HostRequester(w.h2), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
 	w.note(t)
 	if p1.ID != p2.ID || p3.ID == p1.ID || p4.ID == p1.ID {
 		t.Fatalf("%s %s %s %s", p1.ID, p2.ID, p3.ID, p4.ID)
@@ -540,15 +545,15 @@ func TestAHostHasAtMostEightWaitingRequests(t *testing.T) {
 	for i := range MaxWaitingPerHost {
 		c := ctxBox
 		c.Box = "box" + string(rune('a'+i))
-		if _, _, err := w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB", Ctx: c}, ""); err != nil {
+		if _, _, err := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: c}, ""); err != nil {
 			t.Fatal(err)
 		}
 		w.note(t)
 	}
-	if _, _, err := w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB", Ctx: Context{Box: "z"}}, ""); !errors.Is(err, ErrTooMany) {
+	if _, _, err := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: Context{Box: "z"}}, ""); !errors.Is(err, ErrTooMany) {
 		t.Fatalf("a ninth: %v", err)
 	}
-	if _, _, err := w.a.AskSecret(t.Context(), w.h2, SecretAsk{Ref: "GITHUB", Ctx: Context{Box: "z"}}, ""); err != nil {
+	if _, _, err := w.a.AskSecret(t.Context(), HostRequester(w.h2), SecretAsk{Ref: "GITHUB", Ctx: Context{Box: "z"}}, ""); err != nil {
 		t.Fatalf("another host's first: %v", err)
 	}
 }
@@ -646,7 +651,7 @@ func mustGet(t *testing.T, w *world, id string) Request {
 func TestEnrollmentAndReplacementGoThroughTheApprover(t *testing.T) {
 	w := newWorld(t)
 	nk := hostRec(t, "laptop")
-	r, err := w.a.Enroll(t.Context(), nk, false)
+	r, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nk.Names, false)
 	if err != nil || r.Kind != KindEnroll || r.State != StatePending {
 		t.Fatal(r, err)
 	}
@@ -660,14 +665,14 @@ func TestEnrollmentAndReplacementGoThroughTheApprover(t *testing.T) {
 	if got, err := w.hosts.Lookup(t.Context(), nk.Pub); err != nil || got.Name != "laptop" {
 		t.Fatal(got, err)
 	}
-	if _, err := w.a.Enroll(t.Context(), nk, false); !errors.Is(err, ErrConflict) {
+	if _, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nk.Names, false); !errors.Is(err, ErrConflict) {
 		t.Fatalf("an enrolled key again: %v", err)
 	}
 	nk2 := hostRec(t, "laptop")
-	if _, err := w.a.Enroll(t.Context(), nk2, false); !errors.Is(err, ErrConflict) {
+	if _, err := w.a.Enroll(t.Context(), nk2.Pub, nk2.Name, nk2.Names, false); !errors.Is(err, ErrConflict) {
 		t.Fatalf("an enrolled name with a new key, as an enrollment: %v", err)
 	}
-	r, err = w.a.Enroll(t.Context(), nk2, true)
+	r, err = w.a.Enroll(t.Context(), nk2.Pub, nk2.Name, nk2.Names, true)
 	if err != nil || r.Kind != KindReplace || r.Enroll.Previous != nk.Fingerprint() {
 		t.Fatal(r, err)
 	}
@@ -678,7 +683,7 @@ func TestEnrollmentAndReplacementGoThroughTheApprover(t *testing.T) {
 	}
 	owner := hostRec(t, "sneaky")
 	owner.Owner = true
-	r, _ = w.a.Enroll(t.Context(), owner, false)
+	r, _ = w.a.Enroll(t.Context(), owner.Pub, owner.Name, owner.Names, false)
 	w.note(t)
 	w.a.Decide(t.Context(), r.ID, Decision{Verdict: Approve})
 	if got, _ := w.hosts.Lookup(t.Context(), owner.Pub); got.Owner {
@@ -690,7 +695,7 @@ func TestALinkThatIsNotHTTPIsRefused(t *testing.T) {
 	w := newWorld(t)
 	c := ctxBox
 	c.Links = []Link{{Label: "x", URL: "javascript:alert(1)"}}
-	if _, _, err := w.a.AskSecret(t.Context(), w.h, SecretAsk{Ref: "GITHUB", Ctx: c}, ""); !errors.Is(err, ErrInvalid) {
+	if _, _, err := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: c}, ""); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
 }
@@ -708,9 +713,9 @@ func (s *recordingStore) keep(r Request) {
 	s.all = append(s.all, string(b))
 	s.mu.Unlock()
 }
-func (s *recordingStore) Create(ctx context.Context, r Request) error {
+func (s *recordingStore) CreateIf(ctx context.Context, r Request, check func([]Request) error) error {
 	s.keep(r)
-	return s.MemStore.Create(ctx, r)
+	return s.MemStore.CreateIf(ctx, r, check)
 }
 func (s *recordingStore) Update(ctx context.Context, id string, f func(*Request) error) error {
 	return s.MemStore.Update(ctx, id, func(r *Request) error {
