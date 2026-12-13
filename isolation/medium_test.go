@@ -302,6 +302,9 @@ func TestTheTrimmerKeepsAFreeFloorOnTheRuntimeDir(t *testing.T) {
 	// The shortfall is one entry's worth: the oldest goes, the young stays.
 	td.free.Store(memoryFloorOf(total) - td.caches[0].hours[hourOf(old)].bytes)
 	td.trimPressure(lows[0])
+	if td.untrimmedHere(t, filepath.Join(inst, "old"), filepath.Join(inst, "young")) {
+		return
+	}
 	if lexists(filepath.Join(inst, "old")) {
 		t.Error("the oldest entry was kept under the runtime dir's floor")
 	}

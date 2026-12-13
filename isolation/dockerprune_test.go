@@ -193,8 +193,12 @@ func TestADockerPruneOnTheRealDaemonSparesUnlabeledObjects(t *testing.T) {
 // error.
 func TestARemovalAlreadyInProgressIsWaitedOutNotAnError(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "argv")
+	self, err := os.Executable() // absolute: run starts the CLI in /
+	if err != nil {
+		t.Fatal(err)
+	}
 	cli := func(scenario string) dockerCLI {
-		return dockerCLI{bin: os.Args[0], host: "unix:///nonexistent.sock",
+		return dockerCLI{bin: self, host: "unix:///nonexistent.sock",
 			env: []string{fakeDockerEnv + "=" + scenario, fakeDockerEnv + "_LOG=" + log}}
 	}
 	if err := cli("in-progress").removeContainers(t.Context(), removeWait, true, "c1"); err != nil {
