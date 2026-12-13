@@ -441,7 +441,11 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 
 	p := &localProc{e: e, id: id, spec: spec, start: time.Now(), done: make(chan struct{}),
 		background: spec.Background || spec.Main, name: spec.Name,
-		sink: &outSink{stdout: spec.Stdout, stderr: spec.Stderr, cap: ring}}
+		sink: &outSink{cap: ring}}
+	// One writer for both streams is written one call at a time
+	// (streams.go). p.write's outMu serializes them today; this keeps the
+	// promise when that lock stops covering the caller's writers.
+	p.sink.stdout, p.sink.stderr = shareStreams(spec.Stdout, spec.Stderr)
 	p.out = p.sink
 	if p.background {
 		p.sink.ring = []byte{}

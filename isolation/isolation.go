@@ -38,6 +38,17 @@ const (
 
 // Mount is one path the box sees from the host. Src and Dst are absolute;
 // Dst defaults to Src. A missing Src is an error at Create, not a skip.
+//
+// A Mount under a hidden directory is the way to hand a box ONE thing
+// from it, and only that (bwrap; tested by
+// TestAMountUnderTheHiddenHomeShowsOnlyItself): a toolchain at
+// ~/.local/go is visible at its path, read-only unless RW, while its
+// siblings (~/.local/share, ~/.ssh) and the rest of $HOME stay empty. The
+// hidden directory is a tmpfs mounted FIRST and the Mount is bound over it
+// after (bwrapArgv: hiding, then orderedBinds), so the bind is the only
+// host content on that tmpfs; the parents bwrap creates to reach it
+// (~/.local) are empty directories of the box's own tmpfs, writable by
+// the box and gone with it.
 type Mount struct {
 	Src string `json:"src"`
 	Dst string `json:"dst,omitempty"`
@@ -588,6 +599,15 @@ type UnavailableError struct {
 func (e *UnavailableError) Error() string {
 	return fmt.Sprintf("isolation: %s cannot run here: %s", e.Kind, e.Reason)
 }
+
+// Is makes errors.Is(err, ErrUnavailable) match: one test for "no box
+// could be had here" whatever the detail type.
+func (e *UnavailableError) Is(target error) bool { return target == ErrUnavailable }
+
+// ErrUnavailable matches an *UnavailableError (a provider that cannot run
+// here) and an *UnmetError (no provider here meets the policy): both an
+// environment gap, the command never ran. errors.As gets the details.
+var ErrUnavailable = errors.New("isolation: no box is available here")
 
 // BootstrapError is a box that failed to start its command: an environment
 // gap (the provider could not set the box up), never the command's own

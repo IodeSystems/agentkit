@@ -163,11 +163,14 @@ func (r *RemoteScope) Exec(ctx context.Context, spec ExecSpec) (Process, error) 
 		rp.keys = r.c().p.OpenStream(false)
 		in.Keyboard = rp.keys.ID()
 	}
-	if spec.Stdout != nil {
-		in.Stdout = rp.copyOut(spec.Stdout)
+	// One writer for both streams: one serialWriter, so the two copiers
+	// never drive it at once, nor through its ReadFrom (streams.go).
+	stdout, stderr := shareStreams(spec.Stdout, spec.Stderr)
+	if stdout != nil {
+		in.Stdout = rp.copyOut(stdout)
 	}
-	if spec.Stderr != nil {
-		in.Stderr = rp.copyOut(spec.Stderr)
+	if stderr != nil {
+		in.Stderr = rp.copyOut(stderr)
 	}
 	var out struct{ Proc string }
 	if err := r.call(ctx, "exec.start", in, &out); err != nil {

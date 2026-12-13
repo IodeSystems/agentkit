@@ -68,7 +68,14 @@ type ExecSpec struct {
 	// Stdin, when set, is copied to the command's stdin, then closed. Nil is
 	// /dev/null.
 	Stdin io.Reader `json:"-"`
-	// Stdout and Stderr receive the streams; nil discards.
+	// Stdout and Stderr receive the streams; nil discards. They may be the
+	// same writer: as os/exec promises, when Stdout == Stderr (interface
+	// equality) at most one goroutine calls Write at a time, and neither
+	// stream is copied through the writer's ReadFrom (a bytes.Buffer's
+	// held the buffer across a blocking read and cut the other stream's
+	// output: streams.go). Distinct writers are written concurrently, each
+	// in order. On Command (no box agent) these are ignored: Cmd.Stdout
+	// and Cmd.Stderr are os/exec's, with that same promise.
 	Stdout io.Writer `json:"-"`
 	Stderr io.Writer `json:"-"`
 

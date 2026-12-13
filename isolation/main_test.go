@@ -52,7 +52,13 @@ func TestMain(m *testing.M) {
 	if len(os.Args) >= 2 && os.Args[1] == "dns" {
 		DNSGuardMain(os.Args[2:]) // the box resolver (dnsguard.go)
 	}
-	if len(os.Args) == 2 && os.Args[1] == "box" {
+	if os.Getenv(maybeServeEnv) != "" {
+		// The exported entry point itself (boxagent.go): serve and exit,
+		// or return, which exits 3.
+		MaybeServeBoxAgent()
+		os.Exit(3)
+	}
+	if IsBoxAgent() {
 		var err error
 		if sc := os.Getenv(testScratchEnv); sc != "" {
 			// A test-proc box (workspaces_test.go): the agent's private
