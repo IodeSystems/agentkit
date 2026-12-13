@@ -51,7 +51,20 @@ isolation/       the shared isolation layer for dun and aw4: Driver (bwrap boxes
                  sys_darwin.go). stdlib + securelink only.
 securelink/      Noise_IK_25519_AESGCM_SHA256 on the stdlib, wire-compatible with
                  dun's internal/tunnel (testdata/dun-vectors.json), plus a
-                 resumable Session (ResumeServer/ResumeClient). No internal deps.
+                 resumable Session (ResumeServer/ResumeClient), the static key behind
+                 `Identity` (PublicKey/DH: a vault or HSM may hold it), Fingerprint,
+                 and a stdlib WebSocket Conn (ws.go: WSDial/WSAccept). No internal deps.
+trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift/Grant)
+                 in three tiers: NewAuthority(Hooks) embedded, the local Agent
+                 (vault + passphrase/TOTP unlock, a SO_PEERCRED-gated unix socket),
+                 Dial over securelink. Run grants and permits signed by Ed25519
+                 (trust-vectors.json from iodesystems/trust's code), Resolver for
+                 isolation's trust:// refs. stdlib + securelink only.
+secretmask/      THIN placeholder of the output masker (New/Extend/String/Stream);
+                 the real package replaces it whole.
+cmd/trust/       the trust program: `trust exec` (iodesystems/trust's exec.go ported
+                 line by line, over the link), the requester CLI (cli.go's flags and
+                 exit codes 0-6, stdlib flag), the agent's commands.
 cmd/box-agent/   isolation's agent binary: `box-agent box`, the first process in a
                  box, serving its Scope on stdio.
 examples/agentkit-demo/  runnable CLI, one subcommand per feature.
@@ -388,6 +401,21 @@ plan/     living plan. plan.md = current state + active work + decisions;
   and BEFORE the deadline check (so the budget measures the real sleep). An
   outer retrier built on `RetryPolicy()` gets the unjittered numbers and should
   jitter them itself.
+- **trust: `trust exec` reads ONE used record, root's `/var/lib/trust/used`**
+  (`<id> <nonce> <RFC3339>`, flock + fsync, written BEFORE the script runs; an
+  id OR nonce match refuses). Never a record in the vault: a user's agent can
+  edit or roll that back. The claim's secret names must equal the grant's
+  (exact set), values come with `RunClaim.Secrets` (fetched at claim time, never
+  in the Store/Audit). Ownership checks use `expectedOwner` (tests inject it).
+- **trust: every state change is one `Store.Update` (CAS)**, and the limits and
+  merge are one `Store.CreateIf`: claim-once, decide-once, finish-once hold under
+  any embedder concurrency. Expiry is settled inside those Updates. Requests key
+  on `Requester.ID` (host = securelink.KeyID, token = "token:"+id), never a name.
+  Enrollment: the key is the LINK's, never a body field; Standing never answers it;
+  approval re-checks names, aliases and the replaced key. Trust's signing key signs
+  only under `DomainGrant`/`DomainPermit` (DomainSigner), checked before each
+  signature (`checkKey`). `Decision.Fresh` is the embedder's word (the agent: a TOTP
+  code); TOTP gates the running agent, never the vault file (the KDF does).
 - **`AGENTKIT_WIRE_DUMP=<dir>` captures raw wire bytes** (wiredump.go), read per
   request in `Client.do`, so every request (chat, probes, embed, transcribe) is
   covered. One text file per HTTP attempt (`<UTC>-<seq>-<trace>-a<N>.txt`): request
