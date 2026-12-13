@@ -108,6 +108,15 @@ func TestARedactedReportKeepsCountsAndDropsWhatIsLeft(t *testing.T) {
 	if x.Killed != 2 || len(x.Errors) != 1 {
 		t.Errorf("redaction lost the counts: %+v", x)
 	}
+	// r was never counted (a Host outside this package): Redacted counts
+	// before it empties, or the non-owner is told nothing was left.
+	if want := (LeftCounts{Processes: 1, Paths: 1, Listeners: 1}); x.Left != want {
+		t.Errorf("redaction lost Left: %+v, want %+v", x.Left, want)
+	}
+	// Redacting again (a report relayed through a second link) keeps it.
+	if y := x.Redacted(); y.Left != x.Left {
+		t.Errorf("a second redaction changed Left: %+v", y.Left)
+	}
 }
 
 func TestEveryUnbuiltHostSettingIsRefused(t *testing.T) {

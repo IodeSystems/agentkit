@@ -146,6 +146,9 @@ func TestAReleaseThatLeavesAProcessIsDirtyAndTaintsTheHost(t *testing.T) {
 	if !slices.ContainsFunc(rep.ListenersLeft, func(l Listener) bool { return l.Port == port && l.Proto == "tcp" }) {
 		t.Errorf("its listener on %d is not named: %+v", port, rep.ListenersLeft)
 	}
+	if rep.Left.Processes != len(rep.ProcessesLeft) || rep.Left.Paths != len(rep.PathsLeft) || rep.Left.Listeners != len(rep.ListenersLeft) || rep.Left.Processes == 0 {
+		t.Errorf("Left %+v does not count the lists", rep.Left)
+	}
 	if !rep.ScratchRemoved {
 		t.Error("the scratch was not removed")
 	}

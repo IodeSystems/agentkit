@@ -25,8 +25,11 @@ import (
 )
 
 // emptyWait bounds how long release waits for a killed cgroup to empty
-// before rmdir. cgroup.kill is synchronous for the signal but the exits are
-// not; a few ms is typical.
+// before rmdir, and for the box's processes to go (boxMarks.settle).
+// cgroup.kill is synchronous for the signal but the exits are not; a few
+// ms is typical, so a clean release never waits it out (dun measured a
+// whole clean release at 130-200 ms over a socket). A DIRTY one waits all
+// of it: a dirty release is this 5 s plus about 0.2-0.3 s.
 const emptyWait = 5 * time.Second
 
 type boxCgroup struct {

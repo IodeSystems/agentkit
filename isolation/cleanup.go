@@ -60,9 +60,13 @@ type CleanupReport struct {
 	CgroupRemoved bool `json:"cgroup_removed"`
 	// NotChecked names checks this report did not run (AllChecks' names).
 	NotChecked []string `json:"not_checked,omitempty"`
+	// Left counts ProcessesLeft, PathsLeft and ListenersLeft. It is filled
+	// on every report and survives Redacted, so a session that is not the
+	// owner can say "1 process left" without parsing an error's text.
+	Left LeftCounts `json:"left"`
 	// ProcessesLeft, PathsLeft and ListenersLeft are what is still there,
 	// to act on. They are the OWNER's: a non-owner gets the report
-	// Redacted (Clean and the counts stay).
+	// Redacted (Clean, Left and the errors stay).
 	ProcessesLeft []LeftProcess `json:"processes_left,omitempty"`
 	PathsLeft     []string      `json:"paths_left,omitempty"` // scratch or mounts not removed
 	ListenersLeft []Listener    `json:"listeners_left,omitempty"`
@@ -71,6 +75,28 @@ type CleanupReport struct {
 	Resources     []ResourceRelease `json:"resources,omitempty"`
 	ResourcesLeft []string          `json:"resources_left,omitempty"`
 	Errors        []string          `json:"errors,omitempty"`
+}
+
+// LeftCounts is how much of each list a release left: the part of what is
+// left that names nothing (no pid, argv, path or address), so it is safe
+// for any session to see.
+type LeftCounts struct {
+	Processes int `json:"processes"`
+	Paths     int `json:"paths"`
+	Listeners int `json:"listeners"`
+}
+
+// counted is r with Left filled from its lists, when it has any. A count
+// kept by hand beside the list it counts drifts from it, so every report
+// is counted where it is made (the driver, LocalHost, the wire) and again
+// at Redacted. A report with no lists keeps the Left it has: one that was
+// already redacted upstream (a host relayed over a link) must not lose its
+// counts by being counted again.
+func (r CleanupReport) counted() CleanupReport {
+	if len(r.ProcessesLeft) > 0 || len(r.PathsLeft) > 0 || len(r.ListenersLeft) > 0 {
+		r.Left = LeftCounts{Processes: len(r.ProcessesLeft), Paths: len(r.PathsLeft), Listeners: len(r.ListenersLeft)}
+	}
+	return r
 }
 
 // LeftProcess is a process still running after Release.
@@ -104,8 +130,11 @@ func (r CleanupReport) Dirty() bool {
 
 // Redacted is r as a non-owner sees it: what is left emptied, so the
 // owner's paths, argv and addresses do not reach another session. Clean,
-// the counts and the errors stay.
+// Left and the errors stay. It counts first: a report nobody counted (a
+// Host outside this package) would otherwise reach the non-owner saying
+// nothing was left, once the lists that said otherwise are gone.
 func (r CleanupReport) Redacted() CleanupReport {
+	r = r.counted()
 	r.ProcessesLeft, r.PathsLeft, r.ListenersLeft, r.ResourcesLeft = nil, nil, nil, nil
 	return r
 }

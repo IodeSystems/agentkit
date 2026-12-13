@@ -773,6 +773,7 @@ func (h *LocalHost) release(b *localBox, opts ReleaseOptions, why string) (Clean
 func (h *LocalHost) checked(box string, st *Started) (CleanupReport, error) {
 	rep, err := st.Release()
 	rep.Box = box
+	rep = rep.counted() // whatever the driver filled in: Left is the lists'
 	if errors.Is(err, ErrCgroupUnused) && !errors.Is(err, ErrDirty) {
 		err = nil
 	}

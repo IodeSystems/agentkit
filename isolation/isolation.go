@@ -376,6 +376,11 @@ type Host interface {
 	// (cleanup.go); the error wraps ErrDirty when a check RAN and failed.
 	// A report whose checks did not run (NotChecked) is neither clean nor
 	// dirty, and is not an error.
+	//
+	// Cost (dun, measured over a unix socket): a clean release is 130-200
+	// ms (250-370 ms under -race). A dirty one is the fixed emptyWait (5 s)
+	// the check gives a leftover to go, plus about 0.2-0.3 s: the price of
+	// not calling a slow exit a leak, paid only when something IS left.
 	Release(ctx context.Context, id string, opts ReleaseOptions) (CleanupReport, error)
 
 	// Root is the host itself as a box, "<host>/root" (model §6b: one
