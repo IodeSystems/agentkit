@@ -108,6 +108,14 @@ const (
 	OpHostResource = "resource.host"
 	// OpSecretUse: a SecretRef's resolution (Target the Ref).
 	OpSecretUse = "secret.use"
+	// OpTaintRead: a non-owner's host.taints, Target TaintReadAll. Granted,
+	// it reads every taint Redacted (taintaccess.go).
+	OpTaintRead = "host.taints"
+	// OpTaintClear: a non-owner's host.clear-taint, Target (and Box) the
+	// box. Granted on a box, it also reads that box's taint unredacted, so
+	// it never clears blind. The owner is asked about neither: its reads
+	// and clears always pass, and with no grant they stay the owner's only.
+	OpTaintClear = "host.clear-taint"
 )
 
 // Verdict is an Authorizer's answer.
@@ -211,6 +219,28 @@ func authorize(ctx context.Context, az Authorizer, ds *Decisions, a Access) erro
 		return fmt.Errorf("%w: %s on %s: %s", ErrDenied, a.Op, a.Target, dec.Reason)
 	}
 	return nil
+}
+
+// peek is authorize's verdict without waiting on a Pending, for a call
+// that must not prompt a person (a listing, a read's per-item check): the
+// same fail-closed default (no Authorizer: exactly the Sideways calls are
+// refused), and an Authorizer's error is a Deny.
+func peek(ctx context.Context, az Authorizer, a Access) Verdict {
+	if az == nil {
+		if a.Sideways {
+			return Deny
+		}
+		return Allow
+	}
+	dec, err := az(ctx, a)
+	if err != nil {
+		return Deny
+	}
+	switch dec.Verdict {
+	case Allow, Pending:
+		return dec.Verdict
+	}
+	return Deny
 }
 
 // Event is one entry in a box's record. Seq is monotonic per box: an

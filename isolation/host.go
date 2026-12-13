@@ -1024,7 +1024,8 @@ var _ Box = (*rootBox)(nil)
 
 // Taints is the boxes whose cleanup failed here, with their reports
 // (cleanup.go): what each left, to act on. In process it is the host
-// agent's own; over a link host.taints is the owner's only.
+// agent's own; over a link host.taints is the owner's, or a grant's
+// (OpTaintRead, OpTaintClear: taintaccess.go).
 func (h *LocalHost) Taints(ctx context.Context) ([]Taint, error) {
 	h.tmu.Lock()
 	defer h.tmu.Unlock()

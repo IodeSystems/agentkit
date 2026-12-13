@@ -416,3 +416,73 @@ func TestHostCloseEndsAnOpenMCPConn(t *testing.T) {
 		}
 	})
 }
+
+// verdictBook answers mcp.open per server: the owner's own calls pass.
+func verdictBook(v map[string]Verdict) Authorizer {
+	return func(_ context.Context, a Access) (Decision, error) {
+		if !a.Sideways {
+			return Decision{Verdict: Allow}, nil
+		}
+		if got, ok := v[a.Target]; ok {
+			return Decision{Verdict: got, ID: "ask-" + a.Target}, nil
+		}
+		return Decision{Verdict: Deny}, nil
+	}
+}
+
+func TestAPendingServerIsListedAskableAndADeniedOneIsNot(t *testing.T) {
+	cat := catPath(t)
+	h, err := NewLocalHost(LocalHostConfig{
+		Root: LocalConfig{MCP: []MCPServer{
+			{Name: "corp", Command: []string{cat}}, {Name: "lan", Command: []string{cat}}, {Name: "vault", Command: []string{cat}},
+		}},
+		Authorizer: verdictBook(map[string]Verdict{"corp": Pending, "lan": Allow, "vault": Deny}),
+		Decisions:  &Decisions{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	list, err := servedOver(t, h, ownerLink, ServeHostConfig{}).MCPList(WithSession(t.Context(), "s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []MCPEntry{{Name: "corp", Transport: MCPStdio, Askable: true}, {Name: "lan", Transport: MCPStdio}}
+	if !slices.Equal(list, want) {
+		t.Errorf("the list: %+v, want %+v (Pending askable, Deny hidden)", list, want)
+	}
+}
+
+func TestAHostMCPOpenIsRecordedInServeHostEvents(t *testing.T) {
+	h, err := NewLocalHost(LocalHostConfig{
+		Root:       LocalConfig{MCP: []MCPServer{{Name: "lan", Command: []string{catPath(t)}}}},
+		Authorizer: verdictBook(map[string]Verdict{"lan": Allow}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	ev := &recorder{}
+	rh := servedOver(t, h, ownerLink, ServeHostConfig{Events: ev.record})
+
+	conn, err := rh.MCP(WithSession(t.Context(), "granted"), "lan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Stdio.Close()
+	if _, err := rh.MCP(WithSession(t.Context(), "refused"), "vault"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("the refused open: %v", err)
+	}
+	got := ev.of("access")
+	if len(got) != 2 {
+		t.Fatalf("recorded %d host.mcp opens, want 2: %+v", len(got), got)
+	}
+	ok, no := got[0], got[1]
+	if ok.Access.Op != "mcp.open" || ok.Access.Target != "lan" || ok.Access.Who.ID != "session:granted" ||
+		ok.Access.Link != ownerLink || ok.Access.Box != "root" || ok.Denied != "" {
+		t.Errorf("the allowed open's record: %+v %+v", ok, ok.Access)
+	}
+	if no.Access.Op != "mcp.open" || no.Access.Target != "vault" || no.Access.Who.ID != "session:refused" || no.Denied == "" {
+		t.Errorf("the refused open's record: %+v %+v", no, no.Access)
+	}
+}
