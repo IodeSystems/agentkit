@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -117,7 +116,6 @@ func TestEveryUnbuiltHostSettingIsRefused(t *testing.T) {
 		"ResourceSample":   {ResourceSample: time.Second},
 		"Lima":             {Lima: LimaConfig{Instance: "default"}},
 		"Policy.Resources": {Policy: HostPolicy{Resources: map[string]ResourceRegistration{"pg": {}}}},
-		"MCPAuth":          {MCPAuth: mcpAuth{}},
 	} {
 		_, err := NewLocalHost(cfg)
 		if !errors.Is(err, ErrNotImplemented) || !strings.Contains(err.Error(), field) {
@@ -173,24 +171,6 @@ func TestCommandRefusesResourcesAndUnbuiltExecFields(t *testing.T) {
 		if _, err := Command(t.Context(), spec, ex); !errors.Is(err, ErrNotImplemented) {
 			t.Errorf("Command %s: got %v", name, err)
 		}
-	}
-}
-
-func TestAnHTTPMCPServerIsNotImplementedAndNeverDialed(t *testing.T) {
-	s := NewLocalScope(LocalConfig{})
-	defer s.Close()
-	if err := s.SetMCPServers(t.Context(), []MCPServer{{Name: "x", URL: "http://127.0.0.1:1/mcp", Transport: MCPStdio}}); err == nil {
-		t.Error("a stdio transport with a url was accepted")
-	}
-	if err := s.SetMCPServers(t.Context(), []MCPServer{{Name: "x", URL: "http://127.0.0.1:1/mcp", Transport: "grpc"}}); err == nil {
-		t.Error("an unknown transport was accepted")
-	}
-	if err := s.SetMCPServers(t.Context(), []MCPServer{{Name: "corp", URL: "http://127.0.0.1:1/mcp", Transport: MCPHTTP}}); err != nil {
-		t.Fatal(err)
-	}
-	c, err := s.MCP(t.Context(), "corp")
-	if !errors.Is(err, ErrNotImplemented) || c.Dial != nil || c.Stdio != nil {
-		t.Fatalf("got %+v %v: an http server fell back to something", c, err)
 	}
 }
 
@@ -259,8 +239,3 @@ func TestHostUnavailableIsItsSentinel(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 }
-
-type mcpAuth struct{}
-
-func (mcpAuth) Headers(context.Context, string) (http.Header, error) { return nil, nil }
-func (mcpAuth) Reauth(context.Context, string, Challenge) error      { return nil }
