@@ -15,14 +15,22 @@
 // user and the disk. Plug the result into mcpmgr.MCPConfig.Authorization and
 // OnUnauthorized.
 //
+// Every URL discovery fetches is a server's choice, so the fetches are
+// guarded (guard.go): https only, no redirects, no link-local or metadata
+// address, loopback and private ranges only when an Option allows them, a
+// resource document that names the server, https endpoints, and errors that
+// never quote what a document said.
+//
 // stdlib only, like mcpmgr.
 package mcpauth
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -224,7 +232,7 @@ func wellKnown(raw, suffix string) (*url.URL, error) {
 		return nil, err
 	}
 	if u.Scheme == "" || u.Host == "" {
-		return nil, fmt.Errorf("mcpauth: %q is not an absolute URL", raw)
+		return nil, fmt.Errorf("mcpauth: %s is not an absolute URL", shownURL(raw))
 	}
 	path := strings.TrimSuffix(u.EscapedPath(), "/")
 	out := &url.URL{Scheme: u.Scheme, Host: u.Host, RawQuery: u.RawQuery}
@@ -275,61 +283,111 @@ func AuthServerMetadataURLs(issuer string) ([]string, error) {
 	return urls, nil
 }
 
-// statusError is a non-200 answer to a metadata GET.
+// statusError is a non-200 answer to a metadata GET (a 3xx included:
+// redirects are not followed).
 type statusError struct {
 	url    string
 	status int
 }
 
-func (e *statusError) Error() string { return fmt.Sprintf("mcpauth: GET %s: HTTP %d", e.url, e.status) }
+func (e *statusError) Error() string {
+	return fmt.Sprintf("mcpauth: GET %s: HTTP %d", shownURL(e.url), e.status)
+}
 
-func getJSON(ctx context.Context, hc *http.Client, u string, out any) error {
-	if hc == nil {
-		hc = http.DefaultClient
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+func getJSON(ctx context.Context, hc *http.Client, o options, raw string, out any) error {
+	u, err := o.checkURL(raw)
 	if err != nil {
 		return err
+	}
+	shown := shownURL(raw)
+	c, _ := o.guarded(hc)
+	// What the name resolves to now: the whole check when there is no
+	// dialer to guard or a proxy dials, a first one otherwise. A failed
+	// lookup is not a refusal (a proxy may resolve what this host cannot);
+	// a refused address is.
+	if _, err := o.checkResolved(ctx, u.Hostname(), u.Scheme == "http"); err != nil && !isLookupError(err) {
+		return err
+	}
+	ctx = context.WithValue(ctx, targetKey{}, target{addr: canonicalAddr(u), plainHTTP: u.Scheme == "http"})
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	if err != nil {
+		return fmt.Errorf("mcpauth: GET %s: %w", shown, errors.Unwrap(err))
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := hc.Do(req)
+	resp, err := c.Do(req)
 	if err != nil {
-		return err
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err // its URL keeps the query
+		}
+		return fmt.Errorf("mcpauth: GET %s: %w", shown, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxMetadataBytes))
-		return &statusError{url: u, status: resp.StatusCode}
+		return &statusError{url: raw, status: resp.StatusCode}
 	}
+	// The decoder's error can quote the document (a syntax error names the
+	// character it met): say only that it was not one.
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxMetadataBytes)).Decode(out); err != nil {
-		return fmt.Errorf("mcpauth: GET %s: %w", u, err)
+		return fmt.Errorf("mcpauth: GET %s: not a JSON metadata document", shown)
 	}
 	return nil
 }
 
+// isLookupError: the name did not resolve (as opposed to a refused
+// address).
+func isLookupError(err error) bool {
+	var de *net.DNSError
+	return errors.As(err, &de)
+}
+
 // FetchResourceMetadata GETs RFC 9728 metadata from metadataURL (the 401's
-// resource_metadata, or ResourceMetadataURL). When resource is not empty the
-// document's resource must equal it — RFC 9728 §3.3, the check that stops one
-// server from pointing a client at another's authorization server. A nil hc
-// means http.DefaultClient.
-func FetchResourceMetadata(ctx context.Context, hc *http.Client, metadataURL, resource string) (*ResourceMetadata, error) {
+// resource_metadata, or ResourceMetadataURL). The document must name a
+// resource, and it must be the server's: resource is the MCP server's URL,
+// and the document's resource must be it or a prefix of it on a path
+// boundary (an origin-wide document) — RFC 9728 §3.3, the check that stops
+// one server from pointing a client at another's authorization server.
+// resource "" is refused unless AnyResource (the caller checks). A nil hc
+// means http.DefaultClient; its redirects are not followed and its dials
+// are guarded either way (guard.go).
+func FetchResourceMetadata(ctx context.Context, hc *http.Client, metadataURL, resource string, opts ...Option) (*ResourceMetadata, error) {
+	o := optionsOf(opts)
+	if resource == "" && !o.anyResource {
+		return nil, errors.New("mcpauth: no resource to check the metadata against: pass the MCP server's URL (AnyResource leaves the check to the caller)")
+	}
 	var md ResourceMetadata
-	if err := getJSON(ctx, hc, metadataURL, &md); err != nil {
+	if err := getJSON(ctx, hc, o, metadataURL, &md); err != nil {
 		return nil, err
 	}
-	if resource != "" && md.Resource != resource {
-		return nil, fmt.Errorf("mcpauth: %s describes resource %q, not %q", metadataURL, md.Resource, resource)
+	if resource != "" {
+		if md.Resource == "" {
+			return nil, fmt.Errorf("mcpauth: %s names no resource; it must name %s", shownURL(metadataURL), resource)
+		}
+		if !coversResource(md.Resource, resource) {
+			return nil, fmt.Errorf("mcpauth: %s describes another resource, not %s", shownURL(metadataURL), resource)
+		}
+	}
+	if err := o.checkEndpoint("jwks_uri", md.JWKSURI); err != nil {
+		return nil, fmt.Errorf("mcpauth: %s: %w", shownURL(metadataURL), err)
 	}
 	return &md, nil
 }
 
 // FetchAuthServerMetadata tries AuthServerMetadataURLs(issuer) in order and
-// returns the first document found. A non-200 moves on to the next URL; a
-// transport error, a document that does not decode, or one whose issuer is
-// not this issuer (RFC 8414 §3.3) stops the search. Issuers are compared
+// returns the first document found. A non-200 (a redirect included) moves
+// on to the next URL; a transport error, a refused URL, a document that
+// does not decode, one whose issuer is not this issuer (RFC 8414 §3.3), or
+// one whose endpoints are not https under the same rules as the fetch
+// (authorization, token, registration, revocation, jwks_uri: where a client
+// sends a code, a secret or a token) stops the search. Issuers are compared
 // exactly except for a trailing slash, which IdPs disagree about. A nil hc
-// means http.DefaultClient.
-func FetchAuthServerMetadata(ctx context.Context, hc *http.Client, issuer string) (*AuthServerMetadata, error) {
+// means http.DefaultClient (guarded: guard.go).
+func FetchAuthServerMetadata(ctx context.Context, hc *http.Client, issuer string, opts ...Option) (*AuthServerMetadata, error) {
+	o := optionsOf(opts)
+	if _, err := o.checkURL(issuer); err != nil {
+		return nil, err
+	}
 	urls, err := AuthServerMetadataURLs(issuer)
 	if err != nil {
 		return nil, err
@@ -337,7 +395,7 @@ func FetchAuthServerMetadata(ctx context.Context, hc *http.Client, issuer string
 	var last error
 	for _, u := range urls {
 		var md AuthServerMetadata
-		err := getJSON(ctx, hc, u, &md)
+		err := getJSON(ctx, hc, o, u, &md)
 		if _, ok := err.(*statusError); ok {
 			last = err
 			continue
@@ -346,9 +404,18 @@ func FetchAuthServerMetadata(ctx context.Context, hc *http.Client, issuer string
 			return nil, err
 		}
 		if strings.TrimSuffix(md.Issuer, "/") != strings.TrimSuffix(issuer, "/") {
-			return nil, fmt.Errorf("mcpauth: %s describes issuer %q, not %q", u, md.Issuer, issuer)
+			return nil, fmt.Errorf("mcpauth: %s describes another issuer, not %s", shownURL(u), shownURL(issuer))
+		}
+		for _, ep := range []struct{ name, url string }{
+			{"authorization_endpoint", md.AuthorizationEndpoint}, {"token_endpoint", md.TokenEndpoint},
+			{"registration_endpoint", md.RegistrationEndpoint}, {"revocation_endpoint", md.RevocationEndpoint},
+			{"jwks_uri", md.JWKSURI},
+		} {
+			if err := o.checkEndpoint(ep.name, ep.url); err != nil {
+				return nil, fmt.Errorf("mcpauth: %s: %w", shownURL(u), err)
+			}
 		}
 		return &md, nil
 	}
-	return nil, fmt.Errorf("mcpauth: no authorization server metadata for %s: %w", issuer, last)
+	return nil, fmt.Errorf("mcpauth: no authorization server metadata for %s: %w", shownURL(issuer), last)
 }

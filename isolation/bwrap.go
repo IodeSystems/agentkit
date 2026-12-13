@@ -601,6 +601,8 @@ func (d bwrapDriver) prepareWith(spec Spec, ex ExecSpec, agent string, o bwrapNe
 	if err != nil {
 		return nil, err
 	}
+	// A lima guest's box: the Mac's own addresses too (lima.go).
+	h.nets = mergeNets(h.nets, spec.extraNets)
 	if (len(allow) > 0 || dp != nil) && h.nft == "" {
 		return nil, no("network rules need nft to enforce them, and nft is not installed")
 	}

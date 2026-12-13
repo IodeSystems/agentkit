@@ -16,7 +16,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -91,7 +93,13 @@ type MCPAuth interface {
 type Challenge struct {
 	Status          int    // 401 or 403
 	WWWAuthenticate string // as sent
-	// ResourceMetadata is the RFC 9728 URL from the challenge, "" if none.
+	// ResourceMetadata is the RFC 9728 URL from the challenge, "" if none
+	// or if discovery would not fetch it (mcpauth.CheckURL: https, no
+	// link-local or metadata address, no loopback or private literal
+	// unless the server's own URL is loopback): the server chose it, and a
+	// Reauth that fetched it as given would GET whatever the server named
+	// from the host's network. WWWAuthenticate keeps it as sent; a Reauth
+	// that reads it from there checks it the same way.
 	ResourceMetadata string
 }
 
@@ -224,7 +232,7 @@ func (h *mcpRelayHost) open(ctx context.Context, m MCPServer) (io.ReadWriteClose
 		cfg.Gate = h.gate(m.Name)
 		cfg.Headers = func(ctx context.Context) (http.Header, error) { return h.auth.Headers(ctx, m.Name) }
 		cfg.OnChallenge = func(ctx context.Context, status int, www string) error {
-			return h.reauth(ctx, m, Challenge{Status: status, WWWAuthenticate: www, ResourceMetadata: resourceMetadata(www)})
+			return h.reauth(ctx, m, Challenge{Status: status, WWWAuthenticate: www, ResourceMetadata: resourceMetadata(www, m.URL)})
 		}
 	}
 	return mcpmgr.NewHTTPRelay(context.WithoutCancel(ctx), cfg)
@@ -245,10 +253,31 @@ func (h *mcpRelayHost) reauth(ctx context.Context, m MCPServer, ch Challenge) er
 	return err
 }
 
-// resourceMetadata is the RFC 9728 URL a Bearer challenge names, "" if none.
-func resourceMetadata(www string) string {
-	if c, ok := mcpauth.BearerChallenge(www); ok {
-		return c.Params["resource_metadata"]
+// resourceMetadata is the RFC 9728 URL a Bearer challenge names, "" if
+// none or if mcpauth's discovery rules refuse it (Challenge says why).
+// Loopback is allowed only for a server that is itself on loopback (a
+// local dev server): it names nothing the host's own server could not
+// reach, while a remote one naming the host's loopback is the attack.
+func resourceMetadata(www, serverURL string) string {
+	c, ok := mcpauth.BearerChallenge(www)
+	if !ok || c.Params["resource_metadata"] == "" {
+		return ""
 	}
-	return ""
+	var opts []mcpauth.Option
+	if u, err := url.Parse(serverURL); err == nil && loopbackHostName(u.Hostname()) {
+		opts = append(opts, mcpauth.AllowLoopback())
+	}
+	if mcpauth.CheckURL(c.Params["resource_metadata"], opts...) != nil {
+		return ""
+	}
+	return c.Params["resource_metadata"]
+}
+
+// loopbackHostName: "localhost" or a loopback IP literal (no lookup).
+func loopbackHostName(h string) bool {
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }

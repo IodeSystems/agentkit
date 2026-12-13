@@ -13,13 +13,93 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
 )
+
+// guestRunSpec is the Spec the guest's bwrap starts for req: a bwrap box,
+// with the Mac's addresses as extra egress rejects (lima.go: a reject the
+// guest cannot read is refused as one it can; one that does not parse
+// fails the start, since a box missing a reject the host meant is worse
+// than no box), and every share in the guest's mountinfo hidden like the
+// mount points limactl reports (guestSpec; the Tree and Mounts are bound
+// back over them) unless a directory every bwrap box sees empty holds it.
+func guestRunSpec(req limaRunRequest, mountinfo []byte) (Spec, error) {
+	spec := req.Spec
+	if spec.Kind != KindBwrap {
+		return spec, fmt.Errorf("run: a %q box: the guest runs bwrap boxes only", spec.Kind)
+	}
+	spec.extraNets = nil
+	for _, s := range req.HostRejects {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			return spec, fmt.Errorf("run: host reject %q: %w", s, err)
+		}
+		spec.extraNets = append(spec.extraNets, p.Masked())
+	}
+	spec.Hide = slices.Clone(spec.Hide)
+	for _, pt := range guestShareMounts(mountinfo) {
+		// Under a directory every bwrap box sees empty (/mnt, where
+		// cloud-init's seed is), the share is hidden already; hiding it
+		// again would make its mount point, an empty directory naming it.
+		if slices.Contains(spec.Hide, pt) || slices.ContainsFunc(hiddenDirs, func(d string) bool { return strings.HasPrefix(pt, d+"/") }) {
+			continue
+		}
+		spec.Hide = append(spec.Hide, pt)
+	}
+	return spec, nil
+}
+
+// guestShareFS are the filesystem types that carry the Mac's (or a
+// seed's) data into the guest: lima's virtiofs, 9p and sshfs mounts, and
+// cloud-init's iso9660 seed (/mnt/lima-cidata).
+var guestShareFS = []string{"virtiofs", "9p", "fuse.sshfs", "sshfs", "iso9660"}
+
+// guestShareMounts is the mount point of every share in a mountinfo
+// (proc(5): field 5 is the mount point, octal-escaped; the type follows
+// " - "), "/" and the kernel's trees excepted.
+func guestShareMounts(mountinfo []byte) []string {
+	var out []string
+	for _, line := range strings.Split(string(mountinfo), "\n") {
+		pre, post, ok := strings.Cut(line, " - ")
+		f, g := strings.Fields(pre), strings.Fields(post)
+		if !ok || len(f) < 5 || len(g) < 1 || !slices.Contains(guestShareFS, g[0]) {
+			continue
+		}
+		pt := unescapeMountinfo(f[4])
+		if pt == "/" || !filepath.IsAbs(pt) || slices.Contains(out, pt) {
+			continue
+		}
+		if under := func(d string) bool { return pt == d || strings.HasPrefix(pt, d+"/") }; under("/proc") || under("/sys") || under("/dev") {
+			continue
+		}
+		out = append(out, filepath.Clean(pt))
+	}
+	return out
+}
+
+// unescapeMountinfo undoes mountinfo's octal escapes (\040 is a space).
+func unescapeMountinfo(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) && isOctal(s[i+1]) && isOctal(s[i+2]) && isOctal(s[i+3]) {
+			b.WriteByte((s[i+1]-'0')<<6 | (s[i+2]-'0')<<3 | (s[i+3] - '0'))
+			i += 3
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func isOctal(c byte) bool { return c >= '0' && c <= '7' }
 
 // LimaGuestProbe is `box-agent probe`: the guest's bwrap probe (the full
 // one, its throwaway user namespace included), with the guest's arch and
@@ -62,8 +142,10 @@ func LimaGuestRun(stdin io.Reader, stdout io.Writer) error {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return refuse(fmt.Errorf("run: the request: %w", err))
 	}
-	if req.Spec.Kind != KindBwrap {
-		return refuse(fmt.Errorf("run: a %q box: the guest runs bwrap boxes only", req.Spec.Kind))
+	mi, _ := os.ReadFile("/proc/self/mountinfo")
+	spec, err := guestRunSpec(req, mi)
+	if err != nil {
+		return refuse(err)
 	}
 	self, err := os.Executable()
 	if err == nil {
@@ -72,7 +154,7 @@ func LimaGuestRun(stdin io.Reader, stdout io.Writer) error {
 	if err != nil {
 		return refuse(fmt.Errorf("run: this binary's path: %w", err))
 	}
-	st, err := bwrapDriver{}.Start(context.Background(), req.Spec, self)
+	st, err := bwrapDriver{}.Start(context.Background(), spec, self)
 	if err != nil {
 		return refuse(err)
 	}

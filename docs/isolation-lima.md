@@ -116,17 +116,37 @@ b, _, err := h.Acquire(ctx, isolation.Spec{Kind: isolation.KindLima, Tree: "/Use
   resolves the path, not the Mac.
 - **Hidden**: every mount point of the instance is hidden in each box (a
   tmpfs), and the Tree and Mounts are bound back over them. Lima mounts the
-  owner's home by default; without this a box would read all of it.
-- **Refused**: `HostPorts` (a box's loopback is the guest's, and nothing of
-  the Mac's loopback reaches it: the egress table refuses
-  `host.lima.internal`, which is a private address), `Image` (docker's).
+  owner's home by default; without this a box would read all of it. So is
+  every share the GUEST has mounted that `limactl list` does not report
+  (virtiofs, 9p, sshfs, iso9660 in the guest's mountinfo: a provision
+  script's mount), read by the guest's `box-agent run`. cloud-init's seed,
+  `/mnt/lima-cidata`, is root-only in the guest and under `/mnt`, which every
+  box sees empty.
+- **Refused**: `HostPorts` (a box's loopback is the guest's), `Image`
+  (docker's).
+- **The Mac's own addresses**: a guest's connections leave through the Mac's
+  sockets (lima's user network is the Mac's hostagent dialing for the
+  guest), so a service the Mac binds on `[::]` or `0.0.0.0` answers the
+  guest at EVERY address of the Mac, not only at `host.lima.internal`. The
+  guest's bwrap reads only the VM's interfaces. So the Mac reads its own (every
+  interface's addresses and on-link prefixes: its global v6, a public or
+  corporate v4, the LAN's global v6 prefix) at each box's start and sends
+  them with the box; the guest's table refuses them after the static ranges.
+  The Mac's loopback (`host.lima.internal`, a private address) and its
+  private-range addresses were refused before by the static ranges; the
+  global and public ones were not (security review, 2026-12-13). As on Linux,
+  an address the Mac gains after a box's start is not refused for that box.
   The test that pins it is `TestALimaBoxOnARealInstance` (isolation/lima_test.go),
   on a Mac with `ISOLATION_LIMA_INSTANCE=<inst>` and `ISOLATION_LIMA_AGENT=<guest
   box-agent path>`: it listens on the Mac's 127.0.0.1, requires the GUEST to
   reach it at host.lima.internal first (so a refusal is the box's, not a dead
   path), then requires a NetNone and a NetEgress box to be refused. Run it
   against an instance before an agent on macOS drives it: the Mac's loopback
-  is where a relay or a package proxy lives.
+  is where a relay or a package proxy lives. `TestALimaBoxDoesNotReachTheMacsOwnAddresses`
+  (isolation/limah7_test.go, same variables) listens on the Mac's `[::]` and
+  requires a NetEgress box to be refused at every Mac address the guest
+  reaches it at; `ISOLATION_LIMA_EXTRA_SHARE=<guest path>` also requires a
+  share the guest mounted outside lima's config to be empty in the box.
 - **Cgroups**: `CgroupParent` and `Cgroup` name the GUEST's cgroup tree.
   `SetLimits` is refused after start, and `Usage` is not measured: the cgroup
   is the guest's.

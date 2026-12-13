@@ -29,6 +29,9 @@ var ErrUnauthorized = errors.New("mcp: unauthorized")
 // it; an MCP server puts resource_metadata in it (RFC 9728), which is where
 // OAuth discovery starts — see mcpauth.ParseWWWAuthenticate.
 type UnauthorizedError struct {
+	// URL is the server's as the host configured it (the HTTP client's;
+	// "" from the relay, whose errors reach the engine). Error() never
+	// prints it whole: only its origin (httpsafe.go).
 	URL string
 	// Status is 401 or 403; 0 reads as 401 (the HTTP client's, which
 	// refreshes on 401 only, leaves it unset).
@@ -45,7 +48,11 @@ func (e *UnauthorizedError) status() int {
 }
 
 func (e *UnauthorizedError) Error() string {
-	return fmt.Sprintf("mcp: HTTP %d from %s — the server refused the credentials: %s", e.status(), e.URL, e.Body)
+	shown := relayServer
+	if e.URL != "" {
+		shown = serverOrigin(e.URL)
+	}
+	return fmt.Sprintf("mcp: HTTP %d from %s — the server refused the credentials: %s", e.status(), shown, e.Body)
 }
 
 func (e *UnauthorizedError) Is(target error) bool { return target == ErrUnauthorized }

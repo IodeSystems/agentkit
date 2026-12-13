@@ -64,12 +64,16 @@ type MCPConfig struct {
 	// (256 MiB). Over it, a stdio server's connection is closed and torn
 	// down; an HTTP request fails alone. Either way the error is a
 	// *FrameTooLargeError (errors.Is ErrFrameTooLarge). Raise it for a
-	// trusted server whose results are bigger.
+	// trusted server whose results are bigger. It caps each request's
+	// frames, not the connection: concurrent HTTP requests each read under
+	// their own (framecap.go).
 	MaxFrameBytes int64 `json:"maxFrameBytes,omitempty"`
 
 	// URL selects the Streamable HTTP transport (http.go) instead of
 	// spawning Command. Headers go on every request — Authorization: Bearer
-	// <token> for a server that takes a static token.
+	// <token> for a server that takes a static token. A redirect is an
+	// error, never followed; an http:// URL that is not loopback is refused
+	// when the request would carry Headers or an Authorization (httpsafe.go).
 	URL     string            `json:"url,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
 

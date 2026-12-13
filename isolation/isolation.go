@@ -195,6 +195,12 @@ type Spec struct {
 	// gpu is the host's resolved binding (Acquire): the driver binds it,
 	// so the cards started are the ones the ledger holds.
 	gpu *gpuPlan
+	// extraNets are egress rejects beyond the ones the bwrap driver reads
+	// from the machine it runs on: a lima guest's box gets the MAC's
+	// addresses and on-link prefixes here (lima.go), since its traffic
+	// leaves through the Mac's sockets. Set by the guest helper from its
+	// request, never from JSON: an engine cannot narrow or widen them.
+	extraNets hostNets
 
 	// Resources are box-scoped services from providers (a database, a
 	// cache), acquired with the box (a prestart one before it starts, its

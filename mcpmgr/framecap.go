@@ -22,6 +22,15 @@ package mcpmgr
 // read loop closes and the teardown ladder runs, as for a server that died.
 // On HTTP it fails that request only; the next one is a new response.
 //
+// The cap is PER FRAME, and so per request: it bounds what one read path
+// holds, not what a connection holds. Over HTTP every request in flight
+// is its own response (and the relay's GET stream one more), each read
+// under its own cap, so N concurrent requests may hold N times the cap.
+// And a frame under the cap is held a few times over while it is used (the
+// line, the event's data, the decoded message: measured, one 256 MiB SSE
+// event peaked at about 620 MiB of heap). A host that needs a bound on
+// the whole connection lowers the cap or limits its concurrency.
+//
 // The line reader keeps ReadString's semantics (one frame is one line, of
 // any length under the cap) and is NOT a bufio.Scanner, which stops for
 // good on a long line.
