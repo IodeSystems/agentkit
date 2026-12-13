@@ -63,10 +63,6 @@ type LocalHostConfig struct {
 	// (the default) refuses every lease, naming its unknown provider.
 	Leases []LeaseProvider
 
-	// The fields below are design v0.50's and are NOT BUILT yet: setting
-	// any of them makes NewLocalHost fail with ErrNotImplemented, naming
-	// it, so a setting is never accepted and silently ignored (a Floor
-	// that did not bind, a Declared that was never checked).
 	// AllowWhenTainted lets a host whose cleanup failed keep taking boxes.
 	// The default (false) refuses Acquire, naming the tainting boxes: named
 	// as an opt-out so Go's zero value is the safe one (design §2).
@@ -76,6 +72,11 @@ type LocalHostConfig struct {
 	// cannot: a host that cannot say whether it is tainted does not start
 	// taking boxes as if it were not.
 	Taints TaintStore
+
+	// The fields below are design v0.50's and are NOT BUILT yet: setting
+	// any of them makes NewLocalHost fail with ErrNotImplemented, naming
+	// it, so a setting is never accepted and silently ignored (a Floor
+	// that did not bind, a Declared that was never checked).
 	// Docker configures KindDocker (design §4).
 	Docker DockerConfig
 	// ResourceSample is the box resources' usage sample period; 0 = 60 s

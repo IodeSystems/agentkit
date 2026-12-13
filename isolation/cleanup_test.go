@@ -300,6 +300,35 @@ func TestABorrowedCgroupNeverDecidesClean(t *testing.T) {
 	}
 }
 
+// aw4 adopts a cgroup that holds more than the one-shot: its other
+// processes are the caller's, not leftovers, so they neither dirty the
+// report nor get killed.
+func TestAOneShotInABorrowedCgroupIsNotDirtiedByTheCgroupsOtherProcesses(t *testing.T) {
+	needBwrap(t, NetEgress)
+	cg := populatedCgroup(t)
+	callers := strings.Fields(string(must(os.ReadFile(filepath.Join(cg, "cgroup.procs")))))
+	if len(callers) == 0 {
+		t.Fatal("the borrowed cgroup holds nothing")
+	}
+	one, err := Command(t.Context(), Spec{Kind: KindBwrap, Cgroup: cg, Env: []string{"PATH=/usr/bin:/bin"}}, ExecSpec{Argv: []string{"true"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := one.Cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	_, rep, err := one.Release()
+	if err != nil || !rep.Clean || len(rep.ProcessesLeft) != 0 || rep.CgroupRemoved {
+		t.Fatalf("report %+v, %v", rep, err)
+	}
+	for _, p := range callers {
+		pid, _ := strconv.Atoi(p)
+		if st, ok := readStat(pid); !ok || st.state == 'Z' {
+			t.Errorf("the release killed the caller's process %d in its own cgroup", pid)
+		}
+	}
+}
+
 // A one-shot reports the same checks, and one released while its command
 // still runs is ended, not left running.
 func TestAOneShotReleaseChecksAndEndsARunningCommand(t *testing.T) {
