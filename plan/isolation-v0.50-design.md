@@ -916,6 +916,8 @@ type Config struct {
 	ScaleUp func(ctx context.Context, pool string, n int) bool
 	Store   Store // REQUIRED: machine history and taints survive restarts and daemon handovers
 	Events  func(Event)
+	HelloTimeout time.Duration         // AS BUILT (H): a session's wait for member.hello; 0 = 30 s
+	Link         isolation.LinkOptions // AS BUILT (H)
 }
 // Store is the host's persistence, in agent.Store's pattern: the library calls it, the host implements it.
 type Store interface {
@@ -925,8 +927,10 @@ type Store interface {
 type MachineRecord struct { // keyed on the PROVIDER INSTANCE id (i-0abc, a static pairing's name), not per boot
 	Instance, Pool string
 	History        isolation.MachineHistory
-	Tainted        []string // box ids whose cleanup failed
+	Tainted        []string // box ids ("<member>/<box>") whose cleanup failed, or did not check under wipe on a static machine
+	Tenants        []Tenant // AS BUILT (H): each distinct owner (+ labels) since History.Since; what Reuse is decided against
 }
+type Tenant struct{ Owner string; Labels map[string]string } // AS BUILT (H)
 type Pool struct {
 	Name      string
 	Provider  Provider      // Static(recreate) for machines that only dial in
@@ -974,6 +978,7 @@ type MemberInfo struct {
 	History               isolation.MachineHistory
 	ColdStart             time.Duration; CostPerHour float64
 	Resources             []isolation.ResourceInventory // the member's registrations: free, in use, queued (§4b)
+	Preempted             time.Time                     // AS BUILT (H): the member's host.preempt deadline
 }
 type PoolInfo struct {
 	Name                        string
@@ -1012,6 +1017,22 @@ type Event struct { // member.enroll|refuse|drain|taint|preempt|terminate, pool.
   TestAMemberOfAnUnrecordedPoolIsRefused; TestTheScalerNeverRaisesMax; TestScaleToZeroDrainsFirst;
   TestATargetedAcquireBypassesPlace; TestATaintedMemberTakesNoBox;
   TestAPreemptReachesTheHolderWithItsDeadline.
+- As built (H), where the text above was silent or the code differs:
+  - Box ids under a Manager are `"<member>/<box>"`; Taints, ClearTaint and Open/Release use them. Provider.Terminate
+    also lowers the desired count (an ASG's terminate with decrement).
+  - Root is refused (ErrNotImplemented): a member's root box is unconfined exec on a shared machine. A member's MCP
+    servers are `MCP("<member>/<server>")`, gated as mcp.open by the Manager's Authorizer; MCPList names them so.
+  - Wire: member→manager `member.hello` (→ `{member, pool}`), `member.box-ended {box, why, report}` (queued by the
+    member until a link takes it, so the after-policy runs on a box that ended while the link was down),
+    `host.drained`, `host.preempt {deadline}`; manager→member `host.drain` and every host.* call with a `via`
+    envelope `{who, link, secrets, secret_files}`, honoured only on an owner link served with
+    `ServeHostConfig.Forwarded` (`RemoteHostOptions.Forward` sends it).
+  - The member's LocalHost authorizes with `fleet.ManagerDecides`: the Manager decides every call, including
+    OpSecretUse for member refs, before forwarding. Manager-resolved Spec refs reach the member's box.init as
+    values (`isolation.WithResolvedSecrets`).
+  - A Static member's Reuse owner/label is decided on the tenants since its agent enrolled (its earlier past is
+    unknown, which is why it is never fresh). Wipe with a report whose checks did not run retires a provider
+    machine and taints a static one.
 
 ### 10c. isolation-provider-aws (nested module, opt-in; Carl OK'd the SDK)
 
