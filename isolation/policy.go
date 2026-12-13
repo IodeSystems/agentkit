@@ -7,17 +7,47 @@ package isolation
 // without walls may claim (Declaration). A Spec can only ask for less of what
 // the owner allows; nothing here loosens it.
 //
-// Wave 1 is types only: a LocalHostConfig with a non-zero Policy or a
-// Declared, and a Spec with Named, are ErrNotImplemented. A Floor that was
-// accepted and then ignored would be a silent loosening, so it is refused.
+// Where each rule binds, at the host agent (LocalHost.Acquire, and
+// LocalHost.Resolve, which says what Acquire would pick):
+//
+//  1. The Authorizer sees the caller's Spec (Access.Spec, Redacted): raw
+//     mount paths are its to decide.
+//  2. Filter sees the Spec next and may rewrite or refuse it.
+//  3. Named mounts resolve to binds, keyed per the mount's Scope.
+//  4. The Floor joins the pick: its Require met under ITS Accept, never the
+//     caller's; its Providers the only kinds the box may be.
+//
+// The Floor comes after the Filter by construction (it is not in the Spec
+// the Filter sees), so no rewrite loosens it. Every refusal names the rule
+// (*HostPolicyError, or an UnmetError whose Floor lists the owner's
+// guarantees). A HostPolicy that would not mean what it says (an unscoped
+// mount, a shared writable one) fails NewLocalHost: a rule accepted and
+// then ignored would be a silent loosening.
+//
+// Resources (design §4b) is not built yet: setting it is ErrNotImplemented.
 
-import "context"
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
 
 // HostPolicy is the host owner's rules for every Acquire.
 type HostPolicy struct {
 	// Floor is required of EVERY Acquire, Kind specs included: its Require
 	// is added to the box's, its Prefer to Prefer. Unmet fails closed
-	// (UnmetError).
+	// (UnmetError, its Floor naming them). Its Accept is its own: the
+	// floor's Require is met under Floor.Accept (nil = probed only), never
+	// under the caller's. Providers, when set, is the only kinds a box here
+	// may be (a fixed profile): a Spec naming another is refused, and a
+	// Spec naming none gets them, in order. A Spec with neither Kind nor
+	// Policy is accepted when the Floor has a Require or Providers.
 	Floor Policy
 	// Mounts are named mounts a Spec uses by name (Spec.Named), never by
 	// path.
@@ -83,4 +113,226 @@ type Declaration struct {
 	// By is the deployment that stands behind them: the guarantees' Basis
 	// ("k8s/agents-small").
 	By string `json:"by"`
+}
+
+// HostPolicyError is a Spec the host owner's policy refuses: Rule names the
+// rule ("Floor.Providers", "Mounts[gocache]", "Filter"), Reason says why.
+// It wraps ErrDenied (and the Filter's own error), so it crosses a link as
+// a denial.
+type HostPolicyError struct {
+	Rule   string
+	Reason string
+	Err    error // the Filter's error, when Rule is "Filter"
+}
+
+func (e *HostPolicyError) Error() string {
+	msg := fmt.Sprintf("isolation: the host's policy refuses the spec: HostPolicy.%s: %s", e.Rule, e.Reason)
+	if e.Err != nil {
+		msg += ": " + e.Err.Error()
+	}
+	return msg
+}
+
+func (e *HostPolicyError) Unwrap() []error {
+	if e.Err != nil {
+		return []error{ErrDenied, e.Err}
+	}
+	return []error{ErrDenied}
+}
+
+// binds is whether the Floor asks for anything a pick decides on. A Spec
+// with neither Kind nor Policy is accepted on a host whose floor binds:
+// the owner's policy is the box's.
+func (p Policy) binds() bool { return len(p.Require) > 0 || len(p.Providers) > 0 }
+
+// checkHostPolicy refuses a HostPolicy that would not mean what it says,
+// at NewLocalHost: before any box, so a typo is never a rule that binds
+// nothing.
+func checkHostPolicy(p HostPolicy) error {
+	bad := func(format string, a ...any) error {
+		return fmt.Errorf("isolation: LocalHostConfig.Policy.%s", fmt.Sprintf(format, a...))
+	}
+	if len(p.Resources) > 0 {
+		return fmt.Errorf("isolation: LocalHostConfig.Policy.Resources: %w (design §4b)", ErrNotImplemented)
+	}
+	if err := checkPolicy(p.Floor); err != nil {
+		return bad("Floor: %v", err)
+	}
+	for _, k := range p.Floor.Providers {
+		if driverOf(k) == nil {
+			return bad("Floor.Providers: %q is not a provider", k)
+		}
+	}
+	for name, m := range p.Mounts {
+		if err := checkNamedMount(name, m); err != nil {
+			return bad("Mounts[%s]: %v", name, err)
+		}
+	}
+	return nil
+}
+
+func checkNamedMount(name string, m NamedMount) error {
+	if name == "" || strings.ContainsAny(name, "/\x00") {
+		return errors.New("a mount name is non-empty, with no / or NUL")
+	}
+	if !filepath.IsAbs(m.Src) {
+		return fmt.Errorf("Src %q is not an absolute path", m.Src)
+	}
+	if m.Dst != "" && !filepath.IsAbs(m.Dst) {
+		return fmt.Errorf("Dst %q is not an absolute path", m.Dst)
+	}
+	switch {
+	case m.Scope == "":
+		return errors.New("Scope is required (shared, owner or label:<key>): there is no default")
+	case m.Scope == ScopeShared:
+		// A shared directory written from one box is every box's: only an
+		// Overlay (a per-box upper) makes a shared mount writable.
+		if m.RW && !m.Overlay {
+			return errors.New("a shared mount is never writable: make it read-only, or an Overlay (a per-box upper)")
+		}
+	case m.Scope == ScopeOwner:
+	case strings.HasPrefix(string(m.Scope), ScopeLabelPrefix):
+		if strings.TrimPrefix(string(m.Scope), ScopeLabelPrefix) == "" {
+			return errors.New("a label scope names its label: label:<key>")
+		}
+	default:
+		return fmt.Errorf("Scope %q is not shared, owner or label:<key>", m.Scope)
+	}
+	return nil
+}
+
+// checkDeclaration refuses a Declaration that would not mean what it says:
+// an unknown guarantee, or a claim nobody stands behind.
+func checkDeclaration(d *Declaration) error {
+	if d == nil {
+		return nil
+	}
+	if strings.TrimSpace(d.By) == "" {
+		return errors.New("isolation: LocalHostConfig.Declared.By is required: a declared guarantee names who stands behind it")
+	}
+	for _, g := range d.Guarantees {
+		if !slices.Contains(AllGuarantees, g) {
+			return fmt.Errorf("isolation: LocalHostConfig.Declared: %q is not a guarantee (%s)", g, joinG(AllGuarantees))
+		}
+	}
+	return nil
+}
+
+// declare is p with what the host's Declaration claims, when p is
+// KindHost's: each declared guarantee Declared, its Basis the declaration's
+// By. A guarantee the probe itself measured stays Probed (the stronger
+// word for the same claim). Any other kind's probe is returned as it is: a
+// declaration speaks for the raw host only.
+func declare(p Probe, d *Declaration) Probe {
+	if p.Kind != KindHost || d == nil {
+		return p
+	}
+	p.Guarantees = slices.Clone(p.Guarantees)
+	prov := make(map[Guarantee]Provenance, len(p.Provenance)+len(d.Guarantees))
+	for g, v := range p.Provenance {
+		prov[g] = v
+	}
+	basis := map[Guarantee]string{}
+	for g, v := range p.Basis {
+		basis[g] = v
+	}
+	for _, g := range d.Guarantees {
+		if prov[g] == Probed && slices.Contains(p.Guarantees, g) {
+			continue
+		}
+		if !slices.Contains(p.Guarantees, g) {
+			p.Guarantees = append(p.Guarantees, g)
+		}
+		prov[g] = Declared
+		basis[g] = "declared by " + d.By
+	}
+	p.Provenance, p.Basis = prov, basis
+	return p
+}
+
+// keyOf is the per-scope directory name: sha256 of the parts, NUL
+// separated (an owner id never holds NUL), hex.
+func keyOf(parts ...string) string {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return hex.EncodeToString(sum[:])
+}
+
+// namedDir is where named mount m reaches for owner and labels: <Src> for
+// shared, <Src>/<sha(owner)> for owner, <Src>/<sha(owner, value)> for a
+// label scope. A label scope is ALSO split by owner, so a writable cache is
+// never shared across owners (dun). A keyed scope needs an owner (an
+// anonymous caller would share one directory with every other) and, for a
+// label scope, the label.
+func namedDir(name string, m NamedMount, owner string, labels map[string]string) (string, error) {
+	refuse := func(reason string) error {
+		return &HostPolicyError{Rule: "Mounts[" + name + "]", Reason: reason}
+	}
+	switch {
+	case m.Scope == ScopeShared:
+		return m.Src, nil
+	case owner == "":
+		return "", refuse(fmt.Sprintf("the mount is scoped %s and the caller has no identity to key it by", m.Scope))
+	case m.Scope == ScopeOwner:
+		return filepath.Join(m.Src, keyOf(owner)), nil
+	default:
+		key := strings.TrimPrefix(string(m.Scope), ScopeLabelPrefix)
+		v, ok := labels[key]
+		if !ok {
+			return "", refuse(fmt.Sprintf("the mount is scoped by label %q and the spec has no such label", key))
+		}
+		return filepath.Join(m.Src, keyOf(owner, v)), nil
+	}
+}
+
+// resolveNamed is spec with its Named mounts as binds (Mounts, or Overlays
+// for an Overlay mount), and the Verified statement of each bound Mount by
+// its index in the result's Mounts (narrow). With create, a keyed
+// directory is made (0700) under its Src, which must exist: the owner
+// provisions Src, a box never makes it. Without (Resolve), nothing is made.
+func resolveNamed(pol HostPolicy, owner string, spec Spec, create bool) (Spec, map[int]string, error) {
+	if len(spec.Named) == 0 {
+		return spec, nil, nil
+	}
+	var verified map[int]string
+	spec.Mounts = slices.Clone(spec.Mounts)
+	spec.Overlays = slices.Clone(spec.Overlays)
+	seen := map[string]bool{}
+	for _, name := range spec.Named {
+		m, ok := pol.Mounts[name]
+		if !ok {
+			return Spec{}, nil, &HostPolicyError{Rule: "Mounts", Reason: fmt.Sprintf("no named mount %q", name)}
+		}
+		if seen[name] {
+			return Spec{}, nil, &HostPolicyError{Rule: "Mounts[" + name + "]", Reason: "named twice"}
+		}
+		seen[name] = true
+		dir, err := namedDir(name, m, owner, spec.Labels)
+		if err != nil {
+			return Spec{}, nil, err
+		}
+		if create {
+			if fi, err := os.Stat(m.Src); err != nil || !fi.IsDir() {
+				return Spec{}, nil, &HostPolicyError{Rule: "Mounts[" + name + "]", Reason: fmt.Sprintf("Src %s is not a directory here (the owner provisions it)", m.Src)}
+			}
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return Spec{}, nil, fmt.Errorf("isolation: named mount %s: %w", name, err)
+			}
+		}
+		dst := m.Dst
+		if dst == "" {
+			dst = m.Src
+		}
+		if m.Overlay {
+			spec.Overlays = append(spec.Overlays, Overlay{Lower: dir, Dst: dst})
+			continue
+		}
+		if m.Verified != "" && m.RW {
+			if verified == nil {
+				verified = map[int]string{}
+			}
+			verified[len(spec.Mounts)] = m.Verified
+		}
+		spec.Mounts = append(spec.Mounts, Mount{Src: dir, Dst: dst, RW: m.RW})
+	}
+	return spec, verified, nil
 }

@@ -73,7 +73,7 @@ func TestHintsOfferOnlyBuiltProvidersThatRunOnThisOS(t *testing.T) {
 
 func TestEveryRegisteredProbeSaysWhetherItIsBuilt(t *testing.T) {
 	for _, p := range Probes() {
-		built := p.Kind == KindBwrap
+		built := p.Kind == KindBwrap || p.Kind == KindHost
 		if p.Implemented != built {
 			t.Errorf("%s: Implemented %v, want %v (%s)", p.Kind, p.Implemented, built, p.Reason)
 		}

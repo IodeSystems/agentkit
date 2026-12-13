@@ -30,6 +30,19 @@ package isolation
 //     (hooks, config, refs) from either side: its destination inside it,
 //     or its source holding, held by or equal to it.
 //
+// Narrowing is the same for every provenance: it only ever removes a
+// claim, so a declared or attested guarantee the Spec gives away is dropped
+// like a probed one (a declared net.policy on a NetFull box is no claim).
+//
+// One exception turns a drop into a weaker claim, never a stronger one: a
+// host owner's named mount with a Verified statement (HostPolicy.Mounts,
+// design §6). When such mounts are ALL that drop cache.no-poison, the box
+// keeps it as DECLARED, its Basis the statements: content verification is
+// not a wall (the box's env can turn it off: GOSUMDB=off, GOFLAGS=-mod=mod,
+// pnpm's --no-verify-store-integrity), so it meets a Require only under
+// Accept: [declared]. A shared Overlay keeps it PROBED by mechanism (the
+// lower is read-only), with no basis needed.
+//
 // Not narrowed, as no Spec field reaches them: proc.pid-ns, proc.reap,
 // linux.same; env.clean (Spec.Env is the caller's base environment, and
 // nothing of the agent's is inherited); net.tcp-ports (landlock, not
@@ -40,11 +53,20 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 )
 
 // forSpec is p narrowed to what a box with spec gets.
-func forSpec(p Probe, spec Spec) Probe {
+func forSpec(p Probe, spec Spec) Probe { return narrow(p, spec, nil) }
+
+// narrow is forSpec with the host owner's Verified statements: verified
+// maps an index of spec.Mounts (a named mount, resolved) to its statement.
+func narrow(p Probe, spec Spec, verified map[int]string) Probe {
 	drop := map[Guarantee]bool{}
+	// poisonBy is the Verified statements whose mounts drop
+	// cache.no-poison; unverified is set when any other mount does.
+	var poisonBy []string
+	unverified := false
 	if spec.Cgroup == "" && spec.CgroupParent == "" && spec.Limits.IsZero() {
 		drop[GLimitsCgroup] = true
 	}
@@ -81,7 +103,7 @@ func forSpec(p Probe, spec Spec) Probe {
 			drop[GFSHideHostData] = true
 		}
 	}
-	for _, m := range spec.Mounts {
+	for i, m := range spec.Mounts {
 		src := real(m.Src)
 		dst := m.Dst
 		if dst == "" {
@@ -102,6 +124,13 @@ func forSpec(p Probe, spec Spec) Probe {
 		for _, c := range caches {
 			if under(src, c) || under(c, src) {
 				drop[GCacheNoPoison] = true
+				if v := verified[i]; v != "" {
+					if !slices.Contains(poisonBy, v) {
+						poisonBy = append(poisonBy, v)
+					}
+				} else {
+					unverified = true
+				}
 			}
 		}
 		for _, g := range gitRO {
@@ -113,6 +142,10 @@ func forSpec(p Probe, spec Spec) Probe {
 	if len(drop) == 0 {
 		return p
 	}
+	had := map[Guarantee]Provenance{}
+	for g := range drop {
+		had[g] = claimedAs(Probe{Available: true, Guarantees: p.Guarantees, Provenance: p.Provenance}, g)
+	}
 	p.Guarantees = slices.DeleteFunc(slices.Clone(p.Guarantees), func(g Guarantee) bool { return drop[g] })
 	// A dropped guarantee loses its provenance too: narrowing never leaves
 	// a provenance standing for a claim the box does not make, and never
@@ -123,16 +156,35 @@ func forSpec(p Probe, spec Spec) Probe {
 		delete(p.Provenance, g)
 		delete(p.Basis, g)
 	}
+	// Verified mounts alone: the claim stays, declared, on their word. Only
+	// a claim the provider made (it had a provenance) is kept: a statement
+	// never adds a guarantee the provider does not deliver.
+	if drop[GCacheNoPoison] && !unverified && had[GCacheNoPoison] != "" {
+		p.Guarantees = append(p.Guarantees, GCacheNoPoison)
+		p.Provenance[GCacheNoPoison] = Declared
+		if p.Basis == nil {
+			p.Basis = map[Guarantee]string{}
+		}
+		p.Basis[GCacheNoPoison] = "verified: " + strings.Join(poisonBy, "; ")
+	}
 	return p
 }
 
-// real is p cleaned with its symlinks resolved, when it exists: a Mount
-// of a link to $HOME is a Mount of $HOME.
+// real is p cleaned with its symlinks resolved: a Mount of a link to $HOME
+// is a Mount of $HOME. A path that does not exist yet (a named mount's
+// keyed directory, before Acquire makes it) has its longest existing
+// parent resolved, so it compares with the resolved paths around it
+// (macOS: a cache in /var/folders is in /private/var/folders).
 func real(p string) string {
 	if r, err := filepath.EvalSymlinks(p); err == nil {
 		return r
 	}
-	return filepath.Clean(p)
+	c := filepath.Clean(p)
+	parent := filepath.Dir(c)
+	if parent == c {
+		return c
+	}
+	return filepath.Join(real(parent), filepath.Base(c))
 }
 
 // cachePaths are the owner's caches cache.no-poison names, from this

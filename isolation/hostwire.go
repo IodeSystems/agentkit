@@ -364,7 +364,7 @@ func (s *hostServer) keep(ctx context.Context, b Box, who Identity, root bool, r
 		return openResult{}, err
 	}
 	cfg := ServeConfig{Scope: b, Tree: b, Box: info.ID, Owner: info.Owner, Root: root,
-		Labels: info.Spec.Labels, Guarantees: info.Provided.Guarantees,
+		Labels: info.Spec.Labels, Guarantees: info.Provided.Guarantees, Provided: &info.Provided,
 		Authorizer: s.az, Decisions: s.ds, Events: s.cfg.Events, ws: boxWorkspaces{b}}
 	w := who
 	s.mu.Lock()

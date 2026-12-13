@@ -357,7 +357,7 @@ func TestAPickThatFindsNothingProbesAgainAtMostOnceAMinute(t *testing.T) {
 	spec := Spec{Policy: &Policy{Require: []Guarantee{GEnvClean}, Providers: []Kind{"test-flip"}}}
 	probeKind("test-flip") // cached: off
 	on.Store(true)
-	if _, _, err := pick(spec); err != nil {
+	if _, _, err := pick(spec, nil); err != nil {
 		t.Fatalf("a stale miss was not probed again: %v", err)
 	}
 	on.Store(false)
@@ -365,11 +365,11 @@ func TestAPickThatFindsNothingProbesAgainAtMostOnceAMinute(t *testing.T) {
 	probeKind("test-flip") // cached: off again
 	on.Store(true)
 	now = now.Add(10 * time.Second)
-	if _, _, err := pick(spec); err == nil {
+	if _, _, err := pick(spec, nil); err == nil {
 		t.Error("probed again within the minute")
 	}
 	now = now.Add(time.Minute)
-	if _, _, err := pick(spec); err != nil {
+	if _, _, err := pick(spec, nil); err != nil {
 		t.Errorf("not probed again after the minute: %v", err)
 	}
 }

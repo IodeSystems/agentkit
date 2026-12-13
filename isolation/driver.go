@@ -86,5 +86,4 @@ func init() {
 	Register(stub{KindDocker, "rootless docker is not built yet (model order step 4)"})
 	Register(stub{KindLima, "lima is not built yet (model order step 4)"})
 	Register(stub{KindSeatbelt, "seatbelt is not built yet"})
-	Register(stub{KindHost, "the host provider (no isolation) is not built yet; it will be an explicit owner choice only"})
 }

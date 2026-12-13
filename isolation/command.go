@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -78,13 +79,18 @@ func Command(ctx context.Context, spec Spec, ex ExecSpec) (*OneShot, error) {
 	if spec.Workspace != nil {
 		return nil, fmt.Errorf("isolation: Command: workspaces: %w", ErrNotImplemented)
 	}
+	if len(spec.Named) > 0 {
+		// For good: a name means what a host owner's policy says, and a
+		// one-shot has no host.
+		return nil, errors.New("isolation: Command refuses Spec.Named: named mounts are a host owner's (HostPolicy.Mounts, Host.Acquire)")
+	}
 	if err := unbuiltSpec(spec); err != nil {
 		return nil, err
 	}
 	if err := unbuiltExec(ex); err != nil {
 		return nil, err
 	}
-	res, fresh, err := pick(spec)
+	res, fresh, err := pick(spec, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -105,19 +111,30 @@ type Reprober interface {
 	Reprobe() Probe
 }
 
+// hostRules is what a host owner adds to a pick (design §6, §7): the
+// Floor, what KindHost may claim, and the Verified statements of the
+// Spec's named mounts (by Mounts index: narrow). nil, for Command: no host,
+// no rules, and KindHost claims only what it measures.
+type hostRules struct {
+	floor    Policy
+	declared *Declaration
+	verified map[int]string
+}
+
 // pick resolves spec's provider and re-probes it: what Create and Command
 // share. When nothing here meets spec, the probe cache may be stale (bwrap
 // installed after the host agent started: dun-agent lives for days), so
 // it is cleared and the pick retried once, at most once a minute
 // (autoReprobe): a host that keeps asking for what it lacks does not
-// re-probe every time.
-func pick(spec Spec) (Resolution, Probe, error) {
-	res, p, err := pickOnce(spec)
+// re-probe every time. A host policy's refusal is not retried: no probe
+// changes it.
+func pick(spec Spec, hr *hostRules) (Resolution, Probe, error) {
+	res, p, err := pickOnce(spec, hr)
 	var ue *UnavailableError
 	var me *UnmetError
 	if (errors.As(err, &ue) || errors.As(err, &me)) && autoReprobe() {
 		clearProbes()
-		return pickOnce(spec)
+		return pickOnce(spec, hr)
 	}
 	return res, p, err
 }
@@ -143,30 +160,62 @@ func autoReprobe() bool {
 	return true
 }
 
-func pickOnce(spec Spec) (Resolution, Probe, error) {
+// pickOnce is one pick. The caller's Require is met under the caller's
+// Accept and the floor's under the floor's (guarantee.go: need), so a
+// caller that accepts declared claims never makes one meet the owner's
+// floor. Floor.Providers is the only kinds a box may be: a Spec's Kind or
+// Providers outside it is refused, naming the rule; within it, the Spec's
+// order wins. Every candidate is seen as THIS box gets it: the host's
+// declaration (KindHost), then the Spec's narrowing.
+func pickOnce(spec Spec, hr *hostRules) (Resolution, Probe, error) {
+	if hr == nil {
+		hr = &hostRules{}
+	}
 	var pol Policy
 	switch {
 	case spec.Policy != nil:
 		pol = *spec.Policy
-	case spec.Kind == "":
+	case spec.Kind == "" && !hr.floor.binds():
 		return Resolution{}, Probe{}, errors.New("isolation: a spec needs a Kind or a Policy (there is no default policy)")
 	}
-	var res Resolution
+	if err := checkPolicy(pol); err != nil {
+		return Resolution{}, Probe{}, err
+	}
+	providers := pol.Providers
 	if spec.Kind != "" {
 		if driverOf(spec.Kind) == nil {
 			return Resolution{}, Probe{}, &UnavailableError{Kind: spec.Kind, Reason: "no such provider"}
 		}
+		// An explicit kind is the policy's only provider.
+		providers = []Kind{spec.Kind}
+	}
+	if fl := hr.floor.Providers; len(fl) > 0 {
+		if len(providers) == 0 {
+			providers = fl
+		} else {
+			asked := providers
+			providers = slices.DeleteFunc(slices.Clone(providers), func(k Kind) bool { return !slices.Contains(fl, k) })
+			if len(providers) == 0 {
+				return Resolution{}, Probe{}, &HostPolicyError{Rule: "Floor.Providers",
+					Reason: fmt.Sprintf("the host takes only %s; the spec asks for %s", joinK(fl), joinK(asked))}
+			}
+		}
+	}
+	if spec.Kind != "" {
 		if p := probeOf(spec.Kind); !p.Available {
 			return Resolution{}, Probe{}, &UnavailableError{Kind: spec.Kind, Reason: p.Reason}
 		}
-		// An explicit kind is the policy's only provider.
-		pol.Providers = []Kind{spec.Kind}
 	}
-	probes := probesFor(pol)
+	a := ask{
+		require:   append(needsOf(pol.Require, pol.Accept, false), needsOf(hr.floor.Require, hr.floor.Accept, true)...),
+		prefer:    append(needsOf(pol.Prefer, pol.Accept, false), needsOf(hr.floor.Prefer, hr.floor.Accept, true)...),
+		providers: providers,
+	}
+	probes := probesFor(Policy{Providers: providers})
 	for i := range probes {
-		probes[i] = forSpec(probes[i], spec)
+		probes[i] = narrow(declare(probes[i], hr.declared), spec, hr.verified)
 	}
-	res, err := Resolve(pol, probes, hostDistro())
+	res, err := resolve(a, probes, hostDistro(), InstallSteps)
 	if err != nil {
 		return Resolution{}, Probe{}, err
 	}
@@ -178,21 +227,23 @@ func pickOnce(spec Spec) (Resolution, Probe, error) {
 		fresh = d.Probe()
 	}
 	fresh.Kind = res.Kind
-	fresh = forSpec(fresh, spec)
+	fresh = narrow(declare(fresh, hr.declared), spec, hr.verified)
 	if !fresh.Available {
 		return Resolution{}, Probe{}, &UnavailableError{Kind: res.Kind, Reason: fresh.Reason}
 	}
-	var missing []Guarantee
-	for _, g := range pol.Require {
-		if !fresh.MeetsAccepting(g, pol.Accept) {
-			missing = append(missing, g)
-		}
-	}
-	if missing != nil {
-		return Resolution{}, Probe{}, &UnmetError{Require: pol.Require, Closest: res.Kind, Missing: missing}
+	if missing, floor, unacc := unmet(fresh, a.require); missing != nil {
+		return Resolution{}, Probe{}, &UnmetError{Require: uniqueG(a.require), Closest: res.Kind, Missing: missing, Floor: floor, Unaccepted: unacc}
 	}
 	res.Delivered = slices.Clone(fresh.Guarantees)
 	return res, fresh, nil
+}
+
+func joinK(ks []Kind) string {
+	s := make([]string, len(ks))
+	for i, k := range ks {
+		s[i] = string(k)
+	}
+	return strings.Join(s, ", ")
 }
 
 var hostDistro = sync.OnceValue(HostDistro)

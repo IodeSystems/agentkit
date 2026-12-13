@@ -113,13 +113,12 @@ func TestARedactedReportKeepsCountsAndDropsWhatIsLeft(t *testing.T) {
 
 func TestEveryUnbuiltHostSettingIsRefused(t *testing.T) {
 	for field, cfg := range map[string]LocalHostConfig{
-		"Docker":         {Docker: DockerConfig{NetHelper: "x@sha256:0"}},
-		"ResourceSample": {ResourceSample: time.Second},
-		"Lima":           {Lima: LimaConfig{Instance: "default"}},
-		"Policy":         {Policy: HostPolicy{Floor: Policy{Require: []Guarantee{GProcReap}}}},
-		"Declared":       {Declared: &Declaration{By: "k8s"}},
-		"Secrets":        {Secrets: resolver{}},
-		"MCPAuth":        {MCPAuth: mcpAuth{}},
+		"Docker":           {Docker: DockerConfig{NetHelper: "x@sha256:0"}},
+		"ResourceSample":   {ResourceSample: time.Second},
+		"Lima":             {Lima: LimaConfig{Instance: "default"}},
+		"Policy.Resources": {Policy: HostPolicy{Resources: map[string]ResourceRegistration{"pg": {}}}},
+		"Secrets":          {Secrets: resolver{}},
+		"MCPAuth":          {MCPAuth: mcpAuth{}},
 	} {
 		_, err := NewLocalHost(cfg)
 		if !errors.Is(err, ErrNotImplemented) || !strings.Contains(err.Error(), field) {
@@ -137,7 +136,6 @@ func TestEveryUnbuiltSpecFieldIsRefusedBeforeAProbe(t *testing.T) {
 	for field, spec := range map[string]Spec{
 		"Image":      {Image: "x@sha256:0"},
 		"Resources":  {Resources: []Resource{{Name: "db"}}},
-		"Named":      {Named: []string{"gocache"}},
 		"SecretRefs": {SecretRefs: []SecretRef{{Ref: "env:X", Env: "X"}}},
 		"Reattach":   {Reattach: true},
 		"Target":     {Target: "pool:gpu"},
