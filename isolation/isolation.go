@@ -369,6 +369,12 @@ type Scope interface {
 	// namespace, with the owner when known (the desk's preview finds a dev
 	// server the model did not name).
 	Listeners(ctx context.Context) ([]Listener, error)
+	// Lookup resolves refs found in a message (paths, file://, local
+	// URLs, host:port) in the scope's own namespace, batched: is each one
+	// available to expose? Stat and the listener table only, unless
+	// opts.HTTPProbe, or no listener table here (a connect, then).
+	// lookup.go.
+	Lookup(ctx context.Context, refs []string, opts LookupOptions) ([]Found, error)
 
 	MCPHost
 

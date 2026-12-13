@@ -140,7 +140,7 @@ func (s *server) gate(ctx context.Context, p *Peer, op, target string, extra fun
 func isRootOp(op string) bool {
 	switch op {
 	case "exec.start", "exec.job", "fs.read", "fs.write", "fs.stat", "fs.readdir", "fs.remove",
-		"fs.put", "fs.get", "fs.edit", "fs.watch", "tree.push", "tree.changes":
+		"fs.put", "fs.get", "fs.edit", "fs.watch", "tree.push", "tree.changes", "scope.lookup":
 		return true
 	}
 	return false
@@ -176,6 +176,11 @@ type fsParams struct {
 	Stream    uint64      `json:"stream,omitempty"`
 	Edits     []Edit      `json:"edits,omitempty"`
 	Expect    string      `json:"expect,omitempty"`
+}
+
+type lookupParams struct {
+	Refs []string      `json:"refs"`
+	Opts LookupOptions `json:"opts"`
 }
 
 type netParams struct {
@@ -370,6 +375,19 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 		deleted, err := s.cfg.Tree.Changes(ctx, in.Dir, st)
 		_ = st.CloseWithError(err)
 		return map[string][]string{"deleted": deleted}, err
+
+	case "scope.lookup":
+		var in lookupParams
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		if len(in.Refs) > MaxLookupRefs {
+			return nil, fmt.Errorf("isolation: lookup: %d refs, at most %d", len(in.Refs), MaxLookupRefs)
+		}
+		if err := s.gate(ctx, p, method, strconv.Itoa(len(in.Refs))+" refs", nil); err != nil {
+			return nil, err
+		}
+		return s.lookup(ctx, p, in)
 
 	case "net.dial":
 		var in netParams

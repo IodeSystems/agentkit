@@ -1,0 +1,399 @@
+package isolation
+
+// Lookup: is a path or URL found in a message available in THIS scope?
+// dun-acp scans an agent's messages for file paths and URLs and makes the
+// ones that resolve clickable; the gateway then proxies them (Get, Dial).
+// With isolation the path or URL lives in the session's box, whose
+// filesystem and loopback need not be the host's (Lima, docker, a remote
+// host), so the question goes to the box, in the box's own namespace.
+//
+// It is cheap by design: a stat per path (after the fs policy), the
+// listener table for URLs, no content read and no connection opened unless
+// asked (HTTPProbe), or unless the listener table cannot be read here
+// (macOS): then a connect, closed at once, answers instead (Found.Probed).
+// It is batched: one call, one round trip, for a whole message. The library
+// does not parse prose: the caller extracts candidates; Lookup normalizes
+// the forms a message spells them in.
+//
+// A denied path says "denied" whether or not it exists: the policy is asked
+// BEFORE anything is stat'ed, and a denied answer carries nothing the
+// resolution learned (no path, no size), so Lookup never leaks existence
+// outside what the scope may see.
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// FoundKind is what a Lookup ref turned out to be; "" is not available.
+type FoundKind string
+
+const (
+	FoundFile FoundKind = "file"
+	FoundDir  FoundKind = "dir"
+	FoundHTTP FoundKind = "http"
+	FoundTCP  FoundKind = "tcp"
+)
+
+// MaxLookupRefs bounds one Lookup batch (one message's candidates).
+const MaxLookupRefs = 256
+
+// LookupOptions configures a Lookup.
+type LookupOptions struct {
+	// Dir resolves relative paths; empty is the scope's working directory.
+	Dir string `json:"dir,omitempty"`
+	// HTTPProbe sends a HEAD to each http ref found listening, through the
+	// scope's Dial (gated as net.dial), bounded per ref and per batch.
+	HTTPProbe bool `json:"http_probe,omitempty"`
+}
+
+// Found is one ref's answer, in the scope's own namespace.
+type Found struct {
+	Ref  string    `json:"ref"`
+	Kind FoundKind `json:"kind"`
+	// Path is the resolved absolute path (files and dirs); Line the
+	// ":line" the ref carried, kept apart (0: none).
+	Path    string      `json:"path,omitempty"`
+	Line    int         `json:"line,omitempty"`
+	Size    int64       `json:"size,omitempty"`
+	Mode    fs.FileMode `json:"mode,omitempty"`
+	ModTime time.Time   `json:"mod_time,omitzero"`
+	// Addr is the listening address (http, tcp), Proto its protocol.
+	Addr  string `json:"addr,omitempty"`
+	Proto string `json:"proto,omitempty"`
+	// Probed: the answer came from a connect (or a HEAD), not the
+	// listener table.
+	Probed bool `json:"probed,omitempty"`
+	// Reason says why Kind is "": "denied", "not found", "not listening",
+	// "not a local address", "no http response", "unparsed".
+	Reason string `json:"reason,omitempty"`
+}
+
+// Bounds of the network probes: per ref, and for the whole batch.
+var (
+	lookupHEADTimeout    = 2 * time.Second
+	lookupConnectTimeout = 500 * time.Millisecond
+	lookupBatchTimeout   = 5 * time.Second
+)
+
+// lookupRef is a ref parsed: a path (with its line) or a local address.
+type lookupRef struct {
+	path string
+	line int
+	// net refs
+	network bool
+	http    bool
+	host    string // as spelled
+	port    int
+	reqPath string // the URL's path, for a HEAD
+	reason  string // parse failure
+}
+
+// parseLookupRef normalizes the forms a message spells a ref in. dir and
+// home resolve relative paths and "~".
+func parseLookupRef(ref, dir, home string) lookupRef {
+	s := strings.TrimSpace(ref)
+	switch {
+	case strings.HasPrefix(s, "http://"), strings.HasPrefix(s, "https://"):
+		u, err := url.Parse(s)
+		if err != nil || u.Hostname() == "" {
+			return lookupRef{reason: "unparsed"}
+		}
+		port := 80
+		if u.Scheme == "https" {
+			port = 443
+		}
+		if p := u.Port(); p != "" {
+			if port, err = strconv.Atoi(p); err != nil {
+				return lookupRef{reason: "unparsed"}
+			}
+		}
+		rp := u.EscapedPath()
+		if rp == "" {
+			rp = "/"
+		}
+		if u.RawQuery != "" {
+			rp += "?" + u.RawQuery
+		}
+		return lookupRef{network: true, http: true, host: u.Hostname(), port: port, reqPath: rp}
+	case strings.HasPrefix(s, "file://"):
+		u, err := url.Parse(s)
+		if err != nil {
+			return lookupRef{reason: "unparsed"}
+		}
+		s = u.Path
+	}
+	if h, p, err := net.SplitHostPort(s); err == nil && !strings.ContainsRune(h, '/') && h != "" {
+		if n, err := strconv.Atoi(p); err == nil && n > 0 && n < 65536 {
+			return lookupRef{network: true, host: h, port: n}
+		}
+	}
+	if s == "" {
+		return lookupRef{reason: "unparsed"}
+	}
+	// path[:line[:col]]: the numbers after the last colons, when they are
+	// numbers. The column is dropped.
+	line := 0
+	if i := strings.LastIndexByte(s, ':'); i > 0 {
+		if n, err := strconv.Atoi(s[i+1:]); err == nil {
+			s, line = s[:i], n
+			if j := strings.LastIndexByte(s, ':'); j > 0 {
+				if m, err := strconv.Atoi(s[j+1:]); err == nil {
+					s, line = s[:j], m
+				}
+			}
+		}
+	}
+	switch {
+	case s == "~" || strings.HasPrefix(s, "~/"):
+		if home == "" {
+			return lookupRef{reason: "unparsed"}
+		}
+		s = filepath.Join(home, strings.TrimPrefix(s, "~"))
+	case !filepath.IsAbs(s):
+		if dir == "" {
+			return lookupRef{reason: "unparsed"}
+		}
+		s = filepath.Join(dir, s)
+	}
+	return lookupRef{path: filepath.Clean(s), line: line}
+}
+
+// localHost reports whether host names this scope's loopback.
+func localHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "localhost", "127.0.0.1", "::1", "0.0.0.0", "::":
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	if hn, err := os.Hostname(); err == nil && strings.EqualFold(host, hn) {
+		return true
+	}
+	return false
+}
+
+// listenersOf is what LocalScope.Listeners reads; a test replaces it to
+// stand in for a host with no listener table (macOS).
+var listenersOf = localListeners
+
+// Lookup resolves refs in this scope's view (lookup.go).
+func (s *LocalScope) Lookup(ctx context.Context, refs []string, opts LookupOptions) ([]Found, error) {
+	if len(refs) > MaxLookupRefs {
+		return nil, fmt.Errorf("isolation: lookup: %d refs, at most %d", len(refs), MaxLookupRefs)
+	}
+	dir := opts.Dir
+	if dir == "" {
+		dir = s.exec.dir
+	}
+	home := ""
+	for _, kv := range s.exec.env {
+		if v, ok := strings.CutPrefix(kv, "HOME="); ok {
+			home = v
+		}
+	}
+	if home == "" {
+		home = os.Getenv("HOME")
+	}
+	out := make([]Found, len(refs))
+	var nets []int
+	parsed := make([]lookupRef, len(refs))
+	for i, r := range refs {
+		out[i].Ref = r
+		p := parseLookupRef(r, dir, home)
+		parsed[i] = p
+		switch {
+		case p.reason != "":
+			out[i].Reason = p.reason
+		case p.network:
+			if !localHost(p.host) {
+				out[i].Reason = "not a local address"
+				continue
+			}
+			nets = append(nets, i)
+		default:
+			s.lookupPath(&out[i], p)
+		}
+	}
+	if len(nets) == 0 {
+		return out, nil
+	}
+	bctx, cancel := context.WithTimeout(ctx, lookupBatchTimeout)
+	defer cancel()
+	ls, lerr := listenersOf(bctx, s.ownerOf)
+	if lerr != nil && !errors.Is(lerr, ErrNotImplemented) {
+		return nil, lerr
+	}
+	var wg sync.WaitGroup
+	for _, i := range nets {
+		p := parsed[i]
+		f := &out[i]
+		f.Kind = FoundTCP
+		if p.http {
+			f.Kind = FoundHTTP
+		}
+		if lerr == nil {
+			l, ok := listening(ls, p.port)
+			if !ok {
+				f.Kind, f.Reason = "", "not listening"
+				continue
+			}
+			f.Addr, f.Proto = l.Addr, l.Proto // host:port already
+			if !(p.http && opts.HTTPProbe) {
+				continue
+			}
+		}
+		// No listener table here (lerr), or a HEAD was asked: through Dial.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.probe(bctx, f, p, p.http && opts.HTTPProbe)
+		}()
+	}
+	wg.Wait()
+	return out, nil
+}
+
+// lookupPath answers a path ref. The policy is asked about the path as
+// named BEFORE anything is stat'ed, then about the resolved path (check: a
+// symlink inside the tree must not carry the lookup out of it), then stat.
+func (s *LocalScope) lookupPath(f *Found, p lookupRef) {
+	if s.allow != nil {
+		if err := s.allow(p.path, false); err != nil {
+			f.Reason = "denied"
+			return
+		}
+	}
+	path, err := s.check(p.path, false, true)
+	if err != nil {
+		// Denied, or the resolution failed: the same answer either way,
+		// carrying nothing the resolution learned.
+		f.Reason = "denied"
+		return
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		f.Reason = "not found"
+		return
+	}
+	f.Path, f.Line, f.Size, f.Mode, f.ModTime = path, p.line, fi.Size(), fi.Mode(), fi.ModTime()
+	f.Kind = FoundFile
+	if fi.IsDir() {
+		f.Kind, f.Size = FoundDir, 0
+	}
+}
+
+// listening is the TCP listener on port reachable on loopback.
+func listening(ls []Listener, port int) (Listener, bool) {
+	for _, l := range ls {
+		if l.Port != port || l.Proto != "tcp" {
+			continue
+		}
+		h, _, err := net.SplitHostPort(l.Addr)
+		if err != nil {
+			h = l.Addr
+		}
+		ip := net.ParseIP(h)
+		if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
+			return l, true
+		}
+	}
+	return Listener{}, false
+}
+
+// probe answers a net ref by connecting through the scope's Dial: a
+// connect closed at once, or, with head, a HEAD whose status line is read.
+func (s *LocalScope) probe(ctx context.Context, f *Found, p lookupRef, head bool) {
+	d := lookupConnectTimeout
+	if head {
+		d = lookupHEADTimeout
+	}
+	pctx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	host := p.host
+	if host == "localhost" || host == "0.0.0.0" || host == "::" || !isIP(host) {
+		host = "127.0.0.1"
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(p.port))
+	c, err := s.Dial(pctx, "tcp", addr)
+	f.Probed = true
+	if err != nil {
+		f.Kind, f.Reason = "", "not listening"
+		return
+	}
+	defer c.Close()
+	if f.Addr == "" {
+		f.Addr, f.Proto = addr, "tcp"
+	}
+	if !head {
+		return
+	}
+	// The conn may not take deadlines (a stream over a link): close it when
+	// the probe's time is up, which ends the read.
+	stop := context.AfterFunc(pctx, func() { _ = c.Close() })
+	defer stop()
+	fmt.Fprintf(c, "HEAD %s HTTP/1.0\r\nHost: %s\r\n\r\n", p.reqPath, net.JoinHostPort(p.host, strconv.Itoa(p.port)))
+	line, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "HTTP/") {
+		f.Kind, f.Reason = "", "no http response"
+	}
+}
+
+func isIP(h string) bool { return net.ParseIP(h) != nil }
+
+// lookup serves scope.lookup (gated once as such already). Each network
+// ref may end in a connect inside the scope (HTTPProbe, or no listener
+// table there), and that connect is a net.dial: gated HERE, per distinct
+// address, before the batch goes on, because the scope behind this server
+// may be a box agent's, whose own dials this server never sees. A denied
+// address is answered "denied" and never reaches the scope. It is gated
+// whether or not a connect then happens (the serving side cannot know).
+func (s *server) lookup(ctx context.Context, p *Peer, in lookupParams) ([]Found, error) {
+	out := make([]Found, len(in.Refs))
+	verdict := map[string]error{}
+	var pass []string
+	var at []int
+	for i, r := range in.Refs {
+		lr := parseLookupRef(r, "/", "/")
+		if lr.network && localHost(lr.host) {
+			addr := "tcp:" + net.JoinHostPort(lr.host, strconv.Itoa(lr.port))
+			err, seen := verdict[addr]
+			if !seen {
+				err = s.gate(ctx, p, "net.dial", addr, nil)
+				verdict[addr] = err
+			}
+			if err != nil {
+				out[i] = Found{Ref: r, Reason: "denied"}
+				continue
+			}
+		}
+		pass = append(pass, r)
+		at = append(at, i)
+	}
+	if len(pass) == 0 {
+		return out, nil
+	}
+	got, err := s.cfg.Scope.Lookup(ctx, pass, in.Opts)
+	if err != nil {
+		return nil, err
+	}
+	if len(got) != len(pass) {
+		return nil, fmt.Errorf("isolation: lookup: %d answers for %d refs", len(got), len(pass))
+	}
+	for j, i := range at {
+		out[i] = got[j]
+	}
+	return out, nil
+}

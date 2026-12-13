@@ -496,6 +496,15 @@ type strAddr string
 func (a strAddr) Network() string { return "isolation" }
 func (a strAddr) String() string  { return string(a) }
 
+// Lookup is one call for the whole batch.
+func (r *RemoteScope) Lookup(ctx context.Context, refs []string, opts LookupOptions) ([]Found, error) {
+	if len(refs) > MaxLookupRefs {
+		return nil, fmt.Errorf("isolation: lookup: %d refs, at most %d", len(refs), MaxLookupRefs)
+	}
+	var out []Found
+	return out, r.call(ctx, "scope.lookup", lookupParams{Refs: refs, Opts: opts}, &out)
+}
+
 func (r *RemoteScope) Listeners(ctx context.Context) ([]Listener, error) {
 	var out []Listener
 	return out, r.call(ctx, "net.listeners", nil, &out)

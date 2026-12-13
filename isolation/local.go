@@ -92,7 +92,7 @@ func (s *LocalScope) Expose(ctx context.Context, network, addr string, dial func
 }
 
 func (s *LocalScope) Listeners(ctx context.Context) ([]Listener, error) {
-	return localListeners(ctx, s.ownerOf)
+	return listenersOf(ctx, s.ownerOf)
 }
 
 // ownerOf maps a pid to the job whose process group holds it.
