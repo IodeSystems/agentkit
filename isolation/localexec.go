@@ -28,13 +28,15 @@ import (
 	"unsafe"
 )
 
-// jobRing is a background job's kept output.
-const jobRing = 1 << 20
+// DefaultRingSize is a background job's kept output when the host agent's
+// config sets none (LocalConfig.RingSize).
+const DefaultRingSize = 1 << 20
 
 type execEngine struct {
 	// env is the scope's base environment; dir its default cwd.
-	env []string
-	dir string
+	env  []string
+	dir  string
+	ring int
 	// onEvent records (job ends).
 	onEvent func(Event)
 
@@ -48,7 +50,7 @@ func newExecEngine(env []string, dir string, onEvent func(Event)) *execEngine {
 	if onEvent == nil {
 		onEvent = func(Event) {}
 	}
-	return &execEngine{env: env, dir: dir, onEvent: onEvent, procs: map[string]*localProc{}}
+	return &execEngine{env: env, dir: dir, ring: DefaultRingSize, onEvent: onEvent, procs: map[string]*localProc{}}
 }
 
 // localProc is one exec.
@@ -79,8 +81,9 @@ type outSink struct {
 	stdout  io.Writer
 	stderr  io.Writer
 	ring    []byte // nil until it is a job
-	start   int64  // offset of ring[0]
-	end     int64  // all bytes ever written
+	cap     int
+	start   int64 // offset of ring[0]
+	end     int64 // all bytes ever written
 	last    time.Time
 	attach  []io.Writer
 	errOnly bool
@@ -111,7 +114,7 @@ func (s *outSink) keep(b []byte) {
 	}
 	s.ring = append(s.ring, b...)
 	s.end += int64(len(b))
-	if over := len(s.ring) - jobRing; over > 0 {
+	if over := len(s.ring) - s.cap; over > 0 {
 		s.ring = append([]byte(nil), s.ring[over:]...)
 		s.start += int64(over)
 	}
@@ -165,7 +168,7 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 
 	p := &localProc{e: e, id: id, spec: spec, start: time.Now(), done: make(chan struct{}),
 		background: spec.Background || spec.Main, name: spec.Name,
-		sink: &outSink{stdout: spec.Stdout, stderr: spec.Stderr}}
+		sink: &outSink{stdout: spec.Stdout, stderr: spec.Stderr, cap: e.ring}}
 	if p.background {
 		p.sink.ring = []byte{}
 	}
