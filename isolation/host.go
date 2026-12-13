@@ -565,6 +565,9 @@ type localBox struct {
 	// box ("" none), for a resource's data dir (medium.go).
 	mem         BoxMemory
 	diskScratch string
+	// sys is the box's system-call filter at the host (seccomphost.go);
+	// nil: none.
+	sys atomic.Pointer[hostSys]
 	// gpus is the cards the box holds (gpu.go).
 	gpus []GPUHold
 	// seen is the next event Seq the watch wants: carried by a handover.
@@ -681,6 +684,9 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 		return nil, Resolution{}, err
 	}
 	if err := checkResources(spec, h.cfg.Policy.Resources); err != nil {
+		return nil, Resolution{}, err
+	}
+	if err := checkSpecSyscalls(spec); err != nil {
 		return nil, Resolution{}, err
 	}
 	if spec.Workspace != nil {
@@ -878,6 +884,16 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 			}
 		}
 	}
+	// The box's filter (seccomphost.go), sent and measured before box.init
+	// stamps pv on every exit: proc.syscalls is what its canary saw.
+	pv, hsys, serr := startSyscalls(ctx, scope, bound, hr.floor, pv)
+	if serr != nil {
+		_ = scope.Close()
+		_ = st.Kill()
+		_ = st.Wait()
+		h.releaseFailed(Taint{Box: id, Owner: who.ID, Labels: spec.Labels, Via: viaFrom(ctx).ID}, st)
+		return nil, Resolution{}, serr
+	}
 	mem := boxMemoryOf(res.Kind, start)
 	if err := h.initBox(ctx, scope, pv, secEnv, secFiles, takesRes, start.ScratchMedium, mem); err != nil {
 		_ = scope.Close()
@@ -890,6 +906,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 		st: st, scope: scope, pushed: map[TreeRef]bool{}, handles: 1,
 		ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}, res: newBoxResHost(), takesRes: takesRes, gpus: gholds, diskHold: dhold,
 		mem: mem, diskScratch: diskScratchOf(res.Kind, start)}
+	b.sys.Store(hsys)
 	keptHold = true // the box's release lets it go
 	if st.OnNetEvent != nil {
 		st.OnNetEvent(b.netEvent)
@@ -949,6 +966,7 @@ func stderrOf(st *Started) string {
 func (b *localBox) watch(ctx context.Context) {
 	_ = b.scope.Events(ctx, b.seen.Load(), func(ev Event) {
 		b.seen.Store(ev.Seq + 1) // a handover's successor watches on from here
+		b.sysWatched(ev)
 		if ev.Kind != "job.main-exit" {
 			return
 		}
@@ -1193,6 +1211,7 @@ func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts 
 	if b.st.NetFlush != nil {
 		b.st.NetFlush() // its resolver's last denials, while it and the agent live
 	}
+	b.sysFlush() // its filter's last denials, the same way
 	b.stop()
 	// Kill before the link closes: closing it ends the box on its own,
 	// and the check must learn the box's namespaces from its processes

@@ -421,9 +421,10 @@ func (a *sysAgent) close() {
 
 // ---- the canary: proc.syscalls measured ------------------------------
 
-// sysCanaryCheck is one canary call: what the policy says it returns, what
-// it returned under the box's filter, what it returns unfiltered, and
-// whether the listener reported it.
+// sysCanaryCheck is one canary check: a call, with what the policy says
+// it returns, what it returned under the box's filter, what it returns
+// unfiltered, and whether the listener reported it; or (Installed) the
+// count of filters on a filtered process against an unfiltered one.
 type sysCanaryCheck struct {
 	Name     string `json:"name"`
 	Flag     string `json:"flag,omitempty"`
@@ -431,20 +432,32 @@ type sysCanaryCheck struct {
 	Got      int    `json:"got"`
 	Baseline int    `json:"baseline"`
 	Reported bool   `json:"reported"`
-	OK       bool   `json:"ok"`
-	Why      string `json:"why,omitempty"`
+	// Outer: the call was denied ahead of the policy, by a filter the box
+	// already runs under (docker's default profile: its ERRNO outranks the
+	// policy's user notification, so the listener never sees the call).
+	// The call is denied, with that filter's errno, not the policy's.
+	Outer bool `json:"outer,omitempty"`
+	// Installed is the stacking check: Got and Baseline are the
+	// Seccomp_filters counts (-1: the kernel does not say, before 5.9).
+	Installed bool   `json:"installed,omitempty"`
+	OK        bool   `json:"ok"`
+	Why       string `json:"why,omitempty"`
 }
+
+// sysCanaryFilters is the canary's argument that prints its own
+// Seccomp_filters count instead of making a call.
+const sysCanaryFilters = "filters"
 
 // sysCanaryCalls are the calls a canary may make, in order of preference:
 // each harmless unfiltered with zero arguments (a NULL pointer: EFAULT,
-// or a capability check: EPERM). The first the policy denies outright is
-// made.
+// or a capability check: EPERM). Those the policy denies outright are
+// tried in order until the listener reports one.
 var sysCanaryCalls = []string{"io_uring_setup", "perf_event_open", "add_key", "request_key", "keyctl", "quotactl",
 	"name_to_handle_at", "kexec_load", "init_module", "swapoff", "lookup_dcookie"}
 
-// canaries picks the calls that measure c: one denied outright, and,
-// when the policy rules on unshare's CLONE_NEWUSER, that rule.
-func (c *sysCompiled) canaries() (calls []sysCanaryCall) {
+// canaries picks the calls that measure c: those denied outright (in
+// order), and, when the policy rules on unshare's CLONE_NEWUSER, that rule.
+func (c *sysCompiled) canaries() (outright []sysCanaryCall, rules []sysCanaryCall) {
 	pr := c.prof
 	for _, n := range sysCanaryCalls {
 		nr, ok := sysTable(pr.arch)[n]
@@ -452,18 +465,17 @@ func (c *sysCompiled) canaries() (calls []sysCanaryCall) {
 			continue
 		}
 		if d := pr.decide(pr.audit, nr, [6]uint64{}); d.v.denies() && d.rule == nil {
-			calls = append(calls, sysCanaryCall{name: n, nr: nr, want: d.v.Errno})
-			break
+			outright = append(outright, sysCanaryCall{name: n, nr: nr, want: d.v.Errno})
 		}
 	}
 	if nr, ok := sysTable(pr.arch)["unshare"]; ok {
 		for _, ru := range pr.calls[nr].rules {
 			if ru.MaskSet == cloneNewUser && ru.Action != SysAllow {
-				calls = append(calls, sysCanaryCall{name: "unshare", flag: ru.Flag, nr: nr, a0: ru.MaskSet, want: verdictOf(ru.Action, ru.Errno).Errno})
+				rules = append(rules, sysCanaryCall{name: "unshare", flag: ru.Flag, nr: nr, a0: ru.MaskSet, want: verdictOf(ru.Action, ru.Errno).Errno})
 			}
 		}
 	}
-	return calls
+	return outright, rules
 }
 
 type sysCanaryCall struct {
@@ -474,57 +486,106 @@ type sysCanaryCall struct {
 	want int
 }
 
+// isDenial: an errno a filter or a capability check answers with.
+func isDenial(e int) bool { return e == linuxEPERM || e == linuxENOSYS || e == linuxEACCES }
+
 // canary runs c's canaries in the box: through the engine (so the real
 // trampoline, the real filter, the real listener), and unfiltered for the
-// baseline. A check passes when the call returned the policy's errno and
-// the listener reported it, or, with no user notification, when the
-// errno differs from what the call returns unfiltered (else nothing tells
-// the filter's EPERM from the kernel's own).
+// baseline. A call passes when it returned the policy's errno and the
+// listener reported it; when it was denied ahead of the policy (Outer:
+// unreported, the same denial as unfiltered, which in a box is under the
+// filters the box itself runs in); or, with no user notification, when
+// the errno is the policy's and differs from the unfiltered one. The
+// outright calls are tried in order until one is reported. The Installed
+// check counts the filters on a filtered and an unfiltered process:
+// exactly one more is this policy stacked. The host claims proc.syscalls
+// only when every call passed and the filter is shown installed (a
+// reported call, or the count): denied calls alone may all be an outer
+// filter's.
 func (a *sysAgent) canary(ctx context.Context, e *execEngine, c *sysCompiled) []sysCanaryCheck {
-	var out []sysCanaryCheck
-	for _, cc := range c.canaries() {
-		chk := sysCanaryCheck{Name: cc.name, Flag: cc.flag, Want: cc.want, Got: -1, Baseline: -1}
-		args := []string{a.self, sysCanaryArg, strconv.FormatUint(uint64(cc.nr), 10), strconv.FormatUint(cc.a0, 10)}
+	run := func(arg ...string) (filtered, baseline int, reported []uint32, err error) {
+		args := append([]string{a.self, sysCanaryArg}, arg...)
 		var buf syncBuffer
 		ctx2, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		filtered, baseline = -1, -1
 		proc, err := e.Exec(ctx2, ExecSpec{Argv: args, Stdout: &buf, Stderr: &buf, sysQuiet: true})
-		if err == nil {
-			st, _ := proc.Wait()
-			if st.Bootstrap {
-				err = errors.New(st.Reason)
-			}
-			chk.Got = atoiOr(strings.TrimSpace(buf.String()), -1)
-			for _, ev := range st.Syscalls {
-				if ev.Nr == cc.nr && ev.Argv0 == a.self {
-					chk.Reported = true
-				}
-			}
-		}
-		cancel()
 		if err != nil {
-			chk.Why = "the canary did not run: " + err.Error()
-			out = append(out, chk)
-			continue
+			return
+		}
+		st, _ := proc.Wait()
+		if st.Bootstrap {
+			return filtered, baseline, nil, errors.New(st.Reason)
+		}
+		filtered = atoiOr(strings.TrimSpace(buf.String()), -1)
+		for _, ev := range st.Syscalls {
+			if ev.Argv0 == a.self {
+				reported = append(reported, ev.Nr)
+			}
 		}
 		var bout bytes.Buffer
-		bc := exec.Command(a.self, args[1:]...)
+		bc := exec.CommandContext(ctx2, a.self, args[1:]...)
 		bc.Stdout = &bout
 		if bc.Run() == nil {
-			chk.Baseline = atoiOr(strings.TrimSpace(bout.String()), -1)
+			baseline = atoiOr(strings.TrimSpace(bout.String()), -1)
 		}
+		return
+	}
+	call := func(cc sysCanaryCall) sysCanaryCheck {
+		chk := sysCanaryCheck{Name: cc.name, Flag: cc.flag, Want: cc.want}
+		var rep []uint32
+		var err error
+		chk.Got, chk.Baseline, rep, err = run(strconv.FormatUint(uint64(cc.nr), 10), strconv.FormatUint(cc.a0, 10))
+		chk.Reported = slices.Contains(rep, cc.nr)
 		switch {
+		case err != nil:
+			chk.Why = "the canary did not run: " + err.Error()
+		case c.notify && chk.Reported && chk.Got == chk.Want:
+			chk.OK = true
+		case c.notify && !chk.Reported && chk.Got == chk.Baseline && isDenial(chk.Got):
+			chk.OK, chk.Outer = true, true
+		case c.notify && chk.Got != chk.Want:
+			chk.Why = fmt.Sprintf("returned %s, the policy says %s", errnoName(chk.Got), errnoName(chk.Want))
+		case c.notify:
+			chk.Why = "returned the policy's errno, and the listener never saw it"
 		case chk.Got != chk.Want:
 			chk.Why = fmt.Sprintf("returned %s, the policy says %s", errnoName(chk.Got), errnoName(chk.Want))
-		case c.notify && !chk.Reported:
-			chk.Why = "returned the policy's errno, and the listener never saw it"
-		case !c.notify && chk.Baseline == chk.Want:
+		case chk.Baseline == chk.Want:
 			chk.Why = fmt.Sprintf("unfiltered it returns %s too: without user notification nothing tells the filter's answer from the kernel's", errnoName(chk.Want))
 		default:
 			chk.OK = true
 		}
-		out = append(out, chk)
+		return chk
 	}
-	return out
+	var out []sysCanaryCheck
+	outright, rules := c.canaries()
+	for _, cc := range outright {
+		chk := call(cc)
+		out = append(out, chk)
+		if !chk.OK || !chk.Outer {
+			break // reported (or failed): that is the measure
+		}
+	}
+	for _, cc := range rules {
+		out = append(out, call(cc))
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	inst := sysCanaryCheck{Name: "Seccomp_filters", Installed: true}
+	var err error
+	inst.Got, inst.Baseline, _, err = run(sysCanaryFilters)
+	switch {
+	case err != nil:
+		inst.Why = "the canary did not run: " + err.Error()
+	case inst.Got < 0 || inst.Baseline < 0:
+		inst.Why = "this kernel does not report Seccomp_filters (Linux 5.9+)"
+	case inst.Got != inst.Baseline+1:
+		inst.Why = fmt.Sprintf("%d filters filtered, %d unfiltered: not exactly this policy's one more", inst.Got, inst.Baseline)
+	default:
+		inst.OK = true
+	}
+	return append(out, inst)
 }
 
 func atoiOr(s string, d int) int {

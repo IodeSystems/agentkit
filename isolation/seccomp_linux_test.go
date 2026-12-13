@@ -270,7 +270,7 @@ func TestSyscallCanaryMeasuresTheFilter(t *testing.T) {
 				t.Fatalf("%s: canary %+v failed", ps, ck)
 			}
 		}
-		if ps == SysPresetSecure && len(chks) != 2 {
+		if ps == SysPresetSecure && len(chks) != 3 { // a call, the rule, the count
 			t.Fatalf("secure: the CLONE_NEWUSER rule was not measured: %+v", chks)
 		}
 	}

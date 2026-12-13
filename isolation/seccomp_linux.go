@@ -226,6 +226,18 @@ func seccompExecMain(args []string) {
 // measurement (seccomphost.go). Every candidate is harmless with these
 // arguments (zero pointers, a flags word).
 func seccompCanaryMain(args []string) {
+	if len(args) == 1 && args[0] == sysCanaryFilters {
+		// The stacking check: this process's filter count.
+		b, _ := os.ReadFile("/proc/self/status")
+		n := -1
+		for _, l := range strings.Split(string(b), "\n") {
+			if v, ok := strings.CutPrefix(l, "Seccomp_filters:"); ok {
+				n = atoiOr(strings.TrimSpace(v), -1)
+			}
+		}
+		fmt.Println(n)
+		os.Exit(0)
+	}
 	if len(args) != 2 {
 		os.Exit(2)
 	}

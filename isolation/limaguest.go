@@ -25,7 +25,7 @@ import (
 // one, its throwaway user namespace included), with the guest's arch and
 // OS, as one JSON object on w.
 func LimaGuestProbe(w io.Writer) error {
-	return json.NewEncoder(w).Encode(limaGuestProbe{Probe: bwrapDriver{}.Probe(), Arch: runtime.GOARCH, OS: runtime.GOOS})
+	return json.NewEncoder(w).Encode(limaGuestProbe{Probe: withSyscallProbe(bwrapDriver{}.Probe()), Arch: runtime.GOARCH, OS: runtime.GOOS})
 }
 
 // LimaGuestRun is `box-agent run`, the guest helper of one box: it reads

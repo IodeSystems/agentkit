@@ -1,16 +1,40 @@
 package isolation
 
-// The host's side of a box's system-call filter (design §18).
+// The host's side of a box's system-call filter (design §18): which kinds
+// take one (sysRule), the Spec's check, the box's policy sent to its agent
+// and measured there before the box is handed out (startSyscalls: the
+// canary), the guarantee it earns, the barrier that puts a denial on
+// OnEvent before the exec's Wait returns, and the owner's update of a
+// live box's policy.
+//
+// The policy is fixed at Acquire. After that, anyone with exec may tighten
+// one exec (ExecSpec.Syscalls, checked in the box); only an update that
+// tightens may be made by whoever holds the box, and one that loosens
+// (an override toward allow, an addition allowing what the default denies,
+// observe after enforce) is the box's owner's op: OpSyscallsLoosen, asked
+// of the Authorizer (and a fleet member's Ceiling) for anyone else. A
+// running process keeps the filter it started with either way: seccomp
+// filters stack and are never removed, so a box's own processes can
+// never loosen theirs, by construction.
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
+	"time"
 )
 
 // gpuProfilingReason is the layer a GPUProfiling box's policy gets.
 const gpuProfilingReason = "Spec.GPUProfiling: nsys and ncu read the card's counters through perf_event_open"
+
+// sysBarrierTimeout bounds how long an exec's Wait waits for its denials
+// to reach OnEvent (the host's watch of the box's record): what a wedged
+// watch costs one Wait.
+const sysBarrierTimeout = 2 * time.Second
 
 // effectiveSyscalls is the policy a box with spec runs: spec's, plus,
 // with GPUProfiling, a layer allowing perf_event_open (an override where
@@ -47,6 +71,20 @@ func effectiveSyscalls(p *SyscallPolicy, spec Spec) (*SyscallPolicy, error) {
 // it to see what the box gets), nil when spec has none.
 func EffectiveSyscalls(spec Spec) (*SyscallPolicy, error) { return effectiveSyscalls(spec.Syscalls, spec) }
 
+// checkSpecSyscalls is Acquire's check of Spec.Syscalls: a policy that is
+// not one is the caller's error, said before anything is probed.
+func checkSpecSyscalls(spec Spec) error {
+	if spec.Syscalls == nil {
+		return nil
+	}
+	_, err := effectiveSyscalls(spec.Syscalls, spec)
+	return err
+}
+
+// sysKinds are the kinds whose box agent stands between the box's
+// processes and the host: where a filter can be installed and listened to.
+var sysKinds = []Kind{KindBwrap, KindDocker, KindLima}
+
 // sysProbeOnce is this machine's filter support, read once.
 var sysProbeOnce = sync.OnceValue(sysSupportHere)
 
@@ -80,4 +118,382 @@ func withSyscallProbe(p Probe) Probe {
 	}
 	p.Basis[GProcSyscalls] = "this kernel takes seccomp filters (" + s.detail() + "); a box claims it only after its canary"
 	return p
+}
+
+// sysRule is p for a box with spec as far as its filter goes (forBox): no
+// policy, no claim; a policy on a kind with no box agent boundary (host,
+// landlock, seatbelt) or a kernel without filters makes the kind
+// unavailable for it; observe where user notification with continue is
+// missing too (it would deny what it means to report); and observe or
+// open never claim proc.syscalls (neither denies a native call).
+func sysRule(p Probe, spec Spec) Probe {
+	p = withSyscallProbe(p)
+	drop := func() {
+		if !slices.Contains(p.Guarantees, GProcSyscalls) {
+			return
+		}
+		p.Guarantees = slices.DeleteFunc(slices.Clone(p.Guarantees), func(g Guarantee) bool { return g == GProcSyscalls })
+		p.Provenance = maps2Drop(p.Provenance, []Guarantee{GProcSyscalls})
+		p.Basis = maps2Drop(p.Basis, []Guarantee{GProcSyscalls})
+	}
+	if !p.Available {
+		return p
+	}
+	sp := spec.Syscalls
+	if sp == nil {
+		drop()
+		return p
+	}
+	if !slices.Contains(sysKinds, p.Kind) {
+		p.Available = false
+		p.Reason = fmt.Sprintf("Spec.Syscalls: a %s box has no box agent between its processes and the host to install and answer a filter (bwrap, docker and lima do)", p.Kind)
+		return p
+	}
+	det := p.Detail["seccomp"]
+	if p.Kind != KindLima && !strings.HasPrefix(det, "filters available") {
+		p.Available = false
+		p.Reason = "Spec.Syscalls: " + cmpOr(det, "this kernel's seccomp support is unknown")
+		return p
+	}
+	if sp.mode() == SysObserve && det != "" && !strings.Contains(det, "user-notify available") {
+		p.Available = false
+		p.Reason = "Spec.Syscalls: observe needs seccomp user notification with continue (Linux 5.5+): " + det
+		return p
+	}
+	if sp.mode() == SysObserve || sp.Preset == SysPresetOpen {
+		drop()
+	}
+	return p
+}
+
+// hostSys is a box's filter at its host: the policy it runs, and how far
+// the host's watch of the box's record has read (the barrier).
+type hostSys struct {
+	mu     sync.Mutex
+	policy SyscallPolicy
+	seen   int64         // the newest record seq the watch handed on
+	wake   chan struct{} // closed (and replaced) at each
+}
+
+func newHostSys(p SyscallPolicy) *hostSys { return &hostSys{policy: p, wake: make(chan struct{})} }
+
+// sysWatched is the box's watch at each event of its record: a sys.*
+// event goes to OnEvent with the box's id, and the barrier moves.
+func (b *localBox) sysWatched(ev Event) {
+	if strings.HasPrefix(ev.Kind, "sys.") {
+		if ev.Access == nil {
+			ev.Access = &Access{Box: b.id}
+		}
+		b.h.event(ev)
+	}
+	hs := b.sys.Load()
+	if hs == nil {
+		return
+	}
+	hs.mu.Lock()
+	if ev.Seq > hs.seen {
+		hs.seen = ev.Seq
+		close(hs.wake)
+		hs.wake = make(chan struct{})
+	}
+	hs.mu.Unlock()
+}
+
+// waitSeen returns once the watch handed on seq, or after the bound.
+func (hs *hostSys) waitSeen(seq int64) {
+	t := time.NewTimer(sysBarrierTimeout)
+	defer t.Stop()
+	for {
+		hs.mu.Lock()
+		if hs.seen >= seq {
+			hs.mu.Unlock()
+			return
+		}
+		w := hs.wake
+		hs.mu.Unlock()
+		select {
+		case <-w:
+		case <-t.C:
+			return
+		}
+	}
+}
+
+// sysFlushProc is an exec of a filtered box whose Wait returns once its
+// denials (ExitStatus.Syscalls) reached OnEvent.
+type sysFlushProc struct {
+	Process
+	hs *hostSys
+}
+
+func (p sysFlushProc) Wait() (ExitStatus, error) {
+	st, err := p.Process.Wait()
+	var seq int64
+	for _, e := range st.Syscalls {
+		seq = max(seq, e.RecordSeq)
+	}
+	if seq > 0 {
+		p.hs.waitSeen(seq)
+	}
+	return st, err
+}
+
+// sysOnWait wraps p when b has a filter.
+func (b *localBox) sysOnWait(p Process) Process {
+	hs := b.sys.Load()
+	if hs == nil || p == nil {
+		return p
+	}
+	return sysFlushProc{Process: p, hs: hs}
+}
+
+// sysFlush is the release's: every listener's unrecorded denials into the
+// record, and to OnEvent, while the agent lives.
+func (b *localBox) sysFlush() {
+	hs := b.sys.Load()
+	if hs == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var out struct {
+		Seq int64 `json:"seq"`
+	}
+	if b.scope.Peer().Call(ctx, "box.syscalls-flush", struct{}{}, &out) == nil && out.Seq > 0 {
+		hs.waitSeen(out.Seq)
+	}
+}
+
+// sysMeasure sends p to the box's agent and measures it there: the
+// canaries pass, or proc.syscalls is not claimed. It returns the claim's
+// basis ("" when not claimed) and why not.
+func sysMeasure(ctx context.Context, sc *RemoteScope, p *SyscallPolicy) (basis, why string, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	var res boxSyscallsResult
+	if err := sc.Peer().Call(ctx, "box.syscalls", boxSyscallsParams{Policy: p, Canary: true}, &res); err != nil {
+		return "", "", fmt.Errorf("isolation: box.syscalls: %w", err)
+	}
+	facts := fmt.Sprintf("%s; arch %s; %s", p.Label(), res.Support.Arch, res.Support.detail())
+	if len(res.NotOnArch) > 0 {
+		facts += "; named but not on " + res.Support.Arch + ": " + strings.Join(res.NotOnArch, ", ")
+	}
+	facts += "; listener: the box agent (its death is the box's; a lost listener fails trapped calls with ENOSYS)"
+	switch {
+	case p.mode() == SysObserve:
+		return "", "observe denies nothing: " + facts, nil
+	case p.Preset == SysPresetOpen && len(res.Canaries) == 0:
+		return "", "open denies no native call (the arch check only): " + facts, nil
+	case len(res.Canaries) == 0:
+		return "", "no canary: the policy denies none of the calls a canary may make: " + facts, nil
+	}
+	var seen []string
+	installed := false
+	for _, c := range res.Canaries {
+		if c.Installed {
+			if c.OK {
+				installed = true
+				seen = append(seen, fmt.Sprintf("Seccomp_filters %d against %d unfiltered", c.Got, c.Baseline))
+			} else {
+				seen = append(seen, "Seccomp_filters not shown: "+c.Why)
+			}
+			continue
+		}
+		if !c.OK {
+			return "", fmt.Sprintf("the canary %s failed: %s; %s", c.Name, c.Why, facts), nil
+		}
+		w := c.Name
+		if c.Flag != "" {
+			w += "(" + c.Flag + ")"
+		}
+		how := "reported by the listener"
+		switch {
+		case c.Outer:
+			how = "denied ahead of the policy by a filter the box runs under: its errno, not the policy's " + errnoName(c.Want)
+		case !c.Reported:
+			how = fmt.Sprintf("unfiltered %s", errnoName(c.Baseline))
+		}
+		installed = installed || c.Reported
+		seen = append(seen, fmt.Sprintf("%s returned %s (%s)", w, errnoName(c.Got), how))
+	}
+	if !installed {
+		return "", "the canary's calls were denied, and nothing showed this policy's filter installed (no call reached the listener, no Seccomp_filters count): " + strings.Join(seen, ", ") + "; " + facts, nil
+	}
+	return "canary " + strings.Join(seen, ", ") + "; " + facts, "", nil
+}
+
+// startSyscalls is Acquire's step, after the box's agent answered and
+// before box.init: the effective policy sent and measured, pv's
+// proc.syscalls set to what the canary saw, and a required claim it did
+// not see refused (fail closed). nil hostSys: the box has no filter.
+func startSyscalls(ctx context.Context, sc *RemoteScope, spec Spec, floor Policy, pv Provided) (Provided, *hostSys, error) {
+	p, err := effectiveSyscalls(spec.Syscalls, spec)
+	if err != nil || p == nil {
+		pv = withSysClaim(pv, "")
+		return pv, nil, err
+	}
+	basis, why, err := sysMeasure(ctx, sc, p)
+	if err != nil {
+		return pv, nil, err
+	}
+	pv = withSysClaim(pv, basis)
+	if basis == "" && requiresSyscalls(spec, floor) {
+		return pv, nil, fmt.Errorf("isolation: %s is required and the box's own canary did not measure it: %s", GProcSyscalls, why)
+	}
+	return pv, newHostSys(*p), nil
+}
+
+// withSysClaim is pv with proc.syscalls claimed Probed on basis, or
+// dropped for "".
+func withSysClaim(pv Provided, basis string) Provided {
+	pv.Guarantees = slices.DeleteFunc(slices.Clone(pv.Guarantees), func(g Guarantee) bool { return g == GProcSyscalls })
+	pv.Provenance = maps2Drop(pv.Provenance, []Guarantee{GProcSyscalls})
+	pv.Basis = maps2Drop(pv.Basis, []Guarantee{GProcSyscalls})
+	if basis == "" {
+		return pv
+	}
+	pv.Guarantees = append(pv.Guarantees, GProcSyscalls)
+	if pv.Provenance == nil {
+		pv.Provenance = map[Guarantee]Provenance{}
+	}
+	pv.Provenance[GProcSyscalls] = Probed
+	if pv.Basis == nil {
+		pv.Basis = map[Guarantee]string{}
+	}
+	pv.Basis[GProcSyscalls] = basis
+	return pv
+}
+
+func requiresSyscalls(spec Spec, floor Policy) bool {
+	if spec.Policy != nil && slices.Contains(spec.Policy.Require, GProcSyscalls) {
+		return true
+	}
+	return slices.Contains(floor.Require, GProcSyscalls)
+}
+
+// SyscallUpdate is a live box's policy change (Host.UpdateSyscalls):
+// layers appended to its policy (a box with none starts from open), and
+// a mode ("" keeps it). It applies to execs started after it.
+type SyscallUpdate struct {
+	Layers []SyscallLayer `json:"layers,omitempty"`
+	Mode   SyscallMode    `json:"mode,omitempty"`
+}
+
+// apply is u on p: the new policy, and whether it loosens.
+func (u SyscallUpdate) apply(p *SyscallPolicy) (SyscallPolicy, bool, error) {
+	out := syscallsWith(p, u.Layers)
+	before := SysEnforce
+	if p != nil {
+		before = p.mode()
+	}
+	if u.Mode != "" {
+		out.Mode = u.Mode
+	}
+	ck, err := out.Check()
+	if err != nil {
+		return SyscallPolicy{}, false, err
+	}
+	first := len(out.Layers) - len(u.Layers)
+	loosens := before == SysEnforce && out.mode() == SysObserve
+	for _, e := range ck.Entries {
+		loosens = loosens || (e.Layer >= first && e.Loosens)
+	}
+	if p == nil && len(u.Layers) == 0 {
+		return SyscallPolicy{}, false, errors.New("isolation: an update of a box with no filter needs layers")
+	}
+	return out, loosens, nil
+}
+
+// UpdateSyscalls changes a live box's filter for the execs started after
+// it (a running process keeps its own: a filter is never removed). One
+// that tightens needs only the box (the same gate as an exec in it); one
+// that loosens is OpSyscallsLoosen, the owner's, or a grant's. The new
+// policy is measured in the box like Acquire's; a box that claims
+// proc.syscalls keeps the claim or the update is refused and undone. The
+// box's Provided is its Acquire's record; the update is a
+// "box.syscalls" event to OnEvent (who, the op, the new policy's Label).
+func (h *LocalHost) UpdateSyscalls(ctx context.Context, box string, u SyscallUpdate) error {
+	b := h.box(box)
+	if b == nil {
+		return fmt.Errorf("isolation: box %s: %w", box, ErrNotFound)
+	}
+	if err := h.owns(ctx, b, "syscalls"); err != nil {
+		return err
+	}
+	var cur *SyscallPolicy
+	hs := b.sys.Load()
+	if hs != nil {
+		hs.mu.Lock()
+		c := hs.policy
+		hs.mu.Unlock()
+		cur = &c
+	}
+	next, loosens, err := u.apply(cur)
+	if err != nil {
+		return err
+	}
+	who := IdentityFrom(ctx)
+	if loosens && !who.Owner {
+		if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: OpSyscallsLoosen,
+			Box: b.id, Target: b.id, Owner: b.owner, Sideways: true, TargetLabels: b.spec.Labels, TargetProvided: b.provided()}); err != nil {
+			return err
+		}
+	}
+	basis, why, err := sysMeasure(ctx, b.scope, &next)
+	if err == nil && basis == "" && slices.Contains(b.pv.Guarantees, GProcSyscalls) {
+		err = fmt.Errorf("isolation: box %s claims %s and the updated policy would not: %s", b.id, GProcSyscalls, why)
+	}
+	if err != nil {
+		// Undo in the box: the old policy (or none) for the next exec.
+		uctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_ = b.scope.Peer().Call(uctx, "box.syscalls", boxSyscallsParams{Policy: cur}, nil)
+		cancel()
+		return err
+	}
+	if hs == nil {
+		b.sys.Store(newHostSys(next))
+	} else {
+		hs.mu.Lock()
+		hs.policy = next
+		hs.mu.Unlock()
+	}
+	op := "box.syscalls"
+	if loosens {
+		op = OpSyscallsLoosen
+	}
+	h.event(Event{Kind: "box.syscalls", Access: &Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: op, Box: b.id, Target: next.Label()}})
+	return nil
+}
+
+// syscallsHost is a Host that updates a live box's filter (LocalHost, a
+// fleet member's session, RemoteHost).
+type syscallsHost interface {
+	UpdateSyscalls(ctx context.Context, box string, u SyscallUpdate) error
+}
+
+// UpdateSyscalls is host.syscalls: LocalHost.UpdateSyscalls at the far
+// end, as this link's caller.
+func (rh *RemoteHost) UpdateSyscalls(ctx context.Context, box string, u SyscallUpdate) error {
+	in := rh.params(ctx)
+	in.ID, in.Syscalls = box, &u
+	return rh.call(ctx, "host.syscalls", in, nil)
+}
+
+// SyscallsUpdateLoosens reports whether u would loosen box's filter: what
+// a fleet member's Ceiling is asked as OpSyscallsLoosen before the update
+// reaches this host's own gate.
+func (h *LocalHost) SyscallsUpdateLoosens(box string, u SyscallUpdate) (bool, error) {
+	b := h.box(box)
+	if b == nil {
+		return false, fmt.Errorf("isolation: box %s: %w", box, ErrNotFound)
+	}
+	var cur *SyscallPolicy
+	if hs := b.sys.Load(); hs != nil {
+		hs.mu.Lock()
+		c := hs.policy
+		hs.mu.Unlock()
+		cur = &c
+	}
+	_, loosens, err := u.apply(cur)
+	return loosens, err
 }

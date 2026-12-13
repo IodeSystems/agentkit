@@ -43,12 +43,13 @@ func isDNSAgentArgs(args []string) bool {
 // maybeSeccompMode runs the agent's two filter modes when args are one:
 // the trampoline that installs an exec's filter (`<agent> seccomp-exec
 // <bin> -- <argv...>`, which execs the command) and the guarantee's canary
-// (`<agent> seccomp-canary <nr> <arg0>`). Neither returns.
+// (`<agent> seccomp-canary <nr> <arg0>`, or `... filters` for its filter
+// count). Neither returns.
 func maybeSeccompMode(args []string) {
 	if len(args) >= 2 && args[1] == sysExecArg {
 		seccompExecMain(args[2:])
 	}
-	if len(args) == 4 && args[1] == sysCanaryArg {
+	if (len(args) == 4 || len(args) == 3) && args[1] == sysCanaryArg {
 		seccompCanaryMain(args[2:])
 	}
 }
