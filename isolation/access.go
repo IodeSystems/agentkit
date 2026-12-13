@@ -57,6 +57,13 @@ type Access struct {
 	// Identity (Kind InProcess) for a direct in-process call. A grant tells
 	// a session on the owner's link from another uid's link by it.
 	Link Identity `json:"link"`
+	// Via is the authenticated link a fleet manager's call came through
+	// (ServeHostConfig.Forwarded: the member's end): its pinned key's
+	// identity, set on every call on that link, forwarded or the manager's
+	// own. Who and Link are then the caller the MANAGER names, a claim; Via
+	// is the one identity on a member's record the member itself proved. The
+	// zero Identity on every other link and in process.
+	Via Identity `json:"via,omitzero"`
 	// TargetLabels are the labels of the box the call reaches (for an
 	// acquire, the Spec's): a grant scoped to a project matches on them.
 	// agentkit knows no labels of the CALLER's; the host maps Who's

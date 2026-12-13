@@ -86,6 +86,14 @@ type pairedAttestor struct {
 	lookup func(key []byte) (string, bool)
 }
 
+// isPaired reports whether a is Paired's: its keys are a person's
+// pairings, so it can refuse a stranger's key in the handshake, and a
+// SingleOwner pool may use it.
+func isPaired(a Attestor) bool {
+	_, ok := a.(pairedAttestor)
+	return ok
+}
+
 func (a pairedAttestor) Verify(ctx context.Context, key []byte, _ isolation.MemberHello) (Attested, error) {
 	if a.lookup == nil {
 		return Attested{}, fmt.Errorf("fleet: no pairing lookup")

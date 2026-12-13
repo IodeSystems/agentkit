@@ -222,6 +222,26 @@ type linkKey struct{}
 // Manager) reads it to decide and forward a call as the link it came on.
 func LinkFrom(ctx context.Context) Identity { return linkFrom(ctx) }
 
+// withVia is ctx carrying the authenticated link a fleet manager's call
+// came through (Access.Via), set by ServeHost on a Forwarded link.
+func withVia(ctx context.Context, id Identity) context.Context {
+	return context.WithValue(ctx, viaKey{}, id)
+}
+
+// viaFrom is withVia's identity, else the zero Identity: the call did not
+// come through a fleet manager's link.
+func viaFrom(ctx context.Context) Identity {
+	id, _ := ctx.Value(viaKey{}).(Identity)
+	return id
+}
+
+type viaKey struct{}
+
+// ViaFrom is the fleet manager link the call ctx carries came through
+// (Access.Via), else the zero Identity. A Host that wraps a fleet member's
+// (fleet.Member's Ceiling) reads it to tell one manager from another.
+func ViaFrom(ctx context.Context) Identity { return viaFrom(ctx) }
+
 // Authorizer is LocalHostConfig.Authorizer: the AuthorizerSource ServeHost
 // asks, and the one a wrapper around this host forwards.
 func (h *LocalHost) Authorizer() Authorizer { return h.cfg.Authorizer }
@@ -534,7 +554,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	}
 	who := IdentityFrom(ctx)
 	asked := spec.Redacted()
-	if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Op: OpAcquire, Policy: spec.Policy, TargetLabels: spec.Labels, Spec: &asked}); err != nil {
+	if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: OpAcquire, Policy: spec.Policy, TargetLabels: spec.Labels, Spec: &asked}); err != nil {
 		return nil, Resolution{}, err
 	}
 	if err := h.refuseTainted(); err != nil {
@@ -742,7 +762,7 @@ func (h *LocalHost) owns(ctx context.Context, b *localBox, op string) error {
 		o = "box." + op
 	}
 	return authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions,
-		Access{Who: who, Link: linkFrom(ctx), Op: o, Box: b.id, Target: op, Owner: b.owner, Sideways: sideways,
+		Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: o, Box: b.id, Target: op, Owner: b.owner, Sideways: sideways,
 			TargetLabels: b.spec.Labels, TargetGuarantees: b.pv.Guarantees, TargetProvided: b.provided()})
 }
 
@@ -1011,7 +1031,7 @@ func applyChanges(sc *RemoteScope, where TreeRef, apply func(TreeRef, io.Reader,
 func (h *LocalHost) Root(ctx context.Context) (Box, error) {
 	who := IdentityFrom(ctx)
 	if !who.Owner {
-		if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Op: OpRootExec, Box: "root", Sideways: true}); err != nil {
+		if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: OpRootExec, Box: "root", Sideways: true}); err != nil {
 			return nil, err
 		}
 	}
@@ -1233,7 +1253,7 @@ func (h *LocalHost) ClearTaint(ctx context.Context, box string) error {
 	}
 	h.taints = next
 	h.tmu.Unlock()
-	ev := Event{Kind: "host.taint-cleared", Access: &Access{Who: IdentityFrom(ctx), Link: linkFrom(ctx), Op: "host.clear-taint", Box: box}}
+	ev := Event{Kind: "host.taint-cleared", Access: &Access{Who: IdentityFrom(ctx), Link: linkFrom(ctx), Via: viaFrom(ctx), Op: "host.clear-taint", Box: box}}
 	ev = h.root.Record(ev)
 	h.event(ev)
 	return nil

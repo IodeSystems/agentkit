@@ -28,6 +28,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -102,10 +103,24 @@ type ServeHostConfig struct {
 	// call already (its Authorizer); the member's own Host still sees the
 	// real caller for OpSecretUse, owner-scoped keys and its record. A
 	// host.acquire's via may carry the box's manager-resolved secret
-	// values (WithResolvedSecrets). Honoured only on an OWNER link: a
-	// via on any other link, or on a link without Forwarded, is refused,
-	// so no client can name someone else.
+	// values (WithResolvedSecrets). Default false. Honoured only on an
+	// OWNER link authenticated by a securelink static key (Identity.Kind
+	// SecureKey: the member's pinned manager key, fleet.Member), so a unix
+	// owner link (a local client that runs as the person) cannot name
+	// someone else unless ForwardedAnyLink says it may. A via on any other
+	// link is refused, not ignored. Every call on a link that may forward
+	// carries the link's own identity as Access.Via, so the member's
+	// record shows both the caller the manager named and the manager.
 	Forwarded bool
+	// ForwardedAnyLink honours Forwarded on an owner link of any transport
+	// (a unix socket, an in-process pipe): set it only where that link is
+	// a fleet manager the host trusts to name callers. Default false.
+	ForwardedAnyLink bool
+	// Calls answers the far end's calls by method, before the host.*
+	// methods (a fleet member's member.ping, member.redial and member.bye
+	// from its manager). A method listed here shadows nothing: host.* and
+	// box.* names are refused in it.
+	Calls map[string]func(ctx context.Context, params json.RawMessage) (any, error)
 }
 
 // forwardedCall is a host call's "via": who the fleet manager is calling
@@ -208,10 +223,16 @@ func (s *hostServer) forwarded(v *forwardedCall) (*forwardedCall, error) {
 	if v == nil {
 		return nil, nil
 	}
-	if !s.cfg.Forwarded || !s.link.Owner {
+	if !s.forwarding() {
 		return nil, fmt.Errorf("%w: only a fleet manager's link may forward a caller", ErrDenied)
 	}
 	return v, nil
+}
+
+// forwarding reports whether this link may forward callers: Forwarded, an
+// owner link, and a securelink key's unless ForwardedAnyLink.
+func (s *hostServer) forwarding() bool {
+	return s.cfg.Forwarded && s.link.Owner && (s.link.Kind == SecureKey || s.cfg.ForwardedAnyLink)
 }
 
 // who is the identity a call acts as.
@@ -293,6 +314,9 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 		}
 		return hh.srv.handle(ctx, p, in.Method, in.Params)
 	}
+	if fn := s.cfg.Calls[method]; fn != nil && !strings.HasPrefix(method, "host.") && !strings.HasPrefix(method, "box.") {
+		return fn(ctx, raw)
+	}
 	var in hostParams
 	if len(raw) > 0 && string(raw) != "null" {
 		if err := json.Unmarshal(raw, &in); err != nil {
@@ -312,6 +336,9 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 		who, link = via.Who, via.Link
 	}
 	hctx := withLink(WithIdentity(ctx, who), link)
+	if s.forwarding() {
+		hctx = withVia(hctx, s.link)
+	}
 	switch method {
 	case "host.drain":
 		// A fleet manager's: the member takes no new box (ErrDraining),
@@ -367,6 +394,9 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 		}
 		// The box outlives this call: the link's handles end it, not ctx.
 		actx := withLink(WithIdentity(context.WithoutCancel(ctx), who), link)
+		if s.forwarding() {
+			actx = withVia(actx, s.link)
+		}
 		if via != nil && (len(via.Secrets) > 0 || len(via.SecretFiles) > 0) {
 			actx = WithResolvedSecrets(actx, via.Secrets, via.SecretFiles)
 		}
@@ -521,6 +551,9 @@ func (s *hostServer) keep(ctx context.Context, b Box, who Identity, root bool, r
 		Authorizer: s.az, Decisions: s.ds, Events: s.cfg.Events, ws: boxWorkspaces{b}}
 	if l := linkFrom(ctx); l != s.link {
 		cfg.link = &l // a forwarded caller's: the handle's calls name it
+	}
+	if v := viaFrom(ctx); v != (Identity{}) {
+		cfg.via = &v // the manager's link: the handle's calls name it as Via
 	}
 	w := who
 	s.mu.Lock()
@@ -745,7 +778,19 @@ func (rh *RemoteHost) params(ctx context.Context) hostParams {
 // Drain asks the host to take no new box (host.drain: the owner's; a fleet
 // member answers it, design §10a). Its boxes run on until released.
 func (rh *RemoteHost) Drain(ctx context.Context) error {
-	return rh.peer().Call(ctx, "host.drain", rh.params(ctx), nil)
+	return rh.call(ctx, "host.drain", rh.params(ctx), nil)
+}
+
+// call is one host.* call on the current link: a link that drops under
+// it is a *HostUnavailableError naming the host (RemoteHostOptions.Name),
+// on every call path, so a caller tells "the host is unreachable" from
+// "the box or call is closed" the same way an MCP call does.
+func (rh *RemoteHost) call(ctx context.Context, method string, in, out any) error {
+	p := rh.peer()
+	if err := p.Call(ctx, method, in, out); err != nil {
+		return rh.unavailable(p, err)
+	}
+	return nil
 }
 
 // Peer is the link's current peer: for a far end's own calls beyond the
@@ -754,43 +799,43 @@ func (rh *RemoteHost) Peer() *Peer { return rh.peer() }
 
 func (rh *RemoteHost) Capacity(ctx context.Context) (Capacity, error) {
 	var out Capacity
-	return out, rh.peer().Call(ctx, "host.capacity", rh.params(ctx), &out)
+	return out, rh.call(ctx, "host.capacity", rh.params(ctx), &out)
 }
 
 // Reprobe asks the host to run every probe again (the owner's link only:
 // ErrDenied otherwise), for a doctor on a long-lived remote host agent.
 func (rh *RemoteHost) Reprobe(ctx context.Context) ([]Probe, error) {
 	var out []Probe
-	return out, rh.peer().Call(ctx, "host.reprobe", rh.params(ctx), &out)
+	return out, rh.call(ctx, "host.reprobe", rh.params(ctx), &out)
 }
 
 // ResourceInventory is host.resources: each registration's slots at the
 // host.
 func (rh *RemoteHost) ResourceInventory(ctx context.Context) ([]ResourceInventory, error) {
 	var out []ResourceInventory
-	return out, rh.peer().Call(ctx, "host.resources", hostParams{As: rh.as(ctx)}, &out)
+	return out, rh.call(ctx, "host.resources", hostParams{As: rh.as(ctx)}, &out)
 }
 
 func (rh *RemoteHost) Health(ctx context.Context) (Health, error) {
 	var out Health
-	return out, rh.peer().Call(ctx, "host.health", rh.params(ctx), &out)
+	return out, rh.call(ctx, "host.health", rh.params(ctx), &out)
 }
 
 func (rh *RemoteHost) Endpoints(ctx context.Context) ([]EndpointInfo, error) {
 	var out []EndpointInfo
-	return out, rh.peer().Call(ctx, "host.endpoints", rh.params(ctx), &out)
+	return out, rh.call(ctx, "host.endpoints", rh.params(ctx), &out)
 }
 
 func (rh *RemoteHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) {
 	var out Resolution
-	return out, rh.peer().Call(ctx, "host.resolve", rh.params(ctx).setSpec(&spec), &out)
+	return out, rh.call(ctx, "host.resolve", rh.params(ctx).setSpec(&spec), &out)
 }
 
 func (rh *RemoteHost) Acquire(ctx context.Context, spec Spec) (Box, Resolution, error) {
 	var out openResult
 	p := rh.peer()
 	if err := p.Call(ctx, "host.acquire", rh.params(ctx).setSpec(&spec), &out); err != nil {
-		return nil, Resolution{}, err
+		return nil, Resolution{}, rh.unavailable(p, err)
 	}
 	var res Resolution
 	if out.Resolution != nil {
@@ -803,7 +848,7 @@ func (rh *RemoteHost) Open(ctx context.Context, id string) (Box, error) {
 	var out openResult
 	p := rh.peer()
 	if err := p.Call(ctx, "host.open", rh.params(ctx).setID(id), &out); err != nil {
-		return nil, err
+		return nil, rh.unavailable(p, err)
 	}
 	return rh.track(p, out, rh.as(ctx), false), nil
 }
@@ -812,14 +857,14 @@ func (rh *RemoteHost) Root(ctx context.Context) (Box, error) {
 	var out openResult
 	p := rh.peer()
 	if err := p.Call(ctx, "host.root", rh.params(ctx), &out); err != nil {
-		return nil, err
+		return nil, rh.unavailable(p, err)
 	}
 	return rh.track(p, out, rh.as(ctx), true), nil
 }
 
 func (rh *RemoteHost) List(ctx context.Context, opts ListOptions) ([]BoxInfo, error) {
 	var out []BoxInfo
-	return out, rh.peer().Call(ctx, "host.list", rh.params(ctx).setList(&opts), &out)
+	return out, rh.call(ctx, "host.list", rh.params(ctx).setList(&opts), &out)
 }
 
 // Release runs opts.Apply HERE: the host calls back with each pushed
@@ -837,7 +882,7 @@ func (rh *RemoteHost) Release(ctx context.Context, id string, opts ReleaseOption
 		defer func() { rh.mu.Lock(); delete(rh.applies, in.Apply); rh.mu.Unlock() }()
 	}
 	var out releaseResult
-	if err := rh.peer().Call(ctx, "host.release", in, &out); err != nil {
+	if err := rh.call(ctx, "host.release", in, &out); err != nil {
 		return CleanupReport{}, err
 	}
 	if out.Error != nil {
@@ -852,14 +897,14 @@ func (rh *RemoteHost) Release(ctx context.Context, id string, opts ReleaseOption
 // it may read (OpTaintRead), and ErrDenied with neither.
 func (rh *RemoteHost) Taints(ctx context.Context) ([]Taint, error) {
 	var out []Taint
-	return out, rh.peer().Call(ctx, "host.taints", rh.params(ctx), &out)
+	return out, rh.call(ctx, "host.taints", rh.params(ctx), &out)
 }
 
 // ClearTaint clears box's taint at the host: a person's act, the owner's
 // or one the Authorizer grants OpTaintClear on box (ErrDenied otherwise).
 // The host records it as host.taint-cleared, with who.
 func (rh *RemoteHost) ClearTaint(ctx context.Context, box string) error {
-	return rh.peer().Call(ctx, "host.clear-taint", rh.params(ctx).setID(box), nil)
+	return rh.call(ctx, "host.clear-taint", rh.params(ctx).setID(box), nil)
 }
 
 // Close ends the link and stops redialing. The boxes are not released:
@@ -1010,7 +1055,10 @@ func (b *remoteBox) hostCall(ctx context.Context, method string, in hostParams, 
 		return c.err
 	}
 	in.Handle = c.handle
-	return c.p.Call(ctx, method, in, out)
+	if err := c.p.Call(ctx, method, in, out); err != nil {
+		return b.rh.unavailable(c.p, err)
+	}
+	return nil
 }
 
 func (b *remoteBox) Info(ctx context.Context) (BoxInfo, error) {

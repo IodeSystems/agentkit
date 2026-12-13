@@ -80,7 +80,7 @@ func (m MCPServer) transport() MCPTransport {
 func (h *LocalHost) rootMCPAccess(ctx context.Context, m MCPServer) Access {
 	who := IdentityFrom(ctx)
 	info, _ := (&rootBox{LocalScope: h.root, h: h}).Info(ctx)
-	a := Access{Who: who, Link: linkFrom(ctx), Op: "mcp.open", Box: info.ID, Target: m.Name, Owner: info.Owner,
+	a := Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: "mcp.open", Box: info.ID, Target: m.Name, Owner: info.Owner,
 		TargetLabels: info.Spec.Labels, TargetGuarantees: info.Provided.Guarantees, TargetProvided: &info.Provided,
 		Sideways: !who.Owner}
 	if m.Source == "project" {
@@ -333,7 +333,7 @@ func (s *hostServer) recordingMCP(ctx context.Context, name string) (context.Con
 	who := IdentityFrom(ctx)
 	done := func(err error) {
 		if err == nil || errors.Is(err, ErrDenied) {
-			rec(Access{Who: who, Link: linkFrom(ctx), Op: "mcp.open", Target: name, Sideways: !who.Owner}, err)
+			rec(Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: "mcp.open", Target: name, Sideways: !who.Owner}, err)
 		}
 	}
 	return context.WithValue(ctx, mcpRecordKey{}, rec), done
