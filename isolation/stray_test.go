@@ -308,9 +308,16 @@ while [ ! -e S ]; do sleep 0.01; done; echo started`)
 	}
 	inTime(t, 10*time.Second, "the box's end", e.killAll)
 	for _, pid := range pids {
-		if !diesWithin(t, pid, 5*time.Second) || !slices.ContainsFunc(sent(), func(s sentSignal) bool { return s.pid == pid }) {
-			t.Errorf("stray %d was not ended by pid: %v", pid, sent())
+		if !diesWithin(t, pid, 5*time.Second) {
+			t.Errorf("stray %d outlived the box's end: %v", pid, sent())
 		}
+	}
+	// The sleep has no reason to exit, so it must have been signalled by
+	// pid. The subshell may not be: its only child is that sleep, so once
+	// the sleep is killed it runs `true` and exits on its own, and killAll
+	// can find it already gone. Its death is the guarantee, not a signal.
+	if !slices.ContainsFunc(sent(), func(s sentSignal) bool { return s.pid == pids[1] }) {
+		t.Errorf("the setsid'd sleep %d was not ended by pid: %v", pids[1], sent())
 	}
 	if groupSent(sent(), pgids...) {
 		t.Errorf("a group signal reached a stray group %v: %v", pgids, sent())
