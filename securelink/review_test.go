@@ -115,7 +115,7 @@ func TestReplayedNewSessionHellosCannotFillTheSessionLimit(t *testing.T) {
 	for range 5 {
 		replay(t, r.sv, msg1)
 	}
-	other := &ResumeClient{Prologue: "p", Static: mustKey(t), PeerStatic: r.sv.Static.Public}
+	other := &ResumeClient{Prologue: "p", Static: mustKey(t), PeerStatic: r.sv.Static.(Keypair).Public}
 	ca, sa, _ := dropPair()
 	served := make(chan error, 1)
 	go func() { _, _, err := r.sv.Serve(t.Context(), sa); served <- err }()

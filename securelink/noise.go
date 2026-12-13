@@ -20,7 +20,11 @@
 //
 // Layers, each optional above the first:
 //
-//	Initiate/Respond   handshake → *Transport (whole messages, rekeyed)
+//	FrameConn / WSDial / WSAccept   a Conn: a byte stream, or a WebSocket
+//	                   (one binary message per Noise message, ws.go)
+//	Initiate/Respond   handshake → *Transport (whole messages, rekeyed);
+//	                   the static key is an Identity, so it may be held
+//	                   elsewhere (a vault, an agent) and never handed out
 //	Transport.Stream   a byte stream over it (isolation.ServeHost takes one)
 //	Session            numbered frames resent until acknowledged: survives
 //	                   a reconnect (ResumeServer / ResumeClient)
@@ -42,11 +46,14 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"math"
+	"strings"
 )
 
 // MaxMessage is the largest Noise message, ciphertext and tag: the Noise
@@ -105,6 +112,129 @@ func keypairFrom(r io.Reader) (Keypair, error) {
 	return KeypairFromPrivate(b)
 }
 
+// Identity is a static key that can be used without being held: the
+// handshake needs only the public half and DH with a peer's key, so an
+// implementation may keep the private half in a vault, an agent or a
+// hardware token and never hand it out (agentkit/trust's X25519 key lives
+// in its vault this way). Keypair is the in-memory one.
+//
+// The method is PublicKey, not Public: Keypair's Public field (used across
+// isolation and fleet) already owns that name, and a struct cannot have a
+// field and a method of one name.
+type Identity interface {
+	PublicKey() [32]byte
+	// DH is X25519 of the private half with peer. It must refuse a result
+	// of all zeros (a low-order peer point); the handshake checks again.
+	DH(peer [32]byte) ([32]byte, error)
+}
+
+// PublicKey is the public half as an array.
+func (k Keypair) PublicKey() [32]byte {
+	var p [32]byte
+	copy(p[:], k.Public)
+	return p
+}
+
+// DH is X25519(k.Private, peer).
+func (k Keypair) DH(peer [32]byte) ([32]byte, error) {
+	var out [32]byte
+	b, err := dh(k.Private, peer[:])
+	if err != nil {
+		return out, err
+	}
+	copy(out[:], b)
+	return out, nil
+}
+
+// Fingerprint is k's public key as people compare it (Fingerprint).
+func (k Keypair) Fingerprint() string { return Fingerprint(k.Public) }
+
+// DeriveKey is HKDF-SHA256 (RFC 5869) over X25519(k, peer): a key bound to
+// both static keys that the private half never leaves to compute. n is at
+// most 32*255 bytes.
+func (k Keypair) DeriveKey(peer [32]byte, salt, info []byte, n int) ([]byte, error) {
+	s, err := k.DH(peer)
+	if err != nil {
+		return nil, err
+	}
+	return hkdfExpand(s[:], salt, info, n)
+}
+
+// Fingerprint is a static key as people compare it: the first 16 bytes
+// (128 bits) of its SHA-256 in hex, in groups of four joined by ":". It is
+// dun's dundpeer.Fingerprint format, so one person compares one shape
+// everywhere, and 128 bits is too long to grind a lookalike key.
+func Fingerprint(static []byte) string {
+	sum := sha256.Sum256(static)
+	h := hex.EncodeToString(sum[:16])
+	var b strings.Builder
+	for i := 0; i < len(h); i += 4 {
+		if i > 0 {
+			b.WriteByte(':')
+		}
+		b.WriteString(h[i : i+4])
+	}
+	return b.String()
+}
+
+// hkdfExpand is RFC 5869 extract-then-expand over HMAC-SHA256.
+func hkdfExpand(ikm, salt, info []byte, n int) ([]byte, error) {
+	if n <= 0 || n > 255*hashLen {
+		return nil, errors.New("securelink: DeriveKey length out of range")
+	}
+	if len(salt) == 0 {
+		salt = make([]byte, hashLen)
+	}
+	m := hmac.New(sha256.New, salt)
+	m.Write(ikm)
+	prk := m.Sum(nil)
+	var out, prev []byte
+	for i := byte(1); len(out) < n; i++ {
+		m = hmac.New(sha256.New, prk)
+		m.Write(prev)
+		m.Write(info)
+		m.Write([]byte{i})
+		prev = m.Sum(nil)
+		out = append(out, prev...)
+	}
+	return out[:n], nil
+}
+
+// ErrZeroDH is a DH whose result is all zeros: the peer sent a low-order
+// point to force a shared secret it knows. Refused here as well as by
+// crypto/ecdh, because an Identity is any implementation, and one that
+// forgets the check must not make the handshake accept a known key.
+var ErrZeroDH = errors.New("securelink: an all-zero DH result (a low-order point)")
+
+// checkDH refuses an all-zero DH output, in constant time.
+func checkDH(b []byte) ([]byte, error) {
+	var acc byte
+	for _, x := range b {
+		acc |= x
+	}
+	if len(b) != keyLen || subtle.ConstantTimeByteEq(acc, 0) == 1 {
+		return nil, ErrZeroDH
+	}
+	return b, nil
+}
+
+// staticDH is me.DH(peer), checked.
+func staticDH(me Identity, peer []byte) ([]byte, error) {
+	if me == nil {
+		return nil, fmt.Errorf("%w: no static key", ErrHandshake)
+	}
+	if len(peer) != keyLen {
+		return nil, ErrHandshake
+	}
+	var p [32]byte
+	copy(p[:], peer)
+	s, err := me.DH(p)
+	if err != nil {
+		return nil, err
+	}
+	return checkDH(s[:])
+}
+
 // KeyID names a static key: "key:" and the hex SHA-256 of it. It is what
 // Pinned is keyed by and the default Accepted.ID.
 func KeyID(static []byte) string {
@@ -122,8 +252,13 @@ func dh(priv, pub []byte) ([]byte, error) {
 		return nil, err
 	}
 	// ECDH refuses a low-order point (an all-zero result): a peer that
-	// sends one is trying to force a known shared secret.
-	return k.ECDH(p)
+	// sends one is trying to force a known shared secret. checkDH says so
+	// again, so the refusal does not rest on one library's behavior.
+	s, err := k.ECDH(p)
+	if err != nil {
+		return nil, err
+	}
+	return checkDH(s)
 }
 
 // cipherState is Noise's CipherState for AESGCM: key, and a nonce that is
@@ -276,7 +411,7 @@ func newIK(prologue string, rs []byte) *symmetric {
 }
 
 // initMsg1 is the initiator's first message.
-func initMsg1(s *symmetric, me, e Keypair, rs, payload []byte) ([]byte, error) {
+func initMsg1(s *symmetric, me Identity, e Keypair, rs, payload []byte) ([]byte, error) {
 	out := append([]byte(nil), e.Public...)
 	s.mixHash(e.Public)
 	k, err := dh(e.Private, rs) // es
@@ -284,12 +419,13 @@ func initMsg1(s *symmetric, me, e Keypair, rs, payload []byte) ([]byte, error) {
 		return nil, err
 	}
 	s.mixKey(k)
-	ct, err := s.encryptAndHash(me.Public)
+	mePub := me.PublicKey()
+	ct, err := s.encryptAndHash(mePub[:])
 	if err != nil {
 		return nil, err
 	}
 	out = append(out, ct...)
-	if k, err = dh(me.Private, rs); err != nil { // ss
+	if k, err = staticDH(me, rs); err != nil { // ss
 		return nil, err
 	}
 	s.mixKey(k)
@@ -301,13 +437,13 @@ func initMsg1(s *symmetric, me, e Keypair, rs, payload []byte) ([]byte, error) {
 
 // respMsg1 reads msg1: the initiator's ephemeral and static keys, and its
 // payload.
-func respMsg1(s *symmetric, me Keypair, m []byte) (re, rs, payload []byte, err error) {
+func respMsg1(s *symmetric, me Identity, m []byte) (re, rs, payload []byte, err error) {
 	if len(m) < keyLen+keyLen+tagLen+tagLen {
 		return nil, nil, nil, ErrHandshake
 	}
 	re = append([]byte(nil), m[:keyLen]...)
 	s.mixHash(re)
-	k, err := dh(me.Private, re) // es
+	k, err := staticDH(me, re) // es
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -315,7 +451,7 @@ func respMsg1(s *symmetric, me Keypair, m []byte) (re, rs, payload []byte, err e
 	if rs, err = s.decryptAndHash(m[keyLen : 2*keyLen+tagLen]); err != nil {
 		return nil, nil, nil, err
 	}
-	if k, err = dh(me.Private, rs); err != nil { // ss
+	if k, err = staticDH(me, rs); err != nil { // ss
 		return nil, nil, nil, err
 	}
 	s.mixKey(k)
@@ -348,7 +484,7 @@ func respMsg2(s *symmetric, e Keypair, re, rs, payload []byte) ([]byte, *cipherS
 }
 
 // initMsg2 reads the responder's answer.
-func initMsg2(s *symmetric, me, e Keypair, m []byte) ([]byte, *cipherState, *cipherState, error) {
+func initMsg2(s *symmetric, me Identity, e Keypair, m []byte) ([]byte, *cipherState, *cipherState, error) {
 	if len(m) < keyLen+tagLen {
 		return nil, nil, nil, ErrHandshake
 	}
@@ -359,7 +495,7 @@ func initMsg2(s *symmetric, me, e Keypair, m []byte) ([]byte, *cipherState, *cip
 		return nil, nil, nil, err
 	}
 	s.mixKey(k)
-	if k, err = dh(me.Private, re); err != nil { // se
+	if k, err = staticDH(me, re); err != nil { // se
 		return nil, nil, nil, err
 	}
 	s.mixKey(k)

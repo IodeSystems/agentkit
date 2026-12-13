@@ -140,16 +140,16 @@ func Pinned(keys map[string]Accepted) Verifier {
 // InitConfig is the initiator's side.
 type InitConfig struct {
 	Prologue   string
-	Static     Keypair
-	PeerStatic []byte // the responder's key, pinned: no other completes
-	Payload    []byte // sent in the first message
+	Static     Identity // a Keypair, or a key held elsewhere
+	PeerStatic []byte   // the responder's key, pinned: no other completes
+	Payload    []byte   // sent in the first message
 	Random     io.Reader
 }
 
 // RespConfig is the responder's side.
 type RespConfig struct {
 	Prologue string
-	Static   Keypair
+	Static   Identity // a Keypair, or a key held elsewhere
 	Verify   Verifier // required
 	Random   io.Reader
 }
@@ -177,6 +177,9 @@ func Initiate(ctx context.Context, c Conn, cfg InitConfig) (*Transport, []byte, 
 	err := closeOnDone(ctx, c, func() error {
 		if len(cfg.PeerStatic) != keyLen {
 			return fmt.Errorf("%w: no responder key", ErrHandshake)
+		}
+		if cfg.Static == nil {
+			return fmt.Errorf("%w: no static key", ErrHandshake)
 		}
 		e, err := keypairFrom(cfg.Random)
 		if err != nil {
@@ -231,7 +234,11 @@ func Respond(ctx context.Context, c Conn, cfg RespConfig) (*Transport, Accepted,
 		if len(m1) > MaxMessage {
 			return ErrTooLarge
 		}
-		s := newIK(cfg.Prologue, cfg.Static.Public)
+		if cfg.Static == nil {
+			return fmt.Errorf("%w: no static key", ErrHandshake)
+		}
+		pub := cfg.Static.PublicKey()
+		s := newIK(cfg.Prologue, pub[:])
 		re, rs, payload, err := respMsg1(s, cfg.Static, m1)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrHandshake, err)
