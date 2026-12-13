@@ -1060,6 +1060,50 @@ type Event struct { // member.enroll|refuse|drain|taint|preempt|terminate, pool.
   - A Static member's Reuse owner/label is decided on the tenants since its agent enrolled (its earlier past is
     unknown, which is why it is never fresh). Wipe with a report whose checks did not run retires a provider
     machine and taints a static one.
+- As built (H2: aw4's review of H, dun's four, and the handover design both agreed):
+  - A member serves several managers: `MemberConfig.Managers []ManagerLink{Addr, Key, Name, HostAdmin}`
+    (`Dial func(ctx, addr)`, nil = TCP). One session per (link key, Manager INSTANCE): `Config.Instance`
+    (default random per process) is told to the member by `member.welcome` before the hello's reply. Box
+    ownership is per (key, instance): List, Open and Release on a session see only its own boxes (and so
+    Jobs and Lookup, through a handle). No box transfer. A Manager restarted with the same Instance adopts
+    its boxes at hello (dun). `HostAdmin` (per link) grants a member-wide drain, every taint, Reprobe and
+    Root; without it a drain is the session's own, taints are its own boxes', and the Manager never destroys
+    or recreates the machine (`MemberHello.HostAdmin`; a destroy placement is refused naming it).
+  - Slots: `MemberHello.Held` and `member.load {held}` tell each session the boxes of the member's OTHER
+    LIVE sessions; `MemberInfo.Free = Slots - own - Held`. A box whose manager has no live session does not
+    count (the coordinator's rule), so a member can run over Slots while a same-Instance restart adopts.
+  - `Manager.Handover(ctx)`: closes `Config.Listen` FIRST, refuses new Acquires (ErrDraining), then sends
+    `member.redial` to every member, which dials that link's Addr again WITHOUT dropping its session. A
+    duplicate of a live session at one Manager is answered `{"duplicate": true}` and dropped by the member.
+    `Close` sends `member.bye`: the member releases that instance's boxes (Discard) and their slots free;
+    no after-policy runs for a Close. A crash (no Close) leaves them to the host's orphan bound.
+  - Liveness: fan-out reads are parallel, each bounded by `Config.MemberTimeout` (5 s); `Members` sets
+    `Unavailable`. `member.ping` every `PingInterval` (15 s), `PingTimeout` (10 s): a silent link is
+    detached (`member.detach`). A second session for a member whose old one answers a ping is refused; a
+    silent one is replaced (`member.replace`).
+  - Leaks: a canceled Acquire returns at once; the member's acquire is awaited on its own bounded ctx and
+    the box released (`box.reap`). The sweep (`ReconcileInterval`, 1 min) releases an unknown, non-adopted
+    box of this instance on its second sighting (none while an Acquire is in flight), ends a placed box the
+    member does not run on two sweeps, and ends a box whose member stayed away past `LostAfter` (15 min).
+  - Admission: `MaxPending` (32) / `MaxPendingPerSource` (8) bound connections before hello; with only
+    Paired pools a key no pairing knows is refused in the handshake.
+  - A provider pool refuses a machine its `Instances` does not list.
+  - `MachineRecord.Tainted []isolation.Taint` (Box, Owner, Labels, At; no report). Taints, ClearTaint and
+    Clear(member) gate a non-owner (`Identity.Owner` is never asked; an in-process zero Identity is no
+    owner) with the Manager's Authorizer exactly as taintaccess.go does (per taint OpTaintClear whole /
+    OpTaintRead Redacted, an unscoped read when none, OpTaintClear on every taint for Clear).
+  - `MemberInfo` gains Held, Health, Capacity, HostAdmin, Unavailable; `Manager.Undrain`, `Manager.Instance`,
+    `Manager.RootOf`. Root works only for a `Pool.SingleOwner` pool (Static + Paired, else a config error),
+    gated OpRootExec, capped by the member's Ceiling and HostAdmin.
+  - `MemberConfig.Ceiling func(ctx, isolation.Access) error`: deny-only, synchronous, asked after
+    ManagerDecides on every Host call of a session and every handle call (it wraps the served Authorizer).
+    It decides on Op, Kind, Spec and Via, never Who. `isolation.Access.Via` is the authenticated manager
+    link (its Name or KeyID), set by ServeHost on every call of a forwarding link and recorded.
+  - `ServeHostConfig.Forwarded` is honoured only on an owner link of Kind SecureKey, unless
+    `ForwardedAnyLink`; `ServeHostConfig.Calls` carries the member.* manager calls. Every RemoteHost call
+    path (and remoteBox's host calls) returns `*HostUnavailableError` when its link is down.
+  - New wire: manager→member `member.welcome {member, pool, instance}` → `{link}`, `member.ping`,
+    `member.redial`, `member.bye`, `member.undrain`; member→manager `member.load {held}`.
 
 ### 10c. isolation-provider-aws (nested module, opt-in; Carl OK'd the SDK)
 

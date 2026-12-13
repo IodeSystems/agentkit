@@ -24,4 +24,15 @@ type MemberHello struct {
 	// the IMDSv2 identity document and its signature). The root module
 	// never parses a cloud's format.
 	Evidence []byte `json:"evidence,omitempty"`
+	// Held is the slots the member's boxes for its OTHER live manager
+	// sessions hold now (another manager, or another instance of this one
+	// during a handover): the manager counts them as used. member.load
+	// updates it.
+	Held int `json:"held,omitempty"`
+	// HostAdmin says the member grants this manager link its host-wide
+	// acts (fleet.ManagerLink.HostAdmin): draining the whole machine,
+	// reading and clearing every taint, the root box. A manager without it
+	// never destroys or recreates the machine: another manager's boxes may
+	// run there.
+	HostAdmin bool `json:"host_admin,omitempty"`
 }

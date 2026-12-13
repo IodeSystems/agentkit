@@ -73,6 +73,9 @@ type ServeConfig struct {
 	// of the link's own: a fleet member's handle, opened for the caller a
 	// manager forwarded (ServeHostConfig.Forwarded).
 	link *Identity
+	// via, when set, is Access.Via: the fleet manager's link the handle
+	// was opened on (ServeHostConfig.Forwarded).
+	via *Identity
 	// agent is set by ServeBoxAgent only: the box agent's own scope, for
 	// the host agent's res.* calls (resourceagent.go). A host's handle
 	// server never has one, so a client cannot reach them.
@@ -148,6 +151,9 @@ func (s *server) gate(ctx context.Context, p *Peer, op, target string, extra fun
 	a := Access{Who: id, Link: s.linkOf(p), TargetLabels: s.cfg.Labels, Op: op, Box: s.cfg.Box, Target: target,
 		Owner: s.cfg.Owner, TargetGuarantees: s.cfg.Guarantees, TargetProvided: s.cfg.Provided.copy(), Workspace: s.cfg.wsName}
 	a.Sideways = !s.owns(id)
+	if s.cfg.via != nil {
+		a.Via = *s.cfg.via
+	}
 	unconfined := false
 	if s.cfg.Root && isRootOp(op) {
 		unconfined = true

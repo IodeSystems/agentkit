@@ -352,7 +352,7 @@ func (h *LocalHost) authorizeSecretRefs(ctx context.Context, t secretTarget, ref
 	}
 	gated := secretsGated(ctx)
 	for _, r := range refs {
-		a := Access{Who: who, Link: linkFrom(ctx), Op: OpSecretUse, Box: t.box, Workspace: t.ws, Target: r.Ref,
+		a := Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: OpSecretUse, Box: t.box, Workspace: t.ws, Target: r.Ref,
 			Owner: t.owner, Sideways: sideways, TargetLabels: t.labels, TargetGuarantees: t.guarantees}
 		var err error
 		if !gated {

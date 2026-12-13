@@ -8,6 +8,32 @@ package main
 // run with no shell, so a value from a deployment template cannot become a
 // pipeline; each has a timeout (the preempt watch excepted: it is meant to
 // block until a notice).
+//
+// Managers: --manager and --manager-key repeat, paired in order, one link
+// each (fleet.ManagerLink). A lone manager is the member's host admin
+// (ManagerLink.HostAdmin: the whole machine is its to drain, destroy and
+// clear) unless --no-host-admin; with several, only the keys named by
+// --admin-key are.
+//
+// What connect does NOT give its LocalHost (aw4 review, item 12):
+//
+//   - No TaintStore (LocalHostConfig.Taints): a taint lives as long as the
+//     process. The fleet Manager keeps its own record of the member's
+//     taints in its Store (MachineRecord.Tainted), so a member that
+//     restarts clean is still kept out of placement by the Manager, but
+//     the member itself forgets.
+//   - No orphan bound (LocalHostConfig.Orphan is 0): a box whose Spec says
+//     Orphan 0 lives until Release once its manager's link is gone, and
+//     one with a negative Orphan always does. A manager that crashed
+//     (no member.bye) leaves such boxes running; they no longer count
+//     against a successor's slots (fleet/member.go), but they do use the
+//     machine.
+//
+// A host that needs either embeds fleet.Member itself instead of running
+// connect: it builds its own isolation.LocalHost with Taints (a
+// TaintStore it persists) and Orphan (the bound for a box with no handle),
+// Authorizer fleet.ManagerDecides and OnEvent Member.HostEvent, and passes
+// that host to Member.Run, as connect below does with neither.
 
 import (
 	"bytes"
@@ -18,7 +44,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -33,14 +58,13 @@ import (
 
 // connectOptions are `box-agent connect`'s flags.
 type connectOptions struct {
-	Manager    string // host:port
-	ManagerKey []byte
-	KeyPath    string
-	Pool       string
-	Slots      int
-	Declared   *isolation.Declaration
-	Evidence   []string // argv
-	Preempt    []string // argv
+	Managers []fleet.ManagerLink
+	KeyPath  string
+	Pool     string
+	Slots    int
+	Declared *isolation.Declaration
+	Evidence []string // argv
+	Preempt  []string // argv
 }
 
 // parseConnect reads connect's flags. Every one but the optional three is
@@ -49,9 +73,13 @@ func parseConnect(args []string, stderr io.Writer) (connectOptions, error) {
 	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var o connectOptions
-	var key, declare, evidence, preempt string
-	fs.StringVar(&o.Manager, "manager", "", "the manager's host:port")
-	fs.StringVar(&key, "manager-key", "", "the manager's static public key, base64 (pinned)")
+	var declare, evidence, preempt string
+	var addrs, keys, admins multiFlag
+	var noAdmin bool
+	fs.Var(&addrs, "manager", "a manager's host:port (repeat: one link each, paired with --manager-key in order)")
+	fs.Var(&keys, "manager-key", "a manager's static public key, base64 (pinned; repeat with --manager)")
+	fs.Var(&admins, "admin-key", "a manager key (base64) that is this member's host admin (repeat); default: a lone manager is")
+	fs.BoolVar(&noAdmin, "no-host-admin", false, "a lone manager is NOT this member's host admin")
 	fs.StringVar(&o.KeyPath, "key", "", "this member's private key file (base64; made 0600 when missing)")
 	fs.StringVar(&o.Pool, "pool", "", "the recorded pool to join")
 	fs.IntVar(&o.Slots, "slots", 1, "boxes run at once")
@@ -64,10 +92,12 @@ func parseConnect(args []string, stderr io.Writer) (connectOptions, error) {
 	switch {
 	case fs.NArg() > 0:
 		return o, fmt.Errorf("connect: unexpected arguments %q", fs.Args())
-	case o.Manager == "":
+	case len(addrs) == 0:
 		return o, errors.New("connect: --manager is required")
-	case key == "":
+	case len(keys) == 0:
 		return o, errors.New("connect: --manager-key is required: the member pins its manager")
+	case len(keys) != len(addrs):
+		return o, fmt.Errorf("connect: %d --manager and %d --manager-key: one key per manager, in order", len(addrs), len(keys))
 	case o.KeyPath == "":
 		return o, errors.New("connect: --key is required")
 	case o.Pool == "":
@@ -75,11 +105,29 @@ func parseConnect(args []string, stderr io.Writer) (connectOptions, error) {
 	case o.Slots < 1:
 		return o, errors.New("connect: --slots must be at least 1")
 	}
-	mk, err := base64.StdEncoding.DecodeString(key)
-	if err != nil || len(mk) != 32 {
-		return o, errors.New("connect: --manager-key is not a base64 32-byte key")
+	adminSet := map[string]bool{}
+	for _, a := range admins {
+		k, err := base64.StdEncoding.DecodeString(a)
+		if err != nil || len(k) != 32 {
+			return o, errors.New("connect: --admin-key is not a base64 32-byte key")
+		}
+		adminSet[string(k)] = true
 	}
-	o.ManagerKey = mk
+	for i, a := range addrs {
+		mk, err := base64.StdEncoding.DecodeString(keys[i])
+		if err != nil || len(mk) != 32 {
+			return o, errors.New("connect: --manager-key is not a base64 32-byte key")
+		}
+		admin := adminSet[string(mk)]
+		delete(adminSet, string(mk))
+		if len(admins) == 0 && len(addrs) == 1 && !noAdmin {
+			admin = true
+		}
+		o.Managers = append(o.Managers, fleet.ManagerLink{Addr: a, Key: mk, HostAdmin: admin})
+	}
+	if len(adminSet) > 0 {
+		return o, errors.New("connect: an --admin-key that is no --manager-key")
+	}
 	if declare != "" {
 		b, err := os.ReadFile(declare)
 		if err != nil {
@@ -96,6 +144,12 @@ func parseConnect(args []string, stderr io.Writer) (connectOptions, error) {
 	o.Evidence, o.Preempt = strings.Fields(evidence), strings.Fields(preempt)
 	return o, nil
 }
+
+// multiFlag is a repeatable string flag.
+type multiFlag []string
+
+func (f *multiFlag) String() string     { return strings.Join(*f, ",") }
+func (f *multiFlag) Set(v string) error { *f = append(*f, v); return nil }
 
 // loadKey reads the member's private key, or makes one (0600, O_EXCL) and
 // says its public half, for the person to pair.
@@ -145,11 +199,7 @@ func runCmd(ctx context.Context, argv []string) ([]byte, error) {
 // memberConfig is o as a fleet.MemberConfig.
 func memberConfig(o connectOptions, kp securelink.Keypair, stderr io.Writer) fleet.MemberConfig {
 	cfg := fleet.MemberConfig{
-		Dial: func(ctx context.Context) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "tcp", o.Manager)
-		},
-		ManagerKey: o.ManagerKey, Key: kp, Pool: o.Pool, Slots: o.Slots, Declared: o.Declared,
+		Managers: o.Managers, Key: kp, Pool: o.Pool, Slots: o.Slots, Declared: o.Declared,
 		Logf: func(format string, args ...any) { fmt.Fprintf(stderr, "box-agent: "+format+"\n", args...) },
 	}
 	if len(o.Evidence) > 0 {
