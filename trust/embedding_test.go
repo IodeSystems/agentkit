@@ -170,7 +170,7 @@ func (p perRequester) MaxWaiting(_ context.Context, who Requester) int { return 
 // 4. One socket serves every local user: the Policy sets each one's limit.
 func TestThePolicySetsEachRequestersWaitingLimit(t *testing.T) {
 	w := newHookedWorld(t, func(h *Hooks) { h.Policy = perRequester{h.Policy.(*policy), map[string]int{"carl": 2}} })
-	carl, eve := TokenRequester("socket", "1000", "carl"), TokenRequester("socket", "1001", "eve")
+	carl, eve := tokenReq(t, "socket", "1000", "carl"), tokenReq(t, "socket", "1001", "eve")
 	ask := func(who Requester, i int) error {
 		_, err := w.a.RequestRun(t.Context(), who, LiftAsk{Host: "hz", RunAs: "deploy", Script: strings.Repeat("x", i+1)})
 		return err
@@ -335,15 +335,35 @@ func TestAClaimSaysNotYetClaimedOrGoneNotOneConflict(t *testing.T) {
 
 // 12. A token requester shows as what it is.
 func TestATokenRequesterIsLabelledByItsKind(t *testing.T) {
-	if l := TokenRequester("socket", "1000", "carl").Label(); l != "socket: carl" {
-		t.Fatal(l)
+	for via, want := range map[string]string{ViaSocket: "socket: carl", ViaSession: "session: carl", "": "proposer: carl", ViaProposer: "proposer: carl"} {
+		if l := tokenReq(t, via, "1000", "carl").Label(); l != want {
+			t.Errorf("via %q: %q, want %q", via, l, want)
+		}
 	}
-	if l := TokenRequester("", "t1", "ci").Label(); l != "proposer: ci" {
-		t.Fatal(l)
+}
+
+// An unknown or ill-cased via was shown as "proposer" with no word to
+// the embedder: a typo relabelled a socket caller on the decision page.
+func TestATokenRequesterWithAnUnknownOrIllCasedViaIsAnError(t *testing.T) {
+	for _, via := range []string{"Socket", "SESSION", "Bad Kind", "host", "socket ", "web"} {
+		if r, err := TokenRequester(via, "t1", "ci"); !errors.Is(err, ErrInvalid) {
+			t.Errorf("via %q: %+v, %v", via, r, err)
+		}
 	}
-	if l := TokenRequester("Bad Kind", "t1", "ci").Label(); l != "proposer: ci" {
-		t.Fatal(l)
+	w := newWorld(t)
+	forged := Requester{Kind: RequesterToken, ID: "token:t1", Name: "ci", Via: "Socket"}
+	if _, err := w.a.RequestRun(t.Context(), forged, LiftAsk{Host: "hz", RunAs: "deploy", Script: "true"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a hand-built requester with via Socket asked: %v", err)
 	}
+}
+
+func tokenReq(t testing.TB, via, id, name string) Requester {
+	t.Helper()
+	r, err := TokenRequester(via, id, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }
 
 // 13. host_keyed is true only where the host's key is what claims it.

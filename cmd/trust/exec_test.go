@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"net/http/httptest"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -72,10 +73,11 @@ type target struct {
 	ran   int
 	mu    sync.Mutex
 	claim func(trust.RunClaim) trust.RunClaim // tamper with what trust sent
+	x, hk securelink.Keypair                  // trust's link key, the target's host key
 	run   func(runSpec) trust.LiftResult
 }
 
-func newTarget(t *testing.T) *target {
+func newTarget(t *testing.T, hooks ...func(*trust.Hooks)) *target {
 	t.Helper()
 	dir := tdir(t)
 	x, _ := securelink.GenerateKeypair()
@@ -86,8 +88,13 @@ func newTarget(t *testing.T) *target {
 		t.Fatal(err)
 	}
 	tg := &target{me: me, h: trust.HostRecord{Name: "target", Pub: hk.PublicKey()}}
-	tg.a, err = trust.NewAuthority(trust.Hooks{Keys: keys{x, s}, Hosts: trust.NewMemHosts(tg.h), Store: trust.NewMemStore(), Policy: standing{},
-		Approver: standing{}, Secrets: secretMap{"TOKEN": "tok-s3cr3t-value-42"}, Runner: standing{}, Audit: standing{}, SigningPub: s.Public().(ed25519.PublicKey)})
+	h := trust.Hooks{Keys: keys{x, s}, Hosts: trust.NewMemHosts(tg.h), Store: trust.NewMemStore(), Policy: standing{},
+		Approver: standing{}, Secrets: secretMap{"TOKEN": "tok-s3cr3t-value-42"}, Runner: standing{}, Audit: standing{}, SigningPub: s.Public().(ed25519.PublicKey)}
+	for _, f := range hooks {
+		f(&h)
+	}
+	tg.x, tg.hk = x, hk
+	tg.a, err = trust.NewAuthority(h)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -494,5 +501,63 @@ func TestAnOutOfBandSecretIsReadFromSecretsDirAndOnlyForTheGrantsNames(t *testin
 	}
 	if _, err := claimSecrets(g, trust.RunClaim{Secrets: map[string]string{"TOKEN": "t"}, OutOfBand: []string{"NPM"}}, ""); err == nil {
 		t.Fatal("out of band with no secrets_dir")
+	}
+}
+
+// End to end over /link: an embedder with no SecretStore of its own marks
+// every run secret out of band, so the claim that crosses the link carries
+// names and no values, and exec reads exactly the grant's names from
+// secrets_dir: not a file there the grant does not name, and not a name
+// a tampered claim adds.
+func TestAnOutOfBandClaimOverTheLinkCarriesNoValuesAndExecReadsOnlyTheGrantsNames(t *testing.T) {
+	tg := newTarget(t, func(h *trust.Hooks) {
+		h.Secrets = secretMap{} // refuses every ref: nothing may be fetched
+		h.RunSecretsOutOfBand = func(context.Context, trust.Request, string) bool { return true }
+	})
+	srv := &trust.Server{Static: tg.x, Authority: func() (*trust.Authority, error) { return tg.a, nil }}
+	ws := httptest.NewServer(srv.HandleWS(securelink.WSOptions{PingEvery: -1}))
+	t.Cleanup(ws.Close)
+	tg.cfg.URL = "ws://" + strings.TrimPrefix(ws.URL, "http://") + "/link"
+	tg.cfg.SecretsDir = tdir(t)
+	for n, v := range map[string]string{"TOKEN": "tok-from-dir", "NPM": "npm-from-dir", "EXTRA": "not-granted"} {
+		if err := os.WriteFile(filepath.Join(tg.cfg.SecretsDir, n), []byte(v+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var sent []trust.RunClaim
+	d := tg.deps()
+	d.dial = func(ctx context.Context, cfg ExecConfig, me securelink.Identity, pin trust.TrustKeys) (claimer, error) {
+		c, err := trust.Dial(ctx, cfg.URL, me, pin, trust.DialOptions{AllowInsecure: true, WS: securelink.WSOptions{PingEvery: -1}})
+		if err != nil {
+			return nil, err
+		}
+		t.Cleanup(func() { c.Close() })
+		return tamper{c, func(c trust.RunClaim) trust.RunClaim {
+			sent = append(sent, c)
+			if tg.claim != nil {
+				c = tg.claim(c)
+			}
+			return c
+		}}, nil
+	}
+	var got map[string]string
+	tg.run = func(sp runSpec) trust.LiftResult { got = sp.secrets; return trust.LiftResult{Stdout: "ok\n"} }
+
+	id := tg.approved(t, "TOKEN", "NPM")
+	if o := execGrant(tg.cfg, id, d); o.State != "ok" {
+		t.Fatalf("%+v", o)
+	}
+	if len(sent) != 1 || len(sent[0].Secrets) != 0 || !sent[0].SecretsOutOfBand {
+		t.Fatalf("the claim over the link carried values or no out-of-band mark: %+v", sent)
+	}
+	if len(got) != 2 || got["TOKEN"] != "tok-from-dir" || got["NPM"] != "npm-from-dir" {
+		t.Fatalf("the script's secrets: %v", got)
+	}
+
+	tg.claim = func(c trust.RunClaim) trust.RunClaim { c.OutOfBand = append(c.OutOfBand, "EXTRA"); return c }
+	ran := tg.ran
+	id = tg.approved(t, "TOKEN", "NPM")
+	if o := execGrant(tg.cfg, id, d); o.State != "error" || !strings.Contains(o.Error, "EXTRA") || tg.ran != ran {
+		t.Fatalf("a claim adding EXTRA out of band: %+v (ran %d times)", o, tg.ran-ran)
 	}
 }

@@ -15,6 +15,8 @@ var mustReserve = []string{
 	"MALLOC_CHECK_", "PYTHONPATH", "PYTHONSTARTUP", "PERL5LIB", "PERL5OPT", "RUBYOPT", "RUBYLIB", "NODE_OPTIONS",
 	"GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "BASH_ENV", "BASH_FUNC_X", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
 	"LC_ALL", "TRUST_GRANT", "TRUST_SOCKET", "WEBSIGN_TOKEN", "SUDO_ASKPASS", "GLIBC_TUNABLES", "DYLD_INSERT_LIBRARIES",
+	"PYTHONHOME", "PYTHONINSPECT", "PYTHONUSERBASE", "PYTHONEXECUTABLE", "PERLLIB", "PERL5DB", "RUBYSHELL",
+	"PYTHONPLATLIBDIR", "PYTHONPYCACHEPREFIX", "PYTHONBREAKPOINT", "PYTHONWARNINGS", "PERL_USE_UNSAFE_INC", "RUBYPATH",
 }
 
 func TestARunCannotNameALoaderShellOrExecVariableAsASecret(t *testing.T) {
@@ -27,6 +29,16 @@ func TestARunCannotNameALoaderShellOrExecVariableAsASecret(t *testing.T) {
 		}
 	}
 	for _, n := range []string{"TOKEN", "NPM", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "DB_PASSWORD"} {
+		if err := CheckRunFields("echo", "h", "u", nil, []string{n}); err != nil {
+			t.Errorf("%s refused: %v", n, err)
+		}
+	}
+}
+
+// The interpreters are reserved by their loaders' exact names, not by a
+// PYTHON/PERL5/RUBY prefix that took ordinary secret names with them.
+func TestASecretNamedLikeAnInterpreterButNotItsLoaderIsAllowed(t *testing.T) {
+	for _, n := range []string{"RUBY_TOKEN", "PYTHON_PACKAGE_INDEX_TOKEN", "PERL5_CPAN_TOKEN", "PYTHONISTA_KEY", "RUBYGEMS_API_KEY"} {
 		if err := CheckRunFields("echo", "h", "u", nil, []string{n}); err != nil {
 			t.Errorf("%s refused: %v", n, err)
 		}

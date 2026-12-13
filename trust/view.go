@@ -38,6 +38,10 @@ type View struct {
 	// run no enrolled host answers to, and every other kind.
 	HostKeyed bool        `json:"host_keyed"`
 	Result    *LiftResult `json:"result,omitempty"`
+	// Refusal is Request.Refusal: why an approved enrollment or
+	// replacement was not stored. Never set for a run (its failure is
+	// Result).
+	Refusal string `json:"refusal,omitempty"`
 
 	Decision       string `json:"decision,omitempty"` // approved | denied | resubmit
 	DecisionReason string `json:"decision_reason,omitempty"`
@@ -108,7 +112,7 @@ func rfc(t time.Time) string {
 func ViewOf(r Request, url string) View {
 	v := View{ID: r.ID, URL: url, State: r.State, Kind: r.Kind, From: r.Requester.Label(), Reason: r.Reason,
 		Args: []string{}, Secrets: []string{}, Created: rfc(r.Created), Expires: rfc(r.Expires),
-		GrantExpires: rfc(r.GrantExpires), ClaimedFrom: r.ClaimedBy, ClaimVouched: r.Vouched, Result: r.Result,
+		GrantExpires: rfc(r.GrantExpires), ClaimedFrom: r.ClaimedBy, ClaimVouched: r.Vouched, Result: r.Result, Refusal: r.Refusal,
 		ResubmitOf: r.ResubmitOf, Ref: r.Ref, Aud: r.Aud, Method: r.Method, Path: r.Path, Box: r.Ctx.Box, For: r.Ctx.For, Diff: r.Diff}
 	if r.Run != nil {
 		v.Host, v.RunAs, v.Script, v.ScriptSHA256 = r.Run.Host, r.Run.RunAs, r.Run.Script, r.Run.ScriptSHA256

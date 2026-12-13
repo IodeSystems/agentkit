@@ -308,7 +308,7 @@ func TestThePerRequesterLimitHoldsUnderConcurrentAsks(t *testing.T) {
 // #11: requesters are who asked; a token is never a host.
 func TestATokenRequesterIsShownAsAProposerKeyedApartAndCannotClaimARun(t *testing.T) {
 	w := newWorld(t)
-	tok := TokenRequester("", "t1", "hz-session")
+	tok := tokenReq(t, "", "t1", "hz-session")
 	go func() {
 		r := <-w.notes
 		w.a.Decide(context.Background(), r.ID, Decision{Verdict: Approve})
@@ -321,7 +321,7 @@ func TestATokenRequesterIsShownAsAProposerKeyedApartAndCannotClaimARun(t *testin
 		t.Fatalf("the audit must name the proposer: %+v", w.audit.es[0].Requester)
 	}
 	// A token named like a host is not that host: hz cannot see it.
-	_, p, _ := w.a.AskSecret(t.Context(), TokenRequester("", "t2", "hz"), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
+	_, p, _ := w.a.AskSecret(t.Context(), tokenReq(t, "", "t2", "hz"), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
 	<-w.notes
 	r := mustGet(t, w, p.ID)
 	if v := w.a.View(r); v.From != "proposer: hz" {
@@ -332,7 +332,7 @@ func TestATokenRequesterIsShownAsAProposerKeyedApartAndCannotClaimARun(t *testin
 	}
 	// The limit is per requester ID: the token's 8 do not use up hz's.
 	for i := range MaxWaitingPerHost - 1 {
-		if _, _, err := w.a.AskSecret(t.Context(), TokenRequester("", "t2", "hz"), SecretAsk{Ref: "GITHUB/" + strings.Repeat("x", i+1), Ctx: ctxBox}, ""); err != nil {
+		if _, _, err := w.a.AskSecret(t.Context(), tokenReq(t, "", "t2", "hz"), SecretAsk{Ref: "GITHUB/" + strings.Repeat("x", i+1), Ctx: ctxBox}, ""); err != nil {
 			t.Fatal(err)
 		}
 		<-w.notes
@@ -484,5 +484,26 @@ func TestHostNamesCompareCaseInsensitivelyInEveryHostsCheck(t *testing.T) {
 		if got, err := hs.LookupName(t.Context(), n); err != nil || got.Name != "hz" {
 			t.Fatal(n, got, err)
 		}
+	}
+}
+
+func TestAFailedSaveOfARespelledReplacementKeepsTheOldHost(t *testing.T) {
+	hs := NewMemHosts()
+	old := hostRec(t, "hz")
+	if err := hs.Put(t.Context(), old); err != nil {
+		t.Fatal(err)
+	}
+	hs.OnPut = func([]HostRecord) error { return errors.New("disk full") }
+	next := hostRec(t, "HZ")
+	next.Previous = old.Fingerprint()
+	if err := hs.Put(t.Context(), next); err == nil {
+		t.Fatal("a failed save was reported as stored")
+	}
+	got, err := hs.LookupName(t.Context(), "hz")
+	if err != nil || got.Name != "hz" || got.Pub != old.Pub {
+		t.Fatalf("host hz after a failed replacement: %+v, %v", got, err)
+	}
+	if all := hs.All(); len(all) != 1 {
+		t.Fatalf("hosts after a failed replacement: %+v", all)
 	}
 }

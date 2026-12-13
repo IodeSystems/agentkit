@@ -142,6 +142,15 @@ func (a *Authority) maxWaiting(ctx context.Context, who Requester) int {
 	return MaxWaitingPerHost
 }
 
+// maxWaitingOverall is the limit on waiting requests from everyone: the
+// Policy's, when it is an OverallWaitingLimiter, else 0 (none).
+func (a *Authority) maxWaitingOverall(ctx context.Context) int {
+	if wl, ok := a.h.Policy.(OverallWaitingLimiter); ok {
+		return max(wl.MaxWaitingOverall(ctx), 0)
+	}
+	return 0
+}
+
 // ── waking waiters ──
 
 // MaxWatched bounds the requests with a waiter at once. Each Wait holds
@@ -272,12 +281,17 @@ const DefaultRetention = 24 * time.Hour
 
 // Sweep settles every waiting request's deadline (the local agent runs it
 // on a timer, so an expiry reaches the audit without anyone asking) and,
-// with keep > 0, deletes every FINAL request that ended more than keep
-// ago (Store.Delete), so a Store does not grow forever. It never deletes
-// what a flow still refers to: a request that is not final, nor one a
-// waiting request names as its resubmit_of (the person compares the two:
-// deleting the original would make the refinement unreviewable, and
-// resubmit_of unresolvable). keep 0 deletes nothing.
+// with keep > 0, deletes the FINAL requests that ended more than keep ago,
+// in one Store.DeleteMany, so a Store does not grow forever. keep 0
+// deletes nothing.
+//
+// A resubmit chain (a request, its refinement, the refinement's
+// refinement: linked by resubmit_of) is deleted whole or not at all: only
+// once every request in it is final and past keep. Deleting by age alone
+// left a refinement whose resubmit_of named nothing: the person compares
+// the two, so a waiting refinement became unreviewable, and a final one
+// pointed into a hole. A chain with one live request keeps all of it,
+// however old the rest.
 func (a *Authority) Sweep(ctx context.Context, keep time.Duration) error {
 	for _, st := range []State{StatePending, StateApproved, StateRunning} {
 		rs, err := a.h.Store.List(ctx, Filter{State: st})
@@ -297,24 +311,51 @@ func (a *Authority) Sweep(ctx context.Context, keep time.Duration) error {
 	if err != nil {
 		return err
 	}
-	held := map[string]bool{}
+	cut := a.now().Add(-keep)
+	// Union-find over resubmit_of: each chain gets one root, and a root
+	// is held when any member is not yet sweepable.
+	root := make(map[string]string, len(all))
+	var find func(string) string
+	find = func(id string) string {
+		for root[id] != id {
+			root[id] = root[root[id]]
+			id = root[id]
+		}
+		return id
+	}
 	for _, r := range all {
-		if !r.State.Final() && r.ResubmitOf != "" {
-			held[r.ResubmitOf] = true
+		root[r.ID] = r.ID
+	}
+	for _, r := range all {
+		if _, ok := root[r.ResubmitOf]; ok && r.ResubmitOf != "" {
+			root[find(r.ID)] = find(r.ResubmitOf)
 		}
 	}
-	cut := a.now().Add(-keep)
+	held := map[string]bool{}
 	for _, r := range all {
 		end := r.Ended
 		if end.IsZero() {
 			end = r.Decided
 		}
-		if !r.State.Final() || held[r.ID] || end.IsZero() || !end.Before(cut) {
-			continue
+		if !r.State.Final() || end.IsZero() || !end.Before(cut) {
+			held[find(r.ID)] = true
 		}
-		if err := a.h.Store.Delete(ctx, r.ID); err != nil && !errors.Is(err, ErrNotFound) {
-			return err
+	}
+	var gone []Request
+	var ids []string
+	for _, r := range all {
+		if !held[find(r.ID)] {
+			gone = append(gone, r)
+			ids = append(ids, r.ID)
 		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	if err := a.h.Store.DeleteMany(ctx, ids); err != nil {
+		return err // ErrConflict: a refinement filed since; the next sweep sees it
+	}
+	for _, r := range gone {
 		a.audit(ctx, r, "deleted", nil)
 	}
 	return nil
@@ -371,6 +412,13 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 	if who.ID == "" || (who.Kind != RequesterHost && who.Kind != RequesterToken) {
 		return r, false, fmt.Errorf("%w: no requester", ErrInvalid)
 	}
+	// A Requester built by hand, not by TokenRequester, is held to the
+	// same set of vias: the page labels the requester with it.
+	if who.Kind == RequesterToken {
+		if _, err := TokenRequester(who.Via, "", ""); err != nil {
+			return r, false, fmt.Errorf("%w: requester via %q: use TokenRequester", ErrInvalid, who.Via)
+		}
+	}
 	if r.Kind == KindSign {
 		return r, false, fmt.Errorf("%w: signing requests are reserved, not served by this package yet", ErrInvalid)
 	}
@@ -417,10 +465,10 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 			return got, false, err
 		}
 	}
-	limit := a.maxWaiting(ctx, who)
+	limit, overall := a.maxWaiting(ctx, who), a.maxWaitingOverall(ctx)
 	for attempt := 0; ; attempt++ {
 		err := a.h.Store.CreateIf(ctx, r, func(pending []Request) error {
-			mine, enrolls := 0, 0
+			mine, enrolls, all := 0, 0, 0
 			for _, w := range pending {
 				if settle(&w, now) {
 					continue // expired: the next read persists it
@@ -428,6 +476,7 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 				if sameAsk(w, r) {
 					return errMerge{w.ID}
 				}
+				all++
 				isEnroll := w.Kind == KindEnroll || w.Kind == KindReplace
 				if isEnroll {
 					enrolls++
@@ -441,6 +490,11 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 			}
 			if mine >= limit {
 				return fmt.Errorf("%w: %d waiting from %s", ErrTooMany, mine, who.Label())
+			}
+			// Counted to the end of the loop, so a merge found later in
+			// pending still wins over this limit.
+			if overall > 0 && all >= overall {
+				return fmt.Errorf("%w: %d waiting in all", ErrTooMany, all)
 			}
 			if r.Enroll != nil && enrolls >= MaxPendingEnrolls {
 				return fmt.Errorf("%w: %d enrollments waiting", ErrTooMany, enrolls)
@@ -683,7 +737,7 @@ func (a *Authority) decide(ctx context.Context, id string, d Decision, action st
 			if err := a.h.Hosts.Put(ctx, rec); err != nil {
 				_ = a.h.Store.Update(ctx, id, func(r *Request) error {
 					r.State, r.Ended = StateError, a.now()
-					r.Result = &LiftResult{ExitCode: -1, Error: "not enrolled: " + err.Error()}
+					r.Refusal = "not enrolled: " + err.Error()
 					return nil
 				})
 				a.signal(id)
