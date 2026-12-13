@@ -233,7 +233,7 @@ func TestAFrameOverTheNoiseMaximumIsRefusedBeforeItsPayloadIsRead(t *testing.T) 
 }
 
 func TestAFragmentedControlFrameIsRefused(t *testing.T) {
-	if _, err := serverRead(t, wsFrame(false, wsOpPing, []byte("x"), false), wsFrame(true, wsOpCont, []byte("y"), false)); !errors.Is(err, ErrWSProtocol) {
+	if _, err := serverRead(t, wsFrame(false, wsOpPing, []byte("x"), false), wsFrame(true, wsOpBinary, []byte("ok"), false)); !errors.Is(err, ErrWSProtocol) {
 		t.Fatalf("a fragmented ping: %v", err)
 	}
 	if _, err := serverRead(t, wsFrame(true, wsOpPing, make([]byte, 126), false)); !errors.Is(err, ErrWSProtocol) {
