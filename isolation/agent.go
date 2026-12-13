@@ -29,13 +29,16 @@ func ServeBoxAgent(rw io.ReadWriteCloser, cfg LocalConfig) error {
 	}
 	s := NewLocalScope(cfg)
 	defer s.Close()
-	p := ServeScope(rw, "box", Identity{}, ServeConfig{Scope: s, Tree: s, Events: s.Record,
+	wss := newAgentWorkspaces(s, cfg.Scratch)
+	defer wss.closeAll()
+	p := ServeScope(rw, "box", Identity{}, ServeConfig{Scope: s, Tree: s, Events: s.Record, ws: wss,
 		Init: func(ctx context.Context, raw json.RawMessage) error {
 			var c BoxAgentConfig
 			if err := json.Unmarshal(raw, &c); err != nil {
 				return err
 			}
 			s.apply(c)
+			wss.setScratch(c.Scratch)
 			return nil
 		}})
 	<-p.Done()
@@ -52,6 +55,12 @@ type BoxAgentConfig struct {
 	// Provided is what the box is isolated by, stamped on every
 	// ExitStatus. Set by the host per box; the host's config leaves it zero.
 	Provided Provided `json:"provided,omitzero"`
+	// Scratch is the box's PRIVATE scratch directory, in the box's own
+	// namespace (bwrap: its /tmp, which is the box's and nobody else's):
+	// where its workspaces' tmp and default Dir go. The host sets it from
+	// the driver; "" keeps the box agent's own (LocalConfig.Scratch), and
+	// with neither a workspace is refused, never put in a shared /tmp.
+	Scratch string `json:"scratch,omitempty"`
 }
 
 // StdioLink is a process's stdin and stdout as one link: a custom box

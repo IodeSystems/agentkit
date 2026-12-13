@@ -26,6 +26,11 @@ type RemoteScope struct {
 	conn atomic.Pointer[scopeConn]
 	mux  *clientMux
 	owns bool // Close ends the link
+	// parent and ws make this a WORKSPACE's scope (workspaces.go): its
+	// calls go where parent's go (across a reconnect too), each wrapped in
+	// ws.call naming ws.
+	parent *RemoteScope
+	ws     string
 }
 
 // scopeConn is where a scope's calls go now. A RemoteHost swaps it when it
@@ -38,7 +43,12 @@ type scopeConn struct {
 	err    error  // set: every call returns it
 }
 
-func (r *RemoteScope) c() *scopeConn { return r.conn.Load() }
+func (r *RemoteScope) c() *scopeConn {
+	if r.parent != nil {
+		return r.parent.c()
+	}
+	return r.conn.Load()
+}
 
 // clientMux is a link's client-side state shared by its scopes: the
 // exposures whose connections the far end calls back with (net.accept).
@@ -81,11 +91,23 @@ type boxCall struct {
 	Params json.RawMessage `json:"params,omitempty"`
 }
 
-// call is p.Call, addressed to this scope's handle when it has one.
+// call is p.Call, addressed to this scope's workspace and handle when it
+// has them.
 func (r *RemoteScope) call(ctx context.Context, method string, params, out any) error {
 	c := r.c()
 	if c.err != nil {
 		return c.err
+	}
+	if r.ws != "" {
+		var raw json.RawMessage
+		if params != nil {
+			b, err := json.Marshal(params)
+			if err != nil {
+				return err
+			}
+			raw = b
+		}
+		method, params = "ws.call", wsCall{WS: r.ws, Method: method, Params: raw}
 	}
 	if c.handle == "" {
 		return c.p.Call(ctx, method, params, out)

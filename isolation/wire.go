@@ -20,7 +20,9 @@ package isolation
 //	first, for a pushed tree)
 //	mcp.servers  mcp.set {servers} (owner)  mcp.open {name, stream}
 //	box.info  box.limits  box.usage  box.events {from}
-//	ws.start {spec}  ws.list  ws.info  ws.leases  ws.port {name}  ws.close
+//	ws.start {spec} (host agent to box agent: + grants, dir, roots)
+//	ws.list  ws.info {ws}  ws.leases {ws}  ws.port {ws, name}  ws.close {ws}
+//	ws.call {ws, method, params}: any Scope or tree method, in the workspace
 //	exec.start {spec, stdin, stdout, stderr: stream ids}  exec.job {id, from}
 //	exec.jobs  exec.signal  exec.resize  exec.background {name}  exec.detach
 //	fs.read  fs.write  fs.stat  fs.readdir  fs.remove  fs.edit  fs.watch

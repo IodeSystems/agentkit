@@ -3,6 +3,7 @@ package isolation
 import (
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -11,7 +12,22 @@ import (
 // is built.
 func TestMain(m *testing.M) {
 	if len(os.Args) == 2 && os.Args[1] == "box" {
-		if err := BoxAgentMain(); err != nil {
+		var err error
+		if sc := os.Getenv(testScratchEnv); sc != "" {
+			// A test-proc box (workspaces_test.go): the agent's private
+			// scratch comes from its driver, as bwrap's /tmp does.
+			dir, _ := os.Getwd()
+			var env []string
+			for _, kv := range os.Environ() {
+				if !strings.HasPrefix(kv, testScratchEnv+"=") {
+					env = append(env, kv)
+				}
+			}
+			err = ServeBoxAgent(StdioLink{}, LocalConfig{Env: env, Dir: dir, Scratch: sc})
+		} else {
+			err = BoxAgentMain()
+		}
+		if err != nil {
 			fmt.Fprintln(os.Stderr, "box agent:", err)
 			os.Exit(1)
 		}

@@ -55,16 +55,18 @@ type LocalHostConfig struct {
 	// reaches box jobs, not only the root box's. Provided is set per box.
 	Box BoxAgentConfig
 	// OnEvent, when set, sees host events: box.acquire, box.release,
-	// box.orphan, job.main-exit.
+	// box.orphan, job.main-exit, workspace.start, workspace.end,
+	// lease.acquire, lease.release.
 	OnEvent func(Event)
+	// Leases are the workspace lease providers, by Name() (design §3),
+	// run HERE, at the host agent: a box never reaches a provider. None
+	// (the default) refuses every lease, naming its unknown provider.
+	Leases []LeaseProvider
 
 	// The fields below are design v0.50's and are NOT BUILT yet: setting
 	// any of them makes NewLocalHost fail with ErrNotImplemented, naming
 	// it, so a setting is never accepted and silently ignored (a Floor
 	// that did not bind, a Declared that was never checked).
-
-	// Leases are the workspace lease providers, by Name() (design §3).
-	Leases []LeaseProvider
 	// AllowWhenTainted lets a host whose cleanup failed keep taking boxes.
 	// The default (false) refuses Acquire, naming the tainting boxes: named
 	// as an opt-out so Go's zero value is the safe one (design §2).
@@ -124,8 +126,6 @@ func unbuiltConfig(cfg LocalHostConfig) error {
 		return fmt.Errorf("isolation: LocalHostConfig.%s: %w (design %s)", field, ErrNotImplemented, section)
 	}
 	switch {
-	case len(cfg.Leases) > 0:
-		return set("Leases", "§3")
 	case cfg.AllowWhenTainted:
 		return set("AllowWhenTainted", "§2")
 	case cfg.Taints != nil:
@@ -217,8 +217,9 @@ func (h *LocalHost) Reprobe() []Probe {
 
 // LocalHost implements Host.
 type LocalHost struct {
-	cfg  LocalHostConfig
-	root *LocalScope
+	cfg    LocalHostConfig
+	root   *LocalScope
+	leases map[string]LeaseProvider
 
 	mu     sync.Mutex
 	boxes  map[string]*localBox
@@ -231,8 +232,12 @@ func NewLocalHost(cfg LocalHostConfig) (*LocalHost, error) {
 	if err := unbuiltConfig(cfg); err != nil {
 		return nil, err
 	}
+	leases, err := leaseProviders(cfg.Leases)
+	if err != nil {
+		return nil, err
+	}
 	cfg.Root.Provided = rootProvided()
-	return &LocalHost{cfg: cfg, root: NewLocalScope(cfg.Root), boxes: map[string]*localBox{}}, nil
+	return &LocalHost{cfg: cfg, root: NewLocalScope(cfg.Root), leases: leases, boxes: map[string]*localBox{}}, nil
 }
 
 func rootProvided() Provided { return Provided{Kind: KindHost, Arch: runtime.GOARCH} }
@@ -242,6 +247,7 @@ func rootProvided() Provided { return Provided{Kind: KindHost, Arch: runtime.GOA
 func (h *LocalHost) initBox(ctx context.Context, sc *RemoteScope, pv Provided) error {
 	c := h.cfg.Box
 	c.Provided = pv
+	c.Scratch = boxScratchOf(pv.Kind) // where its workspaces live
 	return sc.Peer().Call(ctx, "box.init", c, nil)
 }
 
@@ -268,12 +274,19 @@ type localBox struct {
 	scope        *RemoteScope
 	stop         context.CancelFunc // ends the event watch
 
-	mu       sync.Mutex
-	handles  int
-	orphan   *time.Timer
-	pushed   map[string]bool
+	mu      sync.Mutex
+	handles int
+	orphan  *time.Timer
+	// pushed is every tree pushed into the box or one of its workspaces,
+	// for Release's Apply.
+	pushed   map[TreeRef]bool
 	released bool
 	gone     chan struct{}
+	// ws is the box's workspaces by name, wsOrder as started (released
+	// newest first); wsPending holds a name while it starts.
+	ws        map[string]*hostWorkspace
+	wsOrder   []*hostWorkspace
+	wsPending map[string]bool
 }
 
 func (h *LocalHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) {
@@ -288,12 +301,14 @@ func (h *LocalHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) 
 }
 
 // Acquire starts a box and returns its first handle.
-func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (Box, Resolution, error) {
-	if spec.Workspace != nil {
-		return nil, Resolution{}, fmt.Errorf("isolation: workspaces at acquire: %w (model step 2, next)", ErrNotImplemented)
-	}
+func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution, err error) {
 	if err := unbuiltSpec(spec); err != nil {
 		return nil, Resolution{}, err
+	}
+	if spec.Workspace != nil {
+		if err := checkWorkspaceSpec(*spec.Workspace); err != nil {
+			return nil, Resolution{}, err
+		}
 	}
 	if h.cfg.AgentPath == "" {
 		return nil, Resolution{}, errors.New("isolation: LocalHostConfig.AgentPath is not set")
@@ -319,7 +334,33 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (Box, Resolution, er
 	id := "box-" + strconv.Itoa(h.next)
 	h.mu.Unlock()
 
-	st, err := driverOf(res.Kind).Start(ctx, spec, h.cfg.AgentPath)
+	// The initial workspace's leases come FIRST, all or none: their
+	// mounts must be the box's binds (a running box takes no new one).
+	// Every failure from here gives them back, after the box is gone.
+	start := spec
+	var held *heldGrants
+	if spec.Workspace != nil {
+		g, lerr := h.acquireLeases(ctx, id, *spec.Workspace)
+		if lerr != nil {
+			return nil, Resolution{}, lerr
+		}
+		held = &g
+		defer func() { // err is Acquire's own result: every return below sets it
+			if err != nil {
+				if rerr := h.releaseGrants(id, spec.Workspace.Name, g); rerr != nil {
+					err = errors.Join(err, rerr)
+				}
+			}
+		}()
+		if _, _, err := workspaceDir(spec.Tree, *spec.Workspace, g); err != nil {
+			return nil, Resolution{}, err
+		}
+		// The box starts with them; its Spec (the recovery key, BoxInfo)
+		// stays the caller's: a fork's path is this box's, not a recipe.
+		start.Mounts = append(slices.Clone(spec.Mounts), grantMounts(g)...)
+	}
+
+	st, err := driverOf(res.Kind).Start(ctx, start, h.cfg.AgentPath)
 	if err != nil {
 		return nil, Resolution{}, err
 	}
@@ -346,7 +387,8 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (Box, Resolution, er
 		return nil, Resolution{}, fmt.Errorf("isolation: box.init: %w", err)
 	}
 	b := &localBox{h: h, id: id, spec: spec, pv: pv, owner: who.ID, created: time.Now(),
-		st: st, scope: scope, pushed: map[string]bool{}, gone: make(chan struct{}), handles: 1}
+		st: st, scope: scope, pushed: map[TreeRef]bool{}, gone: make(chan struct{}), handles: 1,
+		ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}}
 	if spec.Tree != "" {
 		// Resolved by the box agent, in the box's namespace, once.
 		if fs, err := scope.Lookup(ctx, []string{spec.Tree}, LookupOptions{}); err == nil && len(fs) == 1 && fs[0].Kind == FoundDir {
@@ -371,6 +413,13 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (Box, Resolution, er
 	h.boxes[id] = b
 	h.mu.Unlock()
 	h.event(Event{Kind: "box.acquire", Access: &Access{Who: who, Op: OpAcquire, Box: id}})
+	if held != nil {
+		if _, err := b.startWorkspace(ctx, *spec.Workspace, held); err != nil {
+			// All or none: the box goes too (its grants, by the defer).
+			_, _ = h.release(b, ReleaseOptions{Discard: true}, "workspace failed")
+			return nil, Resolution{}, err
+		}
+	}
 	return &boxHandle{b: b, RemoteScope: scope}, res, nil
 }
 
@@ -441,10 +490,11 @@ func (h *LocalHost) List(ctx context.Context, opts ListOptions) ([]BoxInfo, erro
 func (b *localBox) info() BoxInfo {
 	b.mu.Lock()
 	attached := b.handles > 0
+	nws := len(b.ws)
 	b.mu.Unlock()
 	u, _ := b.st.Usage()
 	u.WallMS = time.Since(b.created).Milliseconds()
-	return BoxInfo{ID: b.id, Spec: b.spec.Redacted(), Provided: b.pv, Owner: b.owner, Created: b.created, Attached: attached, Usage: u,
+	return BoxInfo{ID: b.id, Spec: b.spec.Redacted(), Provided: b.pv, Owner: b.owner, Created: b.created, Attached: attached, Usage: u, Workspaces: nws,
 		Reattach: b.spec.Reattach, TreeResolved: b.treeResolved}
 }
 
@@ -516,8 +566,10 @@ func (h *LocalHost) release(b *localBox, opts ReleaseOptions, why string) (Clean
 		return CleanupReport{Box: b.id, NotChecked: slices.Clone(AllChecks)}, nil
 	}
 	var dirs []string
-	for d := range b.pushed {
-		dirs = append(dirs, d)
+	refs := make([]TreeRef, 0, len(b.pushed))
+	for r := range b.pushed {
+		refs = append(refs, r)
+		dirs = append(dirs, r.Dir)
 	}
 	if len(dirs) > 0 && !opts.Discard && opts.Apply == nil {
 		b.mu.Unlock()
@@ -531,9 +583,9 @@ func (h *LocalHost) release(b *localBox, opts ReleaseOptions, why string) (Clean
 
 	var errs []error
 	if !opts.Discard && opts.Apply != nil {
-		for _, d := range dirs {
-			if err := applyChanges(b.scope, TreeRef{Dir: d}, opts.Apply); err != nil {
-				errs = append(errs, fmt.Errorf("isolation: box %s: bring back %s: %w", b.id, d, err))
+		for _, r := range refs {
+			if err := applyChanges(b.scope, r, opts.Apply); err != nil {
+				errs = append(errs, fmt.Errorf("isolation: box %s: bring back %s: %w", b.id, r.Dir, err))
 			}
 		}
 		if len(errs) > 0 {
@@ -549,10 +601,16 @@ func (h *LocalHost) release(b *localBox, opts ReleaseOptions, why string) (Clean
 	_ = b.scope.Close()
 	_ = b.st.Kill()
 	_ = b.st.Wait()
+	// Its workspaces' leases, once nothing in the box can use them.
+	wsErr := b.endWorkspaces()
 	rep, err := b.st.Release()
 	if err != nil && !errors.Is(err, ErrCgroupUnused) {
 		errs = append(errs, err)
 		rep.Errors = append(rep.Errors, err.Error())
+	}
+	if wsErr != nil {
+		errs = append(errs, wsErr)
+		rep.Errors = append(rep.Errors, wsErr.Error())
 	}
 	rep.Box = b.id
 	h.mu.Lock()
@@ -688,12 +746,6 @@ func (x *boxHandle) ID() string { return x.b.id }
 
 func (x *boxHandle) Info(ctx context.Context) (BoxInfo, error) { return x.b.info(), nil }
 
-func (x *boxHandle) Workspace(ctx context.Context, spec WorkspaceSpec) (Workspace, error) {
-	return nil, fmt.Errorf("isolation: workspaces: %w (model step 2, next)", ErrNotImplemented)
-}
-
-func (x *boxHandle) Workspaces(ctx context.Context) ([]WorkspaceInfo, error) { return nil, nil }
-
 func (x *boxHandle) Publish(ctx context.Context, p Publish) (Endpoint, error) {
 	return Endpoint{}, fmt.Errorf("isolation: publish: %w", ErrNotImplemented)
 }
@@ -710,7 +762,7 @@ func (x *boxHandle) PushTree(ctx context.Context, dir string, tar io.Reader) err
 		return err
 	}
 	x.b.mu.Lock()
-	x.b.pushed[dir] = true
+	x.b.pushed[TreeRef{Dir: dir}] = true
 	x.b.mu.Unlock()
 	return nil
 }
