@@ -311,10 +311,11 @@ type Scope interface {
 	// Exec starts argv (exec.go). In a workspace the env is the box's, then
 	// the workspace's leases' config, then the exec's own.
 	Exec(ctx context.Context, spec ExecSpec) (Process, error)
-	// Job reattaches to a background job, replaying its kept output from
-	// byte offset from (clamped to JobInfo.RingStart: what was dropped is
-	// RingStart-from).
-	Job(ctx context.Context, id string, from int64) (Process, error)
+	// Job reattaches to a background job, replaying its kept output (stdout
+	// and stderr interleaved, as written) to out from byte offset from
+	// (clamped to JobInfo.RingStart: what was dropped is RingStart-from),
+	// then streaming it live until the job ends or the handle Detaches.
+	Job(ctx context.Context, id string, from int64, out io.Writer) (Process, error)
 	Jobs(ctx context.Context) ([]JobInfo, error)
 
 	FS

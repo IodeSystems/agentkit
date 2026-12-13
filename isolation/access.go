@@ -47,13 +47,16 @@ type Event struct {
 	// "workspace.end", "endpoint.publish", "endpoint.unpublish",
 	// "endpoint.gone", "endpoint.ferry" (who, which box, which endpoint,
 	// bytes in and out; on both host agents).
-	Kind      string     `json:"kind"`
-	Access    *Access    `json:"access,omitempty"`
-	Denied    string     `json:"denied,omitempty"`
-	Job       *JobInfo   `json:"job,omitempty"`
-	Lease     *LeaseInfo `json:"lease,omitempty"`
-	Workspace string     `json:"workspace,omitempty"`
-	Endpoint  *Endpoint  `json:"endpoint,omitempty"`
+	Kind   string  `json:"kind"`
+	Access *Access `json:"access,omitempty"`
+	Denied string  `json:"denied,omitempty"`
+	// Unconfined marks an exec in a root box (the host itself, the owner's
+	// explicit choice: /isolate none, AW4_SANDBOX=off).
+	Unconfined bool       `json:"unconfined,omitempty"`
+	Job        *JobInfo   `json:"job,omitempty"`
+	Lease      *LeaseInfo `json:"lease,omitempty"`
+	Workspace  string     `json:"workspace,omitempty"`
+	Endpoint   *Endpoint  `json:"endpoint,omitempty"`
 	// BytesIn and BytesOut are a ferry's, at its end.
 	BytesIn  int64 `json:"bytes_in,omitempty"`
 	BytesOut int64 `json:"bytes_out,omitempty"`
