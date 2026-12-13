@@ -202,6 +202,12 @@ func linkFrom(ctx context.Context) Identity {
 
 type linkKey struct{}
 
+// LinkFrom is the transport identity of the call ctx carries (Access.Link:
+// ServeHost sets it beside WithIdentity's), else the zero Identity, an
+// in-process call (Kind InProcess). A Host that wraps another (a fleet
+// Manager) reads it to decide and forward a call as the link it came on.
+func LinkFrom(ctx context.Context) Identity { return linkFrom(ctx) }
+
 // Authorizer is LocalHostConfig.Authorizer: the AuthorizerSource ServeHost
 // asks, and the one a wrapper around this host forwards.
 func (h *LocalHost) Authorizer() Authorizer { return h.cfg.Authorizer }

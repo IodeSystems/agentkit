@@ -256,10 +256,11 @@ func (c *heldMCPConn) Close() error {
 // hostMCPParams is host.mcp's: Stream carries the conn (a stdio or http
 // server's messages, or one dialed connection when Dial).
 type hostMCPParams struct {
-	As     string `json:"as,omitempty"`
-	Name   string `json:"name"`
-	Stream uint64 `json:"stream,omitempty"`
-	Dial   bool   `json:"dial,omitempty"`
+	As     string         `json:"as,omitempty"`
+	Via    *forwardedCall `json:"via,omitempty"` // as hostParams.Via
+	Name   string         `json:"name"`
+	Stream uint64         `json:"stream,omitempty"`
+	Dial   bool           `json:"dial,omitempty"`
 }
 
 type hostMCPResult struct {
@@ -346,11 +347,11 @@ func (s *hostServer) recordingMCP(ctx context.Context, name string) (context.Con
 // return *HostUnavailableError (also ErrGone under NoRedial), never a
 // hang. A redial does not revive it: open it again. Close ends it.
 func (rh *RemoteHost) MCP(ctx context.Context, name string) (MCPConn, error) {
-	as := rh.as(ctx)
+	as, via := rh.as(ctx), rh.via(ctx)
 	p := rh.peer()
 	st := p.OpenStream(false)
 	var out hostMCPResult
-	if err := p.Call(ctx, "host.mcp", hostMCPParams{As: as, Name: name, Stream: st.ID()}, &out); err != nil {
+	if err := p.Call(ctx, "host.mcp", hostMCPParams{As: as, Via: via, Name: name, Stream: st.ID()}, &out); err != nil {
 		st.Close()
 		return MCPConn{}, rh.mcpUnavailable(p, err)
 	}
@@ -361,7 +362,7 @@ func (rh *RemoteHost) MCP(ctx context.Context, name string) (MCPConn, error) {
 	return MCPConn{URL: out.URL, Dial: func(ctx context.Context) (Conn, error) {
 		p := rh.peer()
 		s := p.OpenStream(false)
-		if err := p.Call(ctx, "host.mcp", hostMCPParams{As: as, Name: name, Stream: s.ID(), Dial: true}, nil); err != nil {
+		if err := p.Call(ctx, "host.mcp", hostMCPParams{As: as, Via: via, Name: name, Stream: s.ID(), Dial: true}, nil); err != nil {
 			s.Close()
 			return nil, rh.mcpUnavailable(p, err)
 		}

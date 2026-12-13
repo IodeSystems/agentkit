@@ -64,6 +64,10 @@ type ServeConfig struct {
 	ws workspaceSource
 	// wsName is set on a workspace's own server (ws.call): Access names it.
 	wsName string
+	// link, when set, is the transport identity Access.Link names instead
+	// of the link's own: a fleet member's handle, opened for the caller a
+	// manager forwarded (ServeHostConfig.Forwarded).
+	link *Identity
 }
 
 // ServeScope answers a link's calls from cfg.Scope. It returns at once; the
@@ -113,6 +117,15 @@ func (s *server) owns(id Identity) bool {
 	return id.Owner || s.cfg.Owner == "" || id.ID == s.cfg.Owner
 }
 
+// linkOf is the transport identity this server's calls are decided with:
+// the link's, or the one a fleet manager forwarded for the handle's opener.
+func (s *server) linkOf(p *Peer) Identity {
+	if s.cfg.link != nil {
+		return *s.cfg.link
+	}
+	return p.Identity
+}
+
 // gate decides one call. Every method that reads or changes the scope goes
 // through it, listings and the event record included (they name paths,
 // argv and peers). Only calls on a link's OWN handles skip it: procs,
@@ -123,7 +136,7 @@ func (s *server) gate(ctx context.Context, p *Peer, op, target string, extra fun
 	if s.who != nil {
 		id = *s.who
 	}
-	a := Access{Who: id, Link: p.Identity, TargetLabels: s.cfg.Labels, Op: op, Box: s.cfg.Box, Target: target,
+	a := Access{Who: id, Link: s.linkOf(p), TargetLabels: s.cfg.Labels, Op: op, Box: s.cfg.Box, Target: target,
 		Owner: s.cfg.Owner, TargetGuarantees: s.cfg.Guarantees, TargetProvided: s.cfg.Provided.copy(), Workspace: s.cfg.wsName}
 	a.Sideways = !s.owns(id)
 	unconfined := false
@@ -246,7 +259,7 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 			if s.who != nil {
 				id = *s.who
 			}
-			execCtx = withSecretsGated(WithIdentity(withLink(execCtx, p.Identity), id))
+			execCtx = withSecretsGated(WithIdentity(withLink(execCtx, s.linkOf(p)), id))
 		}
 		spec := in.Spec
 		var outs []*Stream
