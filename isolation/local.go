@@ -43,6 +43,10 @@ type LocalConfig struct {
 	// Scratch is a box agent's private scratch (BoxAgentConfig.Scratch):
 	// a box main that knows its own sets it here.
 	Scratch string
+
+	// secretDir is where SecretDir's files are in this namespace: SecretDir
+	// itself in a box; a test's own tmpfs in a box with no /run of its own.
+	secretDir string
 }
 
 // LocalScope implements Scope on local processes and files, plus the
@@ -54,18 +58,40 @@ type LocalScope struct {
 
 	mu  sync.Mutex
 	mcp []MCPServer
+	// secretFiles are the box's own file secrets (box.init), removed at
+	// Close.
+	secretFiles []string
 }
 
 // NewLocalScope makes a scope.
 func NewLocalScope(cfg LocalConfig) *LocalScope {
-	s := &LocalScope{localFS: &localFS{allow: cfg.Allow}, rec: newRecord(), mcp: cfg.MCP}
+	sd := cfg.secretDir
+	if sd == "" {
+		sd = SecretDir
+	}
+	s := &LocalScope{localFS: &localFS{allow: cfg.Allow, secretDir: sd}, rec: newRecord(), mcp: cfg.MCP}
 	s.exec = newExecEngine(cfg.Env, cfg.Dir, func(ev Event) { s.rec.add(ev) })
-	s.apply(BoxAgentConfig{RingSize: cfg.RingSize, Provided: cfg.Provided})
+	s.exec.secretDir, s.exec.record = sd, &s.rec.secrets
+	_ = s.apply(BoxAgentConfig{RingSize: cfg.RingSize, Provided: cfg.Provided})
 	return s
 }
 
-// apply sets what a BoxAgentConfig carries; zero fields keep theirs.
-func (s *LocalScope) apply(c BoxAgentConfig) {
+// apply sets what a BoxAgentConfig carries; zero fields keep theirs. The
+// box's secrets join the base env and the masks (secret.go); its files
+// are written before anything runs.
+func (s *LocalScope) apply(c BoxAgentConfig) error {
+	if err := checkEnv("box secret", c.Secrets); err != nil {
+		return err
+	}
+	files, err := writeSecretFiles(s.exec.secretDir, c.SecretFiles)
+	if err != nil {
+		return err
+	}
+	values := append(secretValues(c.Secrets), fileValues(c.SecretFiles)...)
+	s.rec.secrets.add(values...)
+	s.mu.Lock()
+	s.secretFiles = append(s.secretFiles, files...)
+	s.mu.Unlock()
 	s.exec.mu.Lock()
 	defer s.exec.mu.Unlock()
 	if c.RingSize > 0 {
@@ -74,6 +100,9 @@ func (s *LocalScope) apply(c BoxAgentConfig) {
 	if c.Provided.Kind != "" {
 		s.exec.provided = c.Provided
 	}
+	s.exec.env = append(s.exec.env, c.Secrets...)
+	s.exec.secrets = append(s.exec.secrets, values...)
+	return nil
 }
 
 func (s *LocalScope) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
@@ -248,6 +277,11 @@ func (p *procRWC) Close() error {
 // Close ends every process the scope started, jobs included.
 func (s *LocalScope) Close() error {
 	s.exec.killAll()
+	s.mu.Lock()
+	files := s.secretFiles
+	s.secretFiles = nil
+	s.mu.Unlock()
+	removeSecretFiles(files)
 	return nil
 }
 

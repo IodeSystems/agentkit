@@ -398,6 +398,7 @@ func (a *agentWorkspaces) wsStart(ctx context.Context, in wsStartParams) (info W
 	box.exec.mu.Lock()
 	env := slices.Clone(box.exec.env)
 	ring, pv := box.exec.ring, box.exec.provided
+	secrets := slices.Clone(box.exec.secrets)
 	box.exec.mu.Unlock()
 	env = append(env, spec.Env...)
 	env = append(env, "TMPDIR="+tmp)
@@ -406,7 +407,13 @@ func (a *agentWorkspaces) wsStart(ctx context.Context, in wsStartParams) (info W
 	}
 	for _, g := range grants {
 		env = append(env, g.Secrets...)
+		// A grant's secrets are delivered like ExecSpec.Secrets, so they
+		// are masked like them: in every exec of the workspace (on top of
+		// the box's own) and in the box's record, which the workspace
+		// shares.
+		secrets = append(secrets, secretValues(g.Secrets)...)
 	}
+	box.rec.secrets.add(secrets...)
 	box.mu.Lock()
 	mcp := slices.Clone(box.mcp)
 	box.mu.Unlock()
@@ -419,6 +426,7 @@ func (a *agentWorkspaces) wsStart(ctx context.Context, in wsStartParams) (info W
 	sc := &LocalScope{localFS: box.localFS, rec: box.rec, mcp: mcp}
 	sc.exec = newExecEngine(env, rdir, func(ev Event) { ev.Workspace = spec.Name; box.rec.add(ev) })
 	sc.exec.ring, sc.exec.provided = ring, pv
+	sc.exec.secrets, sc.exec.secretDir, sc.exec.record = secrets, box.exec.secretDir, &box.rec.secrets
 	w := &agentWorkspace{LocalScope: sc, a: a, spec: spec, dir: rdir, tmp: tmp, files: files, grants: grants, created: time.Now()}
 	a.mu.Lock()
 	a.ws[spec.Name] = w

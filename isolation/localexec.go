@@ -12,6 +12,14 @@ package isolation
 // whole group is SIGKILLed (nothing it started outlives it), the copiers
 // drain up to OutputGrace, then Wait returns. A background job skips the
 // group kill at exit until it is destroyed with its box.
+//
+// Secrets (secret.go, mask.go): an exec's Secrets join its env, its
+// SecretFiles are written into the box's SecretDir before it starts and
+// removed when it ends, and every value the engine delivered (the box's,
+// a workspace grant's, the exec's own unless NoMask) is masked in its
+// stdout and stderr BEFORE either is written or kept in a job's ring, so
+// the caller, a Job replay and every viewer see "***". A SecretRef that
+// reaches the engine was resolved by nobody on the way: it is refused.
 
 import (
 	"context"
@@ -43,6 +51,13 @@ type execEngine struct {
 	provided Provided
 	// onEvent records (job ends).
 	onEvent func(Event)
+	// secrets are the values of the base env's secrets (the box's, a
+	// workspace grant's), masked in every exec's output (under mu).
+	secrets []string
+	// secretDir is SecretDir in this namespace; record is the record's
+	// set every delivered value joins (nil: no record to mask).
+	secretDir string
+	record    *secretSet
 
 	mu    sync.Mutex
 	procs map[string]*localProc
@@ -95,6 +110,17 @@ type outSink struct {
 	// ended: the job's output is complete; a later attach gets the replay
 	// and ends.
 	ended bool
+	// masks are stdout's and stderr's masking (mask.go), indexed by
+	// stream; nil when the exec has no secret to mask. Each holds its
+	// stream's carry-over, so they run under mu, in the order written.
+	masks [3]*maskStream
+}
+
+func (s *outSink) setMasker(m *masker) {
+	if m == nil {
+		return
+	}
+	s.masks[1], s.masks[2] = &maskStream{m: m}, &maskStream{m: m}
 }
 
 // write keeps b and hands it on. Nothing is written under s.mu: a writer
@@ -107,6 +133,13 @@ type outSink struct {
 func (s *outSink) write(stream int, b []byte) {
 	s.mu.Lock()
 	s.last = time.Now()
+	if ms := s.masks[stream]; ms != nil {
+		// Masked before anything sees it: the writer, the ring, a viewer.
+		if b = ms.write(b); len(b) == 0 {
+			s.mu.Unlock()
+			return
+		}
+	}
 	if s.ring != nil || len(s.attach) > 0 {
 		s.keep(b)
 	}
@@ -167,14 +200,42 @@ func (s *outSink) drop(a *attachment) {
 	}
 }
 
-// finish marks the output complete: viewers write what is left and end.
+// finish marks the output complete: each stream's held carry-over is
+// written (masked as final), then viewers write what is left and end.
 func (s *outSink) finish() {
+	type tail struct {
+		w io.Writer
+		b []byte
+	}
+	var tails []tail
 	s.mu.Lock()
+	for stream, ms := range s.masks {
+		if ms == nil {
+			continue
+		}
+		b := ms.flush()
+		if len(b) == 0 {
+			continue
+		}
+		if s.ring != nil || len(s.attach) > 0 {
+			s.keep(b)
+		}
+		w := s.stdout
+		if stream == 2 {
+			w = s.stderr
+		}
+		if w != nil {
+			tails = append(tails, tail{w, b})
+		}
+	}
 	s.ended = true
 	if s.cond != nil {
 		s.cond.Broadcast()
 	}
 	s.mu.Unlock()
+	for _, t := range tails {
+		_, _ = t.w.Write(t.b)
+	}
 }
 
 func (s *outSink) detachAll() {
@@ -239,7 +300,13 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 	if len(spec.Argv) == 0 || spec.Argv[0] == "" {
 		return nil, errors.New("isolation: no command")
 	}
-	if err := unbuiltExec(spec); err != nil {
+	if len(spec.SecretRefs) > 0 {
+		return nil, fmt.Errorf("isolation: SecretRef %s reached the box unresolved: only a host agent with a SecretResolver (LocalHostConfig.Secrets) resolves refs: %w", spec.SecretRefs[0].Ref, ErrDenied)
+	}
+	if err := checkEnv("exec secret", spec.Secrets); err != nil {
+		return nil, err
+	}
+	if err := checkSecretFiles(spec.SecretFiles); err != nil {
 		return nil, err
 	}
 	e.mu.Lock()
@@ -250,13 +317,26 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 	e.next++
 	id := "p" + strconv.Itoa(e.next)
 	ring := e.ring
+	mask := slices.Clone(e.secrets)
 	e.mu.Unlock()
+	own := append(secretValues(spec.Secrets), fileValues(spec.SecretFiles)...)
+	if e.record != nil {
+		e.record.add(own...) // the record is masked whatever NoMask says
+	}
+	if !spec.NoMask {
+		mask = append(mask, own...)
+	}
 
 	p := &localProc{e: e, id: id, spec: spec, start: time.Now(), done: make(chan struct{}),
 		background: spec.Background || spec.Main, name: spec.Name,
 		sink: &outSink{stdout: spec.Stdout, stderr: spec.Stderr, cap: ring}}
 	if p.background {
 		p.sink.ring = []byte{}
+	}
+	p.sink.setMasker(newMasker(mask))
+	files, err := writeSecretFiles(e.secretDir, spec.SecretFiles)
+	if err != nil {
+		return nil, err
 	}
 	env := append(append(append([]string(nil), e.env...), spec.Env...), spec.Secrets...)
 	dir := spec.Dir
@@ -268,6 +348,7 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 	}
 	bin, reason := lookArgv0(spec.Argv[0], dir, env)
 	if reason != "" {
+		removeSecretFiles(files)
 		p.finish(ExitStatus{Code: ExitBootstrap, Bootstrap: true, Reason: reason})
 		e.register(p)
 		return p, nil
@@ -301,6 +382,7 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 		for _, f := range parentEnds {
 			f.Close()
 		}
+		removeSecretFiles(files)
 		p.finish(ExitStatus{Code: ExitBootstrap, Bootstrap: true, Reason: err.Error()})
 		e.register(p)
 		return p, nil
@@ -419,6 +501,9 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 		if p.stdin != nil && p.pty == nil {
 			p.stdin.Close()
 		}
+		// The exec's file secrets end with it, before Wait returns: a
+		// caller that saw the exit never finds one still there.
+		removeSecretFiles(files)
 		p.finish(st)
 	}()
 	return p, nil

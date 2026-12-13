@@ -147,10 +147,13 @@ type Spec struct {
 	// policy does not have is refused, naming it; Command refuses any (a
 	// one-shot has no host). The box's record keeps the names, not paths.
 	Named []string `json:"named,omitempty"`
-	// SecretRefs are secrets for the box's lifetime, by reference: resolved
-	// at the first host agent toward the client that has a SecretResolver,
-	// so the engine never holds a value (secret.go). Never in Redacted.
-	// Not built yet (design §9): any is refused.
+	// SecretRefs are secrets for the box's lifetime, by reference:
+	// authorized (OpSecretUse) and resolved by the LocalHost at Acquire
+	// (LocalHostConfig.Secrets; none refuses them), so the engine never
+	// holds a value (secret.go). Env ones join every exec's environment
+	// after Spec.Env; File ones are 0400 files on the box's tmpfs for its
+	// life. Every value is masked in the box's output (mask.go). Never in
+	// Redacted.
 	SecretRefs []SecretRef `json:"secret_refs,omitempty"`
 
 	// Reuse and After are FLEET PLACEMENT rules (reuse.go): which machine

@@ -44,15 +44,24 @@ type ExecSpec struct {
 	// "=" is an error, as in Spec.Env.
 	Env []string `json:"env,omitempty"`
 	// Secrets are KEY=VALUE pairs for this exec only. They are never stored
-	// on the box, never logged by the agent, never in a JobInfo.
+	// on the box, never logged by the agent, never in a JobInfo, and their
+	// values are masked in its output (mask.go).
 	Secrets []string `json:"secrets,omitempty"`
 	// SecretRefs are secrets for this exec only, by reference (secret.go):
-	// resolved at the host agent, so the caller never holds the value. Not
-	// built yet (design §9): any is refused.
+	// authorized (OpSecretUse) and resolved at the host agent, which sends
+	// them on as Secrets and SecretFiles, so the caller never holds a
+	// value. A box agent with no host in front refuses them.
 	SecretRefs []SecretRef `json:"secret_refs,omitempty"`
-	// NoMask turns off the masking of delivered secret values in this
-	// exec's output streams. Masking is not built yet (design §9), and
-	// turning off a protection before it exists is refused.
+	// SecretFiles are file secrets for this exec only, box path → value:
+	// what a host that resolved a File ref sends on, or a caller that holds
+	// the value sets. Each path is a name directly under SecretDir, written
+	// 0400 on the box's tmpfs (never over a file that is there), removed
+	// when the exec ends, and masked like Secrets.
+	SecretFiles map[string]string `json:"secret_files,omitempty"`
+	// NoMask turns off the masking of THIS exec's own secrets (Secrets,
+	// SecretRefs, SecretFiles) in its output streams. The box's secrets
+	// and a workspace grant's stay masked: they are not the caller's to
+	// unmask. The record is masked either way.
 	NoMask bool `json:"no_mask,omitempty"`
 
 	// Stdin, when set, is copied to the command's stdin, then closed. Nil is

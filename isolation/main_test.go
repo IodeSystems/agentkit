@@ -34,11 +34,13 @@ func TestMain(m *testing.M) {
 			dir, _ := os.Getwd()
 			var env []string
 			for _, kv := range os.Environ() {
-				if !strings.HasPrefix(kv, testScratchEnv+"=") {
+				if !strings.HasPrefix(kv, testScratchEnv+"=") && !strings.HasPrefix(kv, testSecretDirEnv+"=") {
 					env = append(env, kv)
 				}
 			}
-			err = ServeBoxAgent(StdioLink{}, LocalConfig{Env: env, Dir: dir, Scratch: sc})
+			// Its SecretDir too: a test-proc box has no /run of its own,
+			// so the test hands it a tmpfs dir (secret_test.go).
+			err = ServeBoxAgent(StdioLink{}, LocalConfig{Env: env, Dir: dir, Scratch: sc, secretDir: os.Getenv(testSecretDirEnv)})
 		} else {
 			err = BoxAgentMain()
 		}

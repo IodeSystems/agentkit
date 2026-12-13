@@ -117,7 +117,6 @@ func TestEveryUnbuiltHostSettingIsRefused(t *testing.T) {
 		"ResourceSample":   {ResourceSample: time.Second},
 		"Lima":             {Lima: LimaConfig{Instance: "default"}},
 		"Policy.Resources": {Policy: HostPolicy{Resources: map[string]ResourceRegistration{"pg": {}}}},
-		"Secrets":          {Secrets: resolver{}},
 		"MCPAuth":          {MCPAuth: mcpAuth{}},
 	} {
 		_, err := NewLocalHost(cfg)
@@ -134,11 +133,10 @@ func TestEveryUnbuiltSpecFieldIsRefusedBeforeAProbe(t *testing.T) {
 	}
 	defer h.Close()
 	for field, spec := range map[string]Spec{
-		"Image":      {Image: "x@sha256:0"},
-		"Resources":  {Resources: []Resource{{Name: "db"}}},
-		"SecretRefs": {SecretRefs: []SecretRef{{Ref: "env:X", Env: "X"}}},
-		"Reattach":   {Reattach: true},
-		"Target":     {Target: "pool:gpu"},
+		"Image":     {Image: "x@sha256:0"},
+		"Resources": {Resources: []Resource{{Name: "db"}}},
+		"Reattach":  {Reattach: true},
+		"Target":    {Target: "pool:gpu"},
 	} {
 		spec.Kind = Kind("no-such-kind") // a probe would fail differently
 		if _, err := h.Resolve(t.Context(), spec); !errors.Is(err, ErrNotImplemented) || !strings.Contains(err.Error(), field) {
@@ -175,15 +173,6 @@ func TestCommandRefusesResourcesAndUnbuiltExecFields(t *testing.T) {
 		if _, err := Command(t.Context(), spec, ex); !errors.Is(err, ErrNotImplemented) {
 			t.Errorf("Command %s: got %v", name, err)
 		}
-	}
-}
-
-func TestAnUnbuiltExecFieldIsRefusedBeforeAnythingRuns(t *testing.T) {
-	s := NewLocalScope(LocalConfig{})
-	defer s.Close()
-	_, err := s.Exec(t.Context(), ExecSpec{Argv: []string{"sh", "-c", "exit 0"}, NoMask: true})
-	if !errors.Is(err, ErrNotImplemented) {
-		t.Fatalf("got %v", err)
 	}
 }
 
@@ -270,10 +259,6 @@ func TestHostUnavailableIsItsSentinel(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 }
-
-type resolver struct{}
-
-func (resolver) Resolve(context.Context, string) (map[string]string, error) { return nil, nil }
 
 type mcpAuth struct{}
 

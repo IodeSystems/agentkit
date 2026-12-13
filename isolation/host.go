@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"runtime"
 	"slices"
@@ -62,6 +63,12 @@ type LocalHostConfig struct {
 	// run HERE, at the host agent: a box never reaches a provider. None
 	// (the default) refuses every lease, naming its unknown provider.
 	Leases []LeaseProvider
+	// Secrets resolves the SecretRefs that reach this host (design §9,
+	// secret.go): a Spec's at Acquire, an exec's at each exec, every one
+	// authorized as OpSecretUse first. nil (the default): any ref is
+	// refused. It is asked here, at the host agent, so a RemoteHost's
+	// client sends refs and never holds a value.
+	Secrets SecretResolver
 
 	// Of the design v0.50 fields below, those not built yet (unbuiltConfig
 	// lists them) make NewLocalHost fail with ErrNotImplemented, naming
@@ -91,8 +98,6 @@ type LocalHostConfig struct {
 	// stands behind it (design §7): each guarantee Declared, its Basis
 	// "declared by <By>". nil: KindHost claims only env.clean (probed).
 	Declared *Declaration
-	// Secrets resolves SecretRefs (design §9). nil: any ref is refused.
-	Secrets SecretResolver
 	// MCPAuth supplies headers and re-authentication for "http" MCP
 	// servers this host reaches for its clients (design §13).
 	MCPAuth MCPAuth
@@ -138,8 +143,6 @@ func unbuiltConfig(cfg LocalHostConfig) error {
 		return set("ResourceSample", "§4b")
 	case cfg.Lima != LimaConfig{}:
 		return set("Lima", "§5")
-	case cfg.Secrets != nil:
-		return set("Secrets", "§9")
 	case cfg.MCPAuth != nil:
 		return set("MCPAuth", "§13")
 	}
@@ -159,8 +162,6 @@ func unbuiltSpec(spec Spec) error {
 		return set("Image", "§4")
 	case len(spec.Resources) > 0:
 		return set("Resources", "§4b")
-	case len(spec.SecretRefs) > 0:
-		return set("SecretRefs", "§9")
 	case spec.Reattach:
 		return set("Reattach", "§8")
 	case spec.Target != "":
@@ -277,9 +278,17 @@ func rootProvided() Provided { return Provided{Kind: KindHost, Arch: runtime.GOA
 
 // initBox sends the box agent its config: before the box is handed out, so
 // its first exec already carries Provided.
-func (h *LocalHost) initBox(ctx context.Context, sc *RemoteScope, pv Provided) error {
+func (h *LocalHost) initBox(ctx context.Context, sc *RemoteScope, pv Provided, secrets []string, files map[string]string) error {
 	c := h.cfg.Box
 	c.Provided = pv
+	c.Secrets = append(slices.Clone(c.Secrets), secrets...)
+	if len(files) > 0 {
+		c.SecretFiles = maps.Clone(c.SecretFiles)
+		if c.SecretFiles == nil {
+			c.SecretFiles = map[string]string{}
+		}
+		maps.Copy(c.SecretFiles, files)
+	}
 	c.Scratch = boxScratchOf(pv.Kind) // where its workspaces live
 	return sc.Peer().Call(ctx, "box.init", c, nil)
 }
@@ -324,6 +333,9 @@ type localBox struct {
 
 func (h *LocalHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) {
 	if err := unbuiltSpec(spec); err != nil {
+		return Resolution{}, err
+	}
+	if err := h.checkSpecSecrets(spec); err != nil {
 		return Resolution{}, err
 	}
 	if spec.CgroupParent == "" && spec.Cgroup == "" {
@@ -407,6 +419,9 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	if err := unbuiltSpec(spec); err != nil {
 		return nil, Resolution{}, err
 	}
+	if err := h.checkSpecSecrets(spec); err != nil {
+		return nil, Resolution{}, err
+	}
 	if spec.Workspace != nil {
 		if err := checkWorkspaceSpec(*spec.Workspace); err != nil {
 			return nil, Resolution{}, err
@@ -446,6 +461,12 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	h.next++
 	id := "box-" + strconv.Itoa(h.next)
 	h.mu.Unlock()
+	// The box's own secrets, decided and resolved before anything starts:
+	// box.init carries the values, and a refused ref starts nothing.
+	secEnv, secFiles, err := h.boxSecrets(ctx, id, spec)
+	if err != nil {
+		return nil, Resolution{}, err
+	}
 
 	// The initial workspace's leases come FIRST, all or none: their
 	// mounts must be the box's binds (a running box takes no new one).
@@ -492,7 +513,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	}
 	// What THIS box gets (forSpec), not the driver's probe-wide claim.
 	pv := provided(fresh)
-	if err := h.initBox(ctx, scope, pv); err != nil {
+	if err := h.initBox(ctx, scope, pv, secEnv, secFiles); err != nil {
 		_ = scope.Close()
 		_ = st.Kill()
 		_ = st.Wait()
@@ -803,7 +824,7 @@ func (h *LocalHost) Root(ctx context.Context) (Box, error) {
 			return nil, err
 		}
 	}
-	return &rootBox{LocalScope: h.root}, nil
+	return &rootBox{LocalScope: h.root, h: h}, nil
 }
 
 func (h *LocalHost) Endpoints(ctx context.Context) ([]EndpointInfo, error) { return nil, nil }
@@ -947,8 +968,11 @@ func (x *boxHandle) Close() error {
 
 var _ Box = (*boxHandle)(nil)
 
-// rootBox is the host itself as a Box.
-type rootBox struct{ *LocalScope }
+// rootBox is the host itself as a Box. h resolves its execs' SecretRefs.
+type rootBox struct {
+	*LocalScope
+	h *LocalHost
+}
 
 func (r *rootBox) ID() string { return "root" }
 func (r *rootBox) Info(ctx context.Context) (BoxInfo, error) {

@@ -28,6 +28,10 @@ type localFS struct {
 	// allow says whether path may be read (write false) or written; nil
 	// allows everything the box itself lets this process reach.
 	allow func(path string, write bool) error
+	// secretDir is the box's file secrets (secret.go): refused to every
+	// fs call, whatever allow says. A file secret is for the box's own
+	// processes; over the link it would hand the value to the client.
+	secretDir string
 
 	mu        sync.Mutex
 	manifests map[string]map[string]fileStamp
@@ -60,12 +64,35 @@ func (f *localFS) check(path string, write, follow bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := f.refuseSecrets(path, write); err != nil {
+		return "", err
+	}
 	if f.allow != nil {
 		if err := f.allow(path, write); err != nil {
 			return "", err
 		}
 	}
 	return path, nil
+}
+
+// refuseSecrets refuses a resolved path inside the box's secret dir, as
+// named or as it resolves now (a box process can make /run/isolation a
+// link), and a write over one of its ancestors (a recursive remove, a tree
+// pushed over it).
+func (f *localFS) refuseSecrets(path string, write bool) error {
+	if f.secretDir == "" {
+		return nil
+	}
+	dirs := []string{f.secretDir}
+	if r, err := filepath.EvalSymlinks(f.secretDir); err == nil && r != f.secretDir {
+		dirs = append(dirs, r)
+	}
+	for _, d := range dirs {
+		if within(path, d) || (write && within(d, path)) {
+			return fmt.Errorf("isolation: %s holds the box's secrets: %w", f.secretDir, ErrDenied)
+		}
+	}
+	return nil
 }
 
 // resolvePath resolves the symlinks in path's longest existing prefix (and
