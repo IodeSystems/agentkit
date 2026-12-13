@@ -297,6 +297,41 @@ func secretsGated(ctx context.Context) bool {
 	return v
 }
 
+// SecretRefsAuthorized reports whether ctx is an exec's whose SecretRefs a
+// served exec.start already decided and recorded (OpSecretUse, each ref):
+// a Host that wraps another (fleet.Manager) and resolves refs itself asks
+// its Authorizer only when this is false, so a Pending never asks the
+// person twice and an in-process call is never resolved ungated.
+func SecretRefsAuthorized(ctx context.Context) bool { return secretsGated(ctx) }
+
+// resolvedSecretsKey carries a Spec's box-lifetime values that a fleet
+// manager resolved (its SecretRefs with At "manager"), to the member's
+// LocalHost.Acquire, which hands them to box.init beside its own.
+type resolvedSecretsKey struct{}
+
+type resolvedSecrets struct {
+	env   []string
+	files map[string]string
+}
+
+// WithResolvedSecrets is ctx carrying box-lifetime secret VALUES for the
+// next Acquire: env as KEY=VALUE, files as SecretDir path → value. A fleet
+// Manager resolves a Spec's manager refs (SplitSecretRefs,
+// ResolveSecretRefs) and sets them here; a RemoteHost with
+// RemoteHostOptions.Forward sends them on host.acquire, and a ServeHost
+// with ServeHostConfig.Forwarded (the member's end of a fleet link) puts
+// them on the Acquire's ctx. A LocalHost.Acquire delivers them as it
+// delivers its own resolved refs (box.init, masked); they are never stored
+// in the box's Spec, and no other link's host.acquire can set them.
+func WithResolvedSecrets(ctx context.Context, env []string, files map[string]string) context.Context {
+	return context.WithValue(ctx, resolvedSecretsKey{}, resolvedSecrets{env: slices.Clone(env), files: maps.Clone(files)})
+}
+
+func resolvedSecretsFrom(ctx context.Context) (env []string, files map[string]string) {
+	r, _ := ctx.Value(resolvedSecretsKey{}).(resolvedSecrets)
+	return r.env, r.files
+}
+
 // secretTarget is what an OpSecretUse is decided about: the box the
 // value goes into.
 type secretTarget struct {
@@ -423,9 +458,15 @@ func (b *localBox) secretTarget(ws string) secretTarget {
 
 // boxSecrets is a Spec's SecretRefs authorized and resolved at Acquire,
 // for box.init: the box's own, for its life.
+// Values a fleet manager resolved already (WithResolvedSecrets) join
+// them: the manager decided those refs, so they are not asked again here.
 func (h *LocalHost) boxSecrets(ctx context.Context, id string, spec Spec) ([]string, map[string]string, error) {
+	fenv, ffiles := resolvedSecretsFrom(ctx)
+	if err := checkSecretFiles(ffiles); err != nil {
+		return nil, nil, err
+	}
 	if len(spec.SecretRefs) == 0 {
-		return nil, nil, nil
+		return fenv, ffiles, nil
 	}
 	if err := h.checkSpecSecrets(spec); err != nil {
 		return nil, nil, err
@@ -434,7 +475,23 @@ func (h *LocalHost) boxSecrets(ctx context.Context, id string, spec Spec) ([]str
 	if err := h.authorizeSecretRefs(ctx, t, spec.SecretRefs); err != nil {
 		return nil, nil, err
 	}
-	return ResolveSecretRefs(ctx, h.cfg.Secrets, spec.SecretRefs)
+	env, files, err := ResolveSecretRefs(ctx, h.cfg.Secrets, spec.SecretRefs)
+	if err != nil {
+		return nil, nil, err
+	}
+	for p := range files {
+		if _, dup := ffiles[p]; dup {
+			return nil, nil, fmt.Errorf("isolation: secret file %s is both the manager's and the member's", p)
+		}
+	}
+	if len(ffiles) > 0 {
+		files = maps.Clone(files)
+		if files == nil {
+			files = map[string]string{}
+		}
+		maps.Copy(files, ffiles)
+	}
+	return append(fenv, env...), files, nil
 }
 
 // checkSpecSecrets is Resolve's and Acquire's check of Spec.SecretRefs,

@@ -20,6 +20,13 @@
 // nested module with its own go.mod), so this package stays stdlib and
 // agentkit's own packages.
 //
-// Wave 1 is types only: New returns ErrNotImplemented, and Static and
-// Paired fail closed.
+// The agent end is Member (member.go, `box-agent connect`): it dials OUT,
+// so a machine needs no open port. The interfaces a cloud's nested module
+// implements are Provider and Attestor; the member side of its evidence is
+// a command (MemberConfig.Evidence, --evidence-cmd), so no cloud format is
+// parsed here.
+//
+// Files: manager.go (enrollment, the member links, inventory, taints),
+// place.go (placement, reuse, after-policy, scaling), box.go (a placed box
+// as handed out), member.go (the agent end), static.go (Static, Paired).
 package fleet

@@ -7,8 +7,12 @@ package isolation
 // Link through, so OpSecretUse and owner-scoped caches decide on the real
 // caller, never the manager.
 //
-// Wave 1 is types only: `box-agent connect`, member.hello, host.drain and
-// host.preempt are wave 3 (isolation/fleet).
+// The agent end is fleet.Member (isolation/fleet): `box-agent connect`
+// runs one. This package carries the wire it needs: ServeHostConfig.
+// Forwarded (the member's end honours a call's via), RemoteHostOptions.
+// Forward and Calls (the manager's end), and host.drain.
+
+import "time"
 
 // MemberHello is a member's first call to its manager.
 type MemberHello struct {
@@ -22,4 +26,16 @@ type MemberHello struct {
 	// the IMDSv2 identity document and its signature). The root module
 	// never parses a cloud's format.
 	Evidence []byte `json:"evidence,omitempty"`
+}
+
+// ResourceInventory is one resource registration's state on a host
+// (design §4b): under a fleet, per member (fleet.MemberInfo.Resources), as
+// the member reports it. Free and InUse are -1 when the provider has no
+// capacity verb.
+type ResourceInventory struct {
+	Name       string        `json:"name"`
+	Free       int           `json:"free"`
+	InUse      int           `json:"in_use"`
+	Queued     int           `json:"queued"`
+	OldestWait time.Duration `json:"oldest_wait,omitempty"`
 }
