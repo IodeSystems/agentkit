@@ -1,0 +1,184 @@
+package trust
+
+// The link's RPC: JSON-RPC 2.0 shaped messages, one per line, over a
+// securelink Transport's byte stream. securelink already authenticates
+// and encrypts both directions (Noise IK, both ends pinned), which is why
+// wire v1.1's per-request MAC, response MAC and per-message seal are gone:
+// the link is the proof. What this layer adds is framing with a bound (a
+// line over MaxRPCLine is refused before it is buffered whole), id
+// correlation, and errors that survive the trip as the sentinels the
+// package returns in-process, so errors.Is works the same near or far.
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+)
+
+// MaxRPCLine bounds one RPC message: a run request carries a script of up
+// to MaxScript (100 KiB), its view the same again, a result two 64 KiB
+// streams; JSON escaping can double each.
+const MaxRPCLine = 1 << 20
+
+// Prologue binds a securelink handshake to this protocol.
+const Prologue = "agentkit-trust/1"
+
+type rpcMsg struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      uint64          `json:"id"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int     `json:"code"` // the wire §9 status
+	Kind    string  `json:"kind"` // which sentinel
+	Message string  `json:"message"`
+	Denied  *Denied `json:"denied,omitempty"`
+}
+
+var errKinds = []struct {
+	err  error
+	kind string
+	code int
+}{
+	{ErrInvalid, "invalid", 400}, {ErrWidening, "widening", 400}, {ErrNeedReason, "need_reason", 400},
+	{ErrUnknown, "unknown", 401}, {ErrForbidden, "forbidden", 403}, {ErrNotFound, "not_found", 404},
+	{ErrConflict, "conflict", 409}, {ErrExpired, "expired", 410}, {ErrLocked, "locked", 423}, {ErrTooMany, "too_many", 429},
+}
+
+func toRPCError(err error) *rpcError {
+	var d *Denied
+	if errors.As(err, &d) {
+		return &rpcError{Code: 403, Kind: "denied", Message: d.Error(), Denied: d}
+	}
+	for _, k := range errKinds {
+		if errors.Is(err, k.err) {
+			return &rpcError{Code: k.code, Kind: k.kind, Message: err.Error()}
+		}
+	}
+	return &rpcError{Code: 500, Kind: "internal", Message: err.Error()}
+}
+
+// remoteError is an error from the far end, matching its sentinel.
+type remoteError struct {
+	msg string
+	is  error
+}
+
+func (e *remoteError) Error() string { return e.msg }
+func (e *remoteError) Unwrap() error { return e.is }
+
+func fromRPCError(e *rpcError) error {
+	if e.Kind == "denied" && e.Denied != nil {
+		return e.Denied
+	}
+	for _, k := range errKinds {
+		if k.kind == e.Kind {
+			return &remoteError{msg: e.Message, is: k.err}
+		}
+	}
+	return &remoteError{msg: e.Message}
+}
+
+// lineReader reads newline-terminated messages of at most max bytes.
+type lineReader struct {
+	br  *bufio.Reader
+	max int
+}
+
+func newLineReader(r io.Reader) *lineReader {
+	return &lineReader{br: bufio.NewReaderSize(r, 64<<10), max: MaxRPCLine}
+}
+
+func (l *lineReader) next() ([]byte, error) {
+	var line []byte
+	for {
+		chunk, err := l.br.ReadSlice('\n')
+		if len(line)+len(chunk) > l.max {
+			return nil, fmt.Errorf("%w: an RPC message over %d bytes", ErrInvalid, l.max)
+		}
+		line = append(line, chunk...)
+		switch {
+		case err == nil:
+			return line, nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		default:
+			if len(line) > 0 && errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+	}
+}
+
+func encodeLine(m rpcMsg) ([]byte, error) {
+	m.JSONRPC = "2.0"
+	b, err := json.Marshal(m)
+	if err != nil {
+		return nil, err
+	}
+	if len(b)+1 > MaxRPCLine {
+		return nil, fmt.Errorf("%w: an RPC message over %d bytes", ErrInvalid, MaxRPCLine)
+	}
+	return append(b, '\n'), nil
+}
+
+// The method names on the link.
+const (
+	mSecretAsk     = "secret.ask"
+	mPermitAsk     = "permit.ask"
+	mGrantAsk      = "grant.ask"
+	mRunRequest    = "run.request"
+	mRequestStatus = "request.status"
+	mRequestWait   = "request.wait"
+	mRunClaim      = "run.claim"
+	mRunReport     = "run.report"
+	mHostEnroll    = "host.enroll"
+	mTrustKeys     = "trust.keys"
+	mRequestList   = "request.list"
+)
+
+type askParams[T any] struct {
+	Ask     T      `json:"ask"`
+	Request string `json:"request,omitempty"`
+}
+
+type askResult[T any] struct {
+	Value   *T       `json:"value,omitempty"`
+	Pending *Pending `json:"pending,omitempty"`
+}
+
+type idParams struct {
+	ID       string `json:"id"`
+	From     State  `json:"from,omitempty"`
+	WithinMS int64  `json:"within_ms,omitempty"`
+}
+
+type reportParams struct {
+	ID     string     `json:"id"`
+	Token  string     `json:"token"`
+	Result LiftResult `json:"result"`
+}
+
+type enrollParams struct {
+	Name    string   `json:"name"`
+	Names   []string `json:"names,omitempty"`
+	Replace bool     `json:"replace,omitempty"`
+}
+
+// KeysInfo is trust's two public keys, as trust.keys answers.
+type KeysInfo struct {
+	Ed25519 []byte   `json:"ed25519"`
+	X25519  [32]byte `json:"x25519"`
+}
+
+type listParams struct {
+	State State `json:"state,omitempty"`
+	Kind  Kind  `json:"kind,omitempty"`
+}
