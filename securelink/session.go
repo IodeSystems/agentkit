@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -102,6 +103,9 @@ type Session struct {
 	ackT         *time.Timer
 	done         chan struct{}
 	proven       bool // a frame from the peer has decrypted
+	// lastRecv is when the peer's last frame was handled (unix nanos), any
+	// type, acks included: LastRecv.
+	lastRecv atomic.Int64
 }
 
 // NewSession makes a session with no transport.
@@ -131,6 +135,20 @@ func (s *Session) sentSeq() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.next
+}
+
+// LastRecv is when the last frame from the peer arrived on an attached
+// transport, of any type (an ack too), and the zero Time before the first.
+// It is the link's sign of life that costs nothing extra: a caller that
+// checks liveness (a fleet Manager's member.ping) asks only when this is
+// old, so a ping never queues behind bulk data on a slow link to prove
+// what the acks of that data already prove.
+func (s *Session) LastRecv() time.Time {
+	n := s.lastRecv.Load()
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n)
 }
 
 // Closed reports whether the session has ended, and why.
@@ -341,6 +359,7 @@ func (s *Session) handle(t *Transport, gen uint64, b []byte) bool {
 		return false
 	}
 	s.proven = true
+	s.lastRecv.Store(time.Now().UnixNano())
 	if ack > s.next {
 		s.mu.Unlock()
 		s.Close(ErrProtocol)

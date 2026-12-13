@@ -126,6 +126,7 @@ func (r *boxResHost) lock(name string) func() {
 type resTarget struct {
 	id        string
 	owner     string
+	via       string // the box's fleet manager link (localBox.via)
 	labels    map[string]string
 	hostPorts []int
 	b         *localBox
@@ -426,7 +427,7 @@ func (h *LocalHost) makeResource(ctx context.Context, t resTarget, r Resource) (
 		if pre != nil {
 			if derr := prov.Destroy(context.WithoutCancel(ctx), pre); derr != nil {
 				_ = h.state.markLeft(t.id, r.Name)
-				_ = h.taintResources(Taint{Box: t.id, Owner: t.owner, Labels: t.labels},
+				_ = h.taintResources(Taint{Box: t.id, Owner: t.owner, Labels: t.labels, Via: t.via},
 					[]ResourceRelease{{Name: r.Name, Error: err.Error() + "; destroy: " + derr.Error()}}, []string{r.Name})
 				return nil, errors.Join(err, fmt.Errorf("isolation: resource %s: destroy: %w", r.Name, derr))
 			}
@@ -452,7 +453,7 @@ func (h *LocalHost) makeResource(ctx context.Context, t resTarget, r Resource) (
 		if derr := prov.Destroy(context.WithoutCancel(ctx), hd); derr != nil {
 			if !hr.boxRun && h.state != nil {
 				_ = h.state.markLeft(t.id, r.Name)
-				_ = h.taintResources(Taint{Box: t.id, Owner: t.owner, Labels: t.labels},
+				_ = h.taintResources(Taint{Box: t.id, Owner: t.owner, Labels: t.labels, Via: t.via},
 					[]ResourceRelease{{Name: r.Name, Error: cause.Error() + "; destroy: " + derr.Error()}}, []string{r.Name})
 			}
 			return errors.Join(cause, fmt.Errorf("isolation: resource %s: destroy: %w", r.Name, derr))
@@ -559,7 +560,7 @@ func (h *LocalHost) hold(b *localBox, hr *heldRes) error {
 }
 
 func (b *localBox) target() resTarget {
-	return resTarget{id: b.id, owner: b.owner, labels: b.spec.Labels, hostPorts: b.spec.HostPorts, b: b}
+	return resTarget{id: b.id, owner: b.owner, via: b.via, labels: b.spec.Labels, hostPorts: b.spec.HostPorts, b: b}
 }
 
 // acquireRuntime is a runtime acquire on a running box: Spec ones at
@@ -595,7 +596,7 @@ func (h *LocalHost) acquireRuntime(ctx context.Context, b *localBox, r Resource)
 		if left {
 			lefts = []string{hr.name}
 		}
-		_ = h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels}, []ResourceRelease{rr}, lefts)
+		_ = h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels, Via: b.via}, []ResourceRelease{rr}, lefts)
 		return ResourceFacts{}, errors.Join(cause, errors.New(rr.Error))
 	}
 	if err := h.deliver(ctx, b, hr); err != nil {
@@ -711,7 +712,7 @@ func (h *LocalHost) releaseResource(ctx context.Context, b *localBox, name strin
 	if left {
 		lefts = []string{name}
 	}
-	terr := h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels}, []ResourceRelease{rr}, lefts)
+	terr := h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels, Via: b.via}, []ResourceRelease{rr}, lefts)
 	return errors.Join(fmt.Errorf("isolation: box %s: resource %s: %s: %w", b.id, name, rr.Error, ErrDirty), terr)
 }
 
@@ -843,7 +844,7 @@ func (h *LocalHost) expire(b *localBox, hr *heldRes, at time.Time) {
 			_, _ = h.release(context.Background(), b, ReleaseOptions{Discard: true}, "resource "+hr.name+" expired")
 			return
 		}
-		_ = h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels},
+		_ = h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels, Via: b.via},
 			[]ResourceRelease{{Name: hr.name, Error: "expired while mounted: the box is released after its grace"}}, nil)
 		defer h.resEvent(t, "resource.expired", ResourceNotice{Name: hr.name, At: at, Reason: "tainted"}) // once Grace is set
 		h.armGrace(b, hr, func() {
@@ -868,7 +869,7 @@ func (h *LocalHost) expire(b *localBox, hr *heldRes, at time.Time) {
 			return
 		}
 		unlock()
-		_ = h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels},
+		_ = h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels, Via: b.via},
 			[]ResourceRelease{{Name: hr.name, Error: "expired with execs still running: " + err.Error()}}, nil)
 		defer h.resEvent(t, "resource.expired", ResourceNotice{Name: hr.name, At: at, Reason: "tainted"}) // once Grace is set
 		h.armGrace(b, hr, func() {
@@ -913,7 +914,7 @@ func (h *LocalHost) expired(b *localBox, hr *heldRes, rr ResourceRelease, left b
 		if left {
 			lefts = []string{hr.name}
 		}
-		_ = h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels}, []ResourceRelease{rr}, lefts)
+		_ = h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels, Via: b.via}, []ResourceRelease{rr}, lefts)
 	}
 }
 
@@ -1174,7 +1175,7 @@ func (h *LocalHost) destroyPrestart(t resTarget, hs []*heldRes) error {
 		hr := hs[i]
 		if err := hr.prov.Destroy(context.Background(), hr.handle); err != nil {
 			_ = h.state.markLeft(t.id, hr.name)
-			_ = h.taintResources(Taint{Box: t.id, Owner: t.owner, Labels: t.labels},
+			_ = h.taintResources(Taint{Box: t.id, Owner: t.owner, Labels: t.labels, Via: t.via},
 				[]ResourceRelease{{Name: hr.name, Error: "destroy: " + err.Error()}}, []string{hr.name})
 			errs = append(errs, fmt.Errorf("isolation: resource %s: destroy: %w", hr.name, err))
 			continue

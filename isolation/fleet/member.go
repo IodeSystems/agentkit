@@ -81,6 +81,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/iodesystems/agentkit/isolation"
@@ -138,11 +139,13 @@ type MemberConfig struct {
 	// non-nil error refuses the call, as ErrDenied); it is synchronous and
 	// never Pending. nil: no cap.
 	//
-	// It must decide on Op, Kind, Spec and Via, NEVER on Who: Via (the
+	// It decides on Op, Kind, Spec and Via, never on Who: Via (the
 	// authenticated manager link, its Name or KeyID) is the one identity
-	// the member proved; a forwarded Who and Link are only the manager's
-	// claim about its caller. To forbid the root box, deny OpRootExec (the
-	// Root call itself is asked as OpRootExec).
+	// the member proved, so the Access it gets has Who and Link zeroed and
+	// the forwarded caller only as Access.Claimed, the manager's claim about
+	// its caller, for a record or a log. Reprobe is asked too (host.reprobe).
+	// To forbid the root box, deny OpRootExec (the Root call itself is
+	// asked as OpRootExec).
 	Ceiling func(ctx context.Context, a isolation.Access) error
 	// Link is the member's end of each link (isolation.LinkOptions).
 	Link isolation.LinkOptions
@@ -211,12 +214,15 @@ type Member struct {
 	mu       sync.Mutex
 	host     isolation.Host
 	runCtx   context.Context
-	sessions []*msession      // welcomed sessions, oldest first
-	owners   map[string]owner // a live box's session scope, by member box id
-	// tainted keeps a released box's scope while its report was dirty,
-	// so its taint stays its manager's to read and clear.
-	tainted map[string]owner
-	pending map[owner][]boxEnded // box ends that instance was not told yet
+	sessions []*msession          // welcomed sessions, oldest first
+	owners   map[string]owner     // a live box's session scope, by member box id
+	pending  map[owner][]boxEnded // box ends that instance was not told yet
+	// ends is the final reports of the last maxKeptEnds boxes, by member
+	// box id with the link key that owned them (endOrder oldest first):
+	// what member.box-report answers a manager that ended a box as unknown
+	// (lost, or missing at a sweep) and asks again when the member is back.
+	ends     map[string]keptEnd
+	endOrder []string
 	// adminDrain is an admin's host.drain: no session takes a box. It is
 	// the session's that asked, and ends with it.
 	adminDrain *msession
@@ -225,9 +231,19 @@ type Member struct {
 	preempted time.Time
 	ready     chan struct{} // closed at each session change (tests wait on it)
 	// pingHold, when set (tests), holds every member.ping until closed: a
-	// silent link.
-	pingHold chan struct{}
+	// silent handler. Atomic: the ping handler takes no lock (a slow link's
+	// liveness must not wait on the member's busiest mutex).
+	pingHold atomic.Pointer[chan struct{}]
 }
+
+// keptEnd is one box's final report, kept for member.box-report.
+type keptEnd struct {
+	key string // the link key (securelink.KeyID) whose session owned it
+	end boxEnded
+}
+
+// maxKeptEnds bounds the final reports kept for member.box-report.
+const maxKeptEnds = 1024
 
 // NewMember checks cfg. Run starts it, with the Host it serves.
 func NewMember(cfg MemberConfig) (*Member, error) {
@@ -237,8 +253,8 @@ func NewMember(cfg MemberConfig) (*Member, error) {
 	if cfg.Pool == "" {
 		return nil, errors.New("fleet: MemberConfig.Pool is required")
 	}
-	m := &Member{cfg: cfg, ready: make(chan struct{}), owners: map[string]owner{}, tainted: map[string]owner{},
-		pending: map[owner][]boxEnded{}}
+	m := &Member{cfg: cfg, ready: make(chan struct{}), owners: map[string]owner{}, pending: map[owner][]boxEnded{},
+		ends: map[string]keptEnd{}}
 	seen := map[string]bool{}
 	for i, l := range cfg.Managers {
 		if len(l.Key) != 32 {
@@ -278,14 +294,20 @@ func (m *Member) HostEvent(ev isolation.Event) {
 	o, ok := m.owners[id]
 	if ok {
 		delete(m.owners, id)
-		if ev.Cleanup.Dirty() {
-			m.tainted[id] = o
-		}
+		end := boxEnded{Box: id, Why: ev.Access.Target, Report: *ev.Cleanup}
 		q := m.pending[o]
 		if len(q) >= maxPendingEnds {
 			q = q[1:] // the oldest goes: an instance that never returns must not grow this
 		}
-		m.pending[o] = append(q, boxEnded{Box: id, Why: ev.Access.Target, Report: *ev.Cleanup})
+		m.pending[o] = append(q, end)
+		if _, had := m.ends[id]; !had {
+			m.endOrder = append(m.endOrder, id)
+		}
+		m.ends[id] = keptEnd{key: o.key, end: end}
+		for len(m.endOrder) > maxKeptEnds {
+			delete(m.ends, m.endOrder[0])
+			m.endOrder = m.endOrder[1:]
+		}
 	}
 	ss := slices.Clone(m.sessions)
 	m.mu.Unlock()
@@ -353,21 +375,17 @@ func (m *Member) flushEnds(ms *msession) {
 	}
 }
 
-// heldOthersLocked is the boxes held for OTHER scopes than o that have a
-// live session here: what o's manager must count as used. A box whose
-// manager has no session (a crash; it is the host's orphan bound's now)
-// does not count: no live manager can release it, and a successor must
-// not lose the slot to it. It counts again if its instance comes back (a
-// restart with the same Instance), so a member can run over its Slots for
-// that window. m.mu is held.
+// heldOthersLocked is the boxes held for OTHER scopes than o: what o's
+// manager must count as used. A box whose manager has no session (a
+// crash, a Detach) still counts: it runs until the host's orphan bound
+// reaps it (box.release) or its instance comes back and adopts it, and a
+// slot it fills is not free, so a 1-slot member never runs two (aw4). The
+// cost is a successor that waits for the orphan bound when nobody adopts.
+// m.mu is held.
 func (m *Member) heldOthersLocked(o owner) int {
-	live := map[owner]bool{}
-	for _, ms := range m.sessions {
-		live[ms.owner()] = true
-	}
 	n := 0
 	for _, x := range m.owners {
-		if x != o && live[x] {
+		if x != o {
 			n++
 		}
 	}
@@ -428,14 +446,26 @@ func (h sessionHost) ceil(ctx context.Context, a isolation.Access) error {
 	if h.m.cfg.Ceiling == nil {
 		return nil
 	}
-	a.Who, a.Link = isolation.IdentityFrom(ctx), isolation.LinkFrom(ctx)
+	a.Claimed = &isolation.Claim{Who: isolation.IdentityFrom(ctx), Link: isolation.LinkFrom(ctx)}
 	if a.Via = isolation.ViaFrom(ctx); a.Via == (isolation.Identity{}) {
 		a.Via = h.ms.l.id
 	}
-	if err := h.m.cfg.Ceiling(ctx, a); err != nil {
+	if err := h.m.cfg.Ceiling(ctx, ceilingAccess(a)); err != nil {
 		return fmt.Errorf("%w: %s refused by the member's Ceiling: %v", isolation.ErrDenied, a.Op, err)
 	}
 	return nil
+}
+
+// ceilingAccess is a as the Ceiling is asked it: Who and Link, the
+// manager's forwarded claim, are moved into Claimed and zeroed, so the
+// only identity left to decide on is Via, the one the member proved
+// (MemberConfig.Ceiling).
+func ceilingAccess(a isolation.Access) isolation.Access {
+	if a.Claimed == nil {
+		a.Claimed = &isolation.Claim{Who: a.Who, Link: a.Link}
+	}
+	a.Who, a.Link = isolation.Identity{}, isolation.Identity{}
+	return a
 }
 
 // mine reports whether box id is this session's.
@@ -621,7 +651,7 @@ func (h sessionHost) Authorizer() isolation.Authorizer {
 		if a.Via == (isolation.Identity{}) {
 			a.Via = h.ms.l.id
 		}
-		if cerr := h.m.cfg.Ceiling(ctx, a); cerr != nil {
+		if cerr := h.m.cfg.Ceiling(ctx, ceilingAccess(a)); cerr != nil {
 			return isolation.Decision{Verdict: isolation.Deny, Reason: "the member's Ceiling: " + cerr.Error()}, nil
 		}
 		return dec, nil
@@ -640,19 +670,26 @@ type taints interface {
 	ClearTaint(context.Context, string) error
 }
 
-// scopeOf is box id's session scope: its live box's, or a released one's
-// that left a taint.
-func (m *Member) scopeOf(id string) (owner, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if o, ok := m.owners[id]; ok {
-		return o, true
+// linksTaint reports whether taint t is this session's LINK's to read and
+// clear without host admin: its box still runs for a session on this
+// link's key (any instance: a handover's successor shares the key), or it
+// was acquired through this link (Taint.Via, persisted with the taint by
+// the member's host). Scoped by the link, never the instance and never
+// member memory alone: after a member restart (a TaintStore reloaded) or
+// a handover (a new instance), a non-admin manager still sees and clears
+// its own box's taint, where an in-memory per-instance scope left the
+// host refusing every box until a person came.
+func (h sessionHost) linksTaint(t isolation.Taint) bool {
+	if t.Via != "" && t.Via == h.ms.l.id.ID {
+		return true
 	}
-	o, ok := m.tainted[id]
-	return o, ok
+	h.m.mu.Lock()
+	defer h.m.mu.Unlock()
+	o, ok := h.m.owners[t.Box]
+	return ok && o.key == h.ms.l.key
 }
 
-// Taints is a host admin's every taint; anyone else's, its own boxes'.
+// Taints is a host admin's every taint; anyone else's, its link's boxes'.
 func (h sessionHost) Taints(ctx context.Context) ([]isolation.Taint, error) {
 	if err := h.ceil(ctx, isolation.Access{Op: isolation.OpTaintRead, Target: isolation.TaintReadAll}); err != nil {
 		return nil, err
@@ -665,44 +702,45 @@ func (h sessionHost) Taints(ctx context.Context) ([]isolation.Taint, error) {
 	if err != nil || h.ms.l.cfg.HostAdmin {
 		return all, err
 	}
-	return slices.DeleteFunc(all, func(x isolation.Taint) bool {
-		o, ok := h.m.scopeOf(x.Box)
-		return !ok || o != h.ms.owner()
-	}), nil
+	return slices.DeleteFunc(all, func(x isolation.Taint) bool { return !h.linksTaint(x) }), nil
 }
 
-// ClearTaint is a host admin's on any box; anyone else's on its own.
+// ClearTaint is a host admin's on any box; anyone else's on its link's.
 func (h sessionHost) ClearTaint(ctx context.Context, box string) error {
+	t, ok := h.m.host.(taints)
+	if !ok {
+		return fmt.Errorf("fleet: taint %s: %w", box, isolation.ErrNotFound)
+	}
 	if !h.ms.l.cfg.HostAdmin {
-		if o, ok := h.m.scopeOf(box); !ok || o != h.ms.owner() {
+		all, err := t.Taints(ctx)
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(all, func(x isolation.Taint) bool { return x.Box == box && h.linksTaint(x) }) {
 			return fmt.Errorf("fleet: member: taint %s: %w", box, isolation.ErrNotFound)
 		}
 	}
 	if err := h.ceil(ctx, isolation.Access{Op: isolation.OpTaintClear, Box: box, Target: box}); err != nil {
 		return err
 	}
-	t, ok := h.m.host.(taints)
-	if !ok {
-		return fmt.Errorf("fleet: taint %s: %w", box, isolation.ErrNotFound)
-	}
-	if err := t.ClearTaint(ctx, box); err != nil {
-		return err
-	}
-	h.m.mu.Lock()
-	delete(h.m.tainted, box)
-	h.m.mu.Unlock()
-	return nil
+	return t.ClearTaint(ctx, box)
 }
 
-// Reprobe is a host admin's: it starts throwaway processes on the machine.
-func (h sessionHost) Reprobe() []isolation.Probe {
+// ReprobeContext is host.reprobe (isolation.ContextReprober): a host
+// admin's only (it starts throwaway processes on the machine), and asked
+// of the Ceiling as every other call is.
+func (h sessionHost) ReprobeContext(ctx context.Context) ([]isolation.Probe, error) {
 	if !h.ms.l.cfg.HostAdmin {
-		return nil
+		return nil, fmt.Errorf("fleet: member: host.reprobe: %v: %w", errNotAdmin, isolation.ErrDenied)
 	}
-	if r, ok := h.m.host.(interface{ Reprobe() []isolation.Probe }); ok {
-		return r.Reprobe()
+	if err := h.ceil(ctx, isolation.Access{Op: "host.reprobe"}); err != nil {
+		return nil, err
 	}
-	return nil
+	r, ok := h.m.host.(interface{ Reprobe() []isolation.Probe })
+	if !ok {
+		return nil, fmt.Errorf("fleet: member: host.reprobe: %w", isolation.ErrNotImplemented)
+	}
+	return r.Reprobe(), nil
 }
 
 // Close is nothing: the member's host outlives every session (Run's
@@ -974,17 +1012,24 @@ func (m *Member) calls(ms *msession) map[string]func(context.Context, json.RawMe
 			return memberWelcomed{Link: ms.l.id.ID}, nil
 		},
 		"member.ping": func(ctx context.Context, _ json.RawMessage) (any, error) {
-			m.mu.Lock()
-			hold := m.pingHold
-			m.mu.Unlock()
-			if hold != nil {
+			// No lock: an answer must not wait behind whatever holds m.mu
+			// (a bye releasing boxes, a flush), or a busy member reads as a
+			// dead link.
+			if hold := m.pingHold.Load(); hold != nil {
 				select {
-				case <-hold:
+				case <-*hold:
 				case <-ctx.Done():
 					return nil, ctx.Err()
 				}
 			}
 			return struct{}{}, nil
+		},
+		"member.box-report": func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in boxReportReq
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			return m.boxReport(ctx, ms, in.Box), nil
 		},
 		"member.redial": func(context.Context, json.RawMessage) (any, error) {
 			m.mu.Lock()
@@ -1004,6 +1049,44 @@ func (m *Member) calls(ms *msession) map[string]func(context.Context, json.RawMe
 			return nil, nil
 		},
 	}
+}
+
+// boxReportReq is member.box-report's ask, and boxReport its answer.
+type boxReportReq struct {
+	Box string `json:"box"`
+}
+
+type boxReport struct {
+	Found  bool                    `json:"found"`
+	Why    string                  `json:"why,omitempty"`
+	Report isolation.CleanupReport `json:"report"`
+}
+
+// boxReport is member.box-report: box's final report, for a manager that
+// ended it as unknown (it never heard the end) and asks now that the
+// member is back. It is the session's link's box only (or any, for a host
+// admin): the report kept at its end (ends), else the taint its end left
+// (the host's TaintStore outlives a member restart, which ends does not).
+// Found false is "the member does not know either": the end stays
+// unknown.
+func (m *Member) boxReport(ctx context.Context, ms *msession, box string) boxReport {
+	m.mu.Lock()
+	k, ok := m.ends[box]
+	h := m.host
+	m.mu.Unlock()
+	if ok && (k.key == ms.l.key || ms.l.cfg.HostAdmin) {
+		return boxReport{Found: true, Why: k.end.Why, Report: k.end.Report}
+	}
+	sh := sessionHost{m: m, ms: ms}
+	if t, ok := h.(taints); ok {
+		all, _ := t.Taints(ctx)
+		for _, x := range all {
+			if x.Box == box && (ms.l.cfg.HostAdmin || sh.linksTaint(x)) {
+				return boxReport{Found: true, Why: "its cleanup left a taint", Report: x.Report}
+			}
+		}
+	}
+	return boxReport{}
 }
 
 // bye is member.bye: the manager is closing, so nobody can Apply this

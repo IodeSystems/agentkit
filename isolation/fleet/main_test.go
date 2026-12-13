@@ -86,9 +86,10 @@ func (pipeAddr) String() string  { return "pipe" }
 
 // memStore is an in-memory Store.
 type memStore struct {
-	mu    sync.Mutex
-	recs  map[string]MachineRecord
-	saves int
+	mu        sync.Mutex
+	recs      map[string]MachineRecord
+	saves     int
+	conflicts int
 }
 
 func newMemStore() *memStore { return &memStore{recs: map[string]MachineRecord{}} }
@@ -99,10 +100,25 @@ func (s *memStore) LoadMachines(context.Context) ([]MachineRecord, error) {
 	return slices.Collect(maps.Values(s.recs)), nil
 }
 
+func (s *memStore) LoadMachine(_ context.Context, id string) (MachineRecord, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.recs[id]
+	return cloneRecord(r), ok, nil
+}
+
+// SaveMachine is the Store's compare-and-swap: r lands only on top of the
+// version it was read at.
 func (s *memStore) SaveMachine(_ context.Context, r MachineRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.recs[r.Instance] = cloneRecord(r)
+	if s.recs[r.Instance].Version != r.Version {
+		s.conflicts++
+		return fmt.Errorf("memStore: %s is at version %d, the save was made from %d: %w", r.Instance, s.recs[r.Instance].Version, r.Version, ErrConflict)
+	}
+	r = cloneRecord(r)
+	r.Version++
+	s.recs[r.Instance] = r
 	s.saves++
 	return nil
 }
@@ -252,6 +268,7 @@ func (f *fixture) successor(instance string, stop func(*Manager)) *Manager {
 func (m *Manager) crash() {
 	m.mu.Lock()
 	m.closed = true
+	m.closedA.Store(true)
 	ms := m.liveLocked()
 	m.notifyLocked()
 	m.mu.Unlock()
@@ -325,6 +342,8 @@ type memberOpt struct {
 	wrap func(isolation.Box) isolation.Box
 	// links replaces the member's one manager link (HostAdmin) to f.
 	links []ManagerLink
+	// nonAdmin: the links a helper makes grant no host admin.
+	nonAdmin bool
 	// dial replaces the member's dial (f.dial).
 	dial    func(ctx context.Context, addr string) (net.Conn, error)
 	ceiling func(ctx context.Context, a isolation.Access) error

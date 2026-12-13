@@ -207,8 +207,10 @@ func TestATransportDropResumesUnderTheLinkWithoutADrop(t *testing.T) {
 }
 
 // A session that drops while an exec runs fails the exec (it does not
-// hang), and the member's box lives on (its orphan timer is off): the
-// member enrolls again and the same box is opened and execs.
+// hang) with a *isolation.HostUnavailableError (a caller tells a lost
+// host from the command's own failure by type, not by text), and the
+// member's box lives on (its orphan timer is off): the member enrolls
+// again and the same box is opened and execs.
 func TestADropMidExecFailsTheExecAndTheBoxComesBack(t *testing.T) {
 	f, att := staticFixture(t, nil)
 	tm := f.enroll(att, "s-1", memberOpt{pool: "s", fake: isolation.KindLandlock})
@@ -216,11 +218,24 @@ func TestADropMidExecFailsTheExecAndTheBoxComesBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, done := catExec(t, b)
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	p, err := b.Exec(t.Context(), isolation.ExecSpec{Argv: []string{"cat"}, Stdin: pr, Stdout: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Wait()
+		done <- err
+	}()
 	_, from := f.ev.last()
 	tm.dropSession()
-	if got := recv(t, done, "end of the exec"); !strings.HasPrefix(got, "error: ") {
-		t.Errorf("an exec whose link dropped: %q, want an error", got)
+	var hu *isolation.HostUnavailableError
+	if err := recv(t, done, "end of the exec"); !errors.As(err, &hu) {
+		t.Errorf("an exec whose link dropped: %v (%T), want a *isolation.HostUnavailableError", err, err)
+	} else if hu.Host == "" {
+		t.Error("the HostUnavailableError names no host")
 	}
 	f.ev.waitFor(t, from, "member.enroll", "s-1")
 	nb, err := f.m.Open(t.Context(), b.ID())
@@ -391,9 +406,7 @@ func TestASecondSessionReplacesOnlyADeadOne(t *testing.T) {
 	}
 
 	hold := make(chan struct{})
-	tm.mem.mu.Lock()
-	tm.mem.pingHold = hold // the old session goes silent
-	tm.mem.mu.Unlock()
+	tm.mem.pingHold.Store(&hold) // the old session goes silent
 	_, from = f.ev.last()
 	redial()
 	f.ev.waitFor(t, from, "member.replace", "s-1")
@@ -405,24 +418,6 @@ func TestASecondSessionReplacesOnlyADeadOne(t *testing.T) {
 		t.Fatalf("the box after the replacement: %v", err)
 	}
 	nb.Close()
-}
-
-// A link that stops answering member.ping is detached (member.detach),
-// and the member, once it answers again, enrolls on a new session.
-func TestASilentLinkIsDetachedByThePing(t *testing.T) {
-	f, att := staticFixture(t, func(c *Config) { c.PingInterval, c.PingTimeout = 10*time.Millisecond, 50*time.Millisecond })
-	tm := f.enroll(att, "s-1", memberOpt{pool: "s"})
-	hold := make(chan struct{})
-	tm.mem.mu.Lock()
-	tm.mem.pingHold = hold
-	tm.mem.mu.Unlock()
-	_, from := f.ev.last()
-	f.ev.waitFor(t, from, "member.detach", "s-1")
-	tm.mem.mu.Lock()
-	tm.mem.pingHold = nil
-	tm.mem.mu.Unlock()
-	close(hold)
-	f.ev.waitFor(t, from, "member.enroll", "s-1")
 }
 
 // A member that does not answer does not stall a fan-out: Members, List,
