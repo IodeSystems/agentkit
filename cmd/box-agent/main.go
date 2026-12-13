@@ -9,6 +9,13 @@
 //	                        releases every box before it exits.
 //	box-agent dial <sock>   joins stdin/stdout to that socket: the far end
 //	                        of `ssh host limactl shell vm -- box-agent dial`
+//	box-agent connect --manager host:port --manager-key <b64> --key <path>
+//	                  --pool <name> [--slots N] [--declare declared.json]
+//	                  [--evidence-cmd "<cmd>"] [--preempt-cmd "<cmd>"]
+//	                        a fleet member: dials OUT to its manager over
+//	                        securelink (the manager's key pinned) and serves
+//	                        a LocalHost to it (connect.go, isolation/fleet).
+//	                        SIGTERM or SIGINT releases every box.
 package main
 
 import (
@@ -31,8 +38,10 @@ func main() {
 		err = serve(os.Args[2])
 	case len(os.Args) == 3 && os.Args[1] == "dial":
 		err = isolation.HostAgentDial(os.Args[2], 10*time.Second)
+	case len(os.Args) >= 2 && os.Args[1] == "connect":
+		err = connect(os.Args[2:])
 	default:
-		fmt.Fprintln(os.Stderr, "usage: box-agent box | serve <socket> | dial <socket>")
+		fmt.Fprintln(os.Stderr, "usage: box-agent box | serve <socket> | dial <socket> | connect --manager host:port --manager-key <b64> --key <path> --pool <name> [--slots N] [--declare file] [--evidence-cmd cmd] [--preempt-cmd cmd]")
 		os.Exit(2)
 	}
 	if err != nil {

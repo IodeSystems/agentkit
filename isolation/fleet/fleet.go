@@ -2,7 +2,6 @@ package fleet
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"time"
 
@@ -12,20 +11,32 @@ import (
 
 // Config is a fleet Manager's.
 type Config struct {
-	// Listen is where members dial in.
+	// Listen is where members dial in. The Manager accepts on it until
+	// Close, which closes it.
 	Listen net.Listener
 	// Key is the manager's static key (members pin it).
 	Key securelink.Keypair
 	// Pools are the person's recorded act of trust (aw4 5a): a member of a
 	// pool not listed here is refused.
-	Pools      []Pool
+	Pools []Pool
+	// Authorizer decides every call the Manager gates: an Acquire
+	// (isolation.OpAcquire), an Open or Release of another owner's box
+	// (isolation.OpSideways), a SecretRef (isolation.OpSecretUse, manager
+	// AND member refs: the member trusts its manager's decision), a
+	// member's MCP server (mcp.open). The Manager is an
+	// isolation.AuthorizerSource returning it, so ServeHost gates box
+	// scopes and taints with it too. nil fails closed: exactly the
+	// Sideways calls are denied.
 	Authorizer isolation.Authorizer
 	Decisions  *isolation.Decisions
 	// Secrets resolves SecretRefs with At "manager" (the default); the
-	// values go to the member over its link, never to the client.
+	// values go to the member over its link, never to the client. nil
+	// refuses every manager ref.
 	Secrets isolation.SecretResolver
-	// Place picks a member for spec; nil = first fit, then lowest cost.
-	// A targeted Spec (Spec.Target) bypasses it.
+	// Place picks a member for spec from the ones that may take it (each
+	// already meets the Spec's policy, reuse and after rules); nil = the
+	// lowest CostPerHour, first enrolled on a tie. A targeted Spec
+	// (Spec.Target) bypasses it. An id not in ms is an error.
 	Place func(ctx context.Context, spec isolation.Spec, ms []MemberInfo) (string, error)
 	// ScaleUp is asked before the manager raises a pool's desired count
 	// for a waiting Acquire: the caller's veto (aw4's budgets). nil =
@@ -35,6 +46,10 @@ type Config struct {
 	// daemon handovers.
 	Store  Store
 	Events func(Event)
+	// HelloTimeout bounds a new session's wait for member.hello; 0 = 30 s.
+	HelloTimeout time.Duration
+	// Link is the manager's end of each member link (isolation.LinkOptions).
+	Link isolation.LinkOptions
 }
 
 // Store is the host's persistence, in agent.Store's pattern: the library
@@ -42,7 +57,9 @@ type Config struct {
 type Store interface {
 	LoadMachines(ctx context.Context) ([]MachineRecord, error)
 	// SaveMachine is called after every placement, release, taint and
-	// clear.
+	// clear. A save that fails fails the act it records (a placement is
+	// not made, a clear not done), so a restart never forgets a use or
+	// brings back a cleared taint.
 	SaveMachine(ctx context.Context, m MachineRecord) error
 }
 
@@ -51,7 +68,20 @@ type Store interface {
 type MachineRecord struct {
 	Instance, Pool string
 	History        isolation.MachineHistory
-	Tainted        []string // box ids whose cleanup failed
+	// Tainted is the box ids (the Manager's: "<member>/<box>") whose
+	// cleanup failed, or did not check, on a box that wanted the machine
+	// back (After wipe). A person clears them (Manager.Clear, ClearTaint).
+	Tainted []string
+	// Tenants is every distinct owner (and its labels) whose box ran here
+	// since History.Since: what Spec.Reuse is decided against. History.
+	// Owners is its count of distinct owners.
+	Tenants []Tenant
+}
+
+// Tenant is one owner's use of a machine, with the box's labels.
+type Tenant struct {
+	Owner  string            `json:"owner"`
+	Labels map[string]string `json:"labels,omitempty"`
 }
 
 // Pool is a recorded group of like machines.
@@ -62,10 +92,12 @@ type Pool struct {
 	Provider Provider
 	// Attestor is REQUIRED: it proves a dialing member belongs here.
 	Attestor Attestor
-	Slots    int // per member
+	// Slots per member: the member's own count (MemberHello.Slots) is
+	// capped by it; 0 takes the member's.
+	Slots int
 	// Min and Max are a person's; the scaler never raises Max (aw4 5d).
 	Min, Max int
-	Idle     time.Duration // scale down after
+	Idle     time.Duration // scale down after (0: never)
 	MaxUses  int           // recycle after N boxes (0 = no limit)
 	MaxAge   time.Duration
 	// Ephemeral forces After destroy: one job per machine.
@@ -75,12 +107,20 @@ type Pool struct {
 	Declared []isolation.Declaration
 }
 
-// Provider makes and ends a pool's machines.
+// Provider makes and ends a pool's machines. isolation-provider-aws's ASG
+// is one; Static is the in-tree one for machines that only dial in.
 type Provider interface {
 	// SetDesired sets the pool's desired machine count (an ASG's desired
-	// capacity). Static: an error unless n is the current count.
+	// capacity, never its Max). Static: an error unless n is the current
+	// count.
 	SetDesired(ctx context.Context, n int) error
+	// Terminate ends one machine AND lowers the desired count by one (an
+	// ASG's TerminateInstanceInAutoScalingGroup with decrement), so a
+	// terminated machine is not replaced.
 	Terminate(ctx context.Context, instance string) error
+	// Instances is the machines the provider has, by the id their
+	// Attestor names (Attested.Machine). A member whose machine is listed
+	// here was made by the provider: its history is Complete from Launched.
 	Instances(ctx context.Context) ([]Instance, error)
 	Info() ProviderInfo
 }
@@ -100,144 +140,64 @@ type ProviderInfo struct {
 }
 
 // Attestor proves that a member on static key key belongs to this pool.
+// It is asked at every enrollment (each new session), so a revoked pairing
+// or a terminated instance does not come back.
 type Attestor interface {
 	Verify(ctx context.Context, key []byte, hello isolation.MemberHello) (Attested, error)
 }
 
 // Attested is what an Attestor vouches for.
 type Attested struct {
+	// Machine is the member's id: its provider instance id, or a static
+	// pairing's name. One machine is one member; a second session for it
+	// replaces the first.
 	Machine string
 	// Guarantees maps each attested guarantee to its basis ("AWS Nitro,
-	// i-0abc").
+	// i-0abc"): claimed with provenance Attested on every kind the member
+	// runs, so they meet a Require only under Policy.Accept Attested.
 	Guarantees map[isolation.Guarantee]string
 }
 
-// Static is a provider for machines that only dial in: never launched or
-// destroyed (dun). recreate, when non-nil (a compose container restart),
-// satisfies an After destroy placement; without it a Static member refuses
-// one. Not built yet: every call is ErrNotImplemented.
-func Static(recreate func(ctx context.Context, member string) error) Provider {
-	return unbuiltProvider{}
-}
-
-// Paired is an Attestor over a LIVE lookup of person-approved pairings
-// (dun): a new pairing enrolls without a manager restart. Not built yet:
-// Verify refuses every member.
-func Paired(lookup func(key []byte) (machine string, ok bool)) Attestor {
-	return unbuiltAttestor{}
-}
-
-// New starts a Manager. Not built yet (design §10b): ErrNotImplemented.
-func New(ctx context.Context, cfg Config) (*Manager, error) {
-	return nil, errUnbuilt("New")
-}
-
-// Manager is a fleet as an isolation.Host.
-type Manager struct {
-	unbuiltHost
-}
-
-// Members is every enrolled member.
-func (m *Manager) Members(ctx context.Context) ([]MemberInfo, error) {
-	return nil, errUnbuilt("Members")
-}
-
-// Pools is every recorded pool's state.
-func (m *Manager) Pools(ctx context.Context) ([]PoolInfo, error) { return nil, errUnbuilt("Pools") }
-
-// Drain stops member taking boxes; the ones it has run on until released.
-func (m *Manager) Drain(ctx context.Context, member string) error { return errUnbuilt("Drain") }
-
-// Clear is a person's act: member's taint is cleared.
-func (m *Manager) Clear(ctx context.Context, member string) error { return errUnbuilt("Clear") }
-
 // MemberInfo is one member as placement and a scheduler see it.
 type MemberInfo struct {
-	// State is ready, busy, draining or tainted.
+	// State is ready, busy (no free slot), draining or tainted.
 	ID, Pool, Arch, State string
 	Slots, Free           int
-	// Provided is the member's guarantees WITH provenance.
+	// Provided is the member's guarantees WITH provenance: its best
+	// available kind's, with the Attestor's guarantees as Attested.
 	Provided    isolation.Provided
 	History     isolation.MachineHistory
 	ColdStart   time.Duration
 	CostPerHour float64
+	// Resources is the member's resource registrations (free, in use,
+	// queued; design §4b), as the member reports them, when it does. It is
+	// inventory for a scheduler above the Manager: placement does not
+	// route by it.
+	Resources []isolation.ResourceInventory
+	// Preempted is the deadline of a preempt notice from the member
+	// (host.preempt); zero when none.
+	Preempted time.Time
 }
 
 // PoolInfo is one pool's state.
 type PoolInfo struct {
 	Name string
-	// Free is free slots across ready members.
+	// Up is enrolled members; Free is free slots across ready members.
 	Min, Max, Desired, Up, Free int
 	Arch                        string
 	ColdStart                   time.Duration
-	// Provided is what a member of this pool delivers, WITH provenance.
+	// Provided is what a member of this pool delivers, WITH provenance:
+	// the first enrolled member's (zero with none up).
 	Provided    isolation.Provided
 	CostPerHour float64
 }
 
 // Event is a fleet event: member.enroll, member.refuse, member.drain,
-// member.taint, member.preempt, member.terminate, pool.scale, box.place.
+// member.drained, member.drop, member.taint, member.clear,
+// member.preempt, member.terminate, member.recreate, pool.scale,
+// box.place, box.release.
 type Event struct {
 	Kind, Pool, Member, Box, Reason string
 	Desired                         int
 	Time                            time.Time
 }
-
-func errUnbuilt(what string) error {
-	return fmt.Errorf("fleet: %s: %w (design §10b)", what, isolation.ErrNotImplemented)
-}
-
-type unbuiltProvider struct{}
-
-func (unbuiltProvider) SetDesired(context.Context, int) error { return errUnbuilt("Static.SetDesired") }
-func (unbuiltProvider) Terminate(context.Context, string) error {
-	return errUnbuilt("Static.Terminate")
-}
-func (unbuiltProvider) Instances(context.Context) ([]Instance, error) {
-	return nil, errUnbuilt("Static.Instances")
-}
-func (unbuiltProvider) Info() ProviderInfo { return ProviderInfo{} }
-
-type unbuiltAttestor struct{}
-
-func (unbuiltAttestor) Verify(context.Context, []byte, isolation.MemberHello) (Attested, error) {
-	return Attested{}, errUnbuilt("Paired.Verify")
-}
-
-// unbuiltHost is the Manager's Host until it is built: every call fails.
-type unbuiltHost struct{}
-
-func (unbuiltHost) Capacity(context.Context) (isolation.Capacity, error) {
-	return isolation.Capacity{}, errUnbuilt("Capacity")
-}
-func (unbuiltHost) Health(context.Context) (isolation.Health, error) {
-	return isolation.Health{}, errUnbuilt("Health")
-}
-func (unbuiltHost) Resolve(context.Context, isolation.Spec) (isolation.Resolution, error) {
-	return isolation.Resolution{}, errUnbuilt("Resolve")
-}
-func (unbuiltHost) Acquire(context.Context, isolation.Spec) (isolation.Box, isolation.Resolution, error) {
-	return nil, isolation.Resolution{}, errUnbuilt("Acquire")
-}
-func (unbuiltHost) List(context.Context, isolation.ListOptions) ([]isolation.BoxInfo, error) {
-	return nil, errUnbuilt("List")
-}
-func (unbuiltHost) Open(context.Context, string) (isolation.Box, error) {
-	return nil, errUnbuilt("Open")
-}
-func (unbuiltHost) Release(context.Context, string, isolation.ReleaseOptions) (isolation.CleanupReport, error) {
-	return isolation.CleanupReport{}, errUnbuilt("Release")
-}
-func (unbuiltHost) Root(context.Context) (isolation.Box, error) { return nil, errUnbuilt("Root") }
-func (unbuiltHost) MCP(context.Context, string) (isolation.MCPConn, error) {
-	return isolation.MCPConn{}, errUnbuilt("MCP")
-}
-func (unbuiltHost) MCPList(context.Context) ([]isolation.MCPEntry, error) {
-	return nil, errUnbuilt("MCPList")
-}
-func (unbuiltHost) Endpoints(context.Context) ([]isolation.EndpointInfo, error) {
-	return nil, errUnbuilt("Endpoints")
-}
-func (unbuiltHost) Close() error { return nil }
-
-var _ isolation.Host = (*Manager)(nil)
