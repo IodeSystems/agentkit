@@ -11,7 +11,8 @@ package isolation
 //
 //   - / read-only; /dev and /proc the box's own;
 //   - /home, /run, /tmp, /mnt, /media, /srv, /var/tmp and $HOME emptied
-//     (tmpfs), plus Spec.Hide; /tmp is the box's own scratch;
+//     (tmpfs), plus Spec.Hide; /tmp is the box's own scratch, on disk,
+//     holding BoxHome (/tmp/home, BaseEnv's HOME) and its .cache;
 //   - resolv.conf rebound (it is often a link into /run, which is hidden):
 //     pasta's DNS address for egress, the host's real file for full;
 //   - Spec.Mounts, then Spec.Overlays (a read-only lower, a tmpfs upper of
@@ -33,6 +34,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -123,6 +125,17 @@ func (bwrapDriver) probe(userns bool) Probe {
 	// Every claim above is measured here, now.
 	p.Provenance = probedAll(p.Guarantees)
 	return p
+}
+
+// recheck: a kept probe's net.policy rests on nft, which a box's start
+// does not require (without it egress runs, LAN open): an egress box looks
+// it up again. Everything else the probe claims, the start finds again or
+// fails on.
+func (bwrapDriver) recheck(spec Spec, p Probe) bool {
+	if netOf(spec) == NetEgress && slices.Contains(p.Guarantees, GNetPolicy) {
+		return findNft() != ""
+	}
+	return true
 }
 
 // hostFacts is what a box's argv depends on from the host: read per box, so
@@ -299,7 +312,10 @@ func newScratch(table string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.Mkdir(filepath.Join(dir, "tmp"), 0o700); err != nil {
+	// The box's /tmp, with BaseEnv's HOME and its cache dir made here, on
+	// the host's disk: a bwrap --dir would do the same, but only for a box
+	// whose /tmp no Mount replaces, and a failed one is a bootstrap failure.
+	if err := os.MkdirAll(filepath.Join(dir, "tmp", strings.TrimPrefix(boxCache, "/tmp/")), 0o700); err != nil {
 		_ = os.RemoveAll(dir)
 		return "", err
 	}
@@ -554,7 +570,7 @@ func (d bwrapDriver) Start(ctx context.Context, spec Spec, agentPath string) (*S
 	if agentPath == "" || !filepath.IsAbs(agentPath) {
 		return nil, fmt.Errorf("isolation: the box agent path %q is not absolute", agentPath)
 	}
-	b, err := d.prepare(spec, ExecSpec{Argv: []string{agentInBox, "box"}}, agentPath)
+	b, err := d.prepare(spec, ExecSpec{Argv: boxAgentArgv(agentInBox)}, agentPath)
 	if err != nil {
 		return nil, err
 	}

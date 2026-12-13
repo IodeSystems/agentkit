@@ -198,6 +198,10 @@ type UnmetError struct {
 	Hints      []Hint
 }
 
+// Is matches ErrUnavailable: no box could be had, which a one-shot's
+// caller tests the same as a provider that cannot run.
+func (e *UnmetError) Is(target error) bool { return target == ErrUnavailable }
+
 func (e *UnmetError) Error() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "isolation: no provider here meets the policy's requirements")
@@ -450,6 +454,7 @@ func clearProbes() {
 	probeMu.Lock()
 	probed = map[Kind]*kindProbe{}
 	probeMu.Unlock()
+	clearReused()
 }
 
 // Probes is every registered driver's probe on this machine, each run once

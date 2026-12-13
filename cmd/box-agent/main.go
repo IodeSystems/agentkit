@@ -30,10 +30,9 @@ import (
 )
 
 func main() {
+	isolation.MaybeServeBoxAgent() // `box-agent box`: serves and exits
 	var err error
 	switch {
-	case len(os.Args) == 2 && os.Args[1] == "box":
-		err = isolation.BoxAgentMain()
 	case len(os.Args) == 3 && os.Args[1] == "serve":
 		err = serve(os.Args[2])
 	case len(os.Args) == 3 && os.Args[1] == "dial":

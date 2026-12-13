@@ -79,7 +79,10 @@ type NamedMount struct {
 	// Scope is REQUIRED: there is no default, and an empty Scope is a
 	// config error. A shared mount is never writable (shared RW is an
 	// error); a label scope is also split by owner, so a writable cache is
-	// never shared across owners (dun).
+	// never shared across owners (dun). A label- or owner-scoped mount
+	// keys on the caller's identity, so it refuses an in-process caller
+	// with none: in-process callers: isolation.WithIdentity (on the ctx
+	// given to Host.Acquire).
 	Scope MountScope `json:"scope"`
 	// Overlay mounts a READ-ONLY lower with a per-box upper (Spec.Overlays'
 	// mechanism): the box writes, the shared lower never changes.

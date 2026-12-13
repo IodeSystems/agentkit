@@ -889,7 +889,7 @@ func dockerCreateArgs(spec Spec, name, holder, agent string, labels []string) ([
 	if dir == "" {
 		dir = "/"
 	}
-	return append(a, "--workdir", dir, "--entrypoint", dockerAgentInBox, spec.Image, "box"), nil
+	return append(a, "--workdir", dir, "--entrypoint", dockerAgentInBox, spec.Image, boxAgentArg), nil
 }
 
 // ---- the instance, and the reaper -------------------------------------
