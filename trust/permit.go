@@ -15,11 +15,23 @@ package trust
 // /v1/thing/ never authorises /v1/thing/../admin however the service's
 // router would resolve it): a path starts with "/", and "..", "."
 // segments, "//", "%2f"/"%2F" (an encoded "/"), "%2e"/"%2E" (an encoded
-// "."), "%5c"/"%5C" and "\" (a backslash some routers read as "/"), "?",
-// "#" and control characters are refused, not cleaned: a path that needs
-// cleaning is not one a person approved. A path ending in "/" is a prefix;
-// otherwise exact. ".", "%5c", "\", "?" and "#" go beyond wire §8's list,
-// for the same reason.
+// "."), "%5c"/"%5C" and "\" (a backslash some routers read as "/"),
+// "%25" (an encoded "%": a router that decodes twice turns %252e into
+// "."), ";" (a path parameter: Tomcat and Spring drop ";x" from a segment,
+// so /v1/a;/../admin is /admin to them), "?", "#" and control characters
+// are refused, not cleaned: a path that needs cleaning is not one a
+// person approved. A path ending in "/" is a prefix; otherwise exact.
+// ".", "%5c", "\", "%25", ";", "?" and "#" go beyond wire §8's list, for
+// the same reason.
+//
+// What NormalizePath guarantees, and what it does not: a path it accepts
+// has no dot segment, no empty segment, and no encoding of "/", ".", "\"
+// or "%", so decoding it once or twice, or resolving dot segments, does
+// not move it out from under a prefix, and no path-parameter or query
+// syntax can hide a segment. It does not decode other escapes (%41 stays
+// %41: the service compares the raw path it received, byte for byte, as
+// VerifyPermit does), and it says nothing about case: a service whose
+// router matches paths case-insensitively must not grant by prefix.
 
 import (
 	"bytes"
@@ -78,13 +90,13 @@ func NormalizePath(p string) (string, error) {
 		return bad("// is refused")
 	}
 	low := strings.ToLower(p)
-	for _, enc := range []string{"%2f", "%2e", "%5c"} {
+	for _, enc := range []string{"%2f", "%2e", "%5c", "%25"} {
 		if strings.Contains(low, enc) {
-			return bad(enc + " (an encoded / . or \\) is refused")
+			return bad(enc + " (an encoded / . \\ or %) is refused")
 		}
 	}
 	for _, c := range p {
-		if c < 0x20 || c == 0x7f || c == '\\' || c == '?' || c == '#' {
+		if c < 0x20 || c == 0x7f || c == '\\' || c == '?' || c == '#' || c == ';' {
 			return bad(fmt.Sprintf("%q is refused", c))
 		}
 	}

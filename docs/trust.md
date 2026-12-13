@@ -77,11 +77,30 @@ running, and finished once (run). The rules (lessons from trust):
   denied for refining. Narrowing may only narrow (per change kind: subset,
   duration, access, prefix, exact); a widening is refused.
 - **Fresh proof.** `Decision.Fresh` says the embedder checked the person just
-  now (the agent: a TOTP code). `Policy.NeedsFresh` can require it for an
+  now (the agent: a TOTP code, read from the terminal or stdin by
+  `trust decide --fresh`; a code is never taken from argv, where every
+  local user can read it in /proc). `Policy.NeedsFresh` can require it for an
   Approve, never for a Deny. The package cannot check it: the embedder
   vouches for it, as it does for `By`.
 - **Standing policy** answers with no person, except enrollment, which
-  always reaches a person whatever the Policy says.
+  always reaches a person whatever the Policy says. A standing RUN rule
+  (`{"kind": "run", "run_host": "hz", "run_as": "deploy"}`) approves ANY
+  script for that host and user: the rule has no script field, so it is
+  the sudoers line itself, not a pre-approved script. Write one only for
+  a user that may run anything on that host.
+- **Refusing root.** A refuse rule's `run_as` matches the user NAME the
+  request gives; a target can have other uid-0 accounts (`toor`), and
+  only the target knows its uids. Refuse root by uid where it is known:
+  on the target, with no sudoers line (and no uid-0 account) exec may run
+  as, not by naming "root" in a policy.
+- **Runs are host-wide.** An identical run request (host, user, script,
+  args, secret names) from another requester is MERGED into the waiting
+  one: every asker is listed (`askers`), the person approves it once, it
+  runs once, and EVERY merged asker sees its status and its output. That
+  is deliberate (Carl approved it: one script run twice because two
+  agents asked is worse), so a run's output is no secret from anyone who
+  asked for the same run; secrets, permits and grants never merge across
+  requesters or boxes.
 - **Expiry** is flow-aware: pending 30m, claim window 10m, a run's grant
   10m, a result 2h. A timeout is "expired", never "denied".
 - **Waiters re-wait.** Pending requests live in the Store; a `Wait` is at most
@@ -107,6 +126,15 @@ Signer is still the configured trust key before every signature, naming
 both key IDs when it is not. A grant is canonical JSON; a parser re-encodes
 it and refuses one that does not reproduce byte for byte.
 
+A permit's path is checked at issue and at the service (`NormalizePath`),
+and refused rather than cleaned: no dot or empty segment, no encoded `/`,
+`.`, `\` or `%` (`%25`: a router that decodes twice), no `;` (a path
+parameter Tomcat and Spring drop), `?`, `#` or control characters. So a
+prefix permit cannot be walked out of by decoding or dot resolution. It
+does not decode other escapes (the service compares the raw path) and
+says nothing about case: a router that matches paths case-insensitively
+must not grant by prefix.
+
 ## Runs and `trust exec`
 
 `trust request run --host H --as USER --script F [--arg V]... [--secret
@@ -118,6 +146,10 @@ line:
   use; every file it names (config and its directory, trust.pub, the host
   key, the used file and its directory, secret files) must be the effective
   user's, not group- or world-writable, not a symlink;
+- every directory ABOVE those files is checked too: the file's own
+  directory as the file, and each one above it the effective user's or
+  root's, not writable by others unless sticky. A root 0600 key in a
+  directory another user can write is theirs to swap;
 - the claim and the report go over a securelink link (`url`, pinned by
   `trust_link` and `trust_pub`), as the host's own key (`host_key`, made by
   `trust exec --init` with O_EXCL);
@@ -129,6 +161,21 @@ line:
   runs; an ID or nonce already there refuses. That root-owned file is the
   ONLY used record exec reads: a vault a user's agent unlocks is a file that
   user can edit or roll back, so no record there may let a grant run twice;
+- **secret names are environment variable names**: each secret is set in
+  the script's environment under its name, before bash starts, as root's
+  child. So a name that a loader, shell or interpreter reads is refused
+  as a secret name (`trust.ReservedEnvName`): `LD_*`, `DYLD_*`, `BASH_*`,
+  `LC_*`, `GLIBC_*`, `SUDO_*`, `TRUST_*`, `WEBSIGN_*`, `PYTHON*`,
+  `PERL5*`, `RUBY*`, and `ENV`, `IFS`, `PS4`, `SHELLOPTS`, `BASHOPTS`,
+  `GLOBIGNORE`, `CDPATH`, `PROMPT_COMMAND`, `TMPDIR`, `GCONV_PATH`,
+  `NLSPATH`, `LOCPATH`, `HOSTALIASES`, `RESOLV_HOST_CONF`, `MALLOC_CHECK_`,
+  `NODE_OPTIONS`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, and every
+  name exec sets itself (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`,
+  `LANG`, `TRUST_GRANT`); the full list is in trust/grant.go. It is refused
+  at the ask, in every grant a target parses (a grant another trust signed
+  with `BASH_ENV` is refused), again by exec before the run, and the
+  clean environment drops any such name and writes its own variables
+  last, so they win whatever the order;
 - `bash -c SCRIPT trust ARGS...`, a clean environment, stdin /dev/null, its
   own process group, a timeout, the last 64 KiB of output, every secret value
   masked (`secretmask`: "***", where trust printed "[secret NAME]").
@@ -146,16 +193,25 @@ the passphrase by PBKDF2-SHA256 (600 000 iterations by default, stored with
 the salt and bound into the ciphertext, so a lowered count does not
 decrypt), written atomically 0600, refused when others can read it.
 
-The socket is 0600 in a 0700 directory (`$XDG_RUNTIME_DIR/trust/`). Every
-connection's peer uid (SO_PEERCRED; LOCAL_PEERCRED on macOS) must be the
-agent's own or root before the handshake. Then the peer's key must be an
+The socket is 0600 in a 0700 directory (`$XDG_RUNTIME_DIR/trust/`, else
+`/tmp/trust-UID`). The directory must be this user's own, mode 0700, and
+no symlink (`trust.CheckPrivateDir`): `trust serve` refuses one it finds
+that is not (another user can create `/tmp/trust-UID` first) and creates
+it only through that check, and the CLI checks it again before it reads
+the pin (`agent.sock.pub`) beside the socket. Every connection's peer uid
+(SO_PEERCRED; LOCAL_PEERCRED on macOS) must be the agent's own or root
+before the handshake, and the CLI checks the other way: the server must
+run as the CLI's uid (`DialOptions.PeerUID`). Then the peer's key must be an
 enrolled host, or the key that unlocked the agent: the owner, for this
 unlock, in memory only. The CLI's key is `~/.config/trust/client.key`.
 
 Unlock takes the passphrase and a TOTP code (RFC 6238, SHA-1, 30s, 6
 digits, +-1 step). A code is good once per step, recorded in the vault, so a
 spent code stays spent across a restart. Failed passphrases and codes count
-toward a lockout (5 in 5 minutes: 15 minutes), on the agent's clock.
+toward a lockout (5 in 5 minutes: 15 minutes), on the agent's clock. Each
+attempt reserves its slot before the KDF or the code check and counts as a
+failure until it is settled, so concurrent guesses cannot outrun the
+lockout: of 200 at once, at most 5 reach the check.
 `require_totp` in the policy file makes every approval through the agent
 need a fresh code. Re-enrolling TOTP needs a code from the current seed.
 
@@ -237,9 +293,13 @@ TODO(cut-over): delete `ClaimRunVouched`, `ReportRunVouched`,
 ## isolation
 
 `trust.Resolver` has `isolation.SecretResolver`'s method set (no import):
-`LocalHostConfig.Secrets = &trust.Resolver{Trust: t, Ctx: ...}` turns a
-box's `trust://NAME` (every value) or `trust://NAME/KEY` (one) into an ask
-that waits for a person or a standing rule. Other refs go to `Fallback`.
+`LocalHostConfig.Secrets = &trust.Resolver{Trust: t, Ctx: ..., BoxOf:
+isolation.BoxIDFrom}` turns a box's `trust://NAME` (every value) or
+`trust://NAME/KEY` (one) into an ask that waits for a person or a standing
+rule. Other refs go to `Fallback`. One Resolver serves every box of a
+host, so set `BoxOf`: isolation names the box on the ctx it resolves with,
+and the ask carries it, so box A's approved ask is never box B's (asks
+merge only when the box matches too).
 
 Next steps, not built: the profile grant layer (a box profile that
 pre-approves refs), the broker (`SecretRef.Broker`: use without the value
@@ -254,14 +314,35 @@ trust serve [--config F]        the local agent (agent.json: vault, socket,
 trust unlock | lock
 trust totp enroll               an otpauth:// URI, then a code to confirm
 trust secret set|get|list|rm NAME
-trust pending | decide ID approve|deny|resubmit [--reason] [--code] [--narrow D=V]
+trust pending | decide ID approve|deny|resubmit [--reason] [--fresh] [--narrow D=V]
 trust identity | pubkey         trust's keys; trust.pub for targets
 trust enroll --name H           ask to enroll this client's key as host H
 trust request run ... | status ID | wait ID [--approved]
 trust exec ID | exec --init     on the target, as root
 trust verify --permit H --aud A --method M --path P | --grant B64 --signature B64
+                                (offline: single use is the service's to check)
 trust sign ...                  reserved: refuses
 ```
+
+Where the link comes from. Every command takes the link and its pins from
+FLAGS (`--socket`, `--url`, `--trust-link`, `--pub`, `--client-key`) or
+from `~/.config/trust/env` (`TRUST_SOCKET`, `TRUST_URL`, `TRUST_LINK`,
+`TRUST_PUB`, `TRUST_KEY`; the file and its directory the user's own, not
+writable by others), and from nothing else: never from `.env.local` or
+any file in the current directory, and never from a `TRUST_*`
+environment variable. A workspace a box can write is a directory you cd
+into, and a direnv `.envrc` exports what it says; either could otherwise
+send `trust unlock`'s passphrase and code, or `trust pubkey`'s pin, to a
+socket of its choosing. The requester commands (request run, status,
+wait, enroll, sign) keep `--env .env.local` for the requester's own
+claims only: `TRUST_REQUEST_NAME`, `TRUST_REQUEST_HOSTS`,
+`TRUST_REQUEST_LINKS` (also read from the environment). `XDG_CONFIG_HOME`
+and `XDG_RUNTIME_DIR` locate the two directories, which are checked as
+above.
+
+TOTP codes are never flags: `trust decide --fresh` and `trust totp enroll`
+read them from the terminal (echo off) or stdin, as `trust unlock` does;
+`--code` is refused with a message.
 
 Long flags take one dash or two, and flags and arguments interleave. Exit
 codes (request run --wait, status, wait, exec): 0 ok, 1 the script failed,

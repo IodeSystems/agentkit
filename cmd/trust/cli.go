@@ -295,6 +295,7 @@ type askOpts struct {
 
 func (o *askOpts) flags(fs *flag.FlagSet) {
 	o.linkOpts.flags(fs)
+	o.linkOpts.envFlag(fs)
 	fs.BoolVar(&o.json, "json", false, "print JSON (the request's state and result) on stdout")
 }
 

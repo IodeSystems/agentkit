@@ -85,7 +85,7 @@ func startHolder(t *testing.T, slots Slots) *holder {
 }
 
 func TestASlotHeldByAnotherProcessIsNotTakenAndIsTakenOnceItsHolderLetsGo(t *testing.T) {
-	slots := Slots{Dir: t.TempDir(), N: 1, Poll: time.Millisecond}
+	slots := Slots{Dir: slotDir(t), N: 1, Poll: time.Millisecond}
 	h := startHolder(t, slots)
 	if _, ok, err := slots.TryAcquire(Holder{PID: os.Getpid()}); err != nil || ok {
 		t.Fatalf("took the slot another process holds: ok=%v err=%v", ok, err)
@@ -114,7 +114,7 @@ func TestASlotHeldByAnotherProcessIsNotTakenAndIsTakenOnceItsHolderLetsGo(t *tes
 }
 
 func TestADeadHolderFreesItsSlotWithNoCleanup(t *testing.T) {
-	slots := Slots{Dir: t.TempDir(), N: 1}
+	slots := Slots{Dir: slotDir(t), N: 1}
 	h := startHolder(t, slots)
 	// SIGKILL: the holder runs no code at all, so only the kernel's drop
 	// of the flock with its last fd can free the slot.
@@ -130,7 +130,7 @@ func TestADeadHolderFreesItsSlotWithNoCleanup(t *testing.T) {
 }
 
 func TestTheSecondSlotIsTakenWhenTheFirstIsHeld(t *testing.T) {
-	slots := Slots{Dir: t.TempDir(), N: 2}
+	slots := Slots{Dir: slotDir(t), N: 2}
 	startHolder(t, slots)
 	s, ok, err := slots.TryAcquire(Holder{PID: os.Getpid()})
 	if err != nil || !ok || s.Index != 1 {
@@ -143,7 +143,7 @@ func TestTheSecondSlotIsTakenWhenTheFirstIsHeld(t *testing.T) {
 }
 
 func TestStatusListsTheHoldersPidCwdCommandAndStartAndNotPastHolders(t *testing.T) {
-	slots := Slots{Dir: t.TempDir(), N: 3}
+	slots := Slots{Dir: slotDir(t), N: 3}
 	h := startHolder(t, slots)
 	// A past holder's record stays in its file: it must not be listed.
 	past, _, err := slots.TryAcquire(Holder{PID: 999999, Cwd: "/past", Argv: []string{"gone"}, Start: time.Now()})
@@ -172,7 +172,7 @@ func TestStatusListsTheHoldersPidCwdCommandAndStartAndNotPastHolders(t *testing.
 func TestAWaiterSaysItIsWaitingOnceNotEveryPoll(t *testing.T) {
 	var rounds atomic.Int32
 	enough := make(chan struct{})
-	slots := Slots{Dir: t.TempDir(), N: 1, Poll: time.Millisecond}
+	slots := Slots{Dir: slotDir(t), N: 1, Poll: time.Millisecond}
 	slots.onTry = func() {
 		if rounds.Add(1) == 5 {
 			close(enough)
@@ -205,7 +205,7 @@ func TestAWaiterSaysItIsWaitingOnceNotEveryPoll(t *testing.T) {
 }
 
 func TestAWaiterGivesUpWhenItIsCanceled(t *testing.T) {
-	slots := Slots{Dir: t.TempDir(), N: 1, Poll: time.Millisecond}
+	slots := Slots{Dir: slotDir(t), N: 1, Poll: time.Millisecond}
 	startHolder(t, slots)
 	stop := make(chan struct{})
 	close(stop)
@@ -562,5 +562,52 @@ func TestAMissingReplaceTargetIsNamedBeforeTheBoxStarts(t *testing.T) {
 	want := filepath.Join(filepath.Dir(tree), "gone")
 	if code != exitNeverRan || !strings.Contains(errb.String(), "../gone") || !strings.Contains(errb.String(), want) {
 		t.Fatalf("exit %d, stderr %s", code, errb.String())
+	}
+}
+
+// slotDir is a private temp dir (t.TempDir is 0775 under a 002 umask,
+// which the slot dir check refuses).
+func slotDir(t *testing.T) string {
+	d := t.TempDir()
+	os.Chmod(d, 0o700)
+	return d
+}
+
+// The GO prefix passed GOOGLE_API_KEY into the box; the Go variables are
+// passed by name now (secreview-3).
+func TestTheEnvAllowlistPassesGoVariablesByNameNotByPrefix(t *testing.T) {
+	got := boxEnv([]string{"GOOGLE_API_KEY=AIzaSECRET", "GOOGLE_APPLICATION_CREDENTIALS=/sa.json", "GODADDY_API_SECRET=x", "GOAUTH=netrc",
+		"GOFLAGS=-race", "GOCACHE=/c", "CGO_ENABLED=0", "CGO_SECRET=y"}, nil, 0, false)
+	if !slices.Equal(got, []string{"GOFLAGS=-race", "GOCACHE=/c", "CGO_ENABLED=0"}) {
+		t.Fatalf("%q", got)
+	}
+}
+
+// A slot dir another user made first (the temp-dir fallback), or one
+// others can write, is refused; a planted symlink slot file is never
+// followed (it was truncated).
+func TestTheSlotDirMustBePrivateAndSlotFilesAreNeverFollowed(t *testing.T) {
+	open := t.TempDir()
+	os.Chmod(open, 0o777)
+	if _, _, err := (Slots{Dir: open, N: 1}).TryAcquire(Holder{}); err == nil || !strings.Contains(err.Error(), "not 0700") {
+		t.Fatalf("a 0777 slot dir: %v", err)
+	}
+	if _, err := (Slots{Dir: open, N: 1}).Status(); err == nil {
+		t.Fatal("Status read an open slot dir")
+	}
+	dir := slotDir(t)
+	victim := filepath.Join(t.TempDir(), "precious")
+	os.WriteFile(victim, []byte("keep me"), 0o600)
+	os.Symlink(victim, filepath.Join(dir, "slot-0"))
+	if _, _, err := (Slots{Dir: dir, N: 1}).TryAcquire(Holder{PID: 1}); err == nil {
+		t.Fatal("a symlinked slot file was opened")
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "keep me" {
+		t.Fatalf("the symlink's target was written: %q", b)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	os.Symlink(dir, link)
+	if _, _, err := (Slots{Dir: link, N: 1}).TryAcquire(Holder{}); err == nil {
+		t.Fatal("a symlinked slot dir was used")
 	}
 }

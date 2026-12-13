@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -174,25 +176,139 @@ func TestATOTPCodeIsAcceptedOncePerStep(t *testing.T) {
 func TestTheLimiterLocksOutAfterFailuresAndReopensAfterTheLockout(t *testing.T) {
 	c := &clock{t: time.Unix(1_800_000_000, 0)}
 	l := &Limiter{Max: 3, Window: time.Minute, Lockout: 10 * time.Minute, Now: c.now}
-	l.Fail()
-	l.Fail()
-	c.add(2 * time.Minute) // both out of the window
-	l.Fail()
-	if err := l.Allow(); err != nil {
-		t.Fatal("failures outside the window counted:", err)
+	fail := func() {
+		t.Helper()
+		a, err := l.Allow()
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.Fail()
 	}
-	l.Fail()
-	l.Fail()
-	if err := l.Allow(); !errors.Is(err, ErrLockedOut) {
+	fail()
+	fail()
+	c.add(2 * time.Minute) // both out of the window
+	fail()
+	if a, err := l.Allow(); err != nil {
+		t.Fatal("failures outside the window counted:", err)
+	} else {
+		a.Release()
+	}
+	fail()
+	fail()
+	if _, err := l.Allow(); !errors.Is(err, ErrLockedOut) {
 		t.Fatal(err)
 	}
 	c.add(9 * time.Minute)
-	if err := l.Allow(); !errors.Is(err, ErrLockedOut) {
+	if _, err := l.Allow(); !errors.Is(err, ErrLockedOut) {
 		t.Fatal("reopened early")
 	}
 	c.add(2 * time.Minute)
-	if err := l.Allow(); err != nil {
+	if _, err := l.Allow(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAnAttemptInFlightCountsAsAFailureSoConcurrentGuessesCannotOutrunTheLockout(t *testing.T) {
+	l := &Limiter{Max: 5}
+	var held []*Attempt
+	for range 5 {
+		a, err := l.Allow()
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, a)
+	}
+	if _, err := l.Allow(); !errors.Is(err, ErrLockedOut) {
+		t.Fatalf("a 6th attempt while 5 are in flight: %v", err)
+	}
+	held[0].Release()
+	held[0].Fail() // settled already: no effect
+	a, err := l.Allow()
+	if err != nil {
+		t.Fatal("a released slot was not freed:", err)
+	}
+	a.Release()
+	for _, a := range held[1:] {
+		a.Release()
+	}
+}
+
+// 200 concurrent wrong passphrases: at most Max reach the KDF. Before the
+// reservation every one of them did (secreview-3 H2).
+func TestTwoHundredConcurrentUnlocksReachTheKDFAtMostLimitTimes(t *testing.T) {
+	vp := filepath.Join(t.TempDir(), "vault")
+	v, err := CreateVault(vp, []byte("correct horse"), testIter, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+	ag := &Agent{VaultPath: vp}
+	var guesses, other atomic.Int64
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 200 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			switch err := ag.Unlock([]byte("wrong guess"), "", [32]byte{1}); {
+			case errors.Is(err, ErrBadPassphrase):
+				guesses.Add(1)
+			case errors.Is(err, ErrLockedOut):
+			default:
+				other.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if g := guesses.Load(); g > 5 || g == 0 {
+		t.Fatalf("%d passphrase guesses reached the KDF (limit 5)", g)
+	}
+	if other.Load() != 0 {
+		t.Fatalf("%d unexpected errors", other.Load())
+	}
+	if err := ag.Unlock([]byte("correct horse"), "", [32]byte{1}); !errors.Is(err, ErrLockedOut) {
+		t.Fatalf("after the lockout, the right passphrase: %v", err)
+	}
+}
+
+// The same for approval codes: 200 concurrent codes, at most Max checked.
+func TestTwoHundredConcurrentApprovalCodesAreCheckedAtMostLimitTimes(t *testing.T) {
+	vp := filepath.Join(t.TempDir(), "vault")
+	v, err := CreateVault(vp, []byte("correct horse"), testIter, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := NewTOTPSeed()
+	v.Update(func(d *VaultData) error { d.TOTP = &TOTPState{Seed: seed}; return nil })
+	v.Close()
+	ag := &Agent{VaultPath: vp}
+	if err := ag.Unlock([]byte("correct horse"), TOTPCode(seed, time.Now()), [32]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	good := TOTPCode(seed, time.Now())
+	bad := "000000"
+	if bad == good {
+		bad = "000001"
+	}
+	var checked atomic.Int64
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 200 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if _, err := ag.fresh(bad); errors.Is(err, ErrBadCode) || errors.Is(err, ErrCodeReplayed) {
+				checked.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if c := checked.Load(); c > 5 || c == 0 {
+		t.Fatalf("%d codes checked against the seed (limit 5)", c)
 	}
 }
 

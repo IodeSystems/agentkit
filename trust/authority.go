@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -56,7 +57,7 @@ type Authority struct {
 	now func() time.Time
 
 	mu      sync.Mutex
-	changed map[string]chan struct{}
+	changed map[string]*watchEntry
 }
 
 // NewAuthority refuses a Hooks with any interface nil: "all of the trust
@@ -76,7 +77,7 @@ func NewAuthority(h Hooks) (*Authority, error) {
 	if err := checkKey("NewAuthority", h.SigningPub, h.Keys.Signer()); err != nil {
 		return nil, err
 	}
-	a := &Authority{h: h, now: h.Clock, changed: map[string]chan struct{}{}}
+	a := &Authority{h: h, now: h.Clock, changed: map[string]*watchEntry{}}
 	if a.now == nil {
 		a.now = time.Now
 	}
@@ -111,24 +112,60 @@ func (a *Authority) url(id string) string {
 
 // ── waking waiters ──
 
-func (a *Authority) watch(id string) <-chan struct{} {
+// MaxWatched bounds the requests with a waiter at once. Each Wait holds
+// an entry only while it waits, and only for a request that exists (it
+// reads the request before it watches): before, a Wait on any made-up id
+// left a channel in the map for good, so a requester could grow it
+// without bound.
+const MaxWatched = 4096
+
+type watchEntry struct {
+	ch chan struct{}
+	n  int // waiters holding it
+}
+
+// watch is a channel closed at id's next change, and the release every
+// caller defers: the entry goes when its last waiter does.
+func (a *Authority) watch(id string) (<-chan struct{}, func(), error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	c, ok := a.changed[id]
+	e, ok := a.changed[id]
 	if !ok {
-		c = make(chan struct{})
-		a.changed[id] = c
+		if len(a.changed) >= MaxWatched {
+			return nil, nil, fmt.Errorf("%w: %d requests are being waited on", ErrTooMany, len(a.changed))
+		}
+		e = &watchEntry{ch: make(chan struct{})}
+		a.changed[id] = e
 	}
-	return c
+	e.n++
+	ch := e.ch
+	var once sync.Once
+	return ch, func() {
+		once.Do(func() {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			e.n--
+			if cur, ok := a.changed[id]; ok && cur == e && e.n <= 0 {
+				delete(a.changed, id)
+			}
+		})
+	}, nil
 }
 
 func (a *Authority) signal(id string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if c, ok := a.changed[id]; ok {
-		close(c)
+	if e, ok := a.changed[id]; ok {
+		close(e.ch)
 		delete(a.changed, id)
 	}
+}
+
+// watched is how many requests have a waiter (tests).
+func (a *Authority) watched() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.changed)
 }
 
 func (a *Authority) audit(ctx context.Context, r Request, action string, d *Decision) {
@@ -499,7 +536,18 @@ func (a *Authority) decide(ctx context.Context, id string, d Decision, action st
 		case KindEnroll, KindReplace:
 			rec := *out.Enroll
 			rec.Enrolled, rec.Owner = a.now(), false
+			// Put is the compare-and-swap (PutConflict under the Hosts'
+			// lock): a racing approval that took a name, an alias or the
+			// key since checkEnroll is refused here, and the request then
+			// says so rather than "claimed" (enrolled).
 			if err := a.h.Hosts.Put(ctx, rec); err != nil {
+				_ = a.h.Store.Update(ctx, id, func(r *Request) error {
+					r.State, r.Ended = StateError, a.now()
+					r.Result = &LiftResult{ExitCode: -1, Error: "not enrolled: " + err.Error()}
+					return nil
+				})
+				a.signal(id)
+				a.audit(ctx, out, "enroll_refused", &Decision{Reason: err.Error()})
 				return fmt.Errorf("trust: storing the host: %w", err)
 			}
 			a.audit(ctx, out, "enrolled", nil)
@@ -721,10 +769,19 @@ func (a *Authority) Wait(ctx context.Context, who Requester, id string, from Sta
 	}
 	t := time.NewTimer(within)
 	defer t.Stop()
+	// The request is read before anything is watched: an id that is not
+	// there (or not who's) costs no entry.
+	if r, err := a.Status(ctx, who, id); err != nil || r.State != from {
+		return r, err
+	}
 	for {
-		ch := a.watch(id)
+		ch, release, err := a.watch(id)
+		if err != nil {
+			return Request{}, err
+		}
 		r, err := a.Status(ctx, who, id)
 		if err != nil || r.State != from {
+			release()
 			return r, err
 		}
 		// Wake at the request's own deadline too, so an expiry is seen.
@@ -748,6 +805,7 @@ func (a *Authority) Wait(ctx context.Context, who Requester, id string, from Sta
 		if dt != nil {
 			dt.Stop()
 		}
+		release()
 		if done || err != nil {
 			return r, err
 		}
@@ -1048,7 +1106,7 @@ func (a *Authority) Enroll(ctx context.Context, linkPub [32]byte, name string, n
 		return Request{}, fmt.Errorf("%w: at most %d more names", ErrInvalid, MaxCtxHosts)
 	}
 	for _, n := range names {
-		if !ValidHostName(n) || !HostNameRE.MatchString(n) || n == name {
+		if !ValidHostName(n) || !HostNameRE.MatchString(n) || strings.EqualFold(n, name) {
 			return Request{}, fmt.Errorf("%w: host name %q", ErrInvalid, n)
 		}
 	}

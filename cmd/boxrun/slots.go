@@ -82,7 +82,12 @@ func (s *Slot) Release() error {
 // defaultSlotDir is $XDG_RUNTIME_DIR/boxrun: per user, on a tmpfs, gone at
 // logout, so slot files never outlive the sessions that could hold them.
 // Without XDG_RUNTIME_DIR (a bare cron job) it is a per-uid directory
-// under the temp dir, which every process of that uid still agrees on.
+// under the temp dir, which every process of that uid still agrees on,
+// and which any other user can create first: so whichever it is, check
+// refuses a directory that is not this user's own, 0700, and no symlink
+// (privateDir), and slot files are opened O_NOFOLLOW. Before, a slot-0
+// another user planted as a symlink was followed and TRUNCATED by the
+// next boxrun (writeHolder): any file of the victim's, emptied.
 func defaultSlotDir(getenv func(string) string) string {
 	if d := getenv("XDG_RUNTIME_DIR"); d != "" {
 		return filepath.Join(d, "boxrun")
@@ -96,7 +101,29 @@ func (s Slots) check() error {
 	if s.N < 1 {
 		return fmt.Errorf("boxrun: %d slots: need at least 1", s.N)
 	}
-	return os.MkdirAll(s.Dir, 0o700)
+	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
+		return err
+	}
+	return privateDir(s.Dir)
+}
+
+// privateDir refuses dir unless it is a directory (Lstat: not a
+// symlink), owned by this uid, mode 0700.
+func privateDir(dir string) error {
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	switch {
+	case fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir():
+		return fmt.Errorf("boxrun: slot dir %s: not a directory (a symlink?)", dir)
+	case !ok || int(st.Uid) != os.Getuid():
+		return fmt.Errorf("boxrun: slot dir %s: not owned by uid %d", dir, os.Getuid())
+	case fi.Mode().Perm() != 0o700:
+		return fmt.Errorf("boxrun: slot dir %s: mode %v, not 0700 (another user could plant slot files)", dir, fi.Mode().Perm())
+	}
+	return nil
 }
 
 // TryAcquire takes the first free slot without waiting; ok is false when
@@ -106,7 +133,7 @@ func (s Slots) TryAcquire(h Holder) (slot *Slot, ok bool, err error) {
 		return nil, false, err
 	}
 	for i := 0; i < s.N; i++ {
-		f, err := os.OpenFile(s.path(i), os.O_RDWR|os.O_CREATE|syscall.O_CLOEXEC, 0o600)
+		f, err := os.OpenFile(s.path(i), os.O_RDWR|os.O_CREATE|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0o600)
 		if err != nil {
 			return nil, false, err
 		}
@@ -172,8 +199,14 @@ func (s Slots) Acquire(h Holder, waitMsg io.Writer, done <-chan struct{}) (*Slot
 // write) is listed with its index only.
 func (s Slots) Status() ([]Holder, error) {
 	var out []Holder
+	if _, err := os.Lstat(s.Dir); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err := privateDir(s.Dir); err != nil {
+		return nil, err
+	}
 	for i := 0; i < s.N; i++ {
-		f, err := os.OpenFile(s.path(i), os.O_RDONLY|syscall.O_CLOEXEC, 0)
+		f, err := os.OpenFile(s.path(i), os.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}

@@ -10,6 +10,8 @@ import (
 	"context"
 	"crypto"
 	"crypto/ed25519"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/iodesystems/agentkit/securelink"
@@ -66,16 +68,55 @@ type HostRecord struct {
 func (h HostRecord) Fingerprint() string { return securelink.Fingerprint(h.Pub[:]) }
 
 // answersTo reports whether a run grant for host name is this host's.
+// Host names compare case-insensitively (RFC 4343): HZ and hz are one
+// name, so one host holds both or neither.
 func (h HostRecord) answersTo(name string) bool {
-	if name == h.Name {
+	if strings.EqualFold(name, h.Name) {
 		return true
 	}
 	for _, n := range h.Names {
-		if n == name {
+		if strings.EqualFold(n, name) {
 			return true
 		}
 	}
 	return false
+}
+
+// PutConflict is the check every Hosts.Put runs under its own lock, in the
+// same critical section as the write: whether h may be stored beside all
+// (the hosts stored now). A key held by another name, a name or alias
+// another host answers to (case-insensitively), or a replacement whose
+// name's current key is no longer h.Previous (or an enrollment, Previous
+// "", of a name held already) is ErrConflict. The Authority checks all of
+// this at approval too, but two approvals racing both pass that check:
+// only the store, holding its lock, can make the check and the write one
+// step.
+func PutConflict(all []HostRecord, h HostRecord) error {
+	var cur *HostRecord
+	for i := range all {
+		o := all[i]
+		if strings.EqualFold(o.Name, h.Name) {
+			cur = &all[i]
+			continue
+		}
+		if o.Pub == h.Pub {
+			return fmt.Errorf("%w: this key is enrolled already, as %s", ErrConflict, o.Name)
+		}
+		for _, n := range append([]string{h.Name}, h.Names...) {
+			if o.answersTo(n) {
+				return fmt.Errorf("%w: the name %s is held by host %s", ErrConflict, n, o.Name)
+			}
+		}
+	}
+	switch {
+	case h.Previous == "" && cur != nil:
+		return fmt.Errorf("%w: %s is enrolled already; a new key is a replacement", ErrConflict, h.Name)
+	case h.Previous != "" && cur == nil:
+		return fmt.Errorf("%w: %s is not enrolled now: nothing to replace", ErrConflict, h.Name)
+	case h.Previous != "" && cur.Fingerprint() != h.Previous:
+		return fmt.Errorf("%w: %s's key is %s now, not %s: this replacement is stale", ErrConflict, h.Name, cur.Fingerprint(), h.Previous)
+	}
+	return nil
 }
 
 // Hosts only stores and looks up. Enrollment and replacement are requests
@@ -88,7 +129,11 @@ type Hosts interface {
 	// Names), or ErrUnknown: a name is held by one host, and a new key or
 	// new names for it are a replacement.
 	LookupName(ctx context.Context, name string) (HostRecord, error)
-	// Put stores h under h.Name, replacing that name's key if it had one.
+	// Put stores h under h.Name (replacing that name's record when
+	// h.Previous names its current key's fingerprint), as a
+	// compare-and-swap: it must run PutConflict(all, h) under the same
+	// lock as the write and store nothing when it refuses. MemHosts and
+	// the local agent's vault do.
 	Put(ctx context.Context, h HostRecord) error
 }
 

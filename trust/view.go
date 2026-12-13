@@ -43,6 +43,10 @@ type View struct {
 	Box    string   `json:"box,omitempty"`
 	For    string   `json:"for,omitempty"`
 	Diff   []Change `json:"diff,omitempty"`
+	// Asked is what a decision may narrow, each with its Kind and Ask
+	// (a permit's path and ttl, a grant's diff and ttl): `trust decide
+	// --narrow D=V` restates the one it narrows from here.
+	Asked []Change `json:"asked,omitempty"`
 	// Askers names every requester merged into a run request.
 	Askers []string `json:"askers,omitempty"`
 	// Enroll is an enrollment's or replacement's host, its names first
@@ -101,6 +105,7 @@ func ViewOf(r Request, url string) View {
 			v.Decision = "resubmit"
 		}
 	}
+	v.Asked = r.asked()
 	for _, a := range r.Askers {
 		v.Askers = append(v.Askers, a.Requester.Label())
 	}

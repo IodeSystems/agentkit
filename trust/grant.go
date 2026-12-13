@@ -85,6 +85,60 @@ func (g RunGrant) Canonical() []byte {
 	return bytes.TrimSuffix(b.Bytes(), []byte("\n"))
 }
 
+// A run's secret NAMES are environment variable names: `trust exec` sets
+// each one in the script's environment, as root's child, before bash
+// starts. So a name is also a lever on what runs: BASH_ENV names a file
+// bash sources before the approved script, LD_PRELOAD a library every
+// program loads, PATH which `ls` it is, GCONV_PATH a module glibc loads
+// on iconv. A person approving "secret BASH_ENV" approves code the script
+// never shows. The names below are refused as secret names, at the ask
+// (CheckRunFields, so the grant cannot be signed with one), in every
+// grant a target parses (ParseRunGrant, so a grant another trust signed
+// is refused too) and again in exec just before it runs: the exact names
+// of the loaders, shells and interpreters that read code or search paths
+// from the environment, every name exec's clean environment sets itself
+// (PATH HOME USER LOGNAME SHELL LANG TRUST_GRANT), and the prefixes of
+// whole families (LD_ BASH_ LC_ TRUST_ ...). The list errs long: a
+// secret can always be renamed, and a name that cannot change what runs
+// is all a secret needs.
+var reservedEnvNames = map[string]bool{
+	// exec's own environment (cleanEnv)
+	"PATH": true, "HOME": true, "USER": true, "LOGNAME": true, "SHELL": true, "LANG": true,
+	// shells
+	"ENV": true, "IFS": true, "PS1": true, "PS2": true, "PS4": true, "SHELLOPTS": true, "BASHOPTS": true,
+	"GLOBIGNORE": true, "CDPATH": true, "PROMPT_COMMAND": true, "TMPDIR": true, "PWD": true, "OLDPWD": true, "SHLVL": true,
+	// the C library and the resolver
+	"GCONV_PATH": true, "NLSPATH": true, "LOCPATH": true, "HOSTALIASES": true, "RESOLV_HOST_CONF": true,
+	"MALLOC_CHECK_": true, "MALLOC_PERTURB_": true, "LANGUAGE": true, "TZDIR": true,
+	// interpreters
+	"PYTHONPATH": true, "PYTHONSTARTUP": true, "PYTHONHOME": true, "PERL5LIB": true, "PERL5OPT": true, "PERLLIB": true,
+	"RUBYOPT": true, "RUBYLIB": true, "NODE_OPTIONS": true, "NODE_PATH": true, "JAVA_TOOL_OPTIONS": true, "_JAVA_OPTIONS": true,
+	// git runs these
+	"GIT_SSH": true, "GIT_SSH_COMMAND": true, "GIT_EXEC_PATH": true, "GIT_CONFIG_GLOBAL": true, "GIT_CONFIG_SYSTEM": true,
+	"EDITOR": true, "VISUAL": true, "PAGER": true,
+}
+
+// reservedEnvPrefixes are whole families: the dynamic loader (LD_, and
+// DYLD_ on macOS), bash (BASH_ENV, BASH_FUNC_x%%), the locale (LC_ALL
+// overrides LANG), glibc's tunables, sudo's, trust's own and websign's,
+// and the interpreters' option families.
+var reservedEnvPrefixes = []string{"LD_", "DYLD_", "BASH_", "LC_", "GLIBC_", "SUDO_", "TRUST_", "WEBSIGN_", "PYTHON", "PERL5", "RUBY"}
+
+// ReservedEnvName reports whether name may not be a run's secret name
+// (see reservedEnvNames): it would set a variable that changes what the
+// run executes or overrides exec's own environment.
+func ReservedEnvName(name string) bool {
+	if reservedEnvNames[name] {
+		return true
+	}
+	for _, p := range reservedEnvPrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
 // CheckRunFields checks what a run request (and so its grant) may contain.
 func CheckRunFields(script, host, runAs string, args, secrets []string) error {
 	switch {
@@ -110,6 +164,9 @@ func CheckRunFields(script, host, runAs string, args, secrets []string) error {
 	for _, s := range secrets {
 		if !SecretNameRE.MatchString(s) || seen[s] {
 			return fmt.Errorf("secret %q: an environment variable name (A-Z, 0-9, _), once each", s)
+		}
+		if ReservedEnvName(s) {
+			return fmt.Errorf("secret %q: a reserved environment variable (a loader, shell or interpreter setting, or one trust exec sets): rename the secret", s)
 		}
 		seen[s] = true
 	}
