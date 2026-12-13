@@ -20,7 +20,17 @@ package fleet
 // no Job or Lookup on them either: those go through a handle Open gives).
 // There is no box transfer between managers. A manager restarted with
 // the SAME Instance (dun persists one) gets its boxes back: they are its
-// instance's, for as long as the host's orphan bound keeps them.
+// instance's, for as long as the host's orphan bound keeps them. A new
+// session is never last-one-wins over a LIVE one: two Manager processes
+// claiming one Instance meet here, so welcome pings the old session first
+// and refuses the new one while the old answers (welcome).
+//
+// A manager's session ends one of two ways, and the member does not need
+// to be told which: member.bye first (the manager's Close: "stop and
+// release") releases that instance's boxes; no bye (its Detach, a crash)
+// leaves them, as the links ending DROP every handle the manager held:
+// the host's orphan timer starts, and a box without Spec.Reattach has its
+// jobs killed (isolation's "Drop and close"). A detach is never a release.
 //
 // Host-wide acts are a per-link grant, ManagerLink.HostAdmin: draining the
 // whole machine, reading and clearing every taint, re-running probes, the
@@ -139,6 +149,10 @@ type MemberConfig struct {
 	// Logf reports what the member does (dial errors, a refusal, a
 	// replaced session); nil is silent.
 	Logf func(format string, args ...any)
+	// PingTimeout bounds member.welcome's ping of a live session to the
+	// same (key, instance) before a new one may replace it (welcome).
+	// 0 = 10 s.
+	PingTimeout time.Duration
 }
 
 // ManagerDecides is a fleet member's Authorizer: every call reaches the
@@ -877,10 +891,14 @@ func (m *Member) hello(ctx context.Context, ms *msession) error {
 	return nil
 }
 
-// welcome is member.welcome: ms's instance, once. A live session to the
-// same (key, instance) is the one this replaces: the manager has no live
-// session for it (a restarted manager with the same Instance, or a
-// session it found dead), so it is closed, and its boxes are this one's.
+// welcome is member.welcome: ms's instance, once. A session to the same
+// (key, instance) still here is pinged first (member.ping to its
+// manager): one that answers is a LIVE claimant of that Instance (two
+// Manager processes given one, or a duplicate this manager did not
+// catch), so the new session is refused and the old keeps its boxes;
+// only a dead one (no answer within PingTimeout, no transport attached,
+// or an answer that it was replaced) is closed, and its boxes are this
+// one's (member.replace). Never last-one-wins.
 func (m *Member) welcome(ms *msession, w memberWelcome) error {
 	if w.Instance == "" {
 		return errors.New("fleet: member.welcome names no instance")
@@ -893,13 +911,21 @@ func (m *Member) welcome(ms *msession, w memberWelcome) error {
 		}
 		return fmt.Errorf("%w: member.welcome again, for another instance", isolation.ErrDenied)
 	}
-	ms.instance = w.Instance
 	var old []*msession
 	for _, o := range m.sessions {
-		if o.l.key == ms.l.key && o.instance == ms.instance {
+		if o.l.key == ms.l.key && o.instance == w.Instance {
 			old = append(old, o)
 		}
 	}
+	m.mu.Unlock()
+	for _, o := range old {
+		if m.answers(o) {
+			m.logf("fleet member: member.refuse: a new session to %s claims instance %s, whose session here still answers member.ping", ms.l.id.ID, w.Instance)
+			return fmt.Errorf("%w: instance %s has a live session on this member (it answers member.ping): refused, not replaced", isolation.ErrDenied, w.Instance)
+		}
+	}
+	m.mu.Lock()
+	ms.instance = w.Instance
 	ms.live = true
 	m.sessions = append(m.sessions, ms)
 	close(m.ready)
@@ -914,6 +940,22 @@ func (m *Member) welcome(ms *msession, w memberWelcome) error {
 		o.s.Close(errors.New("fleet: replaced by a new session to the same manager instance"))
 	}
 	return nil
+}
+
+// answers reports whether o's manager answers member.ping now: a session
+// with no transport attached does not (it cannot), nor does one whose
+// manager says it was replaced or closed (an error reply).
+func (m *Member) answers(o *msession) bool {
+	if !o.s.Attached() {
+		return false
+	}
+	t := m.cfg.PingTimeout
+	if t <= 0 {
+		t = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), t)
+	defer cancel()
+	return o.peer.Call(ctx, "member.ping", struct{}{}, nil) == nil
 }
 
 // calls is the manager's fleet calls on ms (ServeHostConfig.Calls).

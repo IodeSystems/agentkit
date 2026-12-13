@@ -125,8 +125,7 @@ func TestEveryUnbuiltSpecFieldIsRefusedBeforeAProbe(t *testing.T) {
 	}
 	defer h.Close()
 	for field, spec := range map[string]Spec{
-		"Reattach": {Reattach: true},
-		"Target":   {Target: "pool:gpu"},
+		"Target": {Target: "pool:gpu"},
 	} {
 		spec.Kind = Kind("no-such-kind") // a probe would fail differently
 		if _, err := h.Resolve(t.Context(), spec); !errors.Is(err, ErrNotImplemented) || !strings.Contains(err.Error(), field) {

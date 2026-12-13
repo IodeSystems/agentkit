@@ -226,7 +226,14 @@ func (f *fixture) dial(ctx context.Context, _ string) (net.Conn, error) {
 // new listener the members' dials now reach.
 func (f *fixture) restart(instance string) *Manager {
 	f.t.Helper()
-	f.manager().crash()
+	return f.successor(instance, (*Manager).crash)
+}
+
+// successor is restart with the old Manager ended by stop (crash, or a
+// Detach) before the new one starts.
+func (f *fixture) successor(instance string, stop func(*Manager)) *Manager {
+	f.t.Helper()
+	stop(f.manager())
 	cfg := f.cfg
 	ln := newPipeListener()
 	cfg.Listen, cfg.Instance = ln, instance

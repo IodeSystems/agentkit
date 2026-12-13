@@ -207,11 +207,24 @@ type Spec struct {
 	Reuse ReuseScope  `json:"reuse,omitempty"`
 	After AfterPolicy `json:"after,omitempty"`
 	// Reattach lets a NEW handle reattach the box's running jobs after its
-	// link dropped (dun's pty session), for as long as the Orphan timer
-	// lets the box wait. Default false (aw4): on the last handle's drop the
-	// jobs are killed and the box waits only for Release. Not built yet
-	// (design §8): true is ErrNotImplemented, since claiming it would
-	// promise a session survives what wave 2 may decide it does not.
+	// link DROPPED (dun's pty session), for as long as the Orphan timer
+	// lets the box wait (host.go, "Drop and close").
+	//
+	// A drop is a handle that was still open when the link it was served
+	// on ended (ServeHost: the client crashed, its transport went away for
+	// good, RemoteHost.Close, a fleet Manager's Detach); a close is the
+	// handle's own Box.Close (box.close on the wire). Only the LAST
+	// handle's going counts, and either way the box's orphan timer starts.
+	//
+	// Default false (aw4): when the last handle goes by a drop, every job
+	// in the box (its workspaces' included) is killed, Job on one of them
+	// is ErrGone, and the box waits only for Release (Apply or Discard) or
+	// its orphan timer; a main job killed so does not release the box.
+	// True: the jobs run on and their output goes on into each job's ring,
+	// so a new handle (Host.Open, the same owner rules) finds them in Jobs
+	// and Job replays from the ring (up to its size: RingStart). A close
+	// kills nothing with either value, as before Reattach existed: the
+	// caller said it is done with the handle, not with the box's work.
 	Reattach bool `json:"reattach,omitempty"`
 	// Target places the box explicitly: "pool:<name>" or "member:<id>"
 	// under a fleet (placement is bypassed, and a target that cannot take

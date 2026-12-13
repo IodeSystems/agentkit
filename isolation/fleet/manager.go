@@ -24,6 +24,17 @@ package fleet
 // one is kept and the new one is answered as a duplicate (member.refuse);
 // a dead one is closed (member.replace). A member's own boxes are what it
 // lists to this instance: they are adopted at hello, whatever the session.
+// The member applies the same rule across processes (member.go, welcome):
+// a second Manager PROCESS claiming a live one's Instance is refused there.
+//
+// Ending a Manager is one of two acts. Close is "stop and release": every
+// member is told member.bye and releases this instance's boxes. Detach is
+// "stop, keep the boxes" (a daemon's upgrade restart: SIGTERM, a clean
+// exit): no bye, the links close, and to each member that is the session
+// gone, as after a crash: the boxes are orphans on the member host's
+// orphan timer, the jobs of a box without Spec.Reattach are killed at that
+// drop (isolation's "Drop and close"), and a new Manager with the same
+// key and the same Instance within the orphan bound adopts them at hello.
 //
 // Admission before hello is bounded (Config.MaxPending, and per source
 // address MaxPendingPerSource), and a Paired pool's key is checked in the
@@ -40,6 +51,9 @@ package fleet
 //	member.load       {"held"}: the slots the member's other sessions hold
 //	host.drained      {}: the member's last box is released after a drain
 //	host.preempt      {"deadline"}: the machine goes away at deadline
+//	member.ping       {} → {}: the member's liveness check of this session,
+//	                  before a second process's welcome with this Instance
+//	                  may replace it (member.go, welcome)
 //
 // (manager → member: every host.* call of isolation's, with "via",
 // host.drain, and the member.* calls of member.go: welcome, ping, redial,
@@ -454,6 +468,18 @@ func (m *Manager) serveMember(s *securelink.Session, stream io.ReadWriteCloser, 
 			}
 			m.preemptAt(mb, in.Deadline)
 			return nil, nil
+		},
+		"member.ping": func(context.Context, json.RawMessage) (any, error) {
+			// Live means this session is still this Manager's: one it
+			// replaced, or a closed Manager's, says so, and the member
+			// takes that as dead.
+			m.mu.Lock()
+			dead := mb.gone || m.closed
+			m.mu.Unlock()
+			if dead {
+				return nil, fmt.Errorf("fleet: this session is no longer the manager's: %w", isolation.ErrClosed)
+			}
+			return struct{}{}, nil
 		},
 		"member.load": func(ctx context.Context, raw json.RawMessage) (any, error) {
 			if !isClosed(enrolled) {
@@ -1524,14 +1550,41 @@ func (m *Manager) member(id string) *member {
 	return mb
 }
 
-// Close stops accepting members, tells each member this instance is done
-// (member.bye: the member releases this instance's boxes, discarding any
-// pushed tree, and their slots are free for its other sessions), and ends
-// every member link. A box's after-policy does not run for a Close: this
-// Manager is going away. A Manager that must get its boxes back after a
-// restart (the same Instance) is stopped without Close: its links drop,
-// and each member keeps the boxes per the host's orphan bound.
+// Close is "stop and release": it stops accepting members, tells each
+// member this instance is done (member.bye: the member releases this
+// instance's boxes, discarding any pushed tree, and their slots are free
+// for its other sessions), and ends every member link. A box's
+// after-policy does not run for a Close: this Manager is going away. A
+// Manager that must get its boxes back after a restart calls Detach.
 func (m *Manager) Close() error {
+	return m.end(context.Background(), true)
+}
+
+// Detach is "stop, keep the boxes": what a daemon calls on an upgrade
+// restart (SIGTERM, a clean exit), where Close is only for "stop and
+// release". It stops accepting members, closes every member link WITHOUT
+// member.bye, releasing no box, and ends the Manager (every Host call is
+// then ErrClosed, as after Close; Close after it does nothing).
+//
+// Each member takes it as that instance's session gone, the same as a
+// crash: its boxes become orphans on the member host's orphan timer
+// (Spec.Orphan, the host's default), and the jobs of a box without
+// Spec.Reattach are killed at that drop, if a caller still held the box
+// open (a handle Closed before is a close: isolation's "Drop and close").
+// A new Manager with the same key and the SAME Instance, within the
+// orphan bound, adopts them at hello as after a crash; the default
+// Instance is random per process, so persist it (Config.Instance) or the
+// successor is a stranger to them. No wire of its own: the absence of
+// member.bye is the whole message.
+//
+// ctx bounds the wait for the links' goroutines to end; the links are
+// closed whatever ctx does. It returns ctx's error if it ended first.
+func (m *Manager) Detach(ctx context.Context) error {
+	return m.end(ctx, false)
+}
+
+// end is Close (bye) and Detach (no bye).
+func (m *Manager) end(ctx context.Context, bye bool) error {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -1545,23 +1598,38 @@ func (m *Manager) Close() error {
 	if errors.Is(err, net.ErrClosed) {
 		err = nil
 	}
-	byeCtx, cancel := context.WithTimeout(context.Background(), max(m.memberTimeout(), byeTimeout))
-	var wg sync.WaitGroup
-	for _, mb := range ms {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_ = mb.rh.Peer().Call(byeCtx, "member.bye", struct{}{}, nil)
-		}()
+	if bye {
+		byeCtx, cancel := context.WithTimeout(ctx, max(m.memberTimeout(), byeTimeout))
+		var wg sync.WaitGroup
+		for _, mb := range ms {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = mb.rh.Peer().Call(byeCtx, "member.bye", struct{}{}, nil)
+			}()
+		}
+		wg.Wait()
+		cancel()
 	}
-	wg.Wait()
-	cancel()
 	m.stop()
+	why := errors.New("fleet: the manager closed")
+	if !bye {
+		why = errors.New("fleet: the manager detached (its boxes stay, for the same Instance)")
+	}
 	for _, mb := range ms {
 		_ = mb.rh.Close()
-		mb.sess.Close(errors.New("fleet: the manager closed"))
+		mb.sess.Close(why)
 	}
-	m.wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return errors.Join(err, ctx.Err())
+	}
 	return err
 }
 

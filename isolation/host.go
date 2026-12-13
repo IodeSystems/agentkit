@@ -5,7 +5,23 @@ package isolation
 // as the box lives, so it belongs in a process that outlives its clients:
 // dun runs it in dun-agent, a per-user service, never in dund, which
 // restarts (dun, 2026-12-12). A client is a handle (Acquire, Open); when a
-// box's last handle closes, its orphan timer starts, and Open stops it.
+// box's last handle goes, its orphan timer starts, and Open stops it.
+//
+// Drop and close (design §8, Spec.Reattach). A handle goes one of two
+// ways: CLOSED (Box.Close, box.close on the wire: the caller is done with
+// it) or DROPPED (it was still open when the link ServeHost served it on
+// ended: a client that crashed or went away, RemoteHost.Close, a fleet
+// Manager's Detach). Only the last handle's going decides anything:
+//
+//   - closed: the jobs run on (as before Reattach existed);
+//   - dropped, Spec.Reattach: the jobs run on, their output into each
+//     job's ring, for a new handle's Jobs and Job (replay from the ring);
+//   - dropped, no Reattach (the default, aw4's): every job in the box,
+//     its workspaces' too, is killed (dropKill); Job on one of them is
+//     ErrGone, a main job killed so does not release the box, and Open
+//     waits for the kill to finish, so a new handle sees it settled.
+//
+// The orphan timer starts in all three: Reattach never outlasts it.
 // When the host agent's process ends, every box ends with it: the links
 // close, each box agent reads EOF and exits, and its pid namespace takes
 // the rest. That is the fail-safe default; nothing outlives its host agent.
@@ -160,24 +176,19 @@ func unbuiltConfig(cfg LocalHostConfig) error {
 	return nil
 }
 
-// unbuiltSpec is the first v0.50 Spec field spec sets that is not built
-// yet, or a Reuse/After value that is not one. Reuse and After themselves
-// are fleet placement only (a LocalHost destroys every box), so their
-// valid values pass.
+// unbuiltSpec is a Spec value this host cannot take: an image by tag, a
+// Target (a LocalHost has no name yet), or a Reuse/After value that is
+// not one. Reuse and After themselves are fleet placement only (a
+// LocalHost destroys every box), so their valid values pass. Every v0.50
+// field is built (Reattach was the last: drop.go).
 func unbuiltSpec(spec Spec) error {
-	set := func(field, section string) error {
-		return fmt.Errorf("isolation: Spec.%s: %w (design %s)", field, ErrNotImplemented, section)
-	}
 	if spec.Image != "" {
 		// A tag is refused here, before any pick: docker.go.
 		if err := checkImageRef(spec.Image); err != nil {
 			return fmt.Errorf("isolation: Spec.Image: %w", err)
 		}
 	}
-	switch {
-	case spec.Reattach:
-		return set("Reattach", "§8")
-	case spec.Target != "":
+	if spec.Target != "" {
 		// A LocalHost has no name of its own to match yet.
 		return fmt.Errorf("isolation: Spec.Target %q: a local host takes only an untargeted box: %w (design §10b)", spec.Target, ErrNotImplemented)
 	}
@@ -456,6 +467,12 @@ type localBox struct {
 	mu      sync.Mutex
 	handles int
 	orphan  *time.Timer
+	// dropKill is the newest drop kill's (killDropped): closed when it is
+	// done; Open waits for it. gone is every job it killed, by
+	// goneKey(workspace, job): Job on one is ErrGone, and a main job's
+	// exit there does not release the box.
+	dropKill chan struct{}
+	gone     map[string]bool
 	// pushed is every tree pushed into the box or one of its workspaces,
 	// for Release's Apply.
 	pushed   map[TreeRef]bool
@@ -826,6 +843,11 @@ func (b *localBox) watch(ctx context.Context) {
 			return
 		}
 		b.h.event(Event{Kind: "job.main-exit", Access: &Access{Box: b.id}, Job: ev.Job})
+		if ev.Job != nil && b.goneErr("", ev.Job.ID) != nil {
+			// A drop killed it (Spec.Reattach off): the box waits for
+			// Release or its orphan timer, as a box with no main would.
+			return
+		}
 		b.mu.Lock()
 		pending := len(b.pushed) > 0
 		b.mu.Unlock()
@@ -906,16 +928,49 @@ func (h *LocalHost) Open(ctx context.Context, id string) (Box, error) {
 		b.orphan = nil
 	}
 	b.handles++
-	return &boxHandle{b: b, RemoteScope: b.scope}, nil
+	kill := b.dropKill
+	x := &boxHandle{b: b, RemoteScope: b.scope}
+	if kill != nil {
+		// A drop's kill still running: the new handle sees the jobs it
+		// ends ended, not running a moment longer. The handle is counted
+		// first, so no orphan timer fires meanwhile.
+		b.mu.Unlock()
+		select {
+		case <-kill:
+		case <-ctx.Done():
+			b.mu.Lock() // the handle is never handed out: uncount it
+			b.handles--
+			b.detachedLocked(false)
+			return nil, ctx.Err()
+		}
+		b.mu.Lock()
+	}
+	return x, nil
 }
 
-// detach is a handle's Close: the last one starts the orphan timer.
-func (b *localBox) detach() {
+// detach is a handle going: closed (dropped false) or dropped with its
+// link (host.go's "Drop and close"). The last one starts the orphan
+// timer, and a drop of the last one of a box without Spec.Reattach kills
+// its jobs.
+func (b *localBox) detach(dropped bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.handles--
+	b.detachedLocked(dropped)
+}
+
+// detachedLocked is detach's work once the count went down (b.mu held).
+func (b *localBox) detachedLocked(dropped bool) {
 	if b.handles > 0 || b.released {
 		return
+	}
+	if dropped && !b.spec.Reattach {
+		done := make(chan struct{})
+		b.dropKill = done
+		go func() {
+			defer close(done)
+			b.killDropped()
+		}()
 	}
 	d := b.spec.Orphan
 	if d == 0 {
@@ -1295,10 +1350,26 @@ func (x *boxHandle) Usage(ctx context.Context) (Usage, error) {
 }
 
 // Close detaches this handle; the box lives on (its orphan timer starts
-// when it was the last).
+// when it was the last). It is a close, never a drop: the jobs run on.
 func (x *boxHandle) Close() error {
-	x.once.Do(x.b.detach)
+	x.once.Do(func() { x.b.detach(false) })
 	return nil
+}
+
+// dropLink is ServeHost's when the link this handle was served on ended
+// with it open: a drop (host.go's "Drop and close").
+func (x *boxHandle) dropLink() {
+	x.once.Do(func() { x.b.detach(true) })
+}
+
+// Job is ErrGone for a job a drop killed (Spec.Reattach off): the design's
+// word for it, so a new handle tells "killed when the link dropped" from
+// "no such job".
+func (x *boxHandle) Job(ctx context.Context, id string, from int64, out io.Writer) (Process, error) {
+	if err := x.b.goneErr("", id); err != nil {
+		return nil, err
+	}
+	return x.RemoteScope.Job(ctx, id, from, out)
 }
 
 var _ Box = (*boxHandle)(nil)

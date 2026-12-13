@@ -174,7 +174,9 @@ func TestAnInProcessRedialKeepsTheBoxValueAndItsMainJob(t *testing.T) {
 	l := serveHostLink(t, h)
 	reconnected := make(chan struct{}, 1)
 	rh := remoteHost(t, l, RemoteHostOptions{As: "session-a", OnReconnect: func() { reconnected <- struct{}{} }})
-	b, _, err := rh.Acquire(t.Context(), boxSpec)
+	spec := boxSpec
+	spec.Reattach = true // a drop, not a close: dun's session box opts in (drop.go)
+	b, _, err := rh.Acquire(t.Context(), spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,6 +218,7 @@ func TestANewClientRecoversTheBoxByLabelsOverTheLink(t *testing.T) {
 	old := remoteHost(t, l, RemoteHostOptions{As: "session-a"})
 	spec := boxSpec
 	spec.Labels = map[string]string{"session": "s-42"}
+	spec.Reattach = true // old.Close ends the link: a drop (drop.go)
 	b, _, err := old.Acquire(t.Context(), spec)
 	if err != nil {
 		t.Fatal(err)
