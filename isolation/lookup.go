@@ -25,6 +25,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/url"
@@ -507,7 +508,9 @@ func (s *LocalScope) probe(ctx context.Context, f *Found, p lookupRef, head bool
 	stop := context.AfterFunc(pctx, func() { _ = c.Close() })
 	defer stop()
 	fmt.Fprintf(c, "HEAD %s HTTP/1.0\r\nHost: %s\r\n\r\n", p.reqPath, net.JoinHostPort(p.host, strconv.Itoa(p.port)))
-	line, err := bufio.NewReader(c).ReadString('\n')
+	// One status line, bounded: the server answering is the scope's, and a
+	// line with no newline would otherwise be read for as long as it ran.
+	line, err := bufio.NewReader(io.LimitReader(c, 1024)).ReadString('\n')
 	if err != nil || !strings.HasPrefix(line, "HTTP/") {
 		f.Kind, f.Reason = "", "no http response"
 	}

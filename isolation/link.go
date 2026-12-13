@@ -34,7 +34,38 @@ const (
 	// when LinkOptions leaves them 0.
 	defaultTreeMaxBytes = 8 << 30
 	defaultTreeMaxFiles = 1_000_000
+
+	// helloFrame is the most one frame may be before the handshake: a
+	// Hello is a version, a role, a feature list and a window, well under
+	// 1 KiB. A link's far end is not anyone yet at that point (a fleet
+	// Manager's member links take any key in a non-Paired pool), so what
+	// it may make this end buffer is this, not MaxFrame.
+	helloFrame = 64 << 10
+	// minFrame is the largest frame this package sends for a payload it
+	// bounds: an fs.read answer of MaxRead, or an fs.write of MaxWrite,
+	// in base64 (4 bytes per 3), with 64 KiB of envelope (the path, the
+	// JSON-RPC fields). A stream.data is a 32 KiB chunk, ~43 KiB in
+	// base64, well under it. A MaxFrame below this would fail a link on
+	// a call this package itself makes.
+	minFrame = (MaxRead+2)/3*4 + 64<<10
+	// defaultMaxFrame is MaxFrame when LinkOptions leaves it 0: minFrame
+	// (~22.4 MiB) with room for the answers that are not bounded by a
+	// constant but by what they list: an fs.readdir of a directory with
+	// a few hundred thousand entries, a host.list, an fs.edit's text.
+	defaultMaxFrame = 64 << 20
 )
+
+// ErrFrameLimit is a frame over the receiving end's limit (LinkOptions.
+// MaxFrame; before the handshake, 64 KiB). The link fails with it: a
+// frame is read whole before it can be decoded, so a far end that sends
+// bytes with no newline would otherwise grow this end's heap without
+// bound, and the only answer that does not buffer it is to stop reading.
+var ErrFrameLimit = errors.New("isolation: a frame is over the receiver's limit")
+
+// MaxWrite is the most RemoteScope.WriteFile sends in one fs.write; more is
+// streamed with fs.put (what the local FS's WriteFile is anyway), so a
+// large write never makes a frame near the far end's MaxFrame.
+const MaxWrite = MaxRead
 
 // ErrTreeLimit is a tree transfer stopped at the receiver's TreeMaxBytes or
 // TreeMaxFiles. A push leaves nothing it created (the unpacker removes it);
@@ -56,6 +87,12 @@ type LinkOptions struct {
 	// TreeMaxFiles is the entries one tree transfer may unpack; 0 =
 	// 1,000,000.
 	TreeMaxFiles int `json:"tree_max_files,omitempty"`
+	// MaxFrame is the largest frame (one JSON-RPC message) this end reads;
+	// over it the link fails with ErrFrameLimit. 0 = 64 MiB. At least
+	// ~22.4 MiB (an fs.read of MaxRead in base64, the largest frame this
+	// package makes for a payload it bounds). Before the handshake it is
+	// 64 KiB whatever this says.
+	MaxFrame int `json:"max_frame,omitempty"`
 }
 
 // IsZero is true when no option is set.
@@ -73,6 +110,8 @@ func (o LinkOptions) check() error {
 		return fmt.Errorf("isolation: LinkOptions.TreeMaxBytes %d is negative", o.TreeMaxBytes)
 	case o.TreeMaxFiles < 0:
 		return fmt.Errorf("isolation: LinkOptions.TreeMaxFiles %d is negative", o.TreeMaxFiles)
+	case o.MaxFrame < 0 || (o.MaxFrame > 0 && o.MaxFrame < minFrame):
+		return fmt.Errorf("isolation: LinkOptions.MaxFrame %d: 0, or at least %d", o.MaxFrame, minFrame)
 	}
 	return nil
 }
@@ -87,6 +126,9 @@ func (o LinkOptions) resolved() LinkOptions {
 	}
 	if o.TreeMaxFiles == 0 {
 		o.TreeMaxFiles = defaultTreeMaxFiles
+	}
+	if o.MaxFrame == 0 {
+		o.MaxFrame = defaultMaxFrame
 	}
 	return o
 }

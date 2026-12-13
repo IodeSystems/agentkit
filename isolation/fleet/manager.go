@@ -584,12 +584,16 @@ func (m *Manager) serveMember(s *securelink.Session, stream io.ReadWriteCloser, 
 		},
 	}
 	used := false
+	// Until member.hello is decided the far end is any key a non-Paired
+	// pool let through the handshake: it may make this Manager buffer
+	// preHelloBytes in all, not a MaxFrame per frame for HelloTimeout.
+	lim := &helloLimit{ReadWriteCloser: stream, left: preHelloBytes}
 	dial := func(context.Context) (io.ReadWriteCloser, error) {
 		if used {
 			return nil, errors.New("fleet: a member link is not redialed: the member dials again")
 		}
 		used = true
-		return stream, nil
+		return lim, nil
 	}
 	hctx, cancel := context.WithTimeout(m.ctx, m.helloTimeout())
 	defer cancel()
@@ -612,6 +616,9 @@ func (m *Manager) serveMember(s *securelink.Session, stream io.ReadWriteCloser, 
 		return
 	}
 	w, err := m.enroll(hctx, mb, req.hello)
+	if err == nil {
+		lim.lift() // before the welcome: the member speaks as soon as it has it
+	}
 	decide()
 	if errors.Is(err, errLiveSession) {
 		// Answered, not refused: the member drops this session and keeps
@@ -633,6 +640,52 @@ func (m *Manager) serveMember(s *securelink.Session, stream io.ReadWriteCloser, 
 	<-rh.Peer().Done()
 	m.dropped(mb)
 	s.Close(errors.New("fleet: the member link ended"))
+}
+
+// preHelloBytes is the most a member link may send before its member.hello
+// is decided: the isolation.hello, the member.hello (capacity, evidence, a
+// declaration: a few KiB) and the link's own frames, with room to spare.
+const preHelloBytes = 1 << 20
+
+// errPreHelloBytes ends a member link that sent more than preHelloBytes
+// before its hello was decided.
+var errPreHelloBytes = fmt.Errorf("fleet: a member link sent over %d bytes before its member.hello was decided", preHelloBytes)
+
+// helloLimit is a member link's stream, read at most left bytes until lift.
+type helloLimit struct {
+	io.ReadWriteCloser
+	mu     sync.Mutex
+	left   int
+	lifted bool
+}
+
+func (l *helloLimit) Read(b []byte) (int, error) {
+	l.mu.Lock()
+	if l.lifted {
+		l.mu.Unlock()
+		return l.ReadWriteCloser.Read(b)
+	}
+	if l.left <= 0 {
+		l.mu.Unlock()
+		return 0, errPreHelloBytes
+	}
+	if len(b) > l.left {
+		b = b[:l.left]
+	}
+	l.mu.Unlock()
+	n, err := l.ReadWriteCloser.Read(b)
+	l.mu.Lock()
+	if !l.lifted {
+		l.left -= n
+	}
+	l.mu.Unlock()
+	return n, err
+}
+
+func (l *helloLimit) lift() {
+	l.mu.Lock()
+	l.lifted = true
+	l.mu.Unlock()
 }
 
 func isClosed(c chan struct{}) bool {
@@ -1412,7 +1465,9 @@ func (m *Manager) Decisions() *isolation.Decisions { return m.cfg.Decisions }
 // Capacity is the fleet's: cores and memory summed over the enrolled
 // members, Arch and OS when every member shares one ("" when they differ),
 // Kinds each member's probes once per kind (the first member's that has
-// it available), Held every box.
+// it available), Held every box. Every box is the Manager's view: served
+// (ServeHost), host.capacity filters Held to the caller's own boxes, as
+// host.list does.
 func (m *Manager) Capacity(ctx context.Context) (isolation.Capacity, error) {
 	m.mu.Lock()
 	ms := m.liveLocked()
@@ -1457,7 +1512,10 @@ func (m *Manager) Capacity(ctx context.Context) (isolation.Capacity, error) {
 // Health is the fleet's: load and boxes summed, memory available summed,
 // pressure the worst member's, Tainted every taint's box id the caller
 // may read. Each member is asked at once, bounded by Config.MemberTimeout;
-// one that does not answer is left out.
+// one that does not answer is left out. Disk paths and warnings are each
+// member's, named for it, as the member gave them: a member redacts them
+// for a manager link without HostAdmin, and served (ServeHost) a caller
+// that is not the Manager's owner gets Health.Redacted.
 func (m *Manager) Health(ctx context.Context) (isolation.Health, error) {
 	m.mu.Lock()
 	ms := m.liveLocked()

@@ -6,10 +6,15 @@ package isolation
 // control. wire.go documents the methods; this file knows framing, ids,
 // streams and errors, not what a method means.
 //
-// Framing is one JSON object per line, read with bufio.Reader.ReadSlice's
-// growable sibling (ReadBytes), never a Scanner: a frame is unbounded (a
-// 64 KiB stream chunk in base64 is ~88 KiB) and a Scanner's token cap would
-// cut it (mcpmgr learned the same).
+// Framing is one JSON object per line, read with bufio.Reader.ReadSlice
+// into a growing buffer (readLine), never a Scanner: a Scanner stops for
+// good at its token cap, and a legitimate frame (an fs.read answer of
+// MaxRead in base64) is ~22 MiB. But the buffer is BOUNDED: a frame is read
+// whole before it can be decoded, so an unbounded read lets any far end
+// (before the handshake it is no one: a fleet Manager's member link takes
+// any key in a non-Paired pool) grow this end's heap with bytes that carry
+// no newline. Past LinkOptions.MaxFrame (64 KiB before the handshake) the
+// link fails with ErrFrameLimit.
 
 import (
 	"bufio"
@@ -312,12 +317,44 @@ func (p *Peer) Notify(method string, params any) error {
 	return p.write(&frame{Method: method, Params: raw})
 }
 
+// readLine reads one '\n'-terminated line of at most max bytes (the newline
+// counted), or what is left at the end of r. Over max it stops reading and
+// returns ErrFrameLimit: what it buffered is at most max plus r's buffer.
+func readLine(r *bufio.Reader, max int) ([]byte, error) {
+	var line []byte
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if len(line)+len(chunk) > max {
+			return nil, fmt.Errorf("%w: a frame over %d bytes", ErrFrameLimit, max)
+		}
+		line = append(line, chunk...)
+		if err != bufio.ErrBufferFull {
+			return line, err
+		}
+	}
+}
+
+// frameLimit is the most one frame may be: helloFrame until the handshake
+// (the far end is not anyone yet), then this end's MaxFrame.
+func (p *Peer) frameLimit(helloDone bool) int {
+	switch {
+	case !helloDone:
+		return helloFrame
+	case p.cfg.link.MaxFrame > 0:
+		return p.cfg.link.MaxFrame
+	}
+	return defaultMaxFrame
+}
+
 func (p *Peer) readLoop(role string) {
 	inflight := map[int64]context.CancelFunc{}
 	var imu sync.Mutex
+	// helloDone: the server end answered isolation.hello, or the client
+	// end read its first response (dialPeer's hello is its first call,
+	// and it sends nothing else until the answer).
 	helloDone := false
 	for {
-		line, err := p.r.ReadBytes('\n')
+		line, err := readLine(p.r, p.frameLimit(helloDone))
 		if len(line) > 0 {
 			var f frame
 			if jerr := json.Unmarshal(line, &f); jerr != nil {
@@ -383,6 +420,9 @@ func (p *Peer) readLoop(role string) {
 					}
 				}
 			case f.ID != nil: // a response
+				if !p.isServer() {
+					helloDone = true
+				}
 				p.pmu.Lock()
 				ch := p.pending[*f.ID]
 				delete(p.pending, *f.ID)
@@ -396,7 +436,7 @@ func (p *Peer) readLoop(role string) {
 			if errors.Is(err, io.EOF) {
 				p.fail(ErrClosed)
 			} else {
-				p.fail(fmt.Errorf("%w: %v", ErrClosed, err))
+				p.fail(fmt.Errorf("%w: %w", ErrClosed, err))
 			}
 			return
 		}

@@ -465,6 +465,24 @@ type Health struct {
 	Media map[Medium]int64 `json:"media,omitempty"`
 }
 
+// Redacted is h as a link that is not the host's owner sees it (host.health
+// over ServeHost; a fleet member's manager link without HostAdmin): each
+// disk's numbers stay (free, total, medium: what placement reads), its
+// path and its caches (names, budgets, reasons) go, and so do the
+// warnings, which name the owner's mounts and configuration. Load,
+// memory, pressure, box count, Tainted, GPUs and Media stay.
+func (h Health) Redacted() Health {
+	if len(h.Disk) > 0 {
+		ds := make([]DiskUsage, len(h.Disk))
+		for i, d := range h.Disk {
+			ds[i] = DiskUsage{Free: d.Free, Total: d.Total, Medium: d.Medium}
+		}
+		h.Disk = ds
+	}
+	h.Warnings = nil
+	return h
+}
+
 // Host is one machine's isolations: capacity, then boxes. A host agent
 // serves it; a Client speaks it over the wire.
 //

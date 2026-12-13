@@ -493,11 +493,18 @@ func (h sessionHost) Capacity(ctx context.Context) (isolation.Capacity, error) {
 	return c, nil
 }
 
+// Health is the member's; without HostAdmin its disk paths, caches and
+// warnings are redacted (Health.Redacted): they are the machine's, and a
+// manager that acts on its own boxes only reads the numbers.
 func (h sessionHost) Health(ctx context.Context) (isolation.Health, error) {
 	if err := h.ceil(ctx, isolation.Access{Op: "host.health"}); err != nil {
 		return isolation.Health{}, err
 	}
-	return h.m.host.Health(ctx)
+	hl, err := h.m.host.Health(ctx)
+	if err != nil || h.ms.l.cfg.HostAdmin {
+		return hl, err
+	}
+	return hl.Redacted(), nil
 }
 
 func (h sessionHost) Endpoints(ctx context.Context) ([]isolation.EndpointInfo, error) {
