@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"go/parser"
 	"go/token"
 	"net/url"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // gen is a fresh value per call: never a real secret in a test.
@@ -71,9 +73,11 @@ func TestTheLimitsTheDocsNameAreNotCaught(t *testing.T) {
 	v := gen(t)
 	for name, form := range map[string]string{
 		"hex":                         hex.EncodeToString([]byte(v)),
-		"base64 of a blob it is in":   base64.StdEncoding.EncodeToString([]byte("x" + v)),
+		"base64 wrapped across lines": wrapped(base64.StdEncoding.EncodeToString([]byte(v+v+v)), 20),
 		"reversed (any other coding)": reverse(v),
-		"JSON-escaped":                strings.ReplaceAll(v, "-", "\\"+"u002d"),
+		// json.Marshal leaves "-" alone: \u-escaping every byte is
+		// another writer's choice, not a JSON form this knows.
+		"\\u-escaped": strings.ReplaceAll(v, "-", "\\"+"u002d"),
 	} {
 		if got := maskAll([]string{v}, form); got != form {
 			t.Errorf("%s: %q was masked: the docs say it is not, update them", name, got)
@@ -263,5 +267,171 @@ func TestSecretmaskImportsOnlyTheStandardLibrary(t *testing.T) {
 	}
 	if n == 0 {
 		t.Fatal("no import read: the check checked nothing")
+	}
+}
+
+func wrapped(s string, cols int) string {
+	var b strings.Builder
+	for len(s) > cols {
+		b.WriteString(s[:cols] + "\n")
+		s = s[cols:]
+	}
+	return b.String() + s
+}
+
+// leakedAligned is the first run of MinEncoded characters of v's base64,
+// as it shows at byte offset off of a blob, that got still holds: what an
+// unmasked value inside a larger base64 blob looks like.
+func leakedAligned(got, v string, off int) string {
+	s := (3 - off%3) % 3
+	sub := v[s:]
+	f := base64.RawStdEncoding.EncodeToString([]byte(sub[:len(sub)/3*3]))
+	for i := 0; i+MinEncoded <= len(f); i++ {
+		if strings.Contains(got, f[i:i+MinEncoded]) {
+			return f[i : i+MinEncoded]
+		}
+	}
+	return ""
+}
+
+// Review (trust): the base64 forms were v's own encoding, aligned at v's
+// first byte, so `curl -v -u user:$TOKEN` printed the token in clear in
+// its "Authorization: Basic" line whenever len("user:") % 3 != 0.
+func TestBasicAuthsBase64OfUserColonValueIsMaskedAtEveryAlignment(t *testing.T) {
+	v := gen(t)
+	for _, user := range []string{"ab", "abc", "user"} { // "user:" offsets 0, 1, 2 mod 3
+		for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.URLEncoding, base64.RawStdEncoding} {
+			header := "> Authorization: Basic " + enc.EncodeToString([]byte(user+":"+v)) + "\r\n"
+			got := maskAll([]string{v}, header)
+			if leak := leakedAligned(got, v, len(user)+1); leak != "" || !strings.Contains(got, Mask) {
+				t.Errorf("user %q: %q still holds %q of the value", user, got, leak)
+			}
+		}
+	}
+}
+
+func TestAValueInsideAK8sSecretsBase64BlobIsMasked(t *testing.T) {
+	v := gen(t)
+	for pad := range 3 {
+		cfg := `{"auths":{"ghcr.io":{"username":"bot` + strings.Repeat("x", pad) + `","auth":"` + v + `"}}}`
+		yaml := "apiVersion: v1\nkind: Secret\ntype: kubernetes.io/dockerconfigjson\ndata:\n  .dockerconfigjson: " +
+			base64.StdEncoding.EncodeToString([]byte(cfg)) + "\n"
+		got := maskAll([]string{v}, yaml)
+		if leak := leakedAligned(got, v, strings.Index(cfg, v)); leak != "" {
+			t.Errorf("pad %d: the blob still holds %q of the value: %q", pad, leak, got)
+		}
+		if !strings.HasPrefix(got, "apiVersion: v1\nkind: Secret") {
+			t.Errorf("the YAML around the blob was masked: %q", got)
+		}
+	}
+}
+
+// Review (trust): a value with a character JSON escapes (a quote, a
+// backslash, a newline, "/" under some writers, <>& under encoding/json)
+// is not its raw bytes in a JSON file or an API's JSON reply.
+func TestAJSONEscapedValueIsMasked(t *testing.T) {
+	v := gen(t) + `"q\b/s<&>` + "\t"
+	for name, out := range map[string]string{
+		"encoding/json":    goJSON(v, true),
+		"no HTML escaping": goJSON(v, false),
+		"slash escaped":    strings.ReplaceAll(goJSON(v, false), "/", `\/`),
+		"slash, HTML":      strings.ReplaceAll(goJSON(v, true), "/", `\/`),
+	} {
+		got := maskAll([]string{v}, `{"token":`+out+`}`)
+		if got != `{"token":"***"}` {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+	// A PEM in a service-account key file: its newlines are "\n", so the
+	// whole key, not its lines one at a time, is the form.
+	pem := "-----BEGIN KEY-----\nMII" + gen(t) + "\nqrs" + gen(t) + "\n-----END KEY-----\n"
+	if got := maskAll([]string{pem}, `{"private_key":`+goJSON(pem, true)+`}`); got != `{"private_key":"***"}` {
+		t.Errorf("a PEM in JSON: %q", got)
+	}
+}
+
+func goJSON(v string, html bool) string {
+	var b strings.Builder
+	e := json.NewEncoder(&b)
+	e.SetEscapeHTML(html)
+	_ = e.Encode(v)
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// Review (trust): only trailing whitespace was trimmed, so a value stored
+// with a leading space or newline (a paste) was printed by anything that
+// trims it (`read`, a config parser) as no form at all.
+func TestALeadingWhitespaceValueIsMaskedTrimmed(t *testing.T) {
+	v := gen(t)
+	for _, delivered := range []string{" " + v, "\n" + v + "\n", "\t " + v + " "} {
+		for _, out := range []string{
+			"token=" + v + ";",
+			"Basic " + base64.StdEncoding.EncodeToString([]byte(v)),
+		} {
+			if got := maskAll([]string{delivered}, out); strings.Contains(got, v[4:]) || !strings.Contains(got, Mask) {
+				t.Errorf("delivered %q: %q came through as %q", delivered, out, got)
+			}
+		}
+	}
+}
+
+// The per-line forms mask a key's ordinary lines wherever they appear:
+// harmless (not secret), and the price of catching a body line printed on
+// its own. Pinned so the over-mask is a known decision, not a surprise.
+func TestAPEMsHeaderLineIsMaskedEverywhereByDesign(t *testing.T) {
+	pem := "-----BEGIN RSA PRIVATE KEY-----\nMII" + gen(t) + "\n-----END RSA PRIVATE KEY-----\n"
+	doc := "a doc that quotes -----BEGIN RSA PRIVATE KEY----- as text"
+	if got := maskAll([]string{pem}, doc); got != "a doc that quotes *** as text" {
+		t.Errorf("%q", got)
+	}
+}
+
+// fakeClock is a Stream's clock, moved by hand: no test sleeps.
+type fakeClock struct{ t time.Time }
+
+func (c *fakeClock) now() time.Time { return c.t }
+
+// Review (trust): a pty prompt that ends in a possible start of a form is
+// held by Write until more output comes, and a terminal waiting for input
+// sends none: the prompt never shows. Idle releases it after a quiet.
+func TestAHeldPromptIsReleasedByIdleOnlyAfterTheQuiet(t *testing.T) {
+	v := "$ " + gen(t)
+	clk := &fakeClock{t: time.Unix(1000, 0)}
+	s := New([]string{v}).Stream()
+	s.now = clk.now
+	if got := string(s.Write([]byte("login ok\n$ "))); got != "login ok\n" || !s.Pending() {
+		t.Fatalf("the prompt was not held as a possible start: %q", got)
+	}
+	clk.t = clk.t.Add(49 * time.Millisecond)
+	if got := s.Idle(50 * time.Millisecond); got != nil {
+		t.Fatalf("released before the quiet: %q", got)
+	}
+	clk.t = clk.t.Add(time.Millisecond)
+	if got := string(s.Idle(50 * time.Millisecond)); got != "$ " || s.Pending() {
+		t.Fatalf("the prompt is still held after the quiet: %q", got)
+	}
+	if s.Idle(0) != nil {
+		t.Error("Idle with nothing held returned bytes")
+	}
+	// A value written whole after it is masked as ever.
+	if got := string(s.Write([]byte(v + "\n"))); got != Mask+"\n" {
+		t.Errorf("%q", got)
+	}
+}
+
+func TestAWriteDuringTheQuietRestartsIt(t *testing.T) {
+	v := gen(t)
+	clk := &fakeClock{t: time.Unix(1000, 0)}
+	s := New([]string{v}).Stream()
+	s.now = clk.now
+	s.Write([]byte("x " + v[:4]))
+	clk.t = clk.t.Add(40 * time.Millisecond)
+	s.Write([]byte(v[4:10]))
+	clk.t = clk.t.Add(40 * time.Millisecond)
+	if got := s.Idle(50 * time.Millisecond); got != nil {
+		t.Fatalf("a value still arriving was released mid-way: %q", got)
+	}
+	if got := string(s.Write([]byte(v[10:] + "!"))); got != Mask+"!" {
+		t.Errorf("%q", got)
 	}
 }

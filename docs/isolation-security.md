@@ -107,26 +107,54 @@ set as it stands at each write, to:
   ending), the refused name is withheld from OnEvent rather than sent in
   clear.
 
-The forms caught, per value: the value; the value less trailing whitespace;
-for a multi-line value its CRLF form (a pty's ONLCR), its LF form, and each
-line of 8 bytes or more; and for each of the first two of 8 bytes or more,
-its base64 (standard and URL, padded or not, and `echo "$S" | base64`'s
-prefix) and URL-escaped forms. A value split across writes is caught (a
-carry-over is held back while it could start a form). Once an exec's output
-has finished (its carry-over flushed), later writes from a straggler are
-dropped, so a value cannot be completed after the flush. `secretstore.File`
-delivers a file less ONE trailing newline, as `op read --no-newline` does.
+The forms caught, per value:
+
+- the value; the value less trailing whitespace (`$(cat f)` drops a file
+  secret's newline); the value less whitespace at both ends (a pasted value's
+  leading space or newline);
+- for a multi-line value: its CRLF form (a pty's ONLCR), its LF form, and each
+  line of 8 bytes or more, trimmed (a key printed a line at a time);
+- for each whole-value form of 8 bytes or more (not the lines):
+  - its base64, standard and URL alphabets, padded or not, and
+    `echo "$S" | base64`'s prefix;
+  - its base64 at any offset in a larger blob (for each 3-byte alignment the
+    groups that hold the value's bytes alone): `curl -v -u user:$TOKEN`'s
+    `Authorization: Basic` line whatever the user's length, a value inside a
+    k8s Secret's or a dockerconfigjson's base64. At most two bytes at each end
+    of the value show, encoded with their neighbours' bits;
+  - its JSON string escaping less the quotes, when it differs
+    (encoding/json's, with and without HTML escaping, and with `/` as `\/`):
+    a PEM in a service-account key file;
+  - its URL-escaped forms (query and path escaping).
+
+The per-line forms over-mask: a delivered key's line such as
+`-----BEGIN RSA PRIVATE KEY-----` is masked wherever it appears, in any key
+or document. Harmless (the line is not secret), and the price of catching a
+key's body lines printed one at a time.
+
+A value split across writes is caught (a carry-over is held back while it
+could start a form). On a pty that carry is written anyway after 50ms with no
+more output, so a prompt that ends in what could start a value (a `$ ` when a
+value starts so) shows while the shell waits for input; a value printed with a
+pause of 50ms or more inside it (typed at an echoing prompt) then goes out in
+two parts, neither caught. Pipes keep the carry until the next write or the
+exit. Once an exec's output has finished (its carry-over flushed), later
+writes from a straggler are dropped, so a value cannot be completed after the
+flush. `secretstore.File` delivers a file less ONE trailing newline, as
+`op read --no-newline` does.
+
 `ExecSpec.NoMask` leaves out of that exec's own streams only the values it
 alone brought; the record and listings are masked regardless.
 
 **What is not, and the allowances:**
 
-- **Encodings it does not know:** hex, JSON or shell escaping (`\u002d`),
-  gzip or any compression, rot13, a reversed or re-cased value, a value cut
-  in two by the process itself, base64 wrapped across lines (`base64` wraps
-  at 76 columns: a value over 57 bytes), base64 of a larger blob that holds
-  the value past its start (its 3-byte alignment differs), and the last one
-  or two bytes of `echo "$S" | base64`.
+- **Encodings it does not know:** hex, shell escaping, a JSON writer's
+  other escapes (`\u002d` for every byte, `\uXXXX` for non-ASCII), gzip or
+  any compression, rot13, a reversed or re-cased value, a value cut in two by
+  the process itself, base64 wrapped across lines (`base64` wraps at 76
+  columns: a value over 57 bytes), the base64 of an encoding (base64 of a
+  JSON-escaped value), and the one or two bytes at each end of a value inside
+  base64 (`echo "$S" | base64`'s last group, a blob's alignment).
 - **Not retroactive:** output written before a value was delivered is not
   rescanned (a value delivered while a job runs is masked from then on).
 - **Short values over-mask.** A value under 8 bytes is masked raw only, and
@@ -139,8 +167,8 @@ alone brought; the record and listings are masked regardless.
   delivered value. Where the output's producer does not hold the secret
   (an exec that echoes input from outside the box, a server returning a
   guess), anyone who can choose that input can confirm a guess of a whole
-  value, of a multi-line value's line, or of a value less its last two
-  bytes (the base64-prefix form). Masking every exec with the box's whole
+  value, of a multi-line value's line, or of a value less two bytes at
+  either end (the base64 forms). Masking every exec with the box's whole
   set (above) makes every exec in the box such a producer for every value
   in it. It confirms guesses; it does not leak a value's bytes.
 - **Two secrets that overlap** in the output are masked as their union, one

@@ -17,19 +17,44 @@
 //   - v itself, at any length;
 //   - v less its trailing whitespace (spaces, tabs, CR, LF): a file secret
 //     written with `echo tok > f` ends in "\n", and `$(cat f)` drops it;
+//     and v less its whitespace at both ends (a value pasted into a
+//     secret store with a leading space or newline is printed without it
+//     by anything that trims, `read`, `xargs`, most config parsers);
 //   - for a multi-line v: its CRLF form (a pty's ONLCR turns every "\n" a
 //     program prints into "\r\n", so a PEM printed on a terminal matched
 //     no form), its LF form when it was delivered CRLF, and each of its
 //     lines of MinEncoded bytes or more, trimmed of surrounding
-//     whitespace (a key printed a line at a time, or re-indented);
-//   - for v and its trimmed form, when MinEncoded bytes or more (shorter
-//     encodings would mask ordinary output): its base64, standard and URL
-//     alphabets, unpadded (so the padded form is caught too, less its
-//     "="), plus the base64 of its longest 3-byte-aligned prefix, which is
-//     what `echo "$S" | base64` starts with (the trailing newline changes
-//     only the last group): at most the value's last two bytes then show
-//     through, encoded; and its URL-escaped forms (query and path
-//     escaping), when they differ.
+//     whitespace (a key printed a line at a time, or re-indented).
+//
+// And for each of those whole-value forms (not the lines, which are raw
+// only) of MinEncoded bytes or more (shorter encodings would mask
+// ordinary output):
+//
+//   - its base64, standard and URL alphabets, unpadded (so the padded
+//     form is caught too, less its "="), plus the base64 of its longest
+//     3-byte-aligned prefix, which is what `echo "$S" | base64` starts
+//     with (the trailing newline changes only the last group);
+//   - its base64 at ANY offset in a larger blob: base64 encodes 3-byte
+//     groups, so a value that starts s bytes before a group boundary
+//     (s = 1, 2) shows its bytes from s on, aligned, and those
+//     characters depend on the value alone. For each shift s in {0,1,2}
+//     the base64 of v[s:] truncated to whole groups is a form, so
+//     `curl -u user:$TOKEN`'s Basic header (base64 of "user:"+v, any
+//     user length) and a value inside a k8s Secret's base64 blob are
+//     caught. At most the two bytes at each end of the value then show
+//     through, encoded, mixed with their neighbours' bits;
+//   - its JSON string escaping (encoding/json's, with and without HTML
+//     escaping, and with "/" written "\/" as PHP and some JSON writers
+//     do) less the quotes, when it differs: a PEM in a JSON file (a
+//     service-account key, a k8s manifest) has its newlines as "\n";
+//   - its URL-escaped forms (query and path escaping), when they differ.
+//
+// The per-line forms over-mask: a PEM's "-----BEGIN RSA PRIVATE KEY-----"
+// line is a form of its own, so it becomes "***" wherever it appears,
+// in this key or any other, in a doc or a test fixture. That is harmless
+// (the line is not secret, and masking it says only that a delivered
+// value holds it) and kept: the alternative is not catching a key's body
+// lines printed one at a time.
 //
 // A value that is empty or only whitespace is not a secret and is
 // skipped: masking it would replace every space or newline of the output.
@@ -48,11 +73,13 @@ package secretmask
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Mask is what a masked run is replaced by.
@@ -230,12 +257,24 @@ type Stream struct {
 	// Mask was already returned: a run that may go on in the next Write
 	// is extended there without a second Mask.
 	covered int
+	// last is when Write was last called, for Idle; now is the clock
+	// (time.Now; a test's own).
+	last time.Time
+	now  func() time.Time
+}
+
+func (s *Stream) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 // Write masks p and returns what may be passed on now; a possible start
 // of a form at p's end is held for the next Write (or Flush). The result
 // may alias p.
 func (s *Stream) Write(p []byte) []byte {
+	s.last = s.clock()
 	c := s.m.set()
 	if c == nil && len(s.carry) == 0 {
 		return p
@@ -272,6 +311,34 @@ func (s *Stream) Flush() []byte {
 	return out
 }
 
+// Pending is whether Write is holding bytes back (a possible start of a
+// form at the end of what it was given): what a caller with an idle timer
+// checks before arming it.
+func (s *Stream) Pending() bool { return len(s.carry) > 0 }
+
+// Idle is the carry-over, masked as final (as Flush), when no Write came
+// for after or longer; nil when one did, or nothing is held. The stream
+// goes on after it, as a new stream.
+//
+// It is for an interactive stream (a pty): a prompt that ends in a
+// possible start of a form ("$ " when a value starts "$ ", a "-" when one
+// starts "-----BEGIN") is held by Write until the next output, which on a
+// terminal waiting for input never comes, so the prompt is not shown. A
+// caller that calls Idle after a short quiet (isolation: 50ms on a pty)
+// shows it. The cost is the accident it no longer catches: a value whose
+// bytes are printed with a pause of after or more inside them goes out in
+// two parts, neither a form (a program that prints a key a byte at a time
+// with a sleep, a value typed at an echoing terminal). Printed by one
+// write, or by writes closer than after, a value is masked as before. A
+// pipe's output, not interactive, should not call it: there the latency
+// is free and the hold is not.
+func (s *Stream) Idle(after time.Duration) []byte {
+	if len(s.carry) == 0 || s.clock().Sub(s.last) < after {
+		return nil
+	}
+	return s.Flush()
+}
+
 // usable is whether v is a value at all: empty or whitespace-only is not.
 func usable(v string) bool { return strings.TrimSpace(v) != "" }
 
@@ -284,10 +351,16 @@ func variants(v string) (whole, lines []string) {
 	if t != v && t != "" {
 		whole = append(whole, t)
 	}
+	// Both ends: a leading space or newline from a paste is dropped by
+	// whatever trims the value before printing it.
+	b := strings.TrimSpace(v)
+	if b != t && b != "" {
+		whole = append(whole, b)
+	}
 	if !strings.Contains(v, "\n") {
 		return whole, nil
 	}
-	for _, w := range []string{v, t} {
+	for _, w := range []string{v, t, b} {
 		lf := strings.ReplaceAll(w, "\r\n", "\n")
 		whole = append(whole, lf, strings.ReplaceAll(lf, "\n", "\r\n"))
 	}
@@ -317,11 +390,16 @@ func forms(values []string) [][]byte {
 			if len(w) < MinEncoded {
 				continue
 			}
-			add(base64.RawStdEncoding.EncodeToString([]byte(w)))
-			add(base64.RawURLEncoding.EncodeToString([]byte(w)))
-			if n := len(w) / 3 * 3; n < len(w) {
-				add(base64.StdEncoding.EncodeToString([]byte(w[:n])))
-				add(base64.URLEncoding.EncodeToString([]byte(w[:n])))
+			for _, enc := range []*base64.Encoding{base64.RawStdEncoding, base64.RawURLEncoding} {
+				add(enc.EncodeToString([]byte(w)))
+				for _, f := range shifted(enc, w) {
+					add(f)
+				}
+			}
+			for _, j := range jsonEscaped(w) {
+				if j != w && len(j) >= MinEncoded {
+					add(j)
+				}
 			}
 			add(url.QueryEscape(w))
 			add(url.PathEscape(w))
@@ -331,6 +409,51 @@ func forms(values []string) [][]byte {
 		}
 	}
 	slices.SortStableFunc(out, func(a, b []byte) int { return len(b) - len(a) })
+	return out
+}
+
+// shifted is w's base64 at each alignment a larger blob can give it:
+// for s in 0, 1, 2, the encoding of w[s:] truncated to whole 3-byte
+// groups. Where w starts s bytes before a group boundary of the blob, the
+// groups from w[s] on hold w's bytes alone, so their characters are these,
+// whatever precedes w. Their first character too: it is w[s]'s top six
+// bits. The group holding w[:s] mixes in the blob's bytes and is no form,
+// so at most those s bytes show through, encoded.
+// s = 0 is also `echo "$S" | base64`'s prefix (the newline only changes
+// the last group). Shorter than MinEncoded is no form: a 9-byte value at
+// shift 2 is 4 characters, as common as any word. Unpadded: a truncated
+// encoding has no padding to differ in.
+func shifted(enc *base64.Encoding, w string) []string {
+	var out []string
+	for s := 0; s < 3 && s < len(w); s++ {
+		sub := w[s:]
+		n := len(sub) / 3 * 3
+		if f := enc.EncodeToString([]byte(sub[:n])); len(f) >= MinEncoded {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// jsonEscaped is w as a JSON string's contents, the forms a JSON writer
+// gives it: encoding/json's (which escapes <, > and & as \u003c...), the
+// same without HTML escaping (what most other writers do), and each with
+// "/" written "\/" (PHP's json_encode, some Java writers). A PEM's
+// newlines become "\n", a quote "\"": a key in a JSON file is not the
+// key's raw bytes.
+func jsonEscaped(w string) []string {
+	var out []string
+	for _, html := range []bool{true, false} {
+		var b bytes.Buffer
+		e := json.NewEncoder(&b)
+		e.SetEscapeHTML(html)
+		if e.Encode(w) != nil {
+			continue
+		}
+		j := strings.TrimSuffix(b.String(), "\n")
+		j = j[1 : len(j)-1] // the quotes
+		out = append(out, j, strings.ReplaceAll(j, "/", `\/`))
+	}
 	return out
 }
 
@@ -363,6 +486,11 @@ func (c *compiled) scan(data []byte, covered int, final bool) (out, held []byte,
 		rest := data[i:]
 		for _, fi := range c.first[data[i]] {
 			f := c.forms[fi]
+			if len(rest) > 1 && len(f) > 1 && rest[1] != f[1] {
+				// The common miss, decided without a call: neither a
+				// match nor a prefix can differ at the second byte.
+				continue
+			}
 			if len(rest) >= len(f) {
 				if matched == 0 && bytes.Equal(rest[:len(f)], f) {
 					matched = len(f) // forms are longest first
