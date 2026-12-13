@@ -75,8 +75,19 @@ func (m *Manager) ping(ctx context.Context, mb *member) error {
 	return mb.rh.Peer().Call(ctx, "member.ping", struct{}{}, nil)
 }
 
-// pinger pings mb every Config.PingInterval until its link ends; a ping
-// that fails detaches the link (member.detach): the member dials again.
+// pingMisses is how many member.pings in a row may go unanswered, with
+// no frame from the member meanwhile, before its link is detached.
+const pingMisses = 3
+
+// pinger checks mb's link every Config.PingInterval until it ends. Any
+// frame from the member counts as liveness (securelink's LastRecv: data,
+// and the acks of what this side sends), so a link that carries traffic
+// is never pinged: on a slow link (aw4's mac relay, ~0.7 MB/s) a ping
+// sent behind a tree push waits for the push, and timing it out there
+// detached a link that was working. Only an idle one is pinged; a ping
+// that fails while a frame did arrive is no miss (the link is slow, not
+// dead), and the link is detached (member.detach; the member dials
+// again) after pingMisses misses in a row, not one.
 func (m *Manager) pinger(mb *member) {
 	iv := m.cfg.PingInterval
 	if iv < 0 {
@@ -88,6 +99,7 @@ func (m *Manager) pinger(mb *member) {
 	t := time.NewTicker(iv)
 	defer t.Stop()
 	done := mb.rh.Peer().Done()
+	misses := 0
 	for {
 		select {
 		case <-m.ctx.Done():
@@ -96,20 +108,39 @@ func (m *Manager) pinger(mb *member) {
 			return
 		case <-t.C:
 		}
-		if err := m.ping(m.ctx, mb); err != nil {
-			select {
-			case <-done:
-				return // the link ended on its own
-			default:
+		if time.Since(mb.sess.LastRecv()) < iv {
+			misses = 0 // it spoke within the interval: nothing to ask
+			if m.afterPing != nil {
+				m.afterPing(mb.id, 0)
 			}
-			if m.ctx.Err() != nil {
-				return
-			}
-			m.event(Event{Kind: "member.detach", Pool: mb.pool, Member: mb.id, Reason: "member.ping: " + err.Error()})
-			_ = mb.rh.Close()
-			mb.sess.Close(errors.New("fleet: the member did not answer member.ping"))
+			continue
+		}
+		start := time.Now()
+		err := m.ping(m.ctx, mb)
+		select {
+		case <-done:
+			return // the link ended on its own
+		default:
+		}
+		if m.ctx.Err() != nil {
 			return
 		}
+		switch {
+		case err == nil, mb.sess.LastRecv().After(start):
+			misses = 0
+		default:
+			misses++
+		}
+		if m.afterPing != nil {
+			m.afterPing(mb.id, misses)
+		}
+		if misses < pingMisses {
+			continue
+		}
+		m.event(Event{Kind: "member.detach", Pool: mb.pool, Member: mb.id, Reason: fmt.Sprintf("member.ping: %d unanswered, nothing heard from the member meanwhile: %v", misses, err)})
+		_ = mb.rh.Close()
+		mb.sess.Close(errors.New("fleet: the member did not answer member.ping"))
+		return
 	}
 }
 
@@ -258,7 +289,14 @@ func (m *Manager) sweep() {
 		m.releaseUnknown(r.mb, r.inner, "the member runs it for this Manager, which does not know it")
 	}
 	for _, pb := range missed {
-		m.ended(pb, isolation.CleanupReport{Box: pb.id}, "gone: its member no longer runs it, and never reported its end")
+		// Asked first: the member may hold the end it never sent (a lost
+		// box-ended), or a taint its end left.
+		if r, ok := m.askReport(m.ctx, pb.m, pb); ok {
+			r.Report.Box = pb.id
+			m.ended(pb, r.Report, "gone: its member no longer runs it and never reported its end; its final report, asked: "+r.Why)
+			continue
+		}
+		m.endedUnknown(pb, "gone: its member no longer runs it, and never reported its end")
 	}
 	if m.afterSweep != nil {
 		m.afterSweep()
@@ -290,6 +328,6 @@ func (m *Manager) sweepLost() {
 	}
 	m.mu.Unlock()
 	for _, pb := range lost {
-		m.ended(pb, isolation.CleanupReport{Box: pb.id}, fmt.Sprintf("lost: its member did not come back within %s", after))
+		m.endedUnknown(pb, fmt.Sprintf("lost: its member did not come back within %s", after))
 	}
 }

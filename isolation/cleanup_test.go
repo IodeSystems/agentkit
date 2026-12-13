@@ -579,3 +579,45 @@ func TestDirtyKeepsItsReport(t *testing.T) {
 		t.Errorf("the taint refusal over the link: %v", err)
 	}
 }
+
+// A box acquired through a fleet manager's link keeps that link (Via) on
+// its taint, persisted: a fleet member scopes the taint to the link that
+// owned the box, and after a member restart or a manager handover the
+// taint itself is the only record of which link that was.
+func TestATaintKeepsTheFleetLinkItsBoxCameThrough(t *testing.T) {
+	store := &memTaints{}
+	h, err := NewLocalHost(LocalHostConfig{AgentPath: agentPath(t), Taints: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	link := Identity{ID: "mgr-a", Kind: SecureKey}
+	ctx := withVia(withLink(WithIdentity(t.Context(), Identity{ID: "alice", Kind: SecureKey}), link), link)
+	b, _, err := h.Acquire(ctx, Spec{Kind: KindHost, Env: []string{"PATH=/usr/bin:/bin"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lb := h.box(b.ID())
+	orig := lb.st.Release
+	lb.st.Release = func() (CleanupReport, error) { // the box left a path behind
+		rep, err := orig()
+		rep.PathsLeft = append(rep.PathsLeft, "/left")
+		return rep, err
+	}
+	b.Close()
+	if _, err := h.Release(WithIdentity(t.Context(), Identity{ID: "person", Owner: true}), b.ID(), ReleaseOptions{}); !errors.Is(err, ErrDirty) {
+		t.Fatalf("release: %v, want ErrDirty", err)
+	}
+	ts := store.last()
+	if len(ts) != 1 || ts[0].Via != "mgr-a" || ts[0].Owner != "alice" {
+		t.Fatalf("the saved taint: %+v, want Via mgr-a", ts)
+	}
+	h2, err := NewLocalHost(LocalHostConfig{AgentPath: agentPath(t), Taints: &memTaints{load: ts}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h2.Close()
+	if back, _ := h2.Taints(t.Context()); len(back) != 1 || back[0].Via != "mgr-a" {
+		t.Errorf("after a restart: %+v", back)
+	}
+}

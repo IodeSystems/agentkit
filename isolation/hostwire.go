@@ -34,6 +34,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -282,6 +283,8 @@ type hostParams struct {
 	TTL    time.Duration     `json:"ttl,omitempty"`
 	NoWait bool              `json:"no_wait,omitempty"`
 	Extend time.Duration     `json:"extend,omitempty"`
+	// Medium is an acquire's data dir medium (ResourceAcquireOptions).
+	Medium Medium `json:"medium,omitempty"`
 }
 
 type openResult struct {
@@ -371,11 +374,20 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 		if !who.Owner {
 			return nil, fmt.Errorf("%w: host.reprobe is the owner's", ErrDenied)
 		}
-		rp, ok := s.h.(interface{ Reprobe() []Probe })
-		if !ok {
+		var ps []Probe
+		if rc, ok := s.h.(ContextReprober); ok {
+			// A host that decides per call (a fleet member's session: its
+			// HostAdmin grant and Ceiling) refuses with an error, not an
+			// empty list a caller would read as "no driver".
+			var err error
+			if ps, err = rc.ReprobeContext(hctx); err != nil {
+				return nil, err
+			}
+		} else if rp, ok := s.h.(interface{ Reprobe() []Probe }); ok {
+			ps = rp.Reprobe()
+		} else {
 			return nil, fmt.Errorf("%w: host.reprobe", ErrNotImplemented)
 		}
-		ps := rp.Reprobe()
 		if lh, ok := s.h.(*LocalHost); ok {
 			lh.event(Event{Kind: "host.reprobe", Access: &Access{Who: who, Link: s.link, Op: "host.reprobe"}})
 		}
@@ -508,7 +520,7 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 		rctx := withLink(WithIdentity(ctx, hh.who), s.link)
 		switch method {
 		case "box.resource-acquire":
-			return hh.box.AcquireResource(rctx, in.Name, ResourceAcquireOptions{Params: in.Params, TTL: in.TTL, NoWait: in.NoWait})
+			return hh.box.AcquireResource(rctx, in.Name, ResourceAcquireOptions{Params: in.Params, TTL: in.TTL, NoWait: in.NoWait, Medium: in.Medium})
 		case "box.resource-release":
 			return nil, hh.box.ReleaseResource(rctx, in.Name, ResourceReleaseOptions{Force: in.Force})
 		case "box.resource-clean":
@@ -815,6 +827,13 @@ func (rh *RemoteHost) Capacity(ctx context.Context) (Capacity, error) {
 	return out, rh.call(ctx, "host.capacity", rh.params(ctx), &out)
 }
 
+// ContextReprober is a served Host's host.reprobe with the call's ctx
+// (its caller, and Via on a fleet link) and an error: ServeHost prefers it
+// to a bare Reprobe() []Probe, so a host that gates the act can refuse it.
+type ContextReprober interface {
+	ReprobeContext(ctx context.Context) ([]Probe, error)
+}
+
 // Reprobe asks the host to run every probe again (the owner's link only:
 // ErrDenied otherwise), for a doctor on a long-lived remote host agent.
 func (rh *RemoteHost) Reprobe(ctx context.Context) ([]Probe, error) {
@@ -1064,6 +1083,45 @@ func (h *hostStdio) Close() error {
 	return h.rwc.Close()
 }
 
+// Exec is the box's exec with the host's reach in its errors: a link that
+// drops under the exec (before it starts, while it runs, or under a
+// Signal) is a *HostUnavailableError naming the host, as every host call
+// and MCP stream on the link already was, so a caller tells "the host is
+// unreachable" from the command's own end by type (aw4's review, item 4),
+// where it got the bare ErrClosed.
+func (b *remoteBox) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
+	p := b.c().p
+	proc, err := b.RemoteScope.Exec(ctx, spec)
+	if err != nil {
+		return nil, b.rh.unavailable(p, err)
+	}
+	return &hostProc{Process: proc, rh: b.rh, p: p}, nil
+}
+
+// hostProc is a Process over a host link whose link errors say so.
+type hostProc struct {
+	Process
+	rh *RemoteHost
+	p  *Peer
+}
+
+func (h *hostProc) wrap(err error) error {
+	if err == nil {
+		return nil
+	}
+	return h.rh.unavailable(h.p, err)
+}
+
+func (h *hostProc) Wait() (ExitStatus, error) {
+	st, err := h.Process.Wait()
+	return st, h.wrap(err)
+}
+
+func (h *hostProc) Signal(sig syscall.Signal) error { return h.wrap(h.Process.Signal(sig)) }
+func (h *hostProc) Resize(size PtySize) error       { return h.wrap(h.Process.Resize(size)) }
+func (h *hostProc) Background(name string) error    { return h.wrap(h.Process.Background(name)) }
+func (h *hostProc) Detach() error                   { return h.wrap(h.Process.Detach()) }
+
 func (b *remoteBox) hostCall(ctx context.Context, method string, in hostParams, out any) error {
 	c := b.c()
 	if c.err != nil {
@@ -1094,7 +1152,7 @@ func (b *remoteBox) SetLimits(ctx context.Context, l Limits) error {
 // Secrets (they never cross a link to a client).
 func (b *remoteBox) AcquireResource(ctx context.Context, name string, opts ResourceAcquireOptions) (ResourceFacts, error) {
 	var out ResourceFacts
-	return out, b.hostCall(ctx, "box.resource-acquire", hostParams{Name: name, Params: opts.Params, TTL: opts.TTL, NoWait: opts.NoWait}, &out)
+	return out, b.hostCall(ctx, "box.resource-acquire", hostParams{Name: name, Params: opts.Params, TTL: opts.TTL, NoWait: opts.NoWait, Medium: opts.Medium}, &out)
 }
 func (b *remoteBox) ReleaseResource(ctx context.Context, name string, opts ResourceReleaseOptions) error {
 	return b.hostCall(ctx, "box.resource-release", hostParams{Name: name, Force: opts.Force}, nil)

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -79,6 +80,13 @@ func dropSetup(t *testing.T, spec Spec) (*LocalHost, *hostEvents, *hostLink, str
 func TestADroppedLinkKillsJobsUnlessReattach(t *testing.T) {
 	t.Run("no reattach", func(t *testing.T) {
 		h, evs := newTestHost(t, LocalHostConfig{Orphan: time.Hour})
+		var dmu sync.Mutex
+		decided := map[string]bool{} // box → its main exit released it
+		h.mainExitHook = func(box string, release bool) {
+			dmu.Lock()
+			decided[box] = release
+			dmu.Unlock()
+		}
 		l := serveHostLink(t, h)
 		rh := remoteHost(t, l, RemoteHostOptions{As: "session-a", NoRedial: true})
 		b, _, err := rh.Acquire(t.Context(), boxSpec)
@@ -109,6 +117,14 @@ func TestADroppedLinkKillsJobsUnlessReattach(t *testing.T) {
 		l.drop()
 		evs.waitFor(t, "box.orphan", id)
 		evs.waitFor(t, "job.main-exit", id)
+		// The decision is made before that event: deterministic, where a
+		// box.release check here would race the release it starts.
+		dmu.Lock()
+		release, ok := decided[id]
+		dmu.Unlock()
+		if !ok || release {
+			t.Errorf("the main job's drop kill released the box (decided %v, %v)", release, ok)
+		}
 
 		rh2 := remoteHost(t, l, RemoteHostOptions{As: "session-a"})
 		b2, err := rh2.Open(t.Context(), id) // waits for the kill to finish
@@ -142,9 +158,6 @@ func TestADroppedLinkKillsJobsUnlessReattach(t *testing.T) {
 		}
 		if out := runIn(t, b2, "echo still-here"); out != "still-here\n" {
 			t.Errorf("exec in the box after the drop: %q", out)
-		}
-		if evs.has("box.release", id) {
-			t.Error("the main job's drop kill released the box")
 		}
 	})
 	t.Run("reattach", func(t *testing.T) {

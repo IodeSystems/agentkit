@@ -44,6 +44,7 @@ func ServeBoxAgent(rw io.ReadWriteCloser, cfg LocalConfig) error {
 				return err
 			}
 			wss.setScratch(c.Scratch)
+			wss.setMemory(c.ScratchMedium, c.Memory)
 			return nil
 		}})
 	<-p.Done()
@@ -81,6 +82,12 @@ type BoxAgentConfig struct {
 	// (boxTakesResources: a kind with a facts directory of its own, and a
 	// registration or a Spec resource); any other box's env is unchanged.
 	Resources bool `json:"resources,omitempty"`
+	// ScratchMedium is the medium Scratch is on, and Memory the box's
+	// memory dir with its hard size (medium.go), for a workspace's Medium:
+	// nil, or Refused set, is a box with none (a memory workspace is then
+	// refused, naming why). Set by the host per box.
+	ScratchMedium Medium     `json:"scratch_medium,omitempty"`
+	Memory        *BoxMemory `json:"memory,omitempty"`
 }
 
 // StdioLink is a process's stdin and stdout as one link: a custom box

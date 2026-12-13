@@ -118,6 +118,9 @@ type manifestHandle struct {
 	Labels map[string]string `json:"labels,omitempty"`
 	Params map[string]string `json:"params,omitempty"`
 	Handle json.RawMessage   `json:"handle,omitempty"`
+	// DataDir and Medium are the library's data dir (resourcedata.go).
+	DataDir string `json:"data_dir,omitempty"`
+	Medium  Medium `json:"medium,omitempty"`
 }
 
 // verbInput is a verb's stdin.
@@ -130,6 +133,10 @@ type verbInput struct {
 	Labels map[string]string `json:"labels,omitempty"`
 	Params map[string]string `json:"params,omitempty"`
 	Handle json.RawMessage   `json:"handle,omitempty"`
+	// DataDir and Medium: the library's data dir (Manifest.DataDir), the
+	// same on every verb.
+	DataDir string `json:"data_dir,omitempty"`
+	Medium  Medium `json:"medium,omitempty"`
 }
 
 // acquireOutput is acquire's stdout. Secrets are read here (they are not
@@ -215,16 +222,16 @@ func (p *manifestProvider) input(h ResourceHandle) (verbInput, error) {
 	if err := json.Unmarshal(h, &mh); err != nil {
 		return verbInput{}, fmt.Errorf("isolation: resource %s: not this provider's handle: %w", p.name, err)
 	}
-	return verbInput{Box: mh.Box, Name: mh.Name, Key: mh.Key, Owner: mh.Owner, Labels: mh.Labels, Params: mh.Params, Handle: mh.Handle}, nil
+	return verbInput{Box: mh.Box, Name: mh.Name, Key: mh.Key, Owner: mh.Owner, Labels: mh.Labels, Params: mh.Params, Handle: mh.Handle, DataDir: mh.DataDir, Medium: mh.Medium}, nil
 }
 
 func (p *manifestProvider) Acquire(ctx context.Context, req ResourceRequest) (ResourceHandle, ResourceFacts, error) {
-	in := verbInput{Box: req.Box, Name: req.Name, Key: req.Key, Owner: req.Owner, Labels: req.Labels, Params: req.Params}
+	in := verbInput{Box: req.Box, Name: req.Name, Key: req.Key, Owner: req.Owner, Labels: req.Labels, Params: req.Params, DataDir: req.DataDir, Medium: req.Medium}
 	var out acquireOutput
 	if err := p.verb(ctx, VerbAcquire, in, &out); err != nil {
 		return nil, ResourceFacts{}, err
 	}
-	h, err := json.Marshal(manifestHandle{Box: req.Box, Name: req.Name, Key: req.Key, Owner: req.Owner, Labels: req.Labels, Params: req.Params, Handle: out.Handle})
+	h, err := json.Marshal(manifestHandle{Box: req.Box, Name: req.Name, Key: req.Key, Owner: req.Owner, Labels: req.Labels, Params: req.Params, Handle: out.Handle, DataDir: req.DataDir, Medium: req.Medium})
 	if err != nil {
 		return nil, ResourceFacts{}, err
 	}
@@ -235,7 +242,7 @@ func (p *manifestProvider) Acquire(ctx context.Context, req ResourceRequest) (Re
 // still gets the request (Key above all), which is all a script that names
 // its objects from Key needs to destroy a half-made one.
 func (p *manifestProvider) PreHandle(req ResourceRequest) ResourceHandle {
-	h, _ := json.Marshal(manifestHandle{Box: req.Box, Name: req.Name, Key: req.Key, Owner: req.Owner, Labels: req.Labels, Params: req.Params})
+	h, _ := json.Marshal(manifestHandle{Box: req.Box, Name: req.Name, Key: req.Key, Owner: req.Owner, Labels: req.Labels, Params: req.Params, DataDir: req.DataDir, Medium: req.Medium})
 	return ResourceHandle(h)
 }
 

@@ -148,6 +148,11 @@ func (c *boxCgroup) sample() Usage {
 	u.MemoryCurrent = readInt(filepath.Join(c.dir, "memory.current"))
 	stat := readKV(filepath.Join(c.dir, "memory.stat"))
 	u.MemoryAnon, u.MemoryFile = stat["anon"], stat["file"]
+	if sh, ok := stat["shmem"]; ok {
+		// The tmpfs (and shm) pages charged to this cgroup: its memory
+		// media (medium.go).
+		u.Media = map[Medium]Metric{MediumMemory: {Value: sh, Prov: MetricMeasured}}
+	}
 	u.CPUMS = readKV(filepath.Join(c.dir, "cpu.stat"))["usage_usec"] / 1000
 	return u
 }

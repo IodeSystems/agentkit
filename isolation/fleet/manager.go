@@ -72,6 +72,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/iodesystems/agentkit/isolation"
@@ -120,16 +121,32 @@ type Manager struct {
 	seq     int
 	records map[string]*MachineRecord
 	boxes   map[string]*placed
-	changed chan struct{} // closed and replaced at every change a waiter may want
-	closed  bool
+	// unresolved is the boxes ended as unknown (endedUnknown) whose final
+	// report may still come (lateReport), oldest first in unresolvedOrder.
+	unresolved      map[string]*placed
+	unresolvedOrder []string
+	changed         chan struct{} // closed and replaced at every change a waiter may want
+	closed          bool
 	// handover: Handover ran; no new Acquire, the boxes run on.
 	handover bool
-	// pending counts connections before their hello, in all and by source.
-	pending  int
-	bySource map[string]int
-	prehello map[*securelink.Session]chan struct{} // closed when its hello is decided
+	// pending counts connections before their hello, in all, by source, and
+	// those from sources no member enrolled from (strangers).
+	pending   int
+	strangers int
+	bySource  map[string]int
+	// knownSources is every source address a member enrolled from, and
+	// knownKeys every member key that enrolled (KeyID): the admission
+	// reserve is theirs (admit).
+	knownSources map[string]bool
+	knownKeys    map[string]bool
+	prehello     map[*securelink.Session]chan struct{} // closed when its hello is decided
 	// afterSweep, when set (tests), is called after each reconcile sweep.
 	afterSweep func()
+	// afterPing, when set (tests; before any member enrolls), is told each
+	// pinger check's misses in a row for member.
+	afterPing func(member string, misses int)
+	// closedA mirrors closed for the lock-free member.ping handler.
+	closedA atomic.Bool
 }
 
 type pool struct {
@@ -176,11 +193,17 @@ type member struct {
 	acquires int // Acquires started, ever: a sweep that saw it move skips
 	goneAt   time.Time
 	replaced bool // a newer session took its place (member.replace)
+	// dead mirrors gone for the lock-free member.ping handler.
+	dead atomic.Bool
+	// gpus is the cards this Manager's boxes (and placements in flight)
+	// hold on the member (gpu.go).
+	gpus map[*gpuRes]bool
 }
 
 type placed struct {
 	id     string // the Manager's: "<member>/<box>"
 	m      *member
+	gres   *gpuRes // its GPUs on m (nil: none)
 	inner  string
 	owner  string
 	labels map[string]string
@@ -204,8 +227,8 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 		return nil, errors.New("fleet: Config.Store is required: machine history and taints must survive a restart")
 	}
 	m := &Manager{cfg: cfg, pools: map[string]*pool{}, members: map[string]*member{},
-		records: map[string]*MachineRecord{}, boxes: map[string]*placed{}, changed: make(chan struct{}),
-		instance: cfg.Instance, bySource: map[string]int{}, prehello: map[*securelink.Session]chan struct{}{}}
+		records: map[string]*MachineRecord{}, boxes: map[string]*placed{}, unresolved: map[string]*placed{}, changed: make(chan struct{}),
+		instance: cfg.Instance, bySource: map[string]int{}, knownSources: map[string]bool{}, knownKeys: map[string]bool{}, prehello: map[*securelink.Session]chan struct{}{}}
 	if m.instance == "" {
 		m.instance = crand.Text()
 	}
@@ -299,8 +322,15 @@ func (m *Manager) mayBeMember(key []byte) bool {
 
 // accept takes members' connections. Each holds an admission slot from
 // its accept until its hello is decided (a resumed transport, until its
-// handshake): over Config.MaxPending, or MaxPendingPerSource from one
-// address, a connection is closed at once.
+// handshake), and the handshake must finish within Config.HandshakeTimeout
+// (5 s): a connection that never speaks holds its slot that long, not the
+// 30 s it did (then HelloTimeout more). Over Config.MaxPending, or
+// MaxPendingPerSource from one address, a connection is closed at once;
+// a quarter of MaxPending is held back for sources a member has enrolled
+// from (strangers get the rest), and a key that enrolled before gives its
+// slot back as soon as its handshake proves it (it waits for its hello on
+// HelloTimeout alone). So a few addresses that open connections and say
+// nothing fill the strangers' slots, never the known members'.
 func (m *Manager) accept() {
 	defer m.wg.Done()
 	for {
@@ -309,22 +339,35 @@ func (m *Manager) accept() {
 			return
 		}
 		src := sourceOf(c.RemoteAddr())
-		if !m.admit(src) {
+		stranger, why := m.admit(src)
+		if why != "" {
 			_ = c.Close()
-			m.event(Event{Kind: "member.refuse", Reason: "too many connections before member.hello (from " + src + ")"})
+			m.event(Event{Kind: "member.refuse", Reason: why + " (from " + src + ")"})
 			continue
 		}
 		go func() {
-			defer m.unadmit(src)
-			ctx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
+			var once sync.Once
+			release := func() { once.Do(func() { m.unadmit(src, stranger) }) }
+			defer release()
+			ctx, cancel := context.WithTimeout(m.ctx, m.handshakeTimeout())
+			// The slot is given back before the connection closes, whoever
+			// closes it: one who sees it closed finds the slot free.
+			c = &releasing{Conn: c, release: release}
 			s, resumed, err := m.srv.Serve(ctx, securelink.FrameConn(c))
 			cancel()
 			if err != nil || resumed || s == nil {
+				if err != nil {
+					_ = c.Close()
+				}
 				return
 			}
 			m.mu.Lock()
 			decided := m.prehello[s]
+			known := m.knownKeys[securelink.KeyID(s.Peer)]
 			m.mu.Unlock()
+			if known {
+				release() // proved: a member's own key, not a stranger's
+			}
 			if decided == nil {
 				return
 			}
@@ -335,8 +378,40 @@ func (m *Manager) accept() {
 			m.mu.Lock()
 			delete(m.prehello, s)
 			m.mu.Unlock()
+			m.enrolledFrom(s, src)
 		}()
 	}
+}
+
+// releasing is an admitted connection that gives its admission slot back
+// as it closes.
+type releasing struct {
+	net.Conn
+	release func()
+}
+
+func (r *releasing) Close() error {
+	r.release()
+	return r.Conn.Close()
+}
+
+// enrolledFrom records src as a known source when s enrolled a member.
+func (m *Manager) enrolledFrom(s *securelink.Session, src string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, mb := range m.members {
+		if mb.sess == s && !mb.gone {
+			m.knownSources[src] = true
+			return
+		}
+	}
+}
+
+func (m *Manager) handshakeTimeout() time.Duration {
+	if m.cfg.HandshakeTimeout > 0 {
+		return m.cfg.HandshakeTimeout
+	}
+	return 5 * time.Second
 }
 
 // sourceOf is a connection's source for admission: its IP, without the
@@ -351,7 +426,9 @@ func sourceOf(a net.Addr) string {
 	return a.String()
 }
 
-func (m *Manager) admit(src string) bool {
+// admit takes an admission slot for a connection from src, or says why
+// not; stranger is whether it counts against the strangers' share.
+func (m *Manager) admit(src string) (stranger bool, why string) {
 	total, per := m.cfg.MaxPending, m.cfg.MaxPendingPerSource
 	if total == 0 {
 		total = 32
@@ -361,18 +438,30 @@ func (m *Manager) admit(src string) bool {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if (total > 0 && m.pending >= total) || (per > 0 && m.bySource[src] >= per) {
-		return false
+	stranger = !m.knownSources[src]
+	switch {
+	case total > 0 && m.pending >= total:
+		return stranger, "too many connections before member.hello"
+	case per > 0 && m.bySource[src] >= per:
+		return stranger, "too many connections before member.hello from one address"
+	case stranger && total > 0 && m.strangers >= total-total/4:
+		return stranger, "too many connections before member.hello from addresses no member enrolled from (the rest are held for known members)"
 	}
 	m.pending++
 	m.bySource[src]++
-	return true
+	if stranger {
+		m.strangers++
+	}
+	return stranger, ""
 }
 
-func (m *Manager) unadmit(src string) {
+func (m *Manager) unadmit(src string, stranger bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pending--
+	if stranger {
+		m.strangers--
+	}
 	if m.bySource[src]--; m.bySource[src] <= 0 {
 		delete(m.bySource, src)
 	}
@@ -475,11 +564,9 @@ func (m *Manager) serveMember(s *securelink.Session, stream io.ReadWriteCloser, 
 		"member.ping": func(context.Context, json.RawMessage) (any, error) {
 			// Live means this session is still this Manager's: one it
 			// replaced, or a closed Manager's, says so, and the member
-			// takes that as dead.
-			m.mu.Lock()
-			dead := mb.gone || m.closed
-			m.mu.Unlock()
-			if dead {
+			// takes that as dead. No lock: a liveness answer must not wait
+			// behind m.mu (a placement saving to the Store holds it).
+			if mb.dead.Load() || m.closedA.Load() {
 				return nil, fmt.Errorf("fleet: this session is no longer the manager's: %w", isolation.ErrClosed)
 			}
 			return struct{}{}, nil
@@ -632,6 +719,7 @@ func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHell
 		m.mu.Lock()
 		if m.members[mb.id] == old {
 			old.gone, old.goneAt, old.replaced = true, clock(), true
+			old.dead.Store(true)
 			delete(m.members, mb.id)
 			replaced = true
 		}
@@ -661,40 +749,61 @@ func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHell
 		m.mu.Unlock()
 		return memberWelcome{}, errLiveSession // another session won meanwhile
 	}
-	rec := m.records[mb.id]
-	fresh := rec == nil
-	if fresh {
-		now := clock()
-		rec = &MachineRecord{Instance: mb.id, Pool: mb.pool, History: isolation.MachineHistory{ID: mb.id, Since: now}}
-		if launched != nil {
-			rec.History.Complete = true
-			if !launched.Launched.IsZero() {
-				rec.History.Since = launched.Launched
+	// The record as stored now, not as this Manager loaded it at New: a
+	// Manager sharing the Store (a handover's other half) may have placed
+	// or tainted here since.
+	if err := m.reloadLocked(ctx, mb.id); err != nil {
+		m.mu.Unlock()
+		return memberWelcome{}, err
+	}
+	_, err = m.updateLocked(ctx, mb.id, func(r *MachineRecord) error {
+		changed := false
+		if r.Instance == "" {
+			*r = MachineRecord{Instance: mb.id, Pool: mb.pool, History: isolation.MachineHistory{ID: mb.id, Since: clock()}}
+			if launched != nil {
+				r.History.Complete = true
+				if !launched.Launched.IsZero() {
+					r.History.Since = launched.Launched
+				}
+			}
+			changed = true
+		} else if r.Pool != mb.pool {
+			return fmt.Errorf("fleet: machine %s is recorded in pool %s, not %s: %w", mb.id, r.Pool, mb.pool, isolation.ErrDenied)
+		}
+		for _, t := range live {
+			id := mb.id + "/" + t.Box
+			if !slices.ContainsFunc(r.Tainted, func(x isolation.Taint) bool { return x.Box == id }) {
+				t.Box, t.Report = id, isolation.CleanupReport{Box: id}
+				r.Tainted = append(r.Tainted, t)
+				changed = true
 			}
 		}
-	} else if rec.Pool != mb.pool {
+		if !changed {
+			return errUnchanged
+		}
+		return nil
+	})
+	if err != nil {
 		m.mu.Unlock()
-		return memberWelcome{}, fmt.Errorf("fleet: machine %s is recorded in pool %s, not %s: %w", mb.id, rec.Pool, mb.pool, isolation.ErrDenied)
+		return memberWelcome{}, err
 	}
-	next := cloneRecord(*rec)
-	for _, t := range live {
-		id := mb.id + "/" + t.Box
-		if !slices.ContainsFunc(next.Tainted, func(x isolation.Taint) bool { return x.Box == id }) {
-			t.Box, t.Report = id, isolation.CleanupReport{Box: id}
-			next.Tainted = append(next.Tainted, t)
-		}
-	}
-	if fresh || len(next.Tainted) != len(rec.Tainted) {
-		if err := m.cfg.Store.SaveMachine(ctx, next); err != nil {
-			m.mu.Unlock()
-			return memberWelcome{}, fmt.Errorf("fleet: save machine %s: %w", mb.id, err)
-		}
-	}
-	m.records[mb.id] = &next
 	m.seq++
 	mb.seq = m.seq
 	mb.idle = clock()
 	m.members[mb.id] = mb
+	m.knownKeys[securelink.KeyID(mb.key)] = true
+	// Every box placed on this machine is the new session's now, listed or
+	// not: one it no longer lists is judged by the sweep (asked for, else
+	// ended as unknown), where left on the old session's member it was
+	// never judged at all.
+	for _, pb := range m.boxes {
+		if pb.m.id == mb.id && pb.m != mb && !pb.ended {
+			moveGPUsLocked(pb, mb)
+			pb.m.used--
+			pb.m = mb
+			mb.used++
+		}
+	}
 	for _, bi := range held {
 		if strings.Contains(bi.ID, "/") {
 			continue // not a box id the Manager can name ("<member>/<box>")
@@ -702,9 +811,7 @@ func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHell
 		mb.adopted[bi.ID] = true
 		id := mb.id + "/" + bi.ID
 		if pb := m.boxes[id]; pb != nil && !pb.ended {
-			pb.m = mb
-			mb.used++
-			continue
+			continue // re-homed above
 		}
 		after := bi.Spec.After
 		if p.Ephemeral || bi.Provided.Kind == isolation.KindHost {
@@ -716,7 +823,15 @@ func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHell
 		if boxOwner == wd.Link {
 			boxOwner = ""
 		}
-		m.boxes[id] = &placed{id: id, m: mb, inner: bi.ID, owner: boxOwner, labels: maps.Clone(bi.Spec.Labels), after: after}
+		pb := &placed{id: id, m: mb, inner: bi.ID, owner: boxOwner, labels: maps.Clone(bi.Spec.Labels), after: after}
+		if len(bi.GPUs) > 0 { // an adopted box holds the cards it reports
+			pb.gres = &gpuRes{box: id, holds: slices.Clone(bi.GPUs)}
+			if mb.gpus == nil {
+				mb.gpus = map[*gpuRes]bool{}
+			}
+			mb.gpus[pb.gres] = true
+		}
+		m.boxes[id] = pb
 		mb.used++
 	}
 	// A placed box it no longer lists ended while it was away: its
@@ -729,6 +844,7 @@ func (m *Manager) enroll(ctx context.Context, mb *member, h isolation.MemberHell
 		m.event(Event{Kind: "member.replace", Pool: mb.pool, Member: mb.id, Reason: "its old session did not answer member.ping"})
 	}
 	m.event(Event{Kind: "member.enroll", Pool: mb.pool, Member: mb.id})
+	go m.askUnresolved(mb)
 	return w, nil
 }
 
@@ -792,18 +908,6 @@ func sanitize(c isolation.Capacity, decl *isolation.Declaration) isolation.Capac
 	return c
 }
 
-func cloneRecord(r MachineRecord) MachineRecord {
-	r.Tainted = slices.Clone(r.Tainted)
-	for i := range r.Tainted {
-		r.Tainted[i].Labels = maps.Clone(r.Tainted[i].Labels)
-	}
-	r.Tenants = slices.Clone(r.Tenants)
-	for i := range r.Tenants {
-		r.Tenants[i].Labels = maps.Clone(r.Tenants[i].Labels)
-	}
-	return r
-}
-
 // dropped is a member's link ending: its boxes' handles are gone (the
 // member keeps the boxes, per their orphan timers, and reports their ends
 // when it is back), and it takes no box until it enrolls again.
@@ -815,6 +919,7 @@ func (m *Manager) dropped(mb *member) {
 	if m.members[mb.id] == mb {
 		delete(m.members, mb.id)
 		mb.gone = true
+		mb.dead.Store(true)
 		m.tellStaticLocked(mb.pool)
 		m.notifyLocked()
 	}
@@ -832,7 +937,11 @@ func (m *Manager) boxEndedAt(mb *member, in boxEnded) {
 	m.mu.Lock()
 	pb := m.boxes[id]
 	if pb == nil || pb.ended {
+		u := m.unresolved[id]
 		m.mu.Unlock()
+		if u != nil {
+			m.lateReport(u, in.Report, in.Why) // ended as unknown: here is its end
+		}
 		return // released through the Manager already, or never placed by it
 	}
 	// The member that reports it is the box's now: the after-policy runs
@@ -1075,8 +1184,18 @@ func (m *Manager) Undrain(ctx context.Context, member string) error {
 func (m *Manager) Clear(ctx context.Context, member string) error {
 	m.mu.Lock()
 	mb := m.members[member]
-	rec := m.records[member]
+	// Every taint as stored now (another Manager on the Store may have
+	// added one): what is authorized and cleared is exactly this set.
+	rerr := m.reloadLocked(ctx, member)
+	var rec *MachineRecord
+	if r := m.records[member]; r != nil {
+		c := cloneRecord(*r)
+		rec = &c
+	}
 	m.mu.Unlock()
+	if rerr != nil {
+		return rerr
+	}
 	if rec == nil {
 		return fmt.Errorf("fleet: member %s: %w", member, isolation.ErrNotFound)
 	}
@@ -1107,16 +1226,20 @@ func (m *Manager) Clear(ctx context.Context, member string) error {
 			return err
 		}
 	}
+	// A merge, not the record from memory: the taints it read are removed
+	// from the record as stored, and one added since (not authorized here)
+	// stays.
+	boxes := map[string]bool{}
+	for _, t := range rec.Tainted {
+		boxes[t.Box] = true
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	next := cloneRecord(*m.records[member])
-	next.Tainted = nil
-	if err := m.cfg.Store.SaveMachine(ctx, next); err != nil {
-		return fmt.Errorf("fleet: clear %s: save: %w", member, err)
+	if _, err := m.updateLocked(ctx, member, removeTaints(boxes)); err != nil {
+		return fmt.Errorf("fleet: clear %s: %w", member, err)
 	}
-	m.records[member] = &next
 	m.notifyLocked()
-	m.event(Event{Kind: "member.clear", Pool: next.Pool, Member: member, Reason: "by " + isolation.IdentityFrom(ctx).ID})
+	m.event(Event{Kind: "member.clear", Pool: rec.Pool, Member: member, Reason: "by " + isolation.IdentityFrom(ctx).ID})
 	return nil
 }
 
@@ -1247,20 +1370,21 @@ func (m *Manager) ClearTaint(ctx context.Context, box string) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	next := cloneRecord(*m.records[member])
-	i := slices.IndexFunc(next.Tainted, func(t isolation.Taint) bool { return t.Box == box })
-	if i < 0 {
+	recorded := false
+	next, err := m.updateLocked(ctx, member, func(r *MachineRecord) error {
+		recorded = slices.ContainsFunc(r.Tainted, func(t isolation.Taint) bool { return t.Box == box })
+		return removeTaints(map[string]bool{box: true})(r)
+	})
+	if err != nil {
+		return fmt.Errorf("fleet: clear taint %s: %w", box, err)
+	}
+	if !recorded {
 		if found {
 			m.notifyLocked()
 			return nil
 		}
 		return fmt.Errorf("fleet: taint %s: %w", box, isolation.ErrNotFound)
 	}
-	next.Tainted = slices.Delete(next.Tainted, i, i+1)
-	if err := m.cfg.Store.SaveMachine(ctx, next); err != nil {
-		return fmt.Errorf("fleet: clear taint %s: save: %w", box, err)
-	}
-	m.records[member] = &next
 	m.notifyLocked()
 	m.event(Event{Kind: "member.clear", Pool: next.Pool, Member: member, Box: box, Reason: "by " + isolation.IdentityFrom(ctx).ID})
 	return nil
@@ -1602,6 +1726,7 @@ func (m *Manager) end(ctx context.Context, bye bool) error {
 		return nil
 	}
 	m.closed = true
+	m.closedA.Store(true)
 	ms := m.liveLocked()
 	m.notifyLocked()
 	m.mu.Unlock()
@@ -1627,10 +1752,28 @@ func (m *Manager) end(ctx context.Context, bye bool) error {
 	if !bye {
 		why = errors.New("fleet: the manager detached (its boxes stay, for the same Instance)")
 	}
+	// Each link's Close flushes what is unacked first, bounded here by
+	// MemberTimeout: a member that closed its end on the bye can lose its
+	// close frame to a TCP reset (it closed with unread bytes), and the
+	// flush then waited for the session's Linger (minutes), holding Close.
+	var cwg sync.WaitGroup
 	for _, mb := range ms {
-		_ = mb.rh.Close()
-		mb.sess.Close(why)
+		cwg.Add(1)
+		go func() {
+			defer cwg.Done()
+			flushed := make(chan struct{})
+			go func() {
+				_ = mb.rh.Close()
+				close(flushed)
+			}()
+			select {
+			case <-flushed:
+			case <-time.After(m.memberTimeout()):
+			}
+			mb.sess.Close(why) // ends a flush still waiting, too
+		}()
 	}
+	cwg.Wait()
 	done := make(chan struct{})
 	go func() {
 		m.wg.Wait()

@@ -64,6 +64,13 @@ type Access struct {
 	// is the one identity on a member's record the member itself proved. The
 	// zero Identity on every other link and in process.
 	Via Identity `json:"via,omitzero"`
+	// Claimed is the caller a fleet manager NAMES for a forwarded call: its
+	// Who and Link, a claim the member cannot check. It is set only where
+	// a member asks its own Ceiling (fleet.MemberConfig.Ceiling), and there
+	// Who and Link are the zero Identity, so a Ceiling cannot decide on a
+	// manager's word by accident: it decides on Via, and reads Claimed only
+	// as what it is. nil everywhere else.
+	Claimed *Claim `json:"claimed,omitempty"`
 	// TargetLabels are the labels of the box the call reaches (for an
 	// acquire, the Spec's): a grant scoped to a project matches on them.
 	// agentkit knows no labels of the CALLER's; the host maps Who's
@@ -96,6 +103,12 @@ type Access struct {
 	TargetProvided *Provided `json:"target_provided,omitempty"`
 	// Params are an OpHostResource's caller params (design §4b).
 	Params map[string]string `json:"params,omitempty"`
+}
+
+// Claim is a fleet manager's word about its caller (Access.Claimed).
+type Claim struct {
+	Who  Identity `json:"who"`
+	Link Identity `json:"link"`
 }
 
 // Ops the Authorizer is asked about beyond the wire methods: every

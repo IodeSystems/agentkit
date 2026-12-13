@@ -950,7 +950,8 @@ Rules:
   by default. So after a box that held a GPU, a member is NOT wipe-reused for another owner unless its pool
   declares a GPU scrub; the default is destroy (a provider machine) or retire (a Static one). Same-owner
   wipe-reuse is unchanged. Placement counts GPUs from the member's Capacity, and honours GPUExclusive
-  (dun). A follow-up to wave 3 H, after the GPU item merges.
+  (dun). Built in fleet round 3 (§10b, "As built (round 3)"): a Static member is kept from other owners
+  (MachineRecord.GPUTenants), not retired; a provider machine likewise.
 - Test: TestAStaticMemberRefusesADestroyPlacement; TestWipeNeverReusesAcrossOwners;
   TestADroppedLinkKillsJobsUnlessReattach; TestAReattachBoxStillEndsOnItsOrphanTimer;
   TestRootIsNotSubjectToReuse.
@@ -1271,6 +1272,63 @@ type Event struct { // member.enroll|refuse|drain|taint|preempt|terminate, pool.
     TestADetachedBoxWithNoSuccessorEndsOnItsOrphanBound;
     TestADetachKillsTheJobsOfABoxWithoutReattachButTheBoxIsAdopted;
     TestASecondLiveManagerWithTheSameInstanceIsRefusedAtTheMember.
+- As built (round 3: aw4's review of 844612b, N1-N4 and (a)-(e), items 4-5, (i), (ii)):
+  - **Store is compare-and-swap (N1).** Consumers implement:
+    ```go
+    type Store interface {
+        LoadMachines(ctx context.Context) ([]MachineRecord, error)
+        LoadMachine(ctx context.Context, instance string) (m MachineRecord, ok bool, err error)
+        SaveMachine(ctx context.Context, m MachineRecord) error
+    }
+    var ErrConflict error // SaveMachine's, wrapped or not: errors.Is
+    ```
+    `MachineRecord.Version uint64`: SaveMachine stores m only if the stored record's Version equals
+    m.Version (0 = no record yet), and stores it with Version m.Version+1; else an error that Is
+    ErrConflict. Every write is an op on a fresh copy (record.go `updateLocked`: reload with LoadMachine,
+    reapply, retry, 16 tries): a taint is a merge (`addTaint`, by box), Clear removes only the taints it
+    saw, a use adds Uses+1 and a tenant. A use is ONE CAS: on a conflict the placement is decided again on
+    the stored record (`errRetry`), never placed on a stale one. Two Managers on one Store keep each
+    other's uses, tenants and taints.
+  - **Taint scope is the link KEY, persisted (N2).** `isolation.Taint.Via` is the fleet manager link
+    (`viaFrom(ctx).ID`, the KeyID) the box came through, set at Acquire and kept on every taint the box's
+    end, a resource reap or a failed acquire records, and persisted with it. A non-admin session sees and
+    clears a taint whose Via is its key, or one on a live box its key owns: so a successor instance, or
+    the same Manager after a member restart, still clears its own. The member's old in-memory map is gone.
+    A taint from the reap of EARLIER resource state (resourcestate.go) has no Via: admin only.
+  - **A box whose end never came ends UNKNOWN (N3).** A box lost past `LostAfter`, or missing at a sweep
+    with no report found, is ended by `endedUnknown`: its slot is back, no taint, `box.unknown` (for a
+    person), and a destroy box still retires its machine. It is kept (`m.unresolved`, 1024, oldest out)
+    and its REAL final report is applied when it comes: the member's queued `member.box-ended`, or the
+    answer to `member.box-report {box}` → `{found, why, report}`, asked of a member when it enrolls again
+    and of a connected member before a missing box is ended. The member answers from the ends it kept
+    (1024, per key; admin sees all) and from its host's taints. A late dirty report taints as at the end
+    (`box.report`, `member.taint`). The placed boxes of a member that comes back on a new session are
+    re-homed to it, listed or not, so a box it no longer lists is judged by the sweep at all.
+  - **Ceiling.** Reprobe asks it (N4, Op `host.reprobe`; `isolation.ContextReprober` carries the ctx over
+    the wire, a Host without it still answers Reprobe). It gets Who and Link ZEROED and the forwarded
+    caller only as `Access.Claimed *Claim{Who, Link}` (c). Non-admin Root and Reprobe are refused at the
+    member (b).
+  - **Liveness (e).** Any received frame counts (`securelink.Session.LastRecv`, data and acks), so a ping
+    is sent only on a link idle for `PingInterval`; a ping that fails while a frame arrived is no miss;
+    the link is detached after 3 misses in a row. Both ping handlers take no lock (`member.pingHold` and
+    `member.dead`/`Manager.closedA` are atomics). A 1 MiB push over a 0.7 MB/s link with 1 MiB in flight
+    and a 50 ms interval / 200 ms timeout is not detached. Close's per-link flush is bounded by
+    MemberTimeout (a TCP reset could hold it for the session's Linger).
+  - **Admission (d).** `Config.HandshakeTimeout` (0 = 5 s, was 30 s); the slot is given back as the
+    connection closes, whoever closes it. A quarter of MaxPending is held for source addresses a member
+    enrolled from; a key that enrolled before gives its slot back once its handshake proves it.
+  - **Slots (a).** `held` counts every other scope's box, live session or not, until it is reaped or
+    adopted: a crashed instance's boxes still hold their slots (replaces the 844612b "live sessions only").
+  - **Errors (item 4).** `remoteBox.Exec` wraps the Process: a link that drops under Wait, Signal,
+    Resize, Background or Detach is `*HostUnavailableError`, as the host calls already were.
+  - **GPUs (ii, §8, gpu.go).** A GPU box goes only to a member whose Capacity lists every card it names
+    ("all": at least one; hard refusal otherwise); GPUExclusive is counted between this Manager's boxes
+    and placements in flight (soft); an adopted box holds the cards its BoxInfo reports.
+    `MachineRecord.GPUTenants` (every owner of a GPU box, kept across a Static recreate) refuses another
+    owner's box on that machine unless `Pool.GPUScrub`. Holders other Managers' boxes put on a card are
+    the member's to refuse (ErrBusy); a provider machine is not destroyed after a GPU box, it only takes
+    no other owner's box (the reading that keeps both safe and cheap).
+  - Mutation-checked (each fails its test, reverted, diff clean): see the round-3 commit message.
 
 ### 10c. isolation-provider-aws (nested module, opt-in; Carl OK'd the SDK)
 
@@ -1729,3 +1787,100 @@ DockerConfig.{Prune *CacheBudget; PruneBuildCache bool}
   containers of a dead instance (lock rule) or exited past MinAge; dangling labeled volumes likewise; unused
   labeled images past MaxAge or over MaxBytes (rmi without -f); build cache only with PruneBuildCache.
 - Tests: disk_test.go, dockerprune_test.go (fake CLI + real daemon), fleet TestAMemberBelowADiskFloorIsSkippedNotFailed.
+
+## 16. Storage media per use (as built; Carl, 2026-12-13: a per-use Medium in v0.50, Postgres as an EXAMPLE resource)
+
+Motivation: a test database, a build's scratch or a cache is often faster and cheaper in RAM, and a consumer must be
+able to say so per use without the library ever putting a byte in RAM it was not asked to, or on disk when RAM was
+asked. dun's and corrallm's review requirements are binding and each is listed with where it is met. Files:
+medium.go (the type, the rules, the runtime dir, the memory dir), resourcedata.go (resource data dirs), small hunks
+in bwrap.go, docker.go, disk.go, diskhost.go, host.go, hostwire.go, workspaces.go, resourcehost.go,
+resourcestate.go, cgroup.go; examples/resources/postgres/.
+
+```go
+type Medium string // MediumDisk ("disk"; "" = it, the default) | MediumMemory ("memory")
+Spec.ScratchMedium Medium             // the box's /tmp (+ overlay uppers where sizable)
+WorkspaceSpec.Medium Medium           // its tmp and default Dir
+NamedMount.Medium Medium              // memory = a dir under $XDG_RUNTIME_DIR
+Manifest.{DataDir bool; DataMedium Medium; DataDiskOnly bool}
+type ResourceData struct{ Medium Medium; DiskOnly bool }
+type ResourceDataProvider interface{ DataDir() (ResourceData, bool) } // optional, by type assertion
+ResourceRequest.{DataDir string; Medium Medium}                      // verb input data_dir, medium
+Resource.Medium, ResourceAcquireOptions.Medium Medium                 // overrides; on the wire (hostParams.Medium)
+type BoxMemory struct{ Dir string; Size int64; Refused string }       // BoxAgentConfig.{ScratchMedium; Memory *BoxMemory}
+Usage.Media map[Medium]Metric   // disk: the scratch walked now (Box.Usage); memory: cgroup memory.stat shmem
+Health.Media map[Medium]int64   // the budgeted caches' bytes by medium (memory named mounts: the HOST's)
+DiskUsage.Medium, CacheUsage.Medium Medium
+```
+
+Rules (requirements 1-7):
+1. Memory is opt-in everywhere; "" is disk for a scratch, a named mount, a data dir default. A workspace's "" is
+   the box's scratch medium (disk unless the BOX chose memory), so the opt-in is still the caller's; an explicit
+   MediumDisk in a memory-scratch box is refused. BEHAVIOR CHANGE: a docker box's /tmp was a container tmpfs (RAM)
+   by default; it is now `<ScratchDir>/box-*/tmp` on disk, bound in (made 1777, locked, reaped, sampled against
+   ScratchMax, removed and counted in ScratchBytes at release), so "disk is the default" is true for docker too.
+   The driver's own probe boxes keep a sized container tmpfs.
+2. No silent fallback: a memory use that cannot be had is an `*UnavailableError` whose Reason names "medium memory"
+   and why: host/landlock (no tmpfs of their own), bwrap with no `--size`, a bwrap memory scratch with Overlays
+   (`--tmp-overlay` is bwrap's only memory upper and takes no size), lima's /run (the guest bwrap's size is not the
+   host's to see), no runtime dir, a host provider's memory data dir, lima with a memory named mount.
+3. Every memory tmpfs has a hard size of its own, cgroup or not: memory scratch = ScratchMax else the tmpfs size
+   (TmpfsMax, default min(ScratchMax, 1 GiB) else 1 GiB); the memory dir (/run/isolation/mem on the box's /run
+   tmpfs, or the memory /tmp) = that size. An unsized one (TmpfsMax < 0 with no ScratchMax, bwrap < 0.9) is
+   refused. The box agent re-checks before a memory workspace (statfs: a tmpfs, total <= size + a page): a driver
+   that forgot the size is caught, not trusted. Audit of the box tmpfs that are NOT media: $HOME, /run, the hidden
+   dirs, Spec.Hide, the GPU card list (bwrap), /run/isolation and Hide (docker) are sized TmpfsMax; they are unsized
+   only by a Spec's explicit TmpfsMax < 0 or a bwrap without --size (a Health warning since §15), and no memory
+   medium is ever placed on one then. bwrap overlays always have disk uppers (§15); `--tmp-overlay` is never emitted.
+4. ENOSPC, never the OOM killer: with Limits.MemoryMax, a memory medium is refused unless
+   `size <= MemoryMax - max(256 MiB, MemoryMax/10)` (memoryFits; nothing fits under 256 MiB). Checked per tmpfs at
+   Acquire (scratch) and at the memory dir (BoxMemory.Refused). limits.cgroup's Basis (bwrap and docker probes)
+   states the claim AND its gap: per tmpfs, not summed over the box's other tmpfs.
+5. Memory named mount: Src under $XDG_RUNTIME_DIR (resolved, must be a tmpfs), made 0700 by the host; a Cache budget
+   is REQUIRED, with MaxBytes > 0 and <= half the runtime dir's tmpfs (refused naming the path and its size), and a
+   per-entry kind (go-build, generic-lru: a whole kind is never cleared for pressure, §15, so the floor could not be
+   kept). The trimmer keeps `max(64 MiB, 25%)` free on that file system (diskManager.floorFor), beyond MaxBytes and
+   the disk floor; below it Acquire refuses (`AtCapacityError`, text naming the session's sockets) and the pressure
+   trim runs. bwrap's probe Detail: `memory.runtime_dir`, `memory.runtime_dir_size`, `memory.linger`. Health warns
+   with `loginctl enable-linger` when linger is off: the mount lives until the last logout (until reboot with linger).
+6. Charging: a tmpfs page is charged to the cgroup that first touched it and stays there (a zombie memcg) after the
+   box ends. A memory scratch dies with the box's mount namespace; a memory named mount's bytes are the HOST's in
+   Health.Media, never a box's. Usage.Media[memory] is the box cgroup's shmem (its tmpfs and shm pages).
+7. Where memory comes from: bwrap `--size N --tmpfs /tmp` (host RAM); docker `--tmpfs /tmp:...,size=N` (the
+   container's, host RAM); lima: the guest's bwrap does the same in GUEST RAM, counted against the VM; lima's
+   ScratchMax is taken for a memory scratch (a tmpfs size), still refused for a disk one.
+
+Resource data dirs (resourcedata.go): a provider that asks for one gets it per acquire on its default medium unless
+the caller's Medium overrides; DiskOnly refuses memory with ErrDenied naming disk-only; a Medium for a provider with
+no data dir is refused. Host provider: disk only, `<StateDir>/resource-data/<key>` (0700), persisted in the handle's
+entry (resEntry.DataDir), removed after Release/Destroy, the reaper's and ClearTaint's included; memory refused (the
+host's only unprivileged RAM is the shared runtime dir, and a provider's data has no budget the trimmer may cut).
+Box manifest: disk `/tmp/.isolation-res/<name>` (refused in a memory-scratch box), memory
+`<BoxMemory.Dir>/res/<name>`; the verb makes it (box code), the library removes it at release.
+
+Postgres (examples/resources/postgres/, package main, stdlib + isolation): one binary `postgres-resource
+<variant>` speaking the manifest verbs, three box manifests: `manifest.json` durable (THE DEFAULT, stock settings,
+DataDiskOnly), `memory.manifest.json` (DataMedium memory: dies with the lease, fsync off), `unsafe-fast.manifest.json`
+(disk, fsync/synchronous_commit/full_page_writes off; its `durability` field says in capitals that a crash corrupts
+the database; never the default). The host's own binaries ($PG_BIN, PATH, /usr/lib/postgresql/<v>/bin), 127.0.0.1
+only, no unix socket, trust auth, dynamic_shared_memory_type mmap, the server in its own session so it outlives the
+verb. Tests skip with no initdb/postgres (nothing downloaded or pulled); the in-box test re-uses the test binary as
+the box agent and the verb, so nothing is built.
+
+Tests (medium_test.go): TestAMemoryScratchAKindCannotGiveIsRefusedNotPutOnDisk,
+TestABwrapMemoryScratchIsATmpfsInPlaceOfTheDiskBind, TestAMemoryScratchIsSizedWithNoCgroupAndFullIsENOSPC,
+TestAnUnsizedMemoryTmpfsIsRefusedWithOrWithoutACgroup, TestADockerDiskScratchIsAHostBindNotATmpfs,
+TestADockerBoxsTmpIsDiskByDefaultAndASizedTmpfsInMemory, TestAMemoryMediumMustLeaveMemoryMaxItsHeadroom,
+TestAMemoryMountOverHalfTheRuntimeDirIsRefusedNamingIt, TestAMemoryMountWithoutItsBoundsIsRefused,
+TestLingerOffIsAHealthHint, TestTheTrimmerKeepsAFreeFloorOnTheRuntimeDir, TestLimaRefusesAMemoryNamedMount,
+TestADiskOnlyProviderRefusesMemory, TestAHostProviderGetsADiskDataDirAndNoMemoryOne,
+TestTheBoxAgentRefusesAMemoryDirThatIsNotSized, TestAMemoryWorkspaceIsOnTheBoxsSizedTmpfs,
+TestTheResourceMediumCrossesTheWire; examples/resources/postgres: TestTheManifestsLoadAndStateTheirDurability,
+TestHostileParamsAreRefused, TestTheVerbsRunAServerAndDestroyLeavesNothing, TestTheMemoryVariantRunsInABoxOnItsTmpfs.
+Mutations (each failed a test, reverted, diff clean): memory falling back to disk (bwrap size 0; the kind check),
+an unsized memory scratch (no refusal; no --size in argv), the headroom removed and not applied, the half check, the
+memory floor, disk-only accepting memory, a host memory data dir, lima taking a memory mount, the agent's statfs
+check, docker's disk scratch back to a tmpfs.
+
+Open (not built): a host provider's memory data dir with a budget of its own; a sized memory overlay upper on bwrap;
+summing a box's tmpfs against MemoryMax.

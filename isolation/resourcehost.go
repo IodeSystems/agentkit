@@ -71,6 +71,7 @@ type heldRes struct {
 	handle   ResourceHandle
 	facts    ResourceFacts // Secrets included: delivered into the box only
 	ready    bool
+	dataDir  string // the library's (resourcedata.go); "" none
 	acquired time.Time
 
 	// Under the box's res.mu:
@@ -126,6 +127,7 @@ func (r *boxResHost) lock(name string) func() {
 type resTarget struct {
 	id        string
 	owner     string
+	via       string // the box's fleet manager link (localBox.via)
 	labels    map[string]string
 	hostPorts []int
 	b         *localBox
@@ -408,6 +410,15 @@ func (h *LocalHost) makeResource(ctx context.Context, t resTarget, r Resource) (
 		req.Config = reg.Config
 		regName = r.Name
 	}
+	if req.Medium, err = dataMedium(r, prov); err != nil {
+		return nil, err
+	}
+	if req.Medium != "" {
+		if req.DataDir, err = h.makeDataDir(t, r, req.Key, req.Medium); err != nil {
+			return nil, err
+		}
+	}
+	gone := &heldRes{boxRun: r.Manifest != nil, dataDir: req.DataDir}
 	// A provider that can name its handle before Acquire runs (the
 	// manifest provider: its handle is the request) has it persisted
 	// first, so an Acquire killed midway, host and all, is a handle the
@@ -417,7 +428,8 @@ func (h *LocalHost) makeResource(ctx context.Context, t resTarget, r Resource) (
 	var pre ResourceHandle
 	if ph, ok := prov.(ResourcePreHandler); ok && r.Manifest == nil && h.state != nil {
 		pre = ph.PreHandle(req)
-		if err := h.state.put(t.id, t.owner, t.labels, resEntry{Name: r.Name, Reg: regName, Handle: pre, Phase: r.Phase}); err != nil {
+		if err := h.state.put(t.id, t.owner, t.labels, resEntry{Name: r.Name, Reg: regName, Handle: pre, Phase: r.Phase, DataDir: req.DataDir}); err != nil {
+			h.dropData(t.b, gone)
 			return nil, fmt.Errorf("isolation: resource %s: persist its handle: %w", r.Name, err)
 		}
 	}
@@ -426,15 +438,19 @@ func (h *LocalHost) makeResource(ctx context.Context, t resTarget, r Resource) (
 		if pre != nil {
 			if derr := prov.Destroy(context.WithoutCancel(ctx), pre); derr != nil {
 				_ = h.state.markLeft(t.id, r.Name)
-				_ = h.taintResources(Taint{Box: t.id, Owner: t.owner, Labels: t.labels},
+				_ = h.taintResources(Taint{Box: t.id, Owner: t.owner, Labels: t.labels, Via: t.via},
 					[]ResourceRelease{{Name: r.Name, Error: err.Error() + "; destroy: " + derr.Error()}}, []string{r.Name})
 				return nil, errors.Join(err, fmt.Errorf("isolation: resource %s: destroy: %w", r.Name, derr))
 			}
 			_ = h.state.drop(t.id, r.Name)
 		}
+		// Destroyed, or never made (no handle to destroy): its data dir is
+		// the library's and goes too. One whose Destroy failed stays, with
+		// its Left entry, for the reaper or ClearTaint.
+		h.dropData(t.b, gone)
 		return nil, err
 	}
-	hr := &heldRes{name: r.Name, reg: regName, phase: r.Phase, prov: prov, boxRun: r.Manifest != nil, handle: hd, facts: facts,
+	hr := &heldRes{name: r.Name, reg: regName, phase: r.Phase, prov: prov, boxRun: r.Manifest != nil, handle: hd, facts: facts, dataDir: req.DataDir,
 		acquired: h.clk.Now(), ttl: ttl, onExpire: OnExpireTaint, grace: DefaultResourceGrace}
 	if reg != nil {
 		hr.maxTTL = reg.MaxTTL
@@ -452,12 +468,13 @@ func (h *LocalHost) makeResource(ctx context.Context, t resTarget, r Resource) (
 		if derr := prov.Destroy(context.WithoutCancel(ctx), hd); derr != nil {
 			if !hr.boxRun && h.state != nil {
 				_ = h.state.markLeft(t.id, r.Name)
-				_ = h.taintResources(Taint{Box: t.id, Owner: t.owner, Labels: t.labels},
+				_ = h.taintResources(Taint{Box: t.id, Owner: t.owner, Labels: t.labels, Via: t.via},
 					[]ResourceRelease{{Name: r.Name, Error: cause.Error() + "; destroy: " + derr.Error()}}, []string{r.Name})
 			}
 			return errors.Join(cause, fmt.Errorf("isolation: resource %s: destroy: %w", r.Name, derr))
 		}
 		_ = h.state.drop(t.id, r.Name)
+		h.dropData(t.b, hr)
 		return cause
 	}
 	if !hr.boxRun {
@@ -466,7 +483,7 @@ func (h *LocalHost) makeResource(ctx context.Context, t resTarget, r Resource) (
 		if h.state == nil {
 			return nil, destroy(fmt.Errorf("isolation: resource %s: no StateDir to persist its handle", r.Name))
 		}
-		if err := h.state.put(t.id, t.owner, t.labels, resEntry{Name: r.Name, Reg: regName, Handle: hd, Expires: hr.expires, Phase: r.Phase}); err != nil {
+		if err := h.state.put(t.id, t.owner, t.labels, resEntry{Name: r.Name, Reg: regName, Handle: hd, Expires: hr.expires, Phase: r.Phase, DataDir: hr.dataDir}); err != nil {
 			return nil, destroy(fmt.Errorf("isolation: resource %s: persist its handle: %w", r.Name, err))
 		}
 	}
@@ -559,7 +576,7 @@ func (h *LocalHost) hold(b *localBox, hr *heldRes) error {
 }
 
 func (b *localBox) target() resTarget {
-	return resTarget{id: b.id, owner: b.owner, labels: b.spec.Labels, hostPorts: b.spec.HostPorts, b: b}
+	return resTarget{id: b.id, owner: b.owner, via: b.via, labels: b.spec.Labels, hostPorts: b.spec.HostPorts, b: b}
 }
 
 // acquireRuntime is a runtime acquire on a running box: Spec ones at
@@ -595,7 +612,7 @@ func (h *LocalHost) acquireRuntime(ctx context.Context, b *localBox, r Resource)
 		if left {
 			lefts = []string{hr.name}
 		}
-		_ = h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels}, []ResourceRelease{rr}, lefts)
+		_ = h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels, Via: b.via}, []ResourceRelease{rr}, lefts)
 		return ResourceFacts{}, errors.Join(cause, errors.New(rr.Error))
 	}
 	if err := h.deliver(ctx, b, hr); err != nil {
@@ -636,6 +653,9 @@ func (h *LocalHost) finish(b *localBox, hr *heldRes, end func(context.Context, R
 		} else {
 			_ = h.state.drop(b.id, hr.name)
 		}
+	}
+	if !left {
+		h.dropData(b, hr)
 	}
 	b.res.mu.Lock()
 	if b.res.held[hr.name] == hr {
@@ -711,7 +731,7 @@ func (h *LocalHost) releaseResource(ctx context.Context, b *localBox, name strin
 	if left {
 		lefts = []string{name}
 	}
-	terr := h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels}, []ResourceRelease{rr}, lefts)
+	terr := h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels, Via: b.via}, []ResourceRelease{rr}, lefts)
 	return errors.Join(fmt.Errorf("isolation: box %s: resource %s: %s: %w", b.id, name, rr.Error, ErrDirty), terr)
 }
 
@@ -843,7 +863,7 @@ func (h *LocalHost) expire(b *localBox, hr *heldRes, at time.Time) {
 			_, _ = h.release(context.Background(), b, ReleaseOptions{Discard: true}, "resource "+hr.name+" expired")
 			return
 		}
-		_ = h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels},
+		_ = h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels, Via: b.via},
 			[]ResourceRelease{{Name: hr.name, Error: "expired while mounted: the box is released after its grace"}}, nil)
 		defer h.resEvent(t, "resource.expired", ResourceNotice{Name: hr.name, At: at, Reason: "tainted"}) // once Grace is set
 		h.armGrace(b, hr, func() {
@@ -868,7 +888,7 @@ func (h *LocalHost) expire(b *localBox, hr *heldRes, at time.Time) {
 			return
 		}
 		unlock()
-		_ = h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels},
+		_ = h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels, Via: b.via},
 			[]ResourceRelease{{Name: hr.name, Error: "expired with execs still running: " + err.Error()}}, nil)
 		defer h.resEvent(t, "resource.expired", ResourceNotice{Name: hr.name, At: at, Reason: "tainted"}) // once Grace is set
 		h.armGrace(b, hr, func() {
@@ -913,7 +933,7 @@ func (h *LocalHost) expired(b *localBox, hr *heldRes, rr ResourceRelease, left b
 		if left {
 			lefts = []string{hr.name}
 		}
-		_ = h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels}, []ResourceRelease{rr}, lefts)
+		_ = h.taintResources(Taint{Box: b.id, Owner: b.owner, Labels: b.spec.Labels, Via: b.via}, []ResourceRelease{rr}, lefts)
 	}
 }
 
@@ -1174,12 +1194,13 @@ func (h *LocalHost) destroyPrestart(t resTarget, hs []*heldRes) error {
 		hr := hs[i]
 		if err := hr.prov.Destroy(context.Background(), hr.handle); err != nil {
 			_ = h.state.markLeft(t.id, hr.name)
-			_ = h.taintResources(Taint{Box: t.id, Owner: t.owner, Labels: t.labels},
+			_ = h.taintResources(Taint{Box: t.id, Owner: t.owner, Labels: t.labels, Via: t.via},
 				[]ResourceRelease{{Name: hr.name, Error: "destroy: " + err.Error()}}, []string{hr.name})
 			errs = append(errs, fmt.Errorf("isolation: resource %s: destroy: %w", hr.name, err))
 			continue
 		}
 		_ = h.state.drop(t.id, hr.name)
+		h.dropData(nil, hr)
 		if hr.reg != "" {
 			h.heldFor(hr.reg, h.clk.Now().Sub(hr.acquired))
 		}
@@ -1226,7 +1247,7 @@ func (h *LocalHost) adoptPrestart(b *localBox, hs []*heldRes) {
 func (x *boxHandle) AcquireResource(ctx context.Context, name string, opts ResourceAcquireOptions) (ResourceFacts, error) {
 	b := x.b
 	params := opts.Params
-	r := Resource{Name: name, Params: params, TTL: opts.TTL, NoWait: opts.NoWait}
+	r := Resource{Name: name, Params: params, TTL: opts.TTL, NoWait: opts.NoWait, Medium: opts.Medium}
 	if err := checkName("resource", name); err != nil {
 		return ResourceFacts{}, err
 	}

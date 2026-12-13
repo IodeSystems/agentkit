@@ -25,9 +25,10 @@ package isolation
 //     (Release removes it), bounded by ScratchMax while it lives, and a
 //     leaked one (its host died) is reaped by its lock (scratch.go).
 //   - a box's tmpfs ($HOME, /run, the hidden dirs, Spec.Hide, bwrap's
-//     /dev/shm; docker's /tmp): RAM, dies with the box's mount namespace,
-//     sized by TmpfsMax. bwrap's /dev, which bwrap cannot size, is
-//     read-only in a sized box (bwrapArgv).
+//     /dev/shm; docker's /run/isolation; a memory scratch, medium.go):
+//     RAM, dies with the box's mount namespace, sized by TmpfsMax
+//     (ScratchMax). bwrap's /dev, which bwrap cannot size, is read-only
+//     in a sized box (bwrapArgv).
 //   - named mounts: persist by design; budgeted by NamedMount.Cache, and
 //     a writable one without a budget is a Health warning.
 //   - StateDir (resource handles, instance locks): small, and never
@@ -96,6 +97,9 @@ type DiskUsage struct {
 	Free   int64        `json:"free"`
 	Total  int64        `json:"total"`
 	Caches []CacheUsage `json:"caches,omitempty"`
+	// Medium is memory for the runtime dir's tmpfs (a memory named
+	// mount's, medium.go), else "" (disk).
+	Medium Medium `json:"medium,omitempty"`
 }
 
 // CacheUsage is one budgeted cache, as its last measure left it (a Health
@@ -114,6 +118,9 @@ type CacheUsage struct {
 	Reason string `json:"reason,omitempty"`
 	// Measured is when the numbers were taken (zero: never yet).
 	Measured time.Time `json:"measured,omitzero"`
+	// Medium is the cache's (NamedMount.Medium): a memory one's bytes are
+	// RAM, counted against the host.
+	Medium Medium `json:"medium,omitempty"`
 }
 
 // DiskNotice is a disk.* event's subject: disk.trim (Cache, Reason "cap",
@@ -201,6 +208,9 @@ type diskCache struct {
 	budget CacheBudget
 	rw     bool
 	dev    uint64
+	// medium: a memory named mount's (medium.go) is in the runtime dir's
+	// tmpfs, whose floor is memoryFloorOf.
+	medium Medium
 
 	mu      sync.Mutex
 	running bool
@@ -314,7 +324,7 @@ func newDiskManager(cfg LocalHostConfig, scratch string, event func(Event)) (*di
 		d.minPct = defaultFloorPct
 	}
 	protect := map[string]string{"scratch dir": scratch, "state dir": cfg.StateDir}
-	add := func(field, name, src string, b CacheBudget, keyed, rw bool) error {
+	add := func(field, name, src string, b CacheBudget, keyed, rw bool, medium Medium) error {
 		if err := checkCacheBudget(b); err != nil {
 			return bad("%s: %v", field, err)
 		}
@@ -326,16 +336,21 @@ func newDiskManager(cfg LocalHostConfig, scratch string, event func(Event)) (*di
 				return bad("%s: root %s overlaps %s's (%s): one directory has one budget", field, src, o.name, o.src)
 			}
 		}
-		d.caches = append(d.caches, &diskCache{name: name, src: src, keyed: keyed, budget: b, rw: rw})
+		d.caches = append(d.caches, &diskCache{name: name, src: src, keyed: keyed, budget: b, rw: rw, medium: mediumOf(medium)})
 		return nil
 	}
 	names := slices.Sorted(maps.Keys(cfg.Policy.Mounts))
 	for _, name := range names {
 		m := cfg.Policy.Mounts[name]
+		if mediumOf(m.Medium) == MediumMemory {
+			if err := prepareMemoryMount(name, m); err != nil {
+				return nil, err
+			}
+		}
 		if m.Cache == nil {
 			continue
 		}
-		if err := add("Policy.Mounts["+name+"].Cache", name, m.Src, *m.Cache, m.Scope != ScopeShared, m.RW); err != nil {
+		if err := add("Policy.Mounts["+name+"].Cache", name, m.Src, *m.Cache, m.Scope != ScopeShared, m.RW, m.Medium); err != nil {
 			return nil, err
 		}
 	}
@@ -344,7 +359,7 @@ func newDiskManager(cfg LocalHostConfig, scratch string, event func(Event)) (*di
 		case "scratch", "state", "docker":
 			return nil, bad("Disk.Stores[%s]: the library's own store is not budgeted here: scratch dies with its box (ScratchMax bounds it), state is never trimmed (a handle deleted is a resource leaked), docker is Docker.Prune", path)
 		}
-		if err := add("Disk.Stores["+path+"]", path, path, p.Stores[path], false, true); err != nil {
+		if err := add("Disk.Stores["+path+"]", path, path, p.Stores[path], false, true, MediumDisk); err != nil {
 			return nil, err
 		}
 	}
@@ -386,14 +401,40 @@ func (d *diskManager) floorOf(total int64) int64 {
 	return max(f, d.minFree)
 }
 
+// floorFor is floorOf for the file system dev: one that holds a memory
+// named mount (the runtime dir's tmpfs, shared with the session's
+// sockets) keeps memoryFloorOf as well, whatever the caches' MaxBytes.
+func (d *diskManager) floorFor(dev uint64, total int64) int64 {
+	f := d.floorOf(total)
+	if d.memoryDev(dev) {
+		f = max(f, memoryFloorOf(total))
+	}
+	return f
+}
+
+func (d *diskManager) memoryDev(dev uint64) bool {
+	for _, c := range d.caches {
+		if c.dev == dev && c.medium == MediumMemory {
+			return true
+		}
+	}
+	return false
+}
+
 // lowFS is one watched file system below its floor.
 type lowFS struct {
 	path               string
 	dev                uint64
 	free, total, floor int64
+	memory             bool // the runtime dir's tmpfs (medium.go)
 }
 
 func (l lowFS) err(retry time.Duration, minFree int64) *AtCapacityError {
+	if l.memory {
+		return &AtCapacityError{Name: "disk:" + l.path, RetryAfter: retry, Reason: fmt.Sprintf(
+			"the tmpfs holding %s (memory named mounts, shared with the session's sockets) has %s free (floor %s: max(64 MiB, 25%%)); the trim is cutting its caches back",
+			l.path, humanBytes(l.free), humanBytes(l.floor))}
+	}
 	reason := fmt.Sprintf("the disk holding %s has %d%% free (floor %d%%); free space or set Disk.MinFreePct",
 		l.path, pct(l.free, l.total), pct(l.floor, l.total))
 	if minFree > 0 && l.floor == minFree {
@@ -431,8 +472,8 @@ func (d *diskManager) low() []lowFS {
 			continue
 		}
 		seen[dev] = true
-		if fl := d.floorOf(total); free < fl {
-			out = append(out, lowFS{path: p, dev: dev, free: free, total: total, floor: fl})
+		if fl := d.floorFor(dev, total); free < fl {
+			out = append(out, lowFS{path: p, dev: dev, free: free, total: total, floor: fl, memory: d.memoryDev(dev)})
 		}
 	}
 	return out
@@ -513,7 +554,7 @@ func (d *diskManager) trimPressure(l lowFS) {
 	if err != nil {
 		return
 	}
-	cut, ok := cutoffFor(merged, d.floorOf(total)-free)
+	cut, ok := cutoffFor(merged, d.floorFor(l.dev, total)-free)
 	if !ok {
 		return
 	}
@@ -1007,6 +1048,21 @@ func (d *diskManager) usage() []DiskUsage {
 			continue
 		}
 		out[i].Caches = append(out[i].Caches, d.cacheUsage(c))
+		if c.medium == MediumMemory {
+			out[i].Medium = MediumMemory
+		}
+	}
+	return out
+}
+
+// media is Health.Media: each budgeted cache's last measured bytes, by
+// its medium; a memory named mount's are the host's.
+func (d *diskManager) media() map[Medium]int64 {
+	out := map[Medium]int64{}
+	for _, c := range d.caches {
+		c.mu.Lock()
+		out[c.medium] += c.bytes
+		c.mu.Unlock()
 	}
 	return out
 }
@@ -1014,7 +1070,7 @@ func (d *diskManager) usage() []DiskUsage {
 func (d *diskManager) cacheUsage(c *diskCache) CacheUsage {
 	c.mu.Lock()
 	b := c.budget
-	u := CacheUsage{Name: c.name, Kind: b.Kind, Bytes: c.bytes, Entries: c.entries, Budget: &b, Measured: c.measured, Reason: c.reason}
+	u := CacheUsage{Name: c.name, Kind: b.Kind, Bytes: c.bytes, Entries: c.entries, Budget: &b, Measured: c.measured, Reason: c.reason, Medium: c.medium}
 	insts := slices.Clone(c.instances)
 	c.mu.Unlock()
 	if u.Measured.IsZero() {
