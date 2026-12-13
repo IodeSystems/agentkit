@@ -103,8 +103,10 @@ type ManagerLink struct {
 	// HostAdmin grants this manager the member's host-wide acts: a
 	// member-wide drain, every taint (read and clear), Reprobe, and the
 	// root box (still capped by the Ceiling, and asked only by a
-	// SingleOwner pool's Manager). Without it a manager acts on its own
-	// boxes only and never destroys the machine.
+	// SingleOwner pool's Manager), and the root box's MCP servers
+	// (host.mcp, host.mcp-list). Without it a manager acts on its own
+	// boxes only (their own MCP servers included) and never destroys the
+	// machine.
 	HostAdmin bool
 }
 
@@ -292,6 +294,9 @@ func NewMember(cfg MemberConfig) (*Member, error) {
 		}
 		if l.Addr == "" {
 			return nil, fmt.Errorf("fleet: MemberConfig.Managers[%d].Addr is required", i)
+		}
+		if err := isolation.CheckSecureID(l.Name, l.Key); err != nil {
+			return nil, fmt.Errorf("fleet: MemberConfig.Managers[%d].Name: %w", i, err)
 		}
 		ml := &mlink{cfg: l, key: securelink.KeyID(l.Key)}
 		ml.cfg.Key = slices.Clone(l.Key)
@@ -528,11 +533,18 @@ func (h sessionHost) Capacity(ctx context.Context) (isolation.Capacity, error) {
 	return c, nil
 }
 
+// Health is the member's; without HostAdmin its disk paths, caches and
+// warnings are redacted (Health.Redacted): they are the machine's, and a
+// manager that acts on its own boxes only reads the numbers.
 func (h sessionHost) Health(ctx context.Context) (isolation.Health, error) {
 	if err := h.ceil(ctx, isolation.Access{Op: "host.health"}); err != nil {
 		return isolation.Health{}, err
 	}
-	return h.m.host.Health(ctx)
+	hl, err := h.m.host.Health(ctx)
+	if err != nil || h.ms.l.cfg.HostAdmin {
+		return hl, err
+	}
+	return hl.Redacted(), nil
 }
 
 func (h sessionHost) Endpoints(ctx context.Context) ([]isolation.EndpointInfo, error) {
@@ -628,14 +640,30 @@ func (h sessionHost) Root(ctx context.Context) (isolation.Box, error) {
 	return h.m.host.Root(ctx)
 }
 
+// MCP is the member's ROOT box's server name (Host.MCP is root-scoped): a
+// process the member's person configured, unconfined on the machine, as
+// the root box is. So it is a host admin's only, as Root is, and capped by
+// the Ceiling. Before, only the Ceiling was asked and the member's host
+// then decided with ManagerDecides (it allows), so a manager without
+// HostAdmin reached the member's root servers. A box's own servers (a box
+// this session acquired, opened through its handle: mcp.* inside the
+// box's scope) are not this call and are not gated here.
 func (h sessionHost) MCP(ctx context.Context, name string) (isolation.MCPConn, error) {
+	if !h.ms.l.cfg.HostAdmin {
+		return isolation.MCPConn{}, fmt.Errorf("fleet: member: root MCP server %s: %v: %w", name, errNotAdmin, isolation.ErrDenied)
+	}
 	if err := h.ceil(ctx, isolation.Access{Op: "mcp.open", Box: "root", Target: name}); err != nil {
 		return isolation.MCPConn{}, err
 	}
 	return h.m.host.MCP(ctx, name)
 }
 
+// MCPList is the root box's servers: a host admin's only, as MCP is (the
+// names are the person's configuration).
 func (h sessionHost) MCPList(ctx context.Context) ([]isolation.MCPEntry, error) {
+	if !h.ms.l.cfg.HostAdmin {
+		return nil, fmt.Errorf("fleet: member: host.mcp-list: %v: %w", errNotAdmin, isolation.ErrDenied)
+	}
 	if err := h.ceil(ctx, isolation.Access{Op: "host.mcp-list"}); err != nil {
 		return nil, err
 	}

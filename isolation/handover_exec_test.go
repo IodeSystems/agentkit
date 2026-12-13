@@ -490,6 +490,13 @@ func runKeep(t *testing.T, c *hoProc, kc keepCase, fail bool) Box {
 	jobWhole(t, b2, p.ID(), &out)
 	if kc.spec.Kind == KindBwrap {
 		scratchSurvivesASweep(t, b2, c.cfg.ScratchDir)
+		// The box's own /etc/hosts (hostsfile.go: a file in its scratch,
+		// bound at the start) is still bound, its loopback line there.
+		if _, err := os.Stat("/etc/hosts"); err == nil {
+			if out := strings.TrimSpace(runIn(t, b2, "grep -c 'loopback only (isolation)' /etc/hosts")); out != "1" {
+				t.Errorf("the box's own /etc/hosts after the handover: %q", out)
+			}
+		}
 	}
 	if kc.dns {
 		if !waitFor(30*time.Second, func() bool { return denials(c.evs, id, "pypi.org") > 0 }) {

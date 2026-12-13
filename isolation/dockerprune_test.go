@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"net"
 	"os"
 	"path/filepath"
@@ -177,5 +178,53 @@ func TestADockerPruneOnTheRealDaemonSparesUnlabeledObjects(t *testing.T) {
 	}
 	if slices.Contains(afterC, oursC) || slices.Contains(afterV, tag+"-v-ours") {
 		t.Errorf("a dead instance's container or volume was kept: pruned %q", n.Objects)
+	}
+}
+
+// Two removers of one container (a peer's reaper and this prune, or two
+// hosts on one daemon): the second rm is answered "removal ... is already
+// in progress", then the container is gone. That was an error, so a prune
+// or a reap failed because a peer was faster (seen as
+// TestADockerPruneOnTheRealDaemonSparesUnlabeledObjects and
+// TestTheReaperRemovesADeadHostsContainers failing with several test
+// binaries on one daemon). Gone is what the caller asked for: the
+// in-progress answer is waited out until the daemon says "no such
+// container", and only a container that stays, or a real refusal, is an
+// error.
+func TestARemovalAlreadyInProgressIsWaitedOutNotAnError(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "argv")
+	self, err := os.Executable() // absolute: run starts the CLI in /
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := func(scenario string) dockerCLI {
+		return dockerCLI{bin: self, host: "unix:///nonexistent.sock",
+			env: []string{fakeDockerEnv + "=" + scenario, fakeDockerEnv + "_LOG=" + log}}
+	}
+	if err := cli("in-progress").removeContainers(t.Context(), removeWait, true, "c1"); err != nil {
+		t.Fatalf("a peer's removal that finished: %v", err)
+	}
+	// It asked the daemon after the rm, not merely ignored the answer.
+	raw, _ := os.ReadFile(log)
+	var cmds []string
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var argv []string
+		if json.Unmarshal([]byte(line), &argv) == nil && len(argv) > 3 {
+			cmds = append(cmds, argv[3])
+		}
+	}
+	if !slices.Equal(cmds, []string{"rm", "inspect"}) {
+		t.Errorf("commands %v, want rm then inspect", cmds)
+	}
+	// A removal that never finishes is reported at the bound, naming the
+	// container: "in progress" is not taken as gone.
+	if err := cli("stuck").removeContainers(t.Context(), time.Millisecond, false, "c2"); err == nil ||
+		!removalInProgress(err) || !strings.Contains(err.Error(), "still there") || !strings.Contains(err.Error(), "c2") {
+		t.Errorf("a removal that never ends: %v", err)
+	}
+	// Any other refusal is returned as is, with no wait.
+	if err := cli("refused").removeContainers(t.Context(), removeWait, true, "c3"); err == nil ||
+		removalInProgress(err) || !strings.Contains(err.Error(), "busy") {
+		t.Errorf("a refusal: %v", err)
 	}
 }

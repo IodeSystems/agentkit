@@ -382,17 +382,21 @@ func TestTheDomainChainRejectsPrivateRangesAndOtherResolversBeforeTheSets(t *tes
 		"meta mark 0x00001d53 ip daddr 169.254.53.53 meta l4proto { tcp, udp } th dport 53 accept",
 		"meta l4proto { tcp, udp } th dport { 53, 853 } reject",
 		"ip daddr 10.1.0.0/16 accept",
-		"ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } reject",
-		"ip6 daddr { fc00::/7, fe80::/10 } reject",
+		"ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 0.0.0.0/8, 198.18.0.0/15, 224.0.0.0/3 } reject",
+		"ip6 daddr { fc00::/7, fe80::/10, ff00::/8, 64:ff9b::/96, 64:ff9b:1::/48 } reject",
+		"ip daddr 203.0.113.0/24 reject",
+		"ip6 daddr 2001:db8:9::/64 reject",
 		"ip daddr @d4_0 tcp dport { 443 } counter accept",
 		"ip6 daddr @d6_0 tcp dport { 443 } counter accept",
 		"reject",
 	}
-	if got := domainChain([]string{"169.254.53.53:53"}, allow, dp); !slices.Equal(got, want) {
+	host := netsOfAddrs([]net.Addr{&net.IPNet{IP: net.ParseIP("203.0.113.9"), Mask: net.CIDRMask(24, 32)},
+		&net.IPNet{IP: net.ParseIP("2001:db8:9::9"), Mask: net.CIDRMask(64, 128)}})
+	if got := domainChain([]string{"169.254.53.53:53"}, allow, dp, host); !slices.Equal(got, want) {
 		t.Errorf("chain:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 	eg, _ := planDomains(dom, ip, NetEgress)
-	if got := domainChain([]string{"169.254.53.53:53"}, allow, eg); slices.Contains(got, "reject") {
+	if got := domainChain([]string{"169.254.53.53:53"}, allow, eg, host); slices.Contains(got, "reject") {
 		t.Error("under egress the chain ends in a reject: domain rules changed the internet")
 	}
 	if !slices.Equal(dp.covered, []string{"10.1.0.0/16"}) {
@@ -404,19 +408,19 @@ func TestTheDomainChainRejectsPrivateRangesAndOtherResolversBeforeTheSets(t *tes
 // existed (bwrap's table, resolv.conf and argv; docker's table).
 func TestABoxWithoutDomainRulesIsByteIdentical(t *testing.T) {
 	const bwrapTable = "table inet box {\n\tchain out {\n\t\ttype filter hook output priority 0; policy accept;\n" +
-		"\t\toif \"lo\" accept\n\t\tip daddr 169.254.53.53 accept\n" +
-		"\t\tip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } reject\n" +
-		"\t\tip6 daddr { fc00::/7, fe80::/10 } reject\n\t}\n}\n"
+		"\t\toif \"lo\" accept\n\t\tip daddr 169.254.53.53 meta l4proto { tcp, udp } th dport 53 accept\n" +
+		"\t\tip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 0.0.0.0/8, 198.18.0.0/15, 224.0.0.0/3 } reject\n" +
+		"\t\tip6 daddr { fc00::/7, fe80::/10, ff00::/8, 64:ff9b::/96, 64:ff9b:1::/48 } reject\n\t}\n}\n"
 	if egressRules != bwrapTable {
 		t.Errorf("bwrap egress.nft:\n%s", egressRules)
 	}
 	const dockerTable = "table inet box {\n\tchain out {\n\t\ttype filter hook output priority 0; policy accept;\n" +
 		"\t\toif \"lo\" accept\n\t\tip daddr 10.0.2.3 meta l4proto { tcp, udp } th dport 53 accept\n" +
 		"\t\tip daddr 192.168.1.50/32 tcp dport { 5432 } accept\n" +
-		"\t\tip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } reject\n" +
-		"\t\tip6 daddr { fc00::/7, fe80::/10 } reject\n\t}\n}\n"
+		"\t\tip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 0.0.0.0/8, 198.18.0.0/15, 224.0.0.0/3 } reject\n" +
+		"\t\tip6 daddr { fc00::/7, fe80::/10, ff00::/8, 64:ff9b::/96, 64:ff9b:1::/48 } reject\n\t}\n}\n"
 	allow, _ := nftAllow([]Rule{{Dir: "egress", Action: "allow", To: "192.168.1.50", Ports: []PortRange{{From: 5432}}, Proto: "tcp"}})
-	if got := egressTableWith(dnsAccept([]string{"10.0.2.3"}), allow); got != dockerTable {
+	if got := egressTableWith(dnsAccept([]string{"10.0.2.3"}), allow, nil); got != dockerTable {
 		t.Errorf("docker table:\n%s", got)
 	}
 	argv, err := bwrapArgv(hostFacts{pasta: "pasta", bwrap: "bwrap", nft: "/usr/sbin/nft", home: "/home/u", resolv: "/etc/resolv.conf"},

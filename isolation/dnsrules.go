@@ -12,12 +12,17 @@ package isolation
 //     Ports and Proto. Everything else is refused.
 //   - Under NetEgress, domain rules add names to what is allowed and change
 //     nothing else, but one thing: DNS goes through the box's resolver, and
-//     every other resolver (port 53 and 853 anywhere) is refused, so a deny
-//     rule cannot be walked around.
-//   - A DENY domain rule answers NXDOMAIN for the name (first match wins,
-//     the same as every Rule). It is a name block only: the addresses the
-//     name has are not refused (under NetEgress a box that knows them still
-//     connects). Ports or Proto on a deny domain rule are refused: a
+//     every other resolver on port 53 or 853 (plain DNS, DNS over TLS) is
+//     refused.
+//   - A DENY domain rule answers NXDOMAIN for the name from THE BOX'S
+//     RESOLVER (first match wins, the same as every Rule). It is a name
+//     block of that resolver only, and under NetEgress it is walked around
+//     by anything that does not ask it: a direct IP, DNS over HTTPS (port
+//     443, indistinguishable from any HTTPS), a resolver on another port, a
+//     name the box already knows. It keeps a cooperative tool off a name;
+//     it confines nothing. What confines is an ALLOWLIST: NetNone plus
+//     allow rules, where every connect needs an allowed name's address (or
+//     an IP rule). Ports or Proto on a deny domain rule are refused: a
 //     resolver cannot block a name on one port.
 //   - Matching: exact ("github.com" is github.com alone), or "*." a
 //     SUBDOMAIN of the rest on a label boundary ("*.example.com" is
@@ -32,10 +37,13 @@ package isolation
 //   - A and AAAA are handled alike (v6 is never a bypass). A box with no
 //     global v6 address gets an empty AAAA answer.
 //   - Rebinding guard: an answer address in loopback, link-local, RFC 1918,
-//     CGNAT 100.64/10, ULA fc00::/7, unspecified, multicast or the box's
-//     own networks never enters an allow set. The private-range reject
-//     sits BEFORE the sets in the chain, so even a set member there would
-//     be refused. Such an address stays in the answer only when a non-domain
+//     CGNAT 100.64/10, ULA fc00::/7, unspecified, multicast, reserved
+//     240/4, benchmarking 198.18/15, NAT64 (64:ff9b::/96, 64:ff9b:1::/48:
+//     a NAT64 gateway maps them onto ANY v4 address, the LAN's too) or the
+//     box's own networks never enters an allow set. The reject ranges and
+//     the host's own addresses and on-link prefixes (netRejects,
+//     hostnets.go) sit BEFORE the sets in the chain, so even a set member
+//     there would be refused. Such an address stays in the answer only when a non-domain
 //     (IP) rule allows it; else it is stripped.
 //   - Query types: A, AAAA and the rest are answered for an allowed name;
 //     TXT only when the matching rule lists it in QTypes; ANY, AXFR and IXFR
@@ -264,7 +272,7 @@ func planDomains(dom, ipRules []Rule, n Network) (*domainPlan, error) {
 // resolver's marked upstream, every other resolver refused, the IP rules,
 // the private-range reject (BEFORE the sets: no answer reaches a private
 // address through them), the sets, and for NetNone a final reject.
-func domainChain(upstreams []string, allow []string, p *domainPlan) []string {
+func domainChain(upstreams []string, allow []string, p *domainPlan, host hostNets) []string {
 	out := []string{`oif "lo" accept`, "ct state established,related accept"}
 	mark := fmt.Sprintf("meta mark 0x%08x", dnsMark)
 	for _, u := range upstreams {
@@ -280,9 +288,7 @@ func domainChain(upstreams []string, allow []string, p *domainPlan) []string {
 	}
 	out = append(out, "meta l4proto { tcp, udp } th dport { 53, 853 } reject")
 	out = append(out, allow...)
-	out = append(out,
-		"ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } reject",
-		"ip6 daddr { fc00::/7, fe80::/10 } reject")
+	out = append(out, netRejects(host)...)
 	out = append(out, p.lines...)
 	if !p.defaultAllow {
 		out = append(out, "reject")
@@ -291,7 +297,7 @@ func domainChain(upstreams []string, allow []string, p *domainPlan) []string {
 }
 
 // domainTable is the whole table text for a box with domain rules.
-func domainTable(upstreams, allow []string, p *domainPlan) string {
+func domainTable(upstreams, allow []string, p *domainPlan, host hostNets) string {
 	var b strings.Builder
 	b.WriteString("table inet box {\n")
 	for _, s := range p.sets {
@@ -302,7 +308,7 @@ func domainTable(upstreams, allow []string, p *domainPlan) string {
 		fmt.Fprintf(&b, "\tset %s {\n\t\ttype %s\n\t\tsize %d\n\t\tflags timeout\n\t}\n", s, typ, dnsSetSize)
 	}
 	b.WriteString("\tchain out {\n\t\ttype filter hook output priority 0; policy accept;\n")
-	for _, l := range domainChain(upstreams, allow, p) {
+	for _, l := range domainChain(upstreams, allow, p, host) {
 		b.WriteString("\t\t" + l + "\n")
 	}
 	b.WriteString("\t}\n}\n")
@@ -379,9 +385,14 @@ func RuleWarnings(rules []Rule) []string {
 	return out
 }
 
+// nat64 and nat64Local are the well-known and the local-use NAT64
+// prefixes (RFC 6052, RFC 8215).
+var nat64, nat64Local = netip.MustParsePrefix("64:ff9b::/96"), netip.MustParsePrefix("64:ff9b:1::/48")
+
 // rebindBlocked reports whether an answer address may never enter a set:
 // loopback, link-local, private (RFC 1918, ULA), CGNAT, unspecified,
-// multicast, or inside one of the box's own networks.
+// multicast, reserved, benchmarking, NAT64, or inside one of the box's own
+// networks.
 func rebindBlocked(a netip.Addr, own []netip.Prefix) bool {
 	a = a.Unmap()
 	if !a.IsValid() || a.IsLoopback() || a.IsPrivate() || a.IsUnspecified() || a.IsMulticast() ||
@@ -390,9 +401,12 @@ func rebindBlocked(a netip.Addr, own []netip.Prefix) bool {
 	}
 	if a.Is4() {
 		b := a.As4()
-		if b[0] == 100 && b[1]&0xc0 == 64 || b[0] == 0 || b[0] >= 240 {
-			return true // CGNAT 100.64/10, this-network 0/8, reserved 240/4
+		if b[0] == 100 && b[1]&0xc0 == 64 || b[0] == 0 || b[0] >= 240 || b[0] == 198 && b[1]&0xfe == 18 {
+			return true // CGNAT 100.64/10, this-network 0/8, reserved 240/4, benchmarking 198.18/15
 		}
+	}
+	if nat64.Contains(a) || nat64Local.Contains(a) {
+		return true // NAT64: any v4 address behind the gateway, the LAN's too
 	}
 	for _, p := range own {
 		if p.Contains(a) {

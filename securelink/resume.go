@@ -76,6 +76,17 @@ func (sv *ResumeServer) Serve(ctx context.Context, c Conn) (s *Session, resumed 
 	return sv.ServeWith(ctx, c, nil)
 }
 
+// ServeProof is Serve, and proved is closed when the transport it attached
+// settles: its first frame from the peer arrived (Session.Proven is then
+// true), or it ended without one (it failed, was dropped unproven, a newer
+// transport replaced it, the session closed). The handshake alone proves
+// nothing: an IK first message replays (attachProven), so a caller that
+// holds a resource for a peer until it is known (a fleet Manager's
+// admission slot) holds it until proved, under its own bound.
+func (sv *ResumeServer) ServeProof(ctx context.Context, c Conn) (s *Session, resumed bool, proved <-chan struct{}, err error) {
+	return sv.serve(ctx, c, nil)
+}
+
 // ServeWith is Serve with one more check for this connection only, run
 // inside the handshake after Verify (and again with it at registration):
 // a refusal sends nothing back. It is for a transport set up for one peer
@@ -83,6 +94,11 @@ func (sv *ResumeServer) Serve(ctx context.Context, c Conn) (s *Session, resumed 
 // handshake must not complete on it, not complete and then be cut. It
 // narrows Verify; it cannot change who the peer is (Verify's Accepted).
 func (sv *ResumeServer) ServeWith(ctx context.Context, c Conn, check func(Hello) error) (s *Session, resumed bool, err error) {
+	s, resumed, _, err = sv.serve(ctx, c, check)
+	return s, resumed, err
+}
+
+func (sv *ResumeServer) serve(ctx context.Context, c Conn, check func(Hello) error) (s *Session, resumed bool, proved <-chan struct{}, err error) {
 	verify := func(h Hello) (Accepted, error) {
 		a, err := sv.Verify(h)
 		if err == nil && check != nil {
@@ -125,10 +141,11 @@ func (sv *ResumeServer) ServeWith(ctx context.Context, c Conn, check func(Hello)
 		return a, nil
 	}})
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	if old != nil {
-		return old, true, old.attachProven(t, peerRecv)
+		pc, err := old.attachProven(t, peerRecv)
+		return old, true, pc, err
 	}
 	s = NewSession(welcome.Session, t.Peer())
 	s.Linger = sv.Linger
@@ -149,7 +166,7 @@ func (sv *ResumeServer) ServeWith(ctx context.Context, c Conn, check func(Hello)
 	if _, err := verify(hello); err != nil {
 		sv.mu.Unlock()
 		_ = t.Close()
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	for _, o := range sv.sessions {
 		if subtle.ConstantTimeCompare(o.Peer, s.Peer) == 1 && !o.isProven() {
@@ -159,7 +176,7 @@ func (sv *ResumeServer) ServeWith(ctx context.Context, c Conn, check func(Hello)
 	if len(sv.sessions)-len(stale) >= limit {
 		sv.mu.Unlock()
 		_ = t.Close()
-		return nil, false, errors.New("securelink: too many sessions")
+		return nil, false, nil, errors.New("securelink: too many sessions")
 	}
 	if sv.sessions == nil {
 		sv.sessions = map[string]*Session{}
@@ -195,7 +212,8 @@ func (sv *ResumeServer) ServeWith(ctx context.Context, c Conn, check func(Hello)
 			s.Close(errors.New("securelink: the peer never proved its handshake"))
 		}
 	})
-	return s, false, s.Attach(t, 0)
+	first := s.awaitProof()
+	return s, false, first, s.Attach(t, 0)
 }
 
 // CloseWhere ends every session f picks (a removed key).

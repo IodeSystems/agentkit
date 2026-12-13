@@ -304,7 +304,7 @@ func TestANoGPUBoxArgvIsByteIdentical(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantD := []string{"create", "-i", "--rm", "--init", "--pull", "never", "--name", "box-x", "--network", "none", "--hostname", "box-x", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--log-driver", "none", "--user", "0:0", "--label", "k=v", "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777,size=1073741824", "--tmpfs", "/run/isolation:rw,nosuid,nodev,mode=0755,size=1073741824", "--mount", "type=bind,src=/opt/agent,dst=/.isolation/box-agent,readonly", "--mount", "type=bind,src=/work,dst=/work", "--env", "PATH=/usr/bin:/bin", "--env", "AGENTKIT_ISOLATION_ENV_KEYS=[\"PATH\"]", "--workdir", "/work", "--entrypoint", "/.isolation/box-agent", testDockerBase, "box"}
+	wantD := []string{"create", "-i", "--rm", "--init", "--pull", "never", "--name", "box-x", "--network", "none", "--hostname", "box-x", "--add-host", "box-x:127.0.0.1", "--add-host", "box-x:::1", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--log-driver", "none", "--user", "0:0", "--label", "k=v", "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777,size=1073741824", "--tmpfs", "/run/isolation:rw,nosuid,nodev,mode=0755,size=1073741824", "--mount", "type=bind,src=/opt/agent,dst=/.isolation/box-agent,readonly", "--mount", "type=bind,src=/work,dst=/work", "--env", "PATH=/usr/bin:/bin", "--env", "AGENTKIT_ISOLATION_ENV_KEYS=[\"PATH\"]", "--workdir", "/work", "--entrypoint", "/.isolation/box-agent", testDockerBase, "box"}
 	if !reflect.DeepEqual(d, wantD) {
 		t.Fatalf("docker argv changed:\n%q\nwant\n%q", d, wantD)
 	}

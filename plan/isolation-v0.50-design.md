@@ -853,6 +853,17 @@ type Spec struct{ ...; Named []string `json:"named,omitempty"` } // NEW: names f
   env can turn it off (`GOSUMDB=off`, `GONOSUMDB`, `GOFLAGS=-mod=mod`, pnpm's `--no-verify-store-integrity`).
 - aw4's split, as config, not code: GOCACHE is `label:project` RW; GOMODCACHE and the pnpm store are shared
   with Overlay; toolchains are shared RO.
+- What the RW GOCACHE trades (security review, 2026-12-13): a keyed RW mount is SHARED by every box of its
+  owner (and label), so box A can plant a go-build action entry that box B links into its binary. EVERY
+  read-write named mount therefore drops cache.no-poison, wherever its Src is and whether or not it has a
+  Cache budget (before, only a Src under the host process's own cache paths did); a `Verified` statement keeps
+  it as DECLARED, as before. A Require of cache.no-poison (Accept probed) now refuses a box with aw4's RW
+  GOCACHE: give each box its own GOCACHE (the box's /tmp, the default), or an Overlay of a shared one, or
+  accept the sharing with `Verified` + `Accept: [declared]`. go-build has no content verification of its own,
+  so its Verified statement is the owner's trust in its other boxes, nothing more.
+- A named mount is a separate mount from the box's Tree: a hardlink between them is EXDEV. Tools that hardlink
+  out of a cache (uv, pnpm) fall back to copying or need their copy mode (`UV_LINK_MODE=copy`, pnpm's
+  `package-import-method=copy`).
 - Raw `Spec.Mounts` stay allowed. `Access` for OpAcquire gains `Spec *Spec` (NEW, Redacted), so the Authorizer
   decides raw paths: it is the one decision hook.
 - Test: TestTheFloorBindsAKindSpec; TestASharedRWMountIsAConfigError; TestASharedOverlayCacheKeepsNoPoison;
@@ -863,7 +874,7 @@ type Spec struct{ ...; Named []string `json:"named,omitempty"` } // NEW: names f
 ```go
 type Provenance string // NEW
 const (
-	Probed   Provenance = "probed"   // measured here, now (every driver today)
+	Probed   Provenance = "probed"   // checked here, now: a measurement, or the mechanism's presence (Basis says which)
 	Declared Provenance = "declared" // stated by config (a raw host in a VM/container)
 	Attested Provenance = "attested" // stated by an Attestor at enrollment (§10)
 )
@@ -2016,3 +2027,41 @@ boxagent.go, access.go, cmd/box-agent.
   a counter job mid-write, ring replay, a denial in the window delivered and flushed, a lease keeping its TTL,
   a failed exec thawing the box whole); fleet's TestAnUpgradeReturnsOnlyOnceTheMemberCleanedItUp;
   cmd/box-agent/upgrade_test.go.
+
+## 19. Known gaps and allowances (security review, 2026-12-13)
+
+Confinement is a set of declared guarantees with a stated basis, not a claim of perfect isolation. What a caller
+weighs, beyond each guarantee's own definition (guarantee.go) and Basis (`Provided.Basis`). docs/isolation-security.md
+is the same list for callers.
+
+- **No seccomp.** Every syscall the kernel offers an unprivileged user is open in a box. Kernel local privilege
+  escalation is OUT OF SCOPE: a kernel bug is a host compromise.
+- **Nested user namespaces are allowed** in a bwrap box: the code can make its own user (and so network, mount)
+  namespaces, which is the full unprivileged kernel surface, user namespaces included.
+- **/sys and the host's cgroup tree are visible read-only** (`--ro-bind / /`): hardware, kernel and cgroup facts of
+  the host and its other workloads are readable.
+- **Unix sockets.** Abstract sockets are per network namespace: NetNone and NetEgress boxes have their own, NetFull
+  shares the host's, so fs.hide-host-data is not claimed for NetFull. Pathname sockets are file system: the hidden
+  directories hide /run, /tmp, $HOME and the rest, and every host pathname socket outside them that
+  /proc/net/unix lists at the box's START is covered with /dev/null (hostsockets.go). Not covered: a socket bound
+  after the start, one bound in another network namespace, one bound by a relative path, one inside a Mount,
+  Overlay or the Tree. Landlock (ABI 6) scopes abstract sockets only; no kernel here has a pathname connect rule.
+- **NetEgress's reach:** the internet. The private and special ranges and the host's own addresses and on-link
+  prefixes are refused, the host's as read at the box's START (an address the host gains later is reachable from a
+  running box). A routed (not on-link) public subnet of a VPN is reachable as the host reaches it. NAT64 is refused,
+  so a v6-only host's v4 internet through NAT64 is not available in a box. bwrap's net.policy is a MECHANISM check
+  (pasta, nft present; the per-box table load fails closed), not a measured refusal: its Basis says so; docker's is
+  measured. A deny DOMAIN rule blocks a name at the box's resolver only (DoH, a direct IP walk around it); an
+  allowlist (NetNone + allow rules) is what confines.
+- **NetFull's reach:** everything the host reaches, the host's loopback services and abstract sockets included.
+- **Secrets:** a one-shot's ExecSpec.Secrets never reach an argv (bwrap reads them from fd 4 of a 0600 file in the
+  0700 scratch, removed before bwrap runs); in the command they are environment, readable by its own uid.
+- **Box-authored output:** Apply/Release output (the tree's changes, the tar) is written by the box: a host applies
+  it as data from an untrusted author. **Box.Events is box-driven too**: what it reports (denials, exits) is what the box chose to do, and a
+  box can flood or shape it: a feed for a desk, not an audit log.
+- **Budgets:** a box's writes count against ScratchMax and cache budgets whatever mode, name or mtime it gives
+  them (a 000 directory is entered, bytes outside a kind's entry pattern count, a far-future mtime is the oldest,
+  a trash-named entry is cleared); MinAge still protects an entry the box keeps touching.
+- **Fleet members' "probed" claims are self-reported:** a member's probe is measured on the member, by the member's
+  own agent; the manager has the member's word (and its enrollment's Attestor, where there is one), not its own
+  measurement.

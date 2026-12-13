@@ -150,7 +150,9 @@ func (d *dockerDriver) prune(ctx context.Context, now time.Time) (*DiskNotice, e
 			default:
 				continue
 			}
-			if _, err := cli.run(ctx, nil, "rm", r.id); err != nil && !noSuch(err) {
+			// A peer's reaper or prune may be removing it too
+			// (dockerremove.go): gone is the outcome either way.
+			if err := cli.removeContainers(ctx, removeWait, false, r.id); err != nil {
 				errs = append(errs, err)
 				continue
 			}

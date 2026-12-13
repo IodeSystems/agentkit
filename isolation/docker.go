@@ -981,8 +981,10 @@ func dockerCreateArgs(spec Spec, name, holder, agent string, labels []string) ([
 		a = append(a, "--network", "container:"+holder)
 	case netOf(spec) == NetNone:
 		a = append(a, "--network", "none", "--hostname", name)
+		a = append(a, dockerSelfHosts(name)...)
 	default:
 		a = append(a, "--network", "bridge", "--hostname", name)
+		a = append(a, dockerSelfHosts(name)...)
 	}
 	a = append(a, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--log-driver", "none", "--user", "0:0")
 	a = append(a, labels...)
@@ -1162,7 +1164,7 @@ func (d *dockerDriver) reapDead(ctx context.Context, cli dockerCLI, self *docker
 		if !dead {
 			continue
 		}
-		if _, err := cli.run(ctx, nil, append([]string{"rm", "-f"}, ids...)...); err != nil && !noSuch(err) {
+		if err := cli.removeContainers(ctx, removeWait, true, ids...); err != nil {
 			errs = append(errs, err)
 		} else {
 			reaped = append(reaped, ids...)
@@ -1270,7 +1272,8 @@ func (b *dockerBox) startHolder(ctx context.Context, network string) error {
 		network = "bridge"
 	}
 	args := append([]string{"run", "-d", "--rm", "--pull", "never", "--name", b.holder, "--hostname", b.name, "--network", network},
-		b.common("holder")...)
+		dockerSelfHosts(b.name)...) // the box's own name on loopback (hostsfile.go)
+	args = append(args, b.common("holder")...)
 	args = append(args, "--entrypoint", "sleep", b.helper, dockerHolderSleep)
 	_, err := b.cli.run(ctx, nil, args...)
 	return err
@@ -1329,6 +1332,10 @@ func (b *dockerBox) loadEgress(ctx context.Context, rules []Rule) error {
 	if err != nil {
 		return err
 	}
+	// The host's and rootlesskit's own addresses and on-link prefixes
+	// (hostnets.go): rootlesskit carries the box's connects out through
+	// host sockets, as pasta does for bwrap. Read now, at the box's start.
+	nets := mergeNets(readHostNets(), dockerdNets(b.cli.sock))
 	var ns []string
 	if dp == nil || b.dnsUpstream == "" {
 		if ns, err = b.resolvers(ctx); err != nil {
@@ -1348,27 +1355,27 @@ func (b *dockerBox) loadEgress(ctx context.Context, rules []Rule) error {
 		if len(ups) == 0 {
 			return errors.New("the box's network has no resolver for its own to forward to")
 		}
-		if _, err := b.nft(ctx, []byte(domainTable(ups, allow, dp)), "-f", "-"); err != nil {
+		if _, err := b.nft(ctx, []byte(domainTable(ups, allow, dp, nets)), "-f", "-"); err != nil {
 			return fmt.Errorf("load the egress table: %w", err)
 		}
 		out, err := b.nft(ctx, nil, "list", "table", "inet", "box")
 		if err != nil {
 			return fmt.Errorf("read the egress table back: %w", err)
 		}
-		if err := compareDomainTable(string(out), dp.sets, domainChain(ups, allow, dp)); err != nil {
+		if err := compareDomainTable(string(out), dp.sets, domainChain(ups, allow, dp, nets)); err != nil {
 			return err
 		}
 		return b.startGuard(ctx, guardConfig(dp, ups[0], "nft", ""), ups)
 	}
 	pass := dnsAccept(ns)
-	if _, err := b.nft(ctx, []byte(egressTableWith(pass, allow)), "-f", "-"); err != nil {
+	if _, err := b.nft(ctx, []byte(egressTableWith(pass, allow, nets)), "-f", "-"); err != nil {
 		return fmt.Errorf("load the egress table: %w", err)
 	}
 	out, err := b.nft(ctx, nil, "list", "table", "inet", "box")
 	if err != nil {
 		return fmt.Errorf("read the egress table back: %w", err)
 	}
-	return compareEgress(string(out), egressChain(pass, allow))
+	return compareEgress(string(out), egressChain(pass, allow, nets))
 }
 
 // nft runs the NetHelper's nft in the holder's netns with NET_ADMIN.
@@ -1935,8 +1942,9 @@ func (b *dockerBox) release() (CleanupReport, error) {
 			}
 		}
 		for _, n := range b.names() {
-			if _, err := b.cli.run(ctx, nil, "rm", "-f", n); err != nil && !noSuch(err) &&
-				!strings.Contains(strings.ToLower(err.Error()), "already in progress") {
+			// An in-progress removal (the --rm, or a peer's reaper) is
+			// left to awaitGone below, which waits for every name.
+			if _, err := b.cli.run(ctx, nil, "rm", "-f", n); err != nil && !noSuch(err) && !removalInProgress(err) {
 				errs = append(errs, err)
 			}
 		}

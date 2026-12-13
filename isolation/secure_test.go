@@ -81,3 +81,27 @@ func TestSecureIdentityDefaultsToTheKeyID(t *testing.T) {
 		t.Errorf("%+v", id)
 	}
 }
+
+// Owners and grants compare Identity.ID as a string across transports, and
+// SecureIdentity took a Verifier's ID verbatim: a key named "unix:1000"
+// owned uid 1000's boxes, one named "session:x" session x's, one named
+// another key's KeyID that key's. Such a name is the key's own KeyID now;
+// a name in no minted form is kept.
+func TestAVerifierNamedIDCannotTakeAnotherTransportsNamespace(t *testing.T) {
+	k, _ := securelink.GenerateKeypair()
+	other, _ := securelink.GenerateKeypair()
+	own := securelink.KeyID(k.Public)
+	for _, named := range []string{"unix:1000", "session:x", securelink.KeyID(other.Public)} {
+		if id := SecureIdentity(securelink.Accepted{ID: named, Static: k.Public}, nil); id.ID != own {
+			t.Errorf("a key named %q is %q, want its own %q", named, id.ID, own)
+		}
+		if err := CheckSecureID(named, k.Public); !errors.Is(err, ErrIdentityNamespace) {
+			t.Errorf("CheckSecureID(%q): %v", named, err)
+		}
+	}
+	for _, named := range []string{"exec_host:build-1", "aw4:" + own, own} {
+		if id := SecureIdentity(securelink.Accepted{ID: named, Static: k.Public}, nil); id.ID != named {
+			t.Errorf("a key named %q is %q", named, id.ID)
+		}
+	}
+}
