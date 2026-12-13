@@ -67,14 +67,22 @@ func NewAuthority(h Hooks) (*Authority, error) {
 	if h.Keys.X25519() == nil || h.Keys.Signer() == nil {
 		return nil, errors.New("trust: NewAuthority: Keys has no X25519 key or no Signer")
 	}
-	if _, ok := h.Keys.Signer().Public().(ed25519.PublicKey); !ok {
-		return nil, errors.New("trust: NewAuthority: the Signer is not an Ed25519 key")
+	if err := checkKey("NewAuthority", h.SigningPub, h.Keys.Signer()); err != nil {
+		return nil, err
 	}
 	a := &Authority{h: h, now: h.Clock, changed: map[string]chan struct{}{}}
 	if a.now == nil {
 		a.now = time.Now
 	}
 	return a, nil
+}
+
+// signGrant signs g after checking the Signer is still trust's key.
+func (a *Authority) signGrant(g RunGrant) ([]byte, []byte, error) {
+	if err := checkKey("a run grant", a.h.SigningPub, a.h.Keys.Signer()); err != nil {
+		return nil, nil, err
+	}
+	return SignRunGrant(a.h.Keys.Signer(), g)
 }
 
 // SigningKey is the public key grants and permits verify with (trust.pub).
@@ -243,8 +251,10 @@ func (a *Authority) open(ctx context.Context, h HostRecord, r Request) (Request,
 	}
 	if r.ResubmitOf != "" {
 		prev, err := a.get(ctx, r.ResubmitOf)
-		if err != nil || prev.State != StateResubmit || prev.Kind != r.Kind || !prev.visibleTo(h) {
-			return r, fmt.Errorf("%w: resubmit_of %s: not a request of yours waiting to be refined", ErrInvalid, r.ResubmitOf)
+		// The SAME requester (not a merged asker of a shared run): one
+		// host cannot refine, and so reopen, another's denied request.
+		if err != nil || prev.State != StateResubmit || prev.Kind != r.Kind || prev.Host.Pub != h.Pub {
+			return r, fmt.Errorf("%w: resubmit_of %s: not a request of yours denied for refining", ErrInvalid, r.ResubmitOf)
 		}
 	}
 	if err := a.h.Policy.Askable(ctx, r); err != nil {
@@ -377,6 +387,9 @@ func (a *Authority) decide(ctx context.Context, id string, d Decision, action st
 		if err := checkNarrowing(r.asked(), d.Narrowed); err != nil {
 			return err
 		}
+		if d.Verdict == Approve && action != "standing" && !d.Fresh && a.h.Policy.FreshRequired(ctx, *r) {
+			return fmt.Errorf("%w: %s", ErrNeedFresh, id)
+		}
 		r.Decision, r.Decided = &d, now
 		switch d.Verdict {
 		case Deny:
@@ -394,7 +407,7 @@ func (a *Authority) decide(ctx context.Context, id string, d Decision, action st
 				g := RunGrant{V: 1, Kind: "run", ID: r.ID, ScriptSHA256: r.Run.ScriptSHA256, Host: r.Run.Host, RunAs: r.Run.RunAs,
 					Args: r.Run.Args, Secrets: r.Run.Secrets, NotBefore: now.UTC().Format(time.RFC3339),
 					NotAfter: now.Add(GrantTTL).UTC().Format(time.RFC3339), Nonce: randomHex(16)}
-				canon, sig, err := SignRunGrant(a.h.Keys.Signer(), g)
+				canon, sig, err := a.signGrant(g)
 				if err != nil {
 					return fmt.Errorf("trust: signing the grant: %w", err)
 				}
@@ -559,6 +572,9 @@ func (a *Authority) AskPermit(ctx context.Context, h HostRecord, q PermitAsk, re
 	}
 	b := PermitBody{V: 1, Kind: "permit", ID: randomHex(16), Aud: r.Aud, Method: r.Method, Path: path, Box: r.Ctx.Box,
 		For: r.Ctx.For, NotBefore: now.UTC().Format(time.RFC3339), NotAfter: now.Add(ttl).UTC().Format(time.RFC3339), Nonce: randomHex(16)}
+	if err := checkKey("a permit", a.h.SigningPub, a.h.Keys.Signer()); err != nil {
+		return Permit{}, Pending{}, err
+	}
 	hdr, err := SignPermit(a.h.Keys.Signer(), b)
 	if err != nil {
 		return Permit{}, Pending{}, err

@@ -51,6 +51,13 @@ type policy struct {
 	mu       sync.Mutex
 	standing func(Request) (Decision, bool)
 	askable  func(Request) error
+	fresh    bool
+}
+
+func (p *policy) FreshRequired(context.Context, Request) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.fresh
 }
 
 func (p *policy) Standing(_ context.Context, r Request) (Decision, bool) {

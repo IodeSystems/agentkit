@@ -9,6 +9,7 @@ package trust
 import (
 	"context"
 	"crypto"
+	"crypto/ed25519"
 	"time"
 
 	"github.com/iodesystems/agentkit/securelink"
@@ -29,6 +30,10 @@ type Hooks struct {
 	// URL is optional: the page a person decides a request on (nil:
 	// "trust:request/<id>", which the local agent's `trust pending` lists).
 	URL func(id string) string
+	// SigningPub is optional: the key targets pin as trust.pub. Set, the
+	// Authority refuses (at NewAuthority and before every signature) a
+	// Signer that is another key, naming both key IDs.
+	SigningPub ed25519.PublicKey
 }
 
 // Keys holds trust's two keys. Neither private half need leave it.
@@ -117,6 +122,11 @@ type Policy interface {
 	Standing(ctx context.Context, r Request) (Decision, bool)
 	// Askable refuses r unasked: outside the floor, nobody is shown it.
 	Askable(ctx context.Context, r Request) error
+	// FreshRequired reports whether approving r needs fresh proof that
+	// the person is the person (a passkey tap, a TOTP code just entered):
+	// Decide refuses an Approve without Decision.Fresh then. A Deny never
+	// needs it: refusing is always safe.
+	FreshRequired(ctx context.Context, r Request) bool
 }
 
 // Approver pushes a request to a person (a page, a push, a terminal) and

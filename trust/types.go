@@ -171,6 +171,7 @@ var (
 	ErrLocked     = errors.New("trust: the vault is locked")       // 423
 	ErrNeedReason = errors.New("trust: a resubmit needs a reason")
 	ErrWidening   = errors.New("trust: a narrowing that widens the ask")
+	ErrNeedFresh  = errors.New("trust: approving this needs fresh proof of the person")
 )
 
 // Domain constants: what each signature is over begins with one, so a
@@ -240,6 +241,11 @@ type Decision struct {
 	Reason   string   `json:"reason,omitempty"`   // optional for Approve and Deny; required for Resubmit
 	Narrowed []Change `json:"narrowed,omitempty"` // nil: as asked
 	By       string   `json:"by,omitempty"`       // who, as the embedder knows them; recorded, not verified
+	// Fresh: the embedder checked fresh proof of the person for this
+	// decision (a passkey assertion, a TOTP code just now). The package
+	// cannot check it; the embedder vouches for it, like By. Required for
+	// an Approve when Policy.FreshRequired says so.
+	Fresh bool `json:"fresh,omitempty"`
 }
 
 // RunSpec is a run request's content (wire §2).
@@ -321,14 +327,82 @@ type Pending struct {
 	URL string `json:"url"`
 }
 
-// checkContext refuses links that are not http or https (a javascript:
-// link on an approval page is an attack on the approver).
+// checkContext validates the asker's context: it is shown to a person,
+// so it must not be able to lie about where a link goes. A link is http
+// or https with a host and no userinfo (https://trust.example@evil/ reads
+// as trust.example), and no label or URL holds spaces, backslashes,
+// control characters or bidi controls (which reorder what the person
+// reads). Rendering a link as "label (real host)" is RenderLink; opening
+// it with rel=noopener is the embedder's page's job.
 func checkContext(c Context) error {
 	for _, l := range c.Links {
+		if bad := badText(l.Label, false); bad != "" {
+			return fmt.Errorf("%w: link label %q: %s", ErrInvalid, l.Label, bad)
+		}
+		if bad := badText(l.URL, true); bad != "" {
+			return fmt.Errorf("%w: link %q: %s", ErrInvalid, l.URL, bad)
+		}
 		u, err := url.Parse(l.URL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("%w: link %q: http or https only", ErrInvalid, l.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			return fmt.Errorf("%w: link %q: http or https, with a host and no userinfo", ErrInvalid, l.URL)
+		}
+	}
+	for _, t := range []string{c.Name, c.Box, c.For} {
+		if bad := badText(t, false); bad != "" && bad != "a space" {
+			return fmt.Errorf("%w: context %q: %s", ErrInvalid, t, bad)
+		}
+	}
+	for _, h := range c.Hosts {
+		if bad := badText(h.Kind+h.Name, true); bad != "" {
+			return fmt.Errorf("%w: context host %q: %s", ErrInvalid, h.Name, bad)
 		}
 	}
 	return nil
+}
+
+// badText names what is wrong with s for a person to read, or "".
+func badText(s string, noSpace bool) string {
+	for _, r := range s {
+		switch {
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0):
+			return "a control character"
+		case r == '\\':
+			return "a backslash"
+		case noSpace && (r == ' ' || r == 0xa0 || r == 0x3000):
+			return "a space"
+		case (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) || r == 0x200e || r == 0x200f || r == 0x061c:
+			return "a bidi control"
+		}
+	}
+	return ""
+}
+
+// RenderLink is a link as a page should show it: its label and, beside
+// it, the host it really goes to, so a label cannot pose as another site.
+func RenderLink(l Link) string {
+	u, err := url.Parse(l.URL)
+	if err != nil {
+		return l.Label + " (invalid link)"
+	}
+	return l.Label + " (" + u.Host + ")"
+}
+
+// Explain is what a page should flag about r beyond its fields: the
+// context is the requester's claim, so where a claim disagrees with what
+// is authenticated or signed, say so.
+func Explain(r Request) []string {
+	var out []string
+	if r.Run != nil && len(r.Ctx.Hosts) > 0 {
+		inner := r.Ctx.Hosts[len(r.Ctx.Hosts)-1]
+		if inner.Name != r.Run.Host {
+			out = append(out, fmt.Sprintf("the run is for host %s, but the requester's innermost claimed host is %s %s: only the run's host counts", r.Run.Host, inner.Kind, inner.Name))
+		}
+	}
+	if r.Ctx.For != "" {
+		out = append(out, fmt.Sprintf("for %q is %s's statement, not proof of who asked", r.Ctx.For, r.Host.Name))
+	}
+	if r.Kind == KindReplace && r.Enroll != nil {
+		out = append(out, fmt.Sprintf("REPLACEMENT: %s's key %s replaces %s", r.Enroll.Name, r.Enroll.Fingerprint(), r.Enroll.Previous))
+	}
+	return out
 }
