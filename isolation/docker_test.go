@@ -550,7 +550,9 @@ func TestTheEgressReadBackCatchesAnyDifference(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := egressChain(pass, allow)
+	host := netsOfAddrs([]net.Addr{&net.IPNet{IP: net.ParseIP("203.0.113.9"), Mask: net.CIDRMask(24, 32)},
+		&net.IPNet{IP: net.ParseIP("198.51.100.7"), Mask: net.CIDRMask(32, 32)}})
+	want := egressChain(pass, allow, host)
 	// nft 1.1.6's listing of exactly that table.
 	listed := `table inet box {
 	chain out {
@@ -559,8 +561,10 @@ func TestTheEgressReadBackCatchesAnyDifference(t *testing.T) {
 		ip daddr 10.0.2.3 meta l4proto { tcp, udp } th dport 53 accept
 		ip daddr 10.1.2.3 tcp dport 5432 accept
 		ip6 daddr fd00::1 meta l4proto udp accept
-		ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } reject with icmp port-unreachable
-		ip6 daddr { fc00::/7, fe80::/10 } reject with icmpv6 port-unreachable
+		ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } reject with icmp port-unreachable
+		ip6 daddr { 64:ff9b::/96, 64:ff9b:1::/48, fc00::/7, fe80::/10, ff00::/8 } reject with icmpv6 port-unreachable
+		ip daddr 198.51.100.7 reject with icmp port-unreachable
+		ip daddr 203.0.113.0/24 reject with icmp port-unreachable
 	}
 }
 `
@@ -569,9 +573,10 @@ func TestTheEgressReadBackCatchesAnyDifference(t *testing.T) {
 	}
 	for name, bad := range map[string]string{
 		"a range missing":   strings.Replace(listed, "100.64.0.0/10, ", "", 1),
-		"accept for reject": strings.Replace(listed, "192.168.0.0/16 } reject", "192.168.0.0/16 } accept", 1),
+		"accept for reject": strings.Replace(listed, "224.0.0.0/3 } reject", "224.0.0.0/3 } accept", 1),
 		"a rule more":       strings.Replace(listed, "\t\toif \"lo\" accept\n", "\t\toif \"lo\" accept\n\t\tip daddr 192.168.1.1 accept\n", 1),
 		"a rule less":       strings.Replace(listed, "\t\tip6 daddr fd00::1 meta l4proto udp accept\n", "", 1),
+		"a host net less":   strings.Replace(listed, "\t\tip daddr 203.0.113.0/24 reject with icmp port-unreachable\n", "", 1),
 		"policy drop":       strings.Replace(listed, "policy accept", "policy drop", 1),
 		"another chain":     strings.Replace(listed, "\t}\n}", "\t}\n\tchain in {\n\t\ttype filter hook input priority 0; policy accept;\n\t}\n}", 1),
 		"another hook":      strings.Replace(listed, "hook output", "hook prerouting", 1),

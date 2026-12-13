@@ -19,7 +19,9 @@ package isolation
 //     the box's own: overlayfs makes two mounts sharing an upper undefined,
 //     and a box per command runs many at once), then the tree read-write,
 //     then its git protections (gitBinds);
-//   - the environment cleared, then Spec.Env, ExecSpec.Env, ExecSpec.Secrets.
+//   - the environment cleared, then Spec.Env, ExecSpec.Env, ExecSpec.Secrets
+//     (those through a file bwrap reads on fd 4, never on an argv:
+//     secretArgsFile).
 //
 // Inbound forwarding is OFF in both directions (-t none -u none): pasta's
 // default "auto" would publish every port a box listens on to the host's
@@ -115,11 +117,15 @@ func (bwrapDriver) probe(userns bool) Probe {
 		p.Detail = map[string]string{"net.policy": "needs nft (nftables): without it egress leaves the LAN reachable"}
 	default:
 		p.Guarantees = append(p.Guarantees, GNetPolicy)
+		p.Basis = map[Guarantee]string{GNetPolicy: bwrapNetPolicyBasis}
 	}
 	// Claimed per box, only where a cgroup is placed (forSpec).
 	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err == nil {
 		p.Guarantees = append(p.Guarantees, GLimitsCgroup)
-		p.Basis = map[Guarantee]string{GLimitsCgroup: memoryLimitBasis}
+		if p.Basis == nil {
+			p.Basis = map[Guarantee]string{}
+		}
+		p.Basis[GLimitsCgroup] = memoryLimitBasis
 	} else {
 		p.Missing = append(p.Missing, "kernel:cgroup2")
 	}
@@ -129,10 +135,22 @@ func (bwrapDriver) probe(userns bool) Probe {
 	// The runtime dir a memory named mount lives in: its size and linger
 	// (medium.go).
 	memoryProbeFacts(&p)
-	// Every claim above is measured here, now.
+	// Every claim above is checked here, now: most by a measurement (the
+	// user namespace above), net.policy and limits.cgroup by the presence
+	// of their mechanism, which each box's start then relies on and fails
+	// closed without; their Basis says so.
 	p.Provenance = probedAll(p.Guarantees)
 	return p
 }
+
+// bwrapNetPolicyBasis is what stands behind bwrap's net.policy: a check of
+// the mechanism, NOT a measured refusal (docker's probe connects to a
+// host listener through a real table; dnsprobe.go measures net.domains).
+// The table's content is this package's (egressChain, netRejects), not
+// read back from the netns.
+const bwrapNetPolicyBasis = "mechanism checked, not measured by a connect: pasta, /dev/net/tun and nft are present here; " +
+	"each egress box loads its nft table (egress.nft) into its own netns before bwrap runs, and a failed load fails the box's start; " +
+	"the table refuses the private and special ranges and the host's own addresses and on-link prefixes as read at the box's start"
 
 // recheck: a kept probe's net.policy rests on nft, which a box's start
 // does not require (without it egress runs, LAN open): an egress box looks
@@ -153,12 +171,21 @@ type hostFacts struct {
 	agent string
 	// nft is the netns firewall; "" leaves egress with the LAN open (and
 	// the probe then does not claim net.policy).
-	nft      string
+	nft string
+	// nets is what the table refuses beyond the static ranges: the host's
+	// addresses and on-link prefixes, read at the box's start (hostnets.go).
+	nets     hostNets
 	home     string
 	uid, gid int
 	// resolv is where /etc/resolv.conf really is.
 	resolv string
 	hidden []string
+	// hosts is where /etc/hosts really is ("" when the host has none): the
+	// box's own (hostsfile.go) is bound there.
+	hosts string
+	// sockets are the host's pathname unix sockets at the box's start,
+	// covered unless a hidden directory holds them (hostsockets.go).
+	sockets []string
 	// tmpfsSize is each tmpfs's --size (0: unsized: no --size here, or
 	// TmpfsMax negative).
 	tmpfsSize int64
@@ -191,6 +218,7 @@ func readHostFacts(net Network) (hostFacts, error) {
 			return h, gap("pasta needs /dev/net/tun")
 		}
 		h.nft = findNft()
+		h.nets = readHostNets()
 	}
 	if h.home, err = os.UserHomeDir(); err != nil {
 		return h, gap("no home directory to hide: " + err.Error())
@@ -203,31 +231,38 @@ func readHostFacts(net Network) (hostFacts, error) {
 			h.hidden = append(h.hidden, d)
 		}
 	}
+	h.sockets = readHostSockets()
+	if p, err := filepath.EvalSymlinks("/etc/hosts"); err == nil {
+		h.hosts = p
+	}
 	return h, nil
 }
 
-// egressRules is the box netns's firewall for NetEgress (prototyped in aw4,
-// 2026-12-12): loopback (pasta's -T forwards) and pasta's DNS address pass;
-// private, CGNAT and link-local destinations are refused, v4 and v6; the
+// egressRules is the box netns's firewall for NetEgress with no allow
+// rules and no host addresses (prototyped in aw4, 2026-12-12): loopback
+// (pasta's -T forwards) and pasta's DNS address, port 53 only, pass; the
+// reject ranges (netRejects, hostnets.go) are refused, v4 and v6; the
 // rest (the internet) passes. Measured: the router and the office VPN
 // hosts refused, 1.1.1.1:443 open, a forwarded 127.0.0.1 port open. A
-// rules FILE: nft's one-line form of this did not parse.
-var egressRules = egressTable(nil)
+// rules FILE: nft's one-line form of this did not parse. A real box's
+// table also refuses the host's own addresses and on-link prefixes, read
+// at its start (egressTable(allow, readHostNets())).
+var egressRules = egressTable(nil, nil)
 
 // egressTable is the firewall with the spec's allow rules (nftAllow) ahead
-// of the private-range reject: they are the only way through it.
-func egressTable(allow []string) string {
-	return egressTableWith([]string{"ip daddr " + dnsAddr + " accept"}, allow)
+// of the reject ranges and the host's nets: they are the only way through.
+func egressTable(allow []string, host hostNets) string {
+	return egressTableWith([]string{"ip daddr " + dnsAddr + " meta l4proto { tcp, udp } th dport 53 accept"}, allow, host)
 }
 
 // egressTableWith is the table with pass (the box's resolver: pasta's DNS
 // address here, the container's nameservers for docker) after loopback and
 // before the allow rules. One table, two drivers: the reject ranges are
 // written once.
-func egressTableWith(pass, allow []string) string {
+func egressTableWith(pass, allow []string, host hostNets) string {
 	var b strings.Builder
 	b.WriteString("table inet box {\n\tchain out {\n\t\ttype filter hook output priority 0; policy accept;\n")
-	for _, l := range egressChain(pass, allow) {
+	for _, l := range egressChain(pass, allow, host) {
 		b.WriteString("\t\t" + l + "\n")
 	}
 	b.WriteString("\t}\n}\n")
@@ -236,12 +271,10 @@ func egressTableWith(pass, allow []string) string {
 
 // egressChain is the chain's rules in order: what a read-back compares
 // against (docker.go).
-func egressChain(pass, allow []string) []string {
+func egressChain(pass, allow []string, host hostNets) []string {
 	out := append([]string{`oif "lo" accept`}, pass...)
 	out = append(out, allow...)
-	return append(out,
-		"ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } reject",
-		"ip6 daddr { fc00::/7, fe80::/10 } reject")
+	return append(out, netRejects(host)...)
 }
 
 // nftAllow turns a spec's Rules into nft accept lines. bwrap enforces ONE
@@ -576,13 +609,13 @@ func (d bwrapDriver) prepareWith(spec Spec, ex ExecSpec, agent string, o bwrapNe
 	}
 	h.agent = agent
 	h.mapLoopback = o.mapLoopback
-	table := egressTable(allow)
+	table := egressTable(allow, h.nets)
 	upstream := o.upstream
 	if upstream == "" {
 		upstream = dnsAddr + ":53"
 	}
 	if dp != nil {
-		table = domainTable([]string{upstream}, allow, dp)
+		table = domainTable([]string{upstream}, allow, dp, h.nets)
 	}
 	scratch, lock, err := newScratch(scratchRootOf(spec), table)
 	if err != nil {
@@ -590,6 +623,14 @@ func (d bwrapDriver) prepareWith(spec Spec, ex ExecSpec, agent string, o bwrapNe
 	}
 	b := &prepared{scratch: scratch, lock: lock, marks: newBoxMarks()}
 	unlock := func() { lock.Close() }
+	if h.hosts != "" {
+		name, _ := os.Hostname() // bwrap's --unshare-uts keeps it
+		if err := writeBoxHosts(filepath.Join(scratch, "hosts"), name); err != nil {
+			_ = os.RemoveAll(scratch)
+			unlock()
+			return nil, fmt.Errorf("isolation: box hosts file: %w", err)
+		}
+	}
 	if dp != nil {
 		if b.events, b.control, err = writeGuardScratch(scratch, dp, upstream, h.nft); err != nil {
 			_ = os.RemoveAll(scratch)
@@ -648,7 +689,44 @@ func (d bwrapDriver) prepareWith(spec Spec, ex ExecSpec, agent string, o bwrapNe
 		_, _, _ = b.release(false)
 		return nil, err
 	}
+	if len(ex.Secrets) > 0 {
+		// 0600 in the 0700 scratch, opened then removed by the box's first
+		// shell before bwrap runs (secretArgsFile).
+		if err := os.WriteFile(filepath.Join(scratch, secretArgsFile), secretArgs(ex.Secrets), 0o600); err != nil {
+			_, _, _ = b.release(false)
+			return nil, fmt.Errorf("isolation: box secrets: %w", err)
+		}
+	}
 	return b, nil
+}
+
+// secretArgsFile is where a one-shot's ExecSpec.Secrets wait for bwrap, in
+// the box's scratch: NUL-separated "--setenv K V" triples that bwrap reads
+// with --args from fd 4. Never on any argv: an argv is world-readable in
+// /proc/<pid>/cmdline for the whole run (security review, 2026-12-13: a
+// secret on bwrap's --setenv was there for every process on the host to
+// read). The box's first shell opens it as fd 4 and REMOVES it before it
+// execs bwrap (or pasta's nft load), so it is on disk from prepare to the
+// box's start (or to its Release, for a OneShot never run), 0600 in a
+// 0700 directory: what reads it there can read the box's
+// /proc/<pid>/environ too. bwrap closes fd 4 once read: the command does
+// not inherit it. Once the command runs
+// the values are in its environment (owner-only, like any env), not on
+// disk and not on an argv. The box agent's path (Start) never had them on
+// one: they cross its link.
+const secretArgsFile = "secrets.args"
+
+// secretArgs is the --args content for secrets (KEY=VALUE each, checked by
+// bwrapArgv).
+func secretArgs(secrets []string) []byte {
+	var b []byte
+	for _, kv := range secrets {
+		k, v, _ := strings.Cut(kv, "=")
+		for _, f := range []string{"--setenv", k, v} {
+			b = append(append(b, f...), 0)
+		}
+	}
+	return b
 }
 
 // Start runs the box agent inside the box. The link is the agent's stdin
@@ -950,10 +1028,26 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 	// cannot flush the table. A load that fails exits 125 before bwrap
 	// runs: no status, a bootstrap failure, the command never ran unfenced.
 	status := filepath.Join(scratch, "status")
-	if pastaNet && h.nft != "" {
+	secrets := len(ex.Secrets) > 0
+	if secrets && h.dnsConf != "" {
+		return nil, errors.New("isolation: a box with domain rules takes no ExecSpec.Secrets (its execs get theirs over the agent's link)")
+	}
+	switch {
+	case secrets:
+		// fd 4 is the secrets file (secretArgsFile), opened and removed
+		// here, read by bwrap's --args 4 below.
+		script := `exec 3>"$1" 4<"$2" || exit 125; rm -f -- "$2"; shift 2; `
+		args := []string{"sh", status, filepath.Join(scratch, secretArgsFile)}
+		if pastaNet && h.nft != "" {
+			script += `"$1" -f "$2" || exit 125; shift 2; `
+			args = append(args, h.nft, filepath.Join(scratch, "egress.nft"))
+		}
+		a = append(a, "/bin/sh", "-c", script+`exec "$@"`)
+		a = append(a, args...)
+	case pastaNet && h.nft != "":
 		a = append(a, "/bin/sh", "-c", `exec 3>"$1"; "$2" -f "$3" || exit 125; shift 3; exec "$@"`,
 			"sh", status, h.nft, filepath.Join(scratch, "egress.nft"))
-	} else {
+	default:
 		a = append(a, "/bin/sh", "-c", `exec 3>"$1"; shift; exec "$@"`, "sh", status)
 	}
 	// With domain rules the resolver runs next, still root of pasta's user
@@ -1011,6 +1105,9 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 	for _, d := range spec.Hide {
 		tmpfs(d)
 	}
+	// The host's pathname sockets the tmpfs above did not hide, before the
+	// caller's own binds (hostsockets.go).
+	a = append(a, socketCovers(h.sockets, append(append(slices.Clone(h.hidden), h.home, "/dev", "/proc"), spec.Hide...))...)
 	if within(h.resolv, "/run") || within(h.resolv, "/tmp") {
 		a = append(a, "--dir", filepath.Dir(h.resolv))
 	}
@@ -1019,6 +1116,13 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 		a = append(a, "--ro-bind", filepath.Join(scratch, "resolv.conf"), h.resolv)
 	case spec.Network == NetFull:
 		a = append(a, "--ro-bind", h.resolv, h.resolv)
+	}
+	// The box's own hostname on loopback, every mode (hostsfile.go).
+	if h.hosts != "" {
+		if within(h.hosts, "/run") || within(h.hosts, "/tmp") {
+			a = append(a, "--dir", filepath.Dir(h.hosts))
+		}
+		a = append(a, "--ro-bind", filepath.Join(scratch, "hosts"), h.hosts)
 	}
 	if h.scratchMem > 0 {
 		a = append(a, "--size", strconv.FormatInt(h.scratchMem, 10), "--tmpfs", "/tmp")
@@ -1033,13 +1137,23 @@ func bwrapArgv(h hostFacts, spec Spec, ex ExecSpec, scratch string) ([]string, e
 		a = append(a, "--remount-ro", "/dev")
 	}
 	a = append(a, "--clearenv")
-	env := append(append(append([]string(nil), spec.Env...), ex.Env...), ex.Secrets...)
+	env := append(append([]string(nil), spec.Env...), ex.Env...)
 	for _, kv := range env {
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok || k == "" {
 			return nil, fmt.Errorf("isolation: env entry %q is not KEY=VALUE", redactKV(kv))
 		}
 		a = append(a, "--setenv", k, v)
+	}
+	// ExecSpec.Secrets last (a later --setenv wins, so a secret overrides
+	// an env entry of its key, as before), from fd 4: never on this argv.
+	for _, kv := range ex.Secrets {
+		if k, _, ok := strings.Cut(kv, "="); !ok || k == "" {
+			return nil, errors.New("isolation: a secret entry is not KEY=VALUE")
+		}
+	}
+	if secrets {
+		a = append(a, "--args", "4")
 	}
 	dir := ex.Dir
 	if dir == "" {

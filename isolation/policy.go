@@ -92,6 +92,12 @@ type NamedMount struct {
 	// basis for cache.no-poison, never Probed: a box's env can turn
 	// content verification off.
 	Verified string `json:"verified,omitempty"`
+	// A named mount is a mount of its own, apart from the box's Tree and
+	// every other mount: a hardlink between them is EXDEV ("invalid
+	// cross-device link"). Tools that hardlink out of a cache into the
+	// tree (uv, pnpm) fall back to copying, or need their copy mode
+	// (UV_LINK_MODE=copy, pnpm's package-import-method=copy).
+	//
 	// Cache budgets the mount's directory (design §15, disk.go): the sweep
 	// trims it by its Kind's rule, and under a disk floor. Its Src is
 	// checked at NewLocalHost (absolute, clean, this uid's directory, not
@@ -306,8 +312,9 @@ func namedDir(name string, m NamedMount, owner string, labels map[string]string)
 }
 
 // resolveNamed is spec with its Named mounts as binds (Mounts, or Overlays
-// for an Overlay mount), and the Verified statement of each bound Mount by
-// its index in the result's Mounts (narrow). With create, a keyed
+// for an Overlay mount), and every read-write bound Mount's Verified
+// statement ("" when it has none) by its index in the result's Mounts
+// (narrow). With create, a keyed
 // directory is made (0700) under its Src, which must exist: the owner
 // provisions Src, a box never makes it. Without (Resolve), nothing is made.
 func resolveNamed(pol HostPolicy, owner string, spec Spec, create bool) (Spec, map[int]string, error) {
@@ -347,7 +354,10 @@ func resolveNamed(pol HostPolicy, owner string, spec Spec, create bool) (Spec, m
 			spec.Overlays = append(spec.Overlays, Overlay{Lower: dir, Dst: dst})
 			continue
 		}
-		if m.Verified != "" && m.RW {
+		if m.RW {
+			// Every writable named mount is keyed by owner or label, so
+			// shared across boxes: narrow drops cache.no-poison for it,
+			// keeping it declared only on a Verified statement.
 			if verified == nil {
 				verified = map[int]string{}
 			}
