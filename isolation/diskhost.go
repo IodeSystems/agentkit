@@ -33,6 +33,20 @@ func (h *LocalHost) setupDisk() error {
 		if err := os.MkdirAll(h.scratchRoot, 0o700); err != nil {
 			return fmt.Errorf("isolation: LocalHostConfig.ScratchDir: %w", err)
 		}
+		// ScratchDir is the operator's own config, trusted as written:
+		// its symlinks (macOS's /tmp → /private/tmp, a /data link) are
+		// resolved ONCE, here, and the host works under the resolved
+		// path from now on. Only what lies BELOW it is a box's to plant
+		// links in, and that is still refused (checkCacheRoot of the
+		// resolved root, the scratch code's fd-relative walks). A
+		// relative ScratchDir stays relative here and is refused next.
+		if filepath.IsAbs(h.scratchRoot) {
+			r, err := filepath.EvalSymlinks(h.scratchRoot)
+			if err != nil {
+				return fmt.Errorf("isolation: LocalHostConfig.ScratchDir: %w", err)
+			}
+			h.scratchRoot = r
+		}
 		if err := checkScratchDir(h.scratchRoot); err != nil {
 			return err
 		}

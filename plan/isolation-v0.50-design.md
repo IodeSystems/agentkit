@@ -695,8 +695,15 @@ Semantics (agreed with dun and aw4, plus the third consumer's two):
   NEW connect needs a live element; a new connect to a private range never reaches the sets.
 - The answer is sent only AFTER the set update succeeded; a failed update is SERVFAIL. Fail closed everywhere: a
   resolver that cannot start (or cannot update its sets) fails Create.
-- Denials are Event `net.dns-deny` (`Event.DNS`: name, qtype, reason not-allowed / denied / qtype), one per name
-  per 30 s with a Suppressed count, Access.Box set by the host.
+- Denials are Event `net.dns-deny` (`Event.DNS`: name, qtype, reason not-allowed / denied / qtype), one per key
+  per 30 s with a Suppressed count, Access.Box set by the host. The key is the name for not-allowed/denied (the
+  name is refused, every type: a lookup's A and AAAA are ONE event, QType the first, the other counted) and
+  name+type for qtype. Each goes to OnEvent AND into the box's record (`Box.Events`, via `box.record`). An
+  exec's Wait and the box's Release flush first (`Started.NetFlush`): the host writes `flush <nonce>` on the
+  resolver's control channel (bwrap: a FIFO in the scratch; docker: the sidecar's stdin) and waits for the
+  `{"flush":nonce}` marker, which the resolver queues behind every denial (a denial is queued before its
+  answer is sent), so what an exited command was refused is an event when Wait returns. Bounded: 500 ms;
+  a flush that ran out marks the resolver slow and later ones do not wait until a marker returns.
 
 The chain (domain mode; a box WITHOUT domain rules is byte-identical to before: same egress.nft, same
 resolv.conf `nameserver 169.254.53.53`, same argv, pinned by TestABoxWithoutDomainRulesIsByteIdentical):
@@ -1703,7 +1710,10 @@ DockerConfig.{Prune *CacheBudget; PruneBuildCache bool}
 - Where box paths live (bwrap): /tmp and overlay uppers ON DISK in `<ScratchDir>/box-*` (overlays moved from
   --tmp-overlay to --overlay with a disk upper: a behavior change); $HOME, /run, the hidden dirs, Spec.Hide and a GPU
   box's card list (/proc/driver/nvidia/gpus, §14) are tmpfs in RAM, each `--size TmpfsMax` (default min(ScratchMax, 1 GiB), else 1 GiB; probed: no --size = a Health
-  warning). Docker: /tmp tmpfs sized ScratchMax (else TmpfsMax), /run/isolation and Hide TmpfsMax. Point caches
+  warning). bwrap's `--dev /dev` takes no --size (bwrap 0.11: "--size must be followed by --tmpfs"), so a sized box
+  gets /dev/shm as its own `--size TmpfsMax --tmpfs` and `--remount-ro /dev` after the last bind (the GPU
+  --dev-binds are made before it; device writes and /dev/pts are unaffected); unsized, the argv is as before.
+  Docker: /tmp tmpfs sized ScratchMax (else TmpfsMax), /run/isolation and Hide TmpfsMax. Point caches
   (GOCACHE, UV_CACHE_DIR, XDG_CACHE_HOME) at /tmp or a named mount, never $HOME.
 - ScratchMax is measured, not a quota (no unprivileged per-dir quota on ext4/btrfs): a LocalHost samples each
   bwrap box's scratch every 5 s and releases one over it (disk.scratch-over); docker's is a hard tmpfs size.
