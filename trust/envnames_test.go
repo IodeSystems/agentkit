@@ -64,3 +64,26 @@ func TestAGrantSignedWithBashEnvIsRefusedByTheParser(t *testing.T) {
 		t.Fatalf("a signed grant with secret BASH_ENV parsed: %v", err)
 	}
 }
+
+// secreview-4 C1: the names that ran code from an approved script through
+// a tool's own environment are reserved (the second wall: exec sets a
+// secret only as TRUST_SECRET_<NAME>), and ordinary names are not.
+func TestToolConfigNamesAreReserved(t *testing.T) {
+	for _, n := range []string{"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_DIR",
+		"GIT_WORK_TREE", "GIT_ASKPASS", "GIT_PROXY_COMMAND", "GIT_PAGER", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_TRACE",
+		"GIT_TRACE_PACKET", "GIT_EXTERNAL_DIFF", "GIT_TEMPLATE_DIR", "XDG_CONFIG_HOME", "MAKEFILES", "MAKEFLAGS", "COMPILER_PATH",
+		"GCC_EXEC_PREFIX", "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES", "GOFLAGS", "GOENV", "GOTOOLCHAIN", "LESSOPEN",
+		"LESSKEY", "MANPAGER", "SYSTEMD_PAGER", "SYSTEMD_EDITOR", "FCEDIT", "NPM_CONFIG_SCRIPT_SHELL", "APT_CONFIG", "KRB5_CONFIG",
+		"KUBECONFIG", "AWS_CONFIG_FILE", "JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE",
+		"REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "GNUPGHOME", "SSLKEYLOGFILE",
+		"TRUST_SECRET_X"} {
+		if !ReservedEnvName(n) {
+			t.Errorf("%s is not reserved", n)
+		}
+	}
+	for _, n := range []string{"NPM", "NPM_TOKEN", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "PROXY_PASSWORD", "GO_TOKEN"} {
+		if ReservedEnvName(n) {
+			t.Errorf("%s is reserved", n)
+		}
+	}
+}

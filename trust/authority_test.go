@@ -119,6 +119,18 @@ func (a *audit) Record(_ context.Context, e Event) error {
 	return nil
 }
 
+// has reports whether an event of action holds text in its Reason.
+func (a *audit) has(action, text string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, e := range a.es {
+		if e.Action == action && strings.Contains(e.Reason, text) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *audit) actions() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()

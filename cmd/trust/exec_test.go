@@ -374,7 +374,7 @@ func TestTheScriptGetsArgvACleanEnvNoStdinAndMaskedSecrets(t *testing.T) {
 	t.Setenv("LEAK_ME", "from-the-callers-env")
 	sp := runSpec{g: trust.RunGrant{ID: "g1", Args: []string{"a b", "$(id)"}}, u: me, timeout: 30 * time.Second, keep: 4096,
 		secrets: map[string]string{"TOKEN": "tok-s3cr3t-value-42"},
-		script:  "printf '%s|' \"$1\" \"$2\"; echo\nenv | cut -d= -f1 | sort | tr '\\n' ' '; echo\nif read -r x; then echo READ; else echo NOSTDIN; fi\necho \"t=$TOKEN\"\nexit 3\n"}
+		script:  "printf '%s|' \"$1\" \"$2\"; echo\nenv | cut -d= -f1 | sort | tr '\\n' ' '; echo\nif read -r x; then echo READ; else echo NOSTDIN; fi\necho \"t=$TRUST_SECRET_TOKEN u=$TOKEN\"\nexit 3\n"}
 	res := runScript(sp)
 	lines := strings.Split(res.Stdout, "\n")
 	if res.ExitCode != 3 || lines[0] != "a b|$(id)|" {
@@ -382,12 +382,12 @@ func TestTheScriptGetsArgvACleanEnvNoStdinAndMaskedSecrets(t *testing.T) {
 	}
 	for _, k := range strings.Fields(lines[1]) {
 		switch k {
-		case "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TRUST_GRANT", "TOKEN", "PWD", "SHLVL", "_":
+		case "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TRUST_GRANT", "TRUST_SECRET_TOKEN", "PWD", "SHLVL", "_":
 		default:
 			t.Errorf("env has %s", k)
 		}
 	}
-	if lines[2] != "NOSTDIN" || lines[3] != "t=***" || strings.Contains(res.Stdout, "s3cr3t") {
+	if lines[2] != "NOSTDIN" || lines[3] != "t=*** u=" || strings.Contains(res.Stdout, "s3cr3t") {
 		t.Fatalf("%q", res.Stdout)
 	}
 }
@@ -407,6 +407,7 @@ func tdir(t *testing.T) string {
 func TestASecretCannotShadowTheCleanEnvOrSetALoaderVariable(t *testing.T) {
 	me, _ := user.Current()
 	for range 20 { // map order varies: every order must hold
+		tok := "TRUST_SECRET_TOKEN"
 		env := cleanEnv(me, "g1", map[string]string{"BASH_ENV": "/tmp/hook.sh", "PATH": "/evil", "LD_PRELOAD": "/x.so",
 			"HOME": "/evil", "TRUST_GRANT": "forged", "TOKEN": "ok"})
 		seen := map[string]string{}
@@ -420,13 +421,16 @@ func TestASecretCannotShadowTheCleanEnvOrSetALoaderVariable(t *testing.T) {
 		if seen["PATH"] == "/evil" || seen["HOME"] == "/evil" || seen["TRUST_GRANT"] != "g1" {
 			t.Fatalf("a secret shadowed a fixed variable: %q", env)
 		}
-		if _, ok := seen["BASH_ENV"]; ok {
-			t.Fatalf("BASH_ENV reached the env: %q", env)
+		// No secret NAME is ever set (C1): each is TRUST_SECRET_<NAME>.
+		for _, k := range []string{"BASH_ENV", "LD_PRELOAD", "TOKEN"} {
+			if _, ok := seen[k]; ok {
+				t.Fatalf("%s reached the env: %q", k, env)
+			}
 		}
-		if _, ok := seen["LD_PRELOAD"]; ok {
-			t.Fatalf("LD_PRELOAD reached the env: %q", env)
+		if seen["TRUST_SECRET_PATH"] != "/evil" {
+			t.Fatalf("a prefixed secret was dropped: %q", env)
 		}
-		if seen["TOKEN"] != "ok" {
+		if seen[tok] != "ok" {
 			t.Fatalf("an ordinary secret was dropped: %q", env)
 		}
 	}

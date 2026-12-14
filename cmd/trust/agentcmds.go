@@ -13,6 +13,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -77,7 +78,7 @@ func (a *app) serve(cfg AgentConfig) error {
 		cfg.Socket = defaultSocket()
 	}
 	ag := &trust.Agent{VaultPath: cfg.Vault, AuditPath: cfg.Audit, OnNotify: func(v trust.View) {
-		fmt.Fprintf(a.stderr, "trust: %s %s from %s waits for you: trust pending, trust decide %s approve|deny\n", v.Kind, v.ID, v.From, v.ID)
+		fmt.Fprintf(a.stderr, "trust: %s %s from %s waits for you: trust pending, trust decide %s approve|deny\n", v.Kind, v.ID, esc(v.From), v.ID)
 	}}
 	if cfg.Policy != "" {
 		p, err := trust.LoadPolicy(cfg.Policy)
@@ -622,7 +623,7 @@ func decideCmd() *command {
 							for _, c := range v.Asked {
 								dims = append(dims, c.Dimension)
 							}
-							return usage("--narrow %s: request %s has no dimension %s (it has: %s)", n, p.ID, dim, strings.Join(dims, ", "))
+							return usage("--narrow %s: request %s has no dimension %s (it has: %s)", esc(n), p.ID, esc(dim), esc(strings.Join(dims, ", ")))
 						}
 						ch := v.Asked[i]
 						ch.Approved = val
@@ -667,22 +668,101 @@ func pendingCmd() *command {
 					return nil
 				}
 				for _, v := range vs {
-					fmt.Fprintf(a.stdout, "%s %s from %s", v.ID, v.Kind, v.From)
-					switch v.Kind {
-					case trust.KindRun:
-						fmt.Fprintf(a.stdout, ": run on %s as %s, sha256 %s, args %q, secrets %v\n%s\n", v.Host, v.RunAs, v.ScriptSHA256, v.Args, v.Secrets, v.Script)
-					case trust.KindSecret:
-						fmt.Fprintf(a.stdout, ": secret %s for box %q\n", v.Ref, v.Box)
-					case trust.KindPermit:
-						fmt.Fprintf(a.stdout, ": %s %s%s\n", v.Method, v.Aud, v.Path)
-					default:
-						fmt.Fprintln(a.stdout)
-					}
-					for _, w := range v.Warnings {
-						fmt.Fprintf(a.stdout, "  ! %s\n", w)
-					}
+					printPending(a.stdout, v)
 				}
 				return nil
 			}
 		}}
+}
+
+// esc is a one-line field as the terminal prints it (trust.EscapeLine):
+// everything a requester wrote reaches the person through it, or through
+// escText for the run's script, so a CR or an escape sequence is shown as
+// ‹U+000D›, never obeyed.
+func esc(s string) string { return trust.EscapeLine(s) }
+
+// escText is multi-line text (a script) as the terminal prints it:
+// newlines and tabs kept, the rest as esc.
+func escText(s string) string { return trust.EscapeText(s) }
+
+// escList is a list of one-line fields, quoted, as `trust pending` prints
+// args: ["a" "b"].
+func escList(l []string) string {
+	q := make([]string, len(l))
+	for i, x := range l {
+		q[i] = `"` + esc(x) + `"`
+	}
+	return "[" + strings.Join(q, " ") + "]"
+}
+
+// printPending is one waiting request as `trust pending` shows it: every
+// field the requester wrote escaped (secreview-4 C2: a raw script with
+// "\r\x1b[2K" hid a command from the person), its unusual characters
+// counted, and Explain's warnings.
+func printPending(w io.Writer, v trust.View) {
+	fmt.Fprintf(w, "%s %s from %s", v.ID, v.Kind, esc(v.From))
+	switch v.Kind {
+	case trust.KindRun:
+		fmt.Fprintf(w, ": run on %s as %s, sha256 %s, args %s, secrets %s\n", esc(v.Host), esc(v.RunAs), v.ScriptSHA256, escList(v.Args), escList(v.Secrets))
+		if v.Unusual > 0 {
+			fmt.Fprintf(w, "  script: %d unusual character(s); hidden ones are shown as ‹U+XXXX›\n", v.Unusual)
+		}
+		fmt.Fprintf(w, "%s\n", escText(v.Script))
+	case trust.KindSecret:
+		fmt.Fprintf(w, ": secret %s for box \"%s\"\n", esc(v.Ref), esc(v.Box))
+	case trust.KindPermit:
+		fmt.Fprintf(w, ": %s %s%s\n", esc(v.Method), esc(v.Aud), esc(v.Path))
+	case trust.KindGrant:
+		fmt.Fprintf(w, ": grant for box \"%s\"\n", esc(v.Box))
+		for _, c := range v.Asked {
+			fmt.Fprintf(w, "  %s %s: %s\n", esc(c.Dimension), esc(string(c.Kind)), esc(c.Ask))
+		}
+	case trust.KindEnroll, trust.KindReplace:
+		if e := v.Enroll; e != nil {
+			fmt.Fprintf(w, ": host %s, key fingerprint %s, answers to %s\n", esc(e.Name), e.Fingerprint, esc(strings.Join(e.Names, ", ")))
+		} else {
+			fmt.Fprintln(w)
+		}
+	case trust.KindSign:
+		if g := v.Sign; g != nil {
+			ver := g.Version
+			if ver == "" {
+				ver = "-"
+			}
+			fmt.Fprintf(w, ": sign product %s version %s file \"%s\" with key %s, BLAKE2b-512 %s\n  trusted comment: \"%s\"\n",
+				esc(g.Product), esc(ver), esc(g.File), esc(g.KeyID), esc(g.Prehash), esc(g.Comment))
+		} else {
+			fmt.Fprintln(w)
+		}
+	default:
+		fmt.Fprintln(w)
+	}
+	if v.Reason != "" {
+		fmt.Fprintf(w, "  reason: %s\n", escText(strings.ReplaceAll(v.Reason, "\n", "\n          ")))
+	}
+	for _, ac := range v.AskerContexts {
+		c := ac.Context
+		var parts []string
+		if c.Name != "" {
+			parts = append(parts, "name \""+esc(c.Name)+"\"")
+		}
+		for _, h := range c.Hosts {
+			parts = append(parts, esc(h.Kind)+" "+esc(h.Name))
+		}
+		if c.Box != "" {
+			parts = append(parts, "box \""+esc(c.Box)+"\"")
+		}
+		if c.For != "" {
+			parts = append(parts, "for \""+esc(c.For)+"\"")
+		}
+		for _, l := range c.Links {
+			parts = append(parts, "link "+esc(trust.RenderLink(l)))
+		}
+		if len(parts) > 0 {
+			fmt.Fprintf(w, "  context (%s's claim): %s\n", esc(ac.From), strings.Join(parts, ", "))
+		}
+	}
+	for _, x := range v.Warnings {
+		fmt.Fprintf(w, "  ! %s\n", esc(x))
+	}
 }

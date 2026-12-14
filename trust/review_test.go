@@ -267,9 +267,14 @@ func TestANotifyFailureFreesTheSlotAndTheRequestIsNotLeftPending(t *testing.T) {
 	a, _ := NewAuthority(h)
 	for i := range MaxWaitingPerHost + 2 {
 		_, _, err := a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB/" + string(rune('a'+i)), Ctx: ctxBox}, "")
-		if err == nil || errors.Is(err, ErrTooMany) || !strings.Contains(err.Error(), "the page is down") {
+		// The requester reads that nobody could be told, never the hook's
+		// words (secreview-4): those are the audit's "unnotified" reason.
+		if err == nil || errors.Is(err, ErrTooMany) || !strings.Contains(err.Error(), "the approver could not be told") || strings.Contains(err.Error(), "the page is down") {
 			t.Fatalf("ask %d: %v", i, err)
 		}
+	}
+	if !w.audit.has("unnotified", "the page is down") {
+		t.Fatal("the Notify error is not in the audit")
 	}
 	rs, _ := w.store.List(t.Context(), Filter{State: StatePending})
 	if len(rs) != 0 {

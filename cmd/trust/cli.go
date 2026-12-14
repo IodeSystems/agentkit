@@ -331,21 +331,21 @@ func (a *app) report(v trust.View, asJSON, approvedIsOK bool) error {
 		if v.Decision != "" && (v.Decision != "approved" || v.DecisionReason != "") {
 			line += fmt.Sprintf(" (%s", v.Decision)
 			if v.DecisionReason != "" {
-				line += ": " + v.DecisionReason
+				line += ": " + esc(v.DecisionReason)
 			}
 			line += ")"
 		}
 		if v.Result != nil {
 			line += fmt.Sprintf(", exit code %d", v.Result.ExitCode)
 			if v.Result.Error != "" {
-				line += ": " + v.Result.Error
+				line += ": " + esc(v.Result.Error)
 			}
 			if v.Result.Truncated {
 				line += " (output cut to its last part)"
 			}
 		}
 		if v.Refusal != "" {
-			line += ": " + v.Refusal
+			line += ": " + esc(v.Refusal)
 		}
 		switch v.State {
 		case trust.StatePending:
@@ -380,7 +380,7 @@ func requestRunCmd() *command {
 			fs.StringVar(&in.RunAs, "as", "", "the user it runs as")
 			fs.StringVar(&script, "script", "", "the script (bash), shown and run byte for byte")
 			fs.Var(&args, "arg", "an argument ($1, $2, ...: repeat, in order)")
-			fs.Var(&secrets, "secret", "a secret's name, set in the script's environment on the host (repeat)")
+			fs.Var(&secrets, "secret", "a secret's name NAME, set in the script's environment on the host as TRUST_SECRET_NAME (repeat; the script exports what a tool needs)")
 			fs.StringVar(&in.Reason, "reason", "", "why, in a line: shown to the approver as yours")
 			fs.BoolVar(&wait, "wait", false, "wait for the result")
 			fs.DurationVar(&timeout, "timeout", 30*time.Minute, "with --wait: how long to wait")
@@ -420,7 +420,7 @@ func requestRunCmd() *command {
 					if v.Merged {
 						// A run is host-wide: every merged asker sees its status
 						// and its output (docs/trust.md).
-						fmt.Fprintf(a.stderr, "  merged into an identical waiting request; askers: %s\n", strings.Join(v.Askers, ", "))
+						fmt.Fprintf(a.stderr, "  merged into an identical waiting request; askers: %s\n", esc(strings.Join(v.Askers, ", ")))
 					}
 				}
 				if !wait {

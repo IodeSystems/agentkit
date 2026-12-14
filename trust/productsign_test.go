@@ -8,6 +8,7 @@ package trust
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,6 +29,10 @@ type fakeSigners struct {
 	pub      []byte
 	// checkErr, set, is Check's answer for every product.
 	checkErr error
+	// onlyFrom, set, is the one requester ID Check allows; whos is every
+	// requester Check was asked for.
+	onlyFrom string
+	whos     []Requester
 }
 
 func (f *fakeSigners) Public(_ context.Context, s SignSpec) (string, []byte, error) {
@@ -42,9 +47,13 @@ func (f *fakeSigners) Public(_ context.Context, s SignSpec) (string, []byte, err
 	return f.keyID, f.pub, nil
 }
 
-func (f *fakeSigners) Check(_ context.Context, s SignSpec) (string, error) {
+func (f *fakeSigners) Check(_ context.Context, who Requester, s SignSpec) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.whos = append(f.whos, who)
+	if f.onlyFrom != "" && who.ID != f.onlyFrom {
+		return "", fmt.Errorf("%w: product %s is not signed for %s", ErrForbidden, s.Product, who.Label())
+	}
 	if f.checkErr != nil {
 		return "", f.checkErr
 	}

@@ -258,9 +258,11 @@ func TestAnUnknownProductOrAForbiddenCommentIsRefusedUnasked(t *testing.T) {
 		"a comment off the product's rules (default: it begins with the product's name)": askFor(artifact, "websign check 1"),
 		"a comment naming the product without a space":                                   askFor(artifact, "dunx v1"),
 	} {
+		// Products words each refusal for the requester and wraps
+		// ErrForbidden, so trust passes it through (a bare error would be
+		// a *Denied with a fixed reason: secreview-4).
 		_, err := w.a.Host(w.host).Sign(t.Context(), q)
-		var d *trust.Denied
-		if !errors.As(err, &d) {
+		if !errors.Is(err, trust.ErrForbidden) || !strings.Contains(err.Error(), "product") {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -297,7 +299,7 @@ func TestProductCommentRulesAreWholeComment(t *testing.T) {
 		"x dun v0.50.0 linux/amd64":     false,
 		"dun v0.50.0 windows/amd64":     false,
 	} {
-		_, err := ps.Check(t.Context(), trust.SignSpec{Product: "dun", Comment: c})
+		_, err := ps.Check(t.Context(), trust.HostRequester(trust.HostRecord{Name: "ci"}), trust.SignSpec{Product: "dun", Comment: c})
 		if (err == nil) != ok {
 			t.Errorf("%q: %v", c, err)
 		}
@@ -585,5 +587,25 @@ func TestTheLocalAgentTakesACeremonysSignatureOverSignSigned(t *testing.T) {
 	defer sc.Close()
 	if err := sc.Call(t.Context(), trust.MSignSigned, trust.SignedParams{ID: nv.ID, Signature: good}, nil); !errors.Is(err, trust.ErrUnknown) && !errors.Is(err, trust.ErrForbidden) {
 		t.Fatalf("sign.signed from a stranger: %v", err)
+	}
+}
+
+// A product limits who may ask for its signature: Check gets the
+// requester (secreview-4), and Product.Askers refuses the others
+// ErrForbidden, with words the requester may read, before any person is
+// shown the ask.
+func TestProductAskersLimitWhoMayAsk(t *testing.T) {
+	ps, err := minisign.NewProducts(minisign.Product{Name: "dun", Key: mustKey(t),
+		Askers: func(who trust.Requester) bool { return who.Name == "release" }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := trust.SignSpec{Product: "dun", Comment: "dun v0.50.0 linux/amd64"}
+	if _, err := ps.Check(t.Context(), trust.HostRequester(trust.HostRecord{Name: "release"}), spec); err != nil {
+		t.Fatalf("the release host was refused: %v", err)
+	}
+	_, err = ps.Check(t.Context(), trust.HostRequester(trust.HostRecord{Name: "ci"}), spec)
+	if !errors.Is(err, trust.ErrForbidden) || !strings.Contains(err.Error(), "host: ci") {
+		t.Fatalf("another host: %v, want ErrForbidden naming it", err)
 	}
 }

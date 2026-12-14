@@ -3,7 +3,7 @@
 //
 //	trust-sign keygen  -p KEY.pub -s KEY.key [-W] [-ops N -mem N]
 //	trust-sign sign    -s KEY.key -m FILE [-x SIG] [-t TRUSTED] [-c UNTRUSTED] [-l] [-W]
-//	trust-sign verify  (-p KEY.pub | -P BASE64) -m FILE [-x SIG] [-H] [-q]
+//	trust-sign verify  (-p KEY.pub | -P BASE64) -m FILE [-x SIG] [-allow-legacy] [-q]
 //	trust-sign hash    -m FILE
 //	trust-sign request --product P [--version V] -m FILE [-t TRUSTED] [-x SIG] [-p KEY.pub] [--request ID]
 //	                   [--socket S | --url U --trust-link HEX] [--client-key F] [--reason R] [--timeout D]
@@ -12,6 +12,14 @@
 // formats, with its defaults (a prehashed signature; the key encrypted
 // with scrypt at 1 GiB unless -W). A password is read from the terminal
 // (echo off) or from stdin, never from a flag.
+//
+// verify differs from the reference tool in two defaults, both toward
+// refusing: the key is -p or -P, never ./minisign.pub (a release
+// directory that holds the attacker's file, its .minisig and a
+// minisign.pub verified, printing the same success line), and the
+// signature must be prehashed (-H, now the default: a legacy signature
+// signs the whole file and is what a pre-0.11 tool makes; -allow-legacy
+// accepts one).
 //
 // request is the requester's side of agentkit/trust's product signing:
 // it hashes FILE (BLAKE2b-512) here, asks the trust (the local agent's
@@ -322,17 +330,24 @@ func publicKey(path, b64 string) (minisign.PublicKey, error) {
 
 func (a *app) verify(args []string) error {
 	fs := a.flags("verify")
-	pubPath := fs.String("p", "minisign.pub", "the public key file")
+	pubPath := fs.String("p", "", "the public key file (required, or -P: never read from the current directory)")
 	pubB64 := fs.String("P", "", "the public key, as its base64 line")
 	file := fs.String("m", "", "the file to verify")
 	sigPath := fs.String("x", "", "the signature file (default FILE.minisig)")
-	prehashed := fs.Bool("H", false, "require a prehashed signature")
+	_ = fs.Bool("H", true, "require a prehashed signature (the default; kept for the reference tool's command lines)")
+	allowLegacy := fs.Bool("allow-legacy", false, "also accept a legacy (whole-file) signature")
 	quiet := fs.Bool("q", false, "print nothing on success")
 	if err := parse(fs, args); err != nil {
 		return err
 	}
 	if *file == "" {
 		return errors.New("-m FILE is required")
+	}
+	switch {
+	case *pubPath == "" && *pubB64 == "":
+		return errors.New("-p KEY.pub or -P BASE64 is required: the key that must have signed is never taken from the current directory")
+	case *pubPath != "" && *pubB64 != "":
+		return errors.New("-p or -P, not both")
 	}
 	pub, err := publicKey(*pubPath, *pubB64)
 	if err != nil {
@@ -353,8 +368,8 @@ func (a *app) verify(args []string) error {
 	if err != nil {
 		return err
 	}
-	if *prehashed && s.Algorithm != minisign.Prehashed {
-		return errors.New("a legacy signature, and -H requires a prehashed one")
+	if !*allowLegacy && s.Algorithm != minisign.Prehashed {
+		return errors.New("a legacy signature (it signs the whole file): verify requires a prehashed one unless -allow-legacy")
 	}
 	if !*quiet {
 		fmt.Fprintf(a.stdout, "Signature and comment signature verified\nTrusted comment: %s\n", s.TrustedComment)

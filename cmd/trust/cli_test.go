@@ -213,7 +213,7 @@ func TestTheCLIUnlocksEnrollsAsksDecidesAndExecRunsTheGrantOnce(t *testing.T) {
 	// position, one dash and two).
 	me, _ := user.Current()
 	script := filepath.Join(w.dir, "s.sh")
-	os.WriteFile(script, []byte("echo \"hello $1\"; echo \"npm=$NPM\"\n"), 0o644)
+	os.WriteFile(script, []byte("echo \"hello $1\"; echo \"npm=$TRUST_SECRET_NPM\"\n"), 0o644)
 	code, out, e = w.as(t, "owner.key", "", "request", "run", "-host", "target", "--as", me.Username, "--script", script, "--arg", "world", "--secret", "NPM")
 	if code != 0 {
 		t.Fatal(code, e)

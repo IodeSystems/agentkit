@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/iodesystems/agentkit/securelink"
@@ -423,11 +422,62 @@ func HostRequester(h HostRecord) Requester {
 // on; "" stayed the one silent default, and a via an embedder forgot to
 // set (a zero field passed through) is the same mistake as a typo, so it
 // is refused the same way: every token names its kind.
+//
+// id "" is ErrInvalid for the same reason: every such requester was
+// "token:", ONE identity, so an embedder that passed a zero field (a
+// session with no token id, a uid lookup that failed to "") merged
+// unrelated callers, and one claimed what another was approved. name is
+// checked as every line a person reads is (checkLine: one printable line,
+// 1..MaxTokenName bytes): it is the page's label, and a CR and an erase
+// sequence in it made a token read as "host: hz" on a terminal.
 func TokenRequester(via, id, name string) (Requester, error) {
 	if err := checkVia(via); err != nil {
 		return Requester{}, err
 	}
-	return Requester{Kind: RequesterToken, ID: "token:" + id, Name: name, Via: via}, nil
+	r := Requester{Kind: RequesterToken, ID: "token:" + id, Name: name, Via: via}
+	if err := checkToken(r); err != nil {
+		return Requester{}, err
+	}
+	return r, nil
+}
+
+// MaxTokenName bounds a token requester's Name.
+const MaxTokenName = 128
+
+// checkToken is TokenRequester's id and name checks, also held against a
+// token Requester built by hand (the Authority checks every requester it
+// is handed: checkRequester).
+func checkToken(r Requester) error {
+	if strings.TrimPrefix(r.ID, "token:") == "" {
+		return fmt.Errorf("%w: a token requester needs its token's id: an empty one would be one identity for every caller", ErrInvalid)
+	}
+	if r.Name == "" {
+		return fmt.Errorf("%w: a token requester needs a name (its page label)", ErrInvalid)
+	}
+	if n, err := checkLine("token name", r.Name, MaxTokenName); err != nil {
+		return err
+	} else if n != r.Name {
+		return fmt.Errorf("%w: token name %q: no leading or trailing spaces", ErrInvalid, r.Name)
+	}
+	return nil
+}
+
+// checkRequester is the check every entry point that takes a Requester
+// runs first (open, a follow-up claim, Status): a known kind with an id,
+// and for a token, a via of the closed set, its id and its name.
+func checkRequester(who Requester) error {
+	if who.ID == "" || (who.Kind != RequesterHost && who.Kind != RequesterToken) {
+		return fmt.Errorf("%w: no requester", ErrInvalid)
+	}
+	if who.Kind == RequesterToken {
+		// A Requester built by hand, not by TokenRequester, is held to the
+		// same set of vias: the page labels the requester with it.
+		if err := checkVia(who.Via); err != nil {
+			return fmt.Errorf("%w: requester via %q: use TokenRequester", ErrInvalid, who.Via)
+		}
+		return checkToken(who)
+	}
+	return nil
 }
 
 // checkVia is TokenRequester's closed set, also held against a Requester
@@ -474,8 +524,10 @@ const (
 
 var ctxKindRE = regexp.MustCompile(`^[a-z][a-z0-9-]{0,23}$`)
 
-// printable: valid UTF-8 with no control characters, no non-ASCII spaces
-// and no bidi controls (newlines and tabs only when newlines).
+// printable: valid UTF-8 with no hidden character (text.go: controls,
+// Unicode format characters, which include the bidi controls and the
+// zero-width ones, line and paragraph separators) and no non-ASCII
+// spaces (newlines and tabs only when newlines).
 func printable(s string, newlines bool) bool {
 	if !utf8.ValidString(s) {
 		return false
@@ -484,7 +536,7 @@ func printable(s string, newlines bool) bool {
 		if (c == '\n' || c == '\t') && newlines {
 			continue
 		}
-		if unicode.IsControl(c) || c == '\u2028' || c == '\u2029' || c == '\u00a0' || c == '\u3000' || c == '\u2007' || c == '\u202f' || unicode.Is(unicode.Bidi_Control, c) {
+		if hiddenRune(c) || oddSpace(c) {
 			return false
 		}
 	}
@@ -654,6 +706,11 @@ func Explain(r Request) []string {
 	if r.Run != nil && !r.Ctx.innermostMatches(r.Run.Host) {
 		inner := r.Ctx.Hosts[len(r.Ctx.Hosts)-1]
 		out = append(out, fmt.Sprintf("the run is for host %s, but the requester's innermost claimed host is %s %s: only the run's host counts", r.Run.Host, inner.Kind, inner.Name))
+	}
+	if r.Run != nil {
+		if n := unusual(r.Run.Script); n > 0 {
+			out = append(out, fmt.Sprintf("the script has %d unusual character(s) (not printable ASCII, tab or newline): read it escaped; a look-alike letter or a hidden character changes what runs", n))
+		}
 	}
 	if r.Ctx.For != "" {
 		out = append(out, fmt.Sprintf("for %q is %s's statement, not proof of who asked", r.Ctx.For, r.Requester.Label()))
