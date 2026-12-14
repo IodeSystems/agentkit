@@ -196,7 +196,7 @@ func TestSignedIsDecidesApprovalFreshByReasonAndNoOtherVerdict(t *testing.T) {
 	}
 }
 
-func TestSignedWithARotatedKeyIsAConflictAndADenyStillGoesThroughDecide(t *testing.T) {
+func TestSignedWithARotatedKeyIsErrKeyRotatedNotAConflictAndADenyStillGoesThroughDecide(t *testing.T) {
 	w, f, k := externalWorld(t)
 	_, p, _ := w.a.AskSign(t.Context(), HostRequester(w.h), signAsk(), "")
 	w.note(t)
@@ -205,7 +205,7 @@ func TestSignedWithARotatedKeyIsAConflictAndADenyStillGoesThroughDecide(t *testi
 	f.mu.Lock()
 	f.keyID, f.pubID = "ROTATED", k.idString()
 	f.mu.Unlock()
-	if err := w.a.Signed(t.Context(), p.ID, Decision{Verdict: Approve}, sig); !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), k.idString()) {
+	if err := w.a.Signed(t.Context(), p.ID, Decision{Verdict: Approve}, sig); !errors.Is(err, ErrKeyRotated) || errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), k.idString()) {
 		t.Fatalf("Check rotated: %v", err)
 	}
 	pendingUnsigned(t, w, p.ID)
@@ -213,7 +213,7 @@ func TestSignedWithARotatedKeyIsAConflictAndADenyStillGoesThroughDecide(t *testi
 	f.mu.Lock()
 	f.keyID, f.pubID = k.idString(), "ROTATED"
 	f.mu.Unlock()
-	if err := w.a.Signed(t.Context(), p.ID, Decision{Verdict: Approve}, sig); !errors.Is(err, ErrConflict) {
+	if err := w.a.Signed(t.Context(), p.ID, Decision{Verdict: Approve}, sig); !errors.Is(err, ErrKeyRotated) || errors.Is(err, ErrConflict) {
 		t.Fatalf("Public rotated: %v", err)
 	}
 	pendingUnsigned(t, w, p.ID)
@@ -222,6 +222,10 @@ func TestSignedWithARotatedKeyIsAConflictAndADenyStillGoesThroughDecide(t *testi
 	}
 	if r, _ := w.a.Get(t.Context(), p.ID); r.State != StateRejected || r.Sign.Signature != nil {
 		t.Fatalf("denied: %s %q", r.State, r.Sign.Signature)
+	}
+	// Decided already: ErrConflict, whatever the key does, never ErrKeyRotated.
+	if err := w.a.Signed(t.Context(), p.ID, Decision{Verdict: Approve}, sig); !errors.Is(err, ErrConflict) || errors.Is(err, ErrKeyRotated) {
+		t.Fatalf("Signed on a denied request: %v", err)
 	}
 }
 

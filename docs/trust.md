@@ -58,7 +58,8 @@ Noise end to end, but its upgrade is visible to the network.
 ## Requests
 
 Every ask becomes a `Request` in the `Store`: pending, then approved and
-claimed once (secret, permit, grant), or approved, claimed by its host,
+claimed once (secret, permit, grant; a sign's signature is claimable again
+by its asker, below), or approved, claimed by its host,
 running, and finished once (run). The rules (lessons from trust):
 
 - **Requester.** Who asked: a pinned host (`RequesterHost`), or a token the
@@ -68,10 +69,18 @@ running, and finished once (run). The rules (lessons from trust):
   sets its own); at most 3 pending enrollments in all (a key is free to
   make), one per name; and at most 64 runs, secrets, permits and grants
   waiting from everyone (`DefaultMaxWaitingOverall`; an
-  `OverallWaitingLimiter` Policy sets its own). Enrollments are outside
-  the overall count, so runs filling it never stop a host enrolling. For
-  both limiter methods 0 is the default and a negative is no cap. Checked
-  atomically (`Store.CreateIf`).
+  `OverallWaitingLimiter` Policy sets its own). Enrollments and sign
+  requests are outside the overall count, each a pool of its own, so runs
+  filling it never stop a host enrolling nor a release being signed: at
+  most 16 sign requests waiting from everyone (`DefaultMaxWaitingSign`).
+  A `KindWaitingLimiter` Policy (`MaxWaitingForKind(ctx, kind)`) caps the
+  waiting requests of one kind from everyone: its `KindSign` answer is the
+  sign pool's size, and for any other kind it is a further cap beside the
+  overall one (default: none; enroll and replace keep
+  `MaxPendingEnrolls` whatever it says). The per-requester limit counts
+  every kind, signs included. For every limiter method 0 is the default
+  and a negative is no cap. All checked atomically, in one
+  `Store.CreateIf` check.
 - **Context is a claim.** Name, hosts (outermost first), links, box, for:
   checked for shape (RFC 1123 names, <= 6 levels, <= 8 IPs and links, length
   caps; links http(s) with a host and no user part, no spaces, backslashes,
@@ -108,7 +117,9 @@ running, and finished once (run). The rules (lessons from trust):
   asked for the same run; secrets, permits and grants never merge across
   requesters or boxes.
 - **Expiry** is flow-aware: pending 30m, claim window 10m, a run's grant
-  10m, a result 2h. A timeout is "expired", never "denied".
+  10m, a result 2h. A timeout is "expired", never "denied". An approved
+  sign request has no claim window: its stored signature is the outcome
+  (below).
 - **Waiters re-wait.** Pending requests live in the Store; a `Wait` is at most
   25s, and the loop (`OnPending` once) asks again until it is decided.
 - **Audit** records every step by ref only: no value ever reaches the Store
@@ -127,14 +138,28 @@ never trust's. `Trust.Sign(ctx, SignAsk)` (and `Authority.AskSign`, the
 
 ```go
 type SignAsk struct {
-    Product, Version, File string // "dun", "v0.50.0", "dun-linux-amd64" (shown)
-    Prehash string                // the file's BLAKE2b-512, 128 lowercase hex
+    Product, Version, File string // "dun", "v0.50.0", "dun-linux-amd64" (shown; Version optional)
+    FileSHA256 string             // optional: 64 lowercase hex, the requester's word (shown, NOT signed)
+    FileSize   int64              // optional: bytes, >= 0 (0: not given); the requester's word
+    Prehash string                // the file's BLAKE2b-512, 128 lowercase hex: what is signed
     Comment string                // the trusted comment: signed, printed by verifiers
     Reason, ResubmitOf string
     Ctx Context
 }
-// -> ProductSignature{Request, Product, Version, File, Prehash, Comment, KeyID, Signature}
+// -> ProductSignature{Request, Product, Version, File, FileSHA256, FileSize, Prehash, Comment, KeyID, Signature}
 ```
+
+- **The version is optional.** An empty `Version` is filed and shown as
+  "-". The trusted comment is what is signed, so an embedder whose
+  releases name their version there ("dun v0.50.0 linux/amd64") may
+  derive `Version` from the comment, or leave it empty.
+- **The file's SHA-256 and size are shown, not trusted.** `FileSHA256`
+  and `FileSize` let the person compare the hash a release page prints;
+  they are checked for shape only (64 lowercase hex digits, a size of 0
+  or more) and appear in `View.Sign` and an `Explain` line that says
+  "NOT checked". The signature covers the BLAKE2b-512 prehash and nothing
+  else, and nothing checks that the three describe one file. Two asks
+  that state different hashes are two requests, never merged.
 
 - **The artifact is named by its hash.** The file never travels: a
   prehashed minisign signature signs exactly its BLAKE2b-512.
@@ -151,17 +176,35 @@ type SignAsk struct {
 - **Refused unasked**: a malformed ask (product `^[a-z0-9][a-z0-9-]{0,39}$`,
   a one-line version and file name with no slash, a comment of one line,
   tabs allowed, at most 1024 bytes), a product with no key, or a comment
-  the product's rules do not allow (`Check`'s error, as `*Denied`). A
-  policy refuse rule can match `product`.
+  the product's rules do not allow (`Check`'s error). A `Check` error
+  that wraps `ErrInvalid`, `ErrForbidden` or `ErrConflict` is returned as
+  that sentinel (wrapped: the link's status is 400, 403 or 409); any
+  other is a `*Denied`, as before. Either way the requester reads
+  "product P: " and the hook's own message, nothing more: a hook says
+  only what a requester may read (no key path, no vault entry). A policy
+  refuse rule can match `product`.
 - **Never standing, never narrowed.** A signature outlives every request
   here, so each one reaches a person (a policy file's standing `sign` rule
   is refused at load); there is nothing to narrow.
 - **Approval signs, on one of two paths**, chosen per product by the
   signer. A whole key: `SignProduct` runs inside `Decide`, outside the
   Store's lock. `Check` runs again first: a key rotated since the ask is
-  `ErrConflict` naming both IDs, not used. A signer that fails leaves the
-  request pending. The signature is kept on the request (it is public) and
-  claimed once, within the claim window.
+  `ErrKeyRotated` naming both IDs (wire kind `key_rotated`, 409), not
+  used; it is not `ErrConflict`, which is "decided already". A signer
+  that fails leaves the request pending.
+- **The stored signature is the outcome.** It is kept on the request (it
+  is public), and an approved sign request never turns "expired": past
+  the claim window it is still approved, `View.Sign.Signed` true, until
+  its asker claims it (then claimed). The asker claims it with the ask's
+  follow-up, or by the id alone: `Authority.ClaimSign(ctx, who, id)
+  (ProductSignature, error)`, `sign.claim` on the link
+  (`Client.ClaimSign(ctx, id)`), so a reconnecting `trust-sign request
+  --request ID` need not resend the identical ask. Every claim by the
+  same requester returns the same signature (audited `claimed`, then
+  `reclaimed`); another requester's is `ErrNotFound`, a pending one
+  `ErrNotYet`, a denied one its `*Denied`, an expired (undecided) one
+  `ErrExpired`. The request is deleted by `Sweep(keep)`, keep after its
+  approval if unclaimed, after its claim if claimed.
 - **An external signer's ceremony is the approval** (a split key, FROST:
   the person's device holds a share, and the web page runs both signing
   rounds, the prehash then signature | comment). Its `SignProduct` answers
@@ -177,7 +220,8 @@ type SignAsk struct {
   when the policy needs it, decide-once through the same CAS
   `Store.Update`, the deadline) plus a check of the file, BEFORE anything
   is recorded: `Check` and `Public` must still name the ask's key ID (a
-  rotation is `ErrConflict`), then the file is parsed strictly (four
+  rotation is `ErrKeyRotated`; a request decided already is
+  `ErrConflict`), then the file is parsed strictly (four
   lines, nothing after; the one parser, `trust/internal/minisig`, which the
   nested module uses too) and must be a prehashed (`ED`) signature (a
   legacy `Ed` one is refused) by that key ID, Ed25519 over the ask's
@@ -198,7 +242,9 @@ type SignAsk struct {
   (a `ProductSigners` with per-product comment rules: whole-comment
   regexps, default "begins with the product's name and a space"),
   `VerifyProductSignature`, and the `trust-sign` command (keygen, sign,
-  verify, hash, request). `cmd/trust`'s `sign` points there; `trust
+  verify, hash, request; `request --request ID` takes up an earlier
+  request with `ClaimSign`, and every ask sends the file's SHA-256 and
+  size). `cmd/trust`'s `sign` points there; `trust
   serve` sets no Signers, so an agent that signs is an embedder's
   `trust.Agent{Signers: ...}`.
 
@@ -365,8 +411,9 @@ What an embedder (iodesystems/trust is the first) can rely on and set:
   `WaitingLimiter` sets each requester's waiting limit (one unix socket
   serves every local user); one that is an `OverallWaitingLimiter` caps
   the waiting requests of all requesters together (cheap requesters, a
-  token per session, otherwise multiply the per-requester slots). A merge
-  into a waiting run takes no slot.
+  token per session, otherwise multiply the per-requester slots); one that
+  is a `KindWaitingLimiter` caps one kind's (the sign pool, by default
+  `DefaultMaxWaitingSign`). A merge into a waiting run takes no slot.
 - **Run secrets by link or out of band.** `Hooks.RunSecretsOutOfBand(ctx,
   run, name)`: true, that secret is neither fetched nor sent, and the
   claim names it in `RunClaim.OutOfBand` (exec reads it from its
@@ -375,8 +422,11 @@ What an embedder (iodesystems/trust is the first) can rely on and set:
 - **Claim errors** say what to do: `ErrNotYet` (pending), `ErrClaimed`
   (running or claimed: someone has it), `ErrGone` (finished, denied, or
   expired, which is also `ErrExpired`).
-- **resubmit_of** names a request of the same requester denied with
-  Resubmit ("refine and resubmit"), never a plain Deny: a no stays a no.
+- **resubmit_of** names a request of the same requester and kind denied
+  with Resubmit ("refine and resubmit"), never a plain Deny: a no stays a
+  no. This differs from iodesystems/trust, which accepted any denied
+  request there; an ask naming a plainly denied (or another requester's,
+  or a pending) request is `ErrInvalid`.
 - **Merging.** `RequestRunMerged` says whether the ask joined a waiting
   run (`View.Merged` on the link); `View.AskerContexts` keeps each
   asker's own context, not only the first's.

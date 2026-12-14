@@ -256,6 +256,12 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 		}
 		v, pd, err := a.AskSign(ctx, who, q.Ask, q.Request)
 		return answer(v, pd, err)
+	case mSignClaim:
+		q, err := decode[idParams](raw)
+		if err != nil {
+			return nil, err
+		}
+		return a.ClaimSign(ctx, who, q.ID)
 	case mRunRequest:
 		q, err := decode[LiftAsk](raw)
 		if err != nil {
