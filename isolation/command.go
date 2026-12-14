@@ -542,7 +542,7 @@ type boxNarrower interface {
 // forBox is p as a box with spec gets it from d: the shared narrowing,
 // the image rule (Spec.Image is docker's alone), then d's own.
 func forBox(d Driver, p Probe, spec Spec, hr *hostRules) Probe {
-	p = sysRule(gpuRule(imageRule(narrow(declare(p, hr.declared), spec, hr.verified), spec), spec), spec)
+	p = brokerRule(sysRule(gpuRule(imageRule(narrow(declare(p, hr.declared), spec, hr.verified), spec), spec), spec), spec)
 	if bn, ok := d.(boxNarrower); ok {
 		p = bn.narrowBox(p, spec)
 	}

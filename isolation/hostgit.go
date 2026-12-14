@@ -68,12 +68,18 @@ func HostGitArgs() []string {
 // test harness that set GIT_DIR) would otherwise act on the wrong
 // repository; GIT_CONFIG_PARAMETERS and GIT_CONFIG_COUNT carry config
 // the caller's own environment set (a parent git's -c), which a run meant
-// to be the owner's config plus HostGitArgs should not inherit silently.
+// to be the owner's config plus HostGitArgs should not inherit silently;
+// GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM point git at another global or
+// system config FILE than the owner's (security review 4: a file a box
+// could write, with core.fsmonitor in it, named by an inherited variable).
+// The system config itself is kept (HostGit's doc); only an environment
+// override of which file it is goes.
 var hostGitStrip = []string{
 	"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
 	"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 	"GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
 	"GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+	"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
 }
 
 // HostGit is `git <HostGitArgs> args...` in dir (exec.CommandContext: ctx

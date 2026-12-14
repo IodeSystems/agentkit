@@ -23,19 +23,22 @@ package isolation
 //   - the box's identity is the TRANSPORT: a connection reaches the binding
 //     of the box whose link carried it, and nothing the box sends (a Host
 //     header, an X-Box header, a forged source address) names another;
-//   - it is reachable in every network mode (none, egress, domain rules,
-//     full): a namespace's loopback is always there and the chain's first
-//     line accepts lo; no nft rule, no host port, no socket in the box's
-//     file system is added;
+//   - it is reachable in every network mode whose namespace is the box's
+//     own (none, egress, domain rules): a namespace's loopback is always
+//     there and the chain's first line accepts lo; no nft rule, no host
+//     port, no socket in the box's file system is added;
 //   - no other box and nothing on the LAN reaches it: the listener is on
 //     the box's OWN loopback, in its own namespace; there is no host
 //     listener at all;
-//   - every driver whose box agent runs in the box's namespace has it:
-//     bwrap (measured end to end), docker (the same agent in the
-//     container's namespace) and lima (the guest's bwrap box). The host
-//     and landlock kinds have no namespace of their own, so a listener
-//     there would be the host's loopback, reachable by every process on
-//     the machine: they refuse Spec.Broker.
+//   - so a box whose namespace is NOT its own cannot have one: the host
+//     and landlock kinds have none, and a bwrap or lima box with network
+//     full shares the host's (the guest's). A listener there is the
+//     host's loopback, reachable by every process on the machine and by
+//     every other NetFull box, which would call the box's routes with its
+//     credential, recorded as the box's (security review 4, H1). The pick
+//     refuses Spec.Broker for them (brokerhost.go: brokerRule). bwrap is
+//     measured end to end, docker (always a namespace of its own: none or
+//     bridge) and lima take the same path.
 //
 // The checks, each refused rather than repaired (a request that needs
 // cleaning is not the one the route allows):
@@ -44,16 +47,20 @@ package isolation
 //     scheme, host and port, and the box cannot name them;
 //   - the path by trust.NormalizePath's rules (no "." or ".." segment, no
 //     "//", no %2f %2e %5c %25, no "\", ";", "#" or control character),
+//     and the broker's own beyond them: UTF-8, well-formed escapes, and
+//     decoding to UTF-8 with no control character (no %00, no overlong
+//     form: brokerCheckPathBytes),
 //     the route name its first segment, exactly, and the rest under one of
 //     the route's path prefixes (ending "/": a prefix; else exact). The
 //     path is forwarded byte for byte; other escapes are not decoded;
 //   - the box's credentials and routing headers are dropped (Authorization,
-//     Cookie, Proxy-*, X-Forwarded-*, Forwarded, Via, Host, the hop-by-hop
-//     set and what Connection names, the method and URL override headers,
-//     Trust-Permit, every header the route adds), and only the route's own
-//     header names may come back from Authorize;
+//     Cookie, Proxy-*, X-Forwarded-*, X-Envoy-*, Forwarded, Via, Host, the
+//     hop-by-hop set and what Connection names, the method and URL override
+//     headers, Trust-Permit, every header the route adds, and any name with
+//     "_", which CGI-style upstreams read as its "-" spelling), and only the
+//     route's own header names may come back from Authorize;
 //   - the answer's Set-Cookie is dropped (BrokerRoute.KeepSetCookie keeps
-//     it), and every header value and the body are masked with the values
+//     it), and every header value and name and the body are masked with the values
 //     Authorize returned (secretmask); an encoded body that cannot be
 //     masked is refused, and the box's Accept-Encoding is dropped so the
 //     host's transport asks for gzip and decodes it before the mask;
@@ -88,6 +95,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/iodesystems/agentkit/secretmask"
 )
@@ -536,6 +544,33 @@ func brokerCheckPath(p string) error {
 	return nil
 }
 
+// brokerCheckPathBytes is the broker's own rule beyond trust's
+// (brokerCheckPath): the path as an upstream DECODES it must be text. A
+// malformed escape, an escape of a control character (%00 truncates the
+// path at a C upstream, %0a %0d split a log line or a header), and bytes
+// that are not valid UTF-8, raw or escaped, are refused. Go's UTF-8
+// decoder takes no overlong form (%c0%af is not "/"), so an upstream that
+// decodes leniently is never handed one either (security review 4).
+func brokerCheckPathBytes(p string) error {
+	bad := func(why string) error { return fmt.Errorf("path %q: %s", p, why) }
+	if !utf8.ValidString(p) {
+		return bad("bytes that are not UTF-8 are refused")
+	}
+	dec, err := url.PathUnescape(p)
+	if err != nil {
+		return bad("a malformed %-escape is refused")
+	}
+	if !utf8.ValidString(dec) {
+		return bad("an escape that decodes to invalid or overlong UTF-8 is refused")
+	}
+	for _, c := range dec {
+		if c < 0x20 || c == 0x7f {
+			return bad(fmt.Sprintf("an escaped control character (%q) is refused", c))
+		}
+	}
+	return nil
+}
+
 // brokerPathAllows: a prefix ending in "/" covers what starts with it,
 // any other path only itself (trust's pathAllows).
 func brokerPathAllows(allowed []string, p string) bool {
@@ -554,8 +589,29 @@ func brokerPathAllows(allowed []string, p string) bool {
 var brokerDropRequest = []string{
 	"Authorization", "Cookie", "Cookie2", "Host", "Forwarded", "Via", "X-Real-Ip", "X-Client-Ip", "True-Client-Ip",
 	"Connection", "Keep-Alive", "Te", "Trailer", "Transfer-Encoding", "Upgrade", "Expect", "Content-Length",
-	"X-Original-Url", "X-Rewrite-Url", "X-Http-Method-Override", "X-Http-Method", "X-Method-Override",
+	"X-Original-Url", "X-Original-Uri", "X-Original-Method", "X-Rewrite-Url",
+	"X-Http-Method-Override", "X-Http-Method", "X-Method-Override",
 	"Accept-Encoding", BrokerPermitHeader,
+}
+
+// brokerDropRequestPrefixes are header-name prefixes never forwarded:
+// proxies' own (Proxy-*, X-Forwarded-*) and Envoy's routing and
+// rewriting headers (X-Envoy-Original-Path, -Original-Url, ...: an
+// upstream behind Envoy trusts them).
+var brokerDropRequestPrefixes = []string{"Proxy-", "X-Forwarded-", "X-Envoy-"}
+
+// brokerDropName reports whether a box's request header named c (canonical)
+// is never forwarded. Any name with "_" is dropped whatever it spells: CGI,
+// WSGI, Rack, PHP and nginx's underscores_in_headers map "-" and "_" to
+// the same variable (HTTP_X_FORWARDED_FOR), so X_Forwarded_For,
+// X_Http_Method_Override or Trust_Permit would reach such an upstream as
+// the header this list drops (security review 4). No header a route
+// needs from the box is spelled with one.
+func brokerDropName(c string) bool {
+	if strings.Contains(c, "_") || slices.Contains(brokerDropRequest, c) {
+		return true
+	}
+	return slices.ContainsFunc(brokerDropRequestPrefixes, func(p string) bool { return strings.HasPrefix(c, p) })
 }
 
 // brokerDropResponse are the upstream's headers never passed back: the
@@ -582,8 +638,7 @@ func (r *BrokerRoute) requestHeaders(in http.Header) http.Header {
 	out := http.Header{}
 	for k, vs := range in {
 		c := http.CanonicalHeaderKey(k)
-		if slices.Contains(brokerDropRequest, c) || slices.Contains(drop, c) || r.headers[c] ||
-			strings.HasPrefix(c, "Proxy-") || strings.HasPrefix(c, "X-Forwarded-") {
+		if brokerDropName(c) || slices.Contains(drop, c) || r.headers[c] {
 			continue
 		}
 		out[c] = slices.Clone(vs)
@@ -751,6 +806,14 @@ func (x *BrokerBinding) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dropResp := connectionListed(resp.Header)
+	var nameMask *secretmask.Masker
+	if !mask.Empty() {
+		low := mask.Values()
+		for i := range low {
+			low[i] = strings.ToLower(low[i])
+		}
+		nameMask = secretmask.New(low)
+	}
 	for k, vs := range resp.Header {
 		c := http.CanonicalHeaderKey(k)
 		if slices.Contains(brokerDropResponse, c) || slices.Contains(dropResp, c) || (c == "Set-Cookie" && !route.KeepSetCookie) {
@@ -760,7 +823,18 @@ func (x *BrokerBinding) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for i, v := range vs {
 			mv[i] = mask.String(v)
 		}
-		w.Header()[c] = mv
+		// The NAME is masked too: an upstream that echoes a credential
+		// as a header name (a debug header, a reflected key) would hand
+		// it to the box otherwise. Names are case-insensitive and arrive
+		// canonicalized, so they are matched lower-cased. Names that mask
+		// alike are merged.
+		n := c
+		if nameMask != nil {
+			if low := strings.ToLower(c); nameMask.String(low) != low {
+				n = http.CanonicalHeaderKey(nameMask.String(low))
+			}
+		}
+		w.Header()[n] = append(w.Header()[n], mv...)
 	}
 	if !mask.Empty() && r.Method != http.MethodHead {
 		// Masking changes the length: chunked.
@@ -841,6 +915,9 @@ func (x *BrokerBinding) check(r *http.Request) (*BrokerRoute, string, string, *b
 	}
 	raw, query, _ := strings.Cut(r.RequestURI, "?")
 	if err := brokerCheckPath(raw); err != nil {
+		return no(http.StatusBadRequest, "%v", err)
+	}
+	if err := brokerCheckPathBytes(raw); err != nil {
 		return no(http.StatusBadRequest, "%v", err)
 	}
 	name, rest, _ := strings.Cut(raw[1:], "/")

@@ -99,12 +99,25 @@ agent link to the host agent, which hands it to that box's
   the box whose link carried it. Nothing the box sends can name another box:
   not a Host header, an `X-Box` header or a forged address. The test
   `TestOnlyItsOwnBoxReachesABrokerAndTheHostHasNoListener` checks this.
-- **It works in every network mode.** A namespace always has its loopback,
-  and the egress chain's first line accepts `lo`. That covers none, egress,
-  domain rules and full alike. No nft rule, host port or socket in the box's
-  file system is added.
+- **It works in every network mode whose namespace is the box's own.** A
+  namespace always has its loopback, and the egress chain's first line
+  accepts `lo`. That covers none, egress and domain rules. No nft rule, host
+  port or socket in the box's file system is added.
+- **Network full is refused for bwrap and lima.** bwrap unshares the network
+  only for none (pasta makes one for egress and domain rules); under full
+  the box's loopback IS the host's (in lima, the guest's). A listener there
+  would take a connection from any process on the machine and any other
+  NetFull box, call the box's routes with its credential and record it as
+  the box's; a second such box would fail with `EADDRINUSE` (security
+  review 4). The pick leaves such a box out for a `Spec.Broker`: Resolve
+  and Acquire say why (`ErrUnavailable`, "Spec.Broker: a bwrap box with
+  network full shares its network namespace ..."). docker is never in the
+  host's namespace (`--network none` or `bridge`), so every mode takes it.
 - **No other box reaches it, and neither does the LAN.** The listener is on
   the box's own loopback, and there is no host-side listener at all.
+  `TestOnlyItsOwnBoxReachesABrokerAndTheHostHasNoListener` checks, in none,
+  egress and domain rules, that a box without the broker, a NetFull box and
+  a dial from the host all fail, and that a second broker box starts.
 - **Alternatives, and why not.**
   - A host loopback port that only one box's nft rules allow would need a
     rule per box, would not exist under NetFull, and would identify the box
@@ -116,10 +129,10 @@ agent link to the host agent, which hands it to that box's
 
 | Kind  | v0.50 |
 |-------|-------|
-| bwrap | supported, measured end to end (`broker_bwrap_test.go`) |
-| docker-rootless | supported by the same path (the agent in the container's namespace); not measured by a test yet. Only `$ISOLATION_BROKER` names it: no `/etc/hosts` entry |
-| lima  | supported by the same path (the guest's bwrap box, its agent over the lima link); not measured |
-| host, landlock | refused (`ErrNotImplemented`): no namespace of their own, so the listener would be the host's loopback |
+| bwrap | none, egress, domain rules: supported, measured end to end (`broker_bwrap_test.go`). full: refused (`ErrUnavailable`): the host's namespace |
+| docker-rootless | every mode, by the same path (the agent in the container's namespace); not measured by a test yet. Only `$ISOLATION_BROKER` names it: no `/etc/hosts` entry |
+| lima  | none, egress: supported by the same path (the guest's bwrap box, its agent over the lima link); not measured. full: refused: the guest's namespace |
+| host, landlock | refused (`ErrUnavailable`, from the pick): no namespace of their own, so the listener would be the host's loopback |
 | `Command` (one-shot) | refused: no box agent |
 
 ## What it checks
@@ -130,9 +143,9 @@ is not the one the route allows.
 | Check | Rule |
 |---|---|
 | Target | Origin form only. Absolute form, `*`, `CONNECT` and `Upgrade` are refused. The Host header is never read: the route picks the scheme, host and port. |
-| Path | `trust.NormalizePath`'s rules (`TestBrokerPathRulesAreTrustsRules` holds the copy to them). No `.` or `..` segment, no `//`, no `%2f %2e %5c %25`, no `\`, `;`, `#` or control characters. The route name is the first segment, matched exactly. The rest must fall under one of the route's paths. The path is forwarded byte for byte, and other escapes stay as sent. |
-| Request headers | Dropped:<br>• credentials and routing: `Authorization`, `Cookie`, `Proxy-*`, `X-Forwarded-*`, `Forwarded`, `Via`, `X-Real-Ip`, `Host`;<br>• hop by hop: the hop-by-hop set and whatever `Connection` lists;<br>• overrides: `X-Original-Url`, `X-Rewrite-Url`, `X-Http-Method-Override`, `X-Method-Override`;<br>• `Trust-Permit`;<br>• `Accept-Encoding`, so the host asks for gzip, decodes it and masks the text;<br>• every header the route adds. |
-| Response | `Set-Cookie` is dropped unless `KeepSetCookie`. Hop-by-hop headers are dropped. Every header value and the body are masked with the values Authorize returned (`secretmask`). A response in an encoding the mask cannot read (`br`, say) is refused. |
+| Path | `trust.NormalizePath`'s rules (`TestBrokerPathRulesAreTrustsRules` holds the copy to them). No `.` or `..` segment, no `//`, no `%2f %2e %5c %25`, no `\`, `;`, `#` or control characters. The broker's own, beyond trust's: the path is UTF-8, every escape is well formed, and it DECODES to UTF-8 with no control character, so `%00`, `%0a`, `%0d`, `%7f`, `%ff` and overlong forms (`%c0%af`) are refused. The route name is the first segment, matched exactly. The rest must fall under one of the route's paths. The path is forwarded byte for byte, and other escapes stay as sent. |
+| Request headers | Dropped:<br>• every name with `_` in it: CGI, WSGI, Rack, PHP and nginx's `underscores_in_headers` read `X_Forwarded_For` as `X-Forwarded-For` (both are `HTTP_X_FORWARDED_FOR`);<br>• credentials and routing: `Authorization`, `Cookie`, `Proxy-*`, `X-Forwarded-*`, `Forwarded`, `Via`, `X-Real-Ip`, `X-Client-Ip`, `True-Client-Ip`, `Host`, `X-Envoy-*`;<br>• hop by hop: the hop-by-hop set and whatever `Connection` lists;<br>• overrides: `X-Original-Url`, `X-Original-Uri`, `X-Original-Method`, `X-Rewrite-Url`, `X-Http-Method-Override`, `X-Http-Method`, `X-Method-Override`;<br>• `Trust-Permit`;<br>• `Accept-Encoding`, so the host asks for gzip, decodes it and masks the text;<br>• every header the route adds. |
+| Response | `Set-Cookie` is dropped unless `KeepSetCookie`. Hop-by-hop headers are dropped. Every header value, every header NAME (matched case-insensitively: names arrive canonicalized) and the body are masked with the values Authorize returned (`secretmask`). A response in an encoding the mask cannot read (`br`, say) is refused. |
 | Redirects | Never followed. A 3xx goes back to the box with `Location` as the upstream sent it. |
 | Request body | `MaxRequestBody` (default 1 MiB). Over it: 413, whether the body is sized or chunked. |
 | Response body | `MaxResponseBody` (default 64 MiB). A declared size over it: 502. Over it while streaming: the response is cut, and the box sees a short body, never a complete-looking one. |

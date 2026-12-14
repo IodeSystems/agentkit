@@ -163,8 +163,33 @@ measured each). The design doc's §19 is the same list.
   echoed credential, not intent.
 
   A permit binds the method and path only, never the query or the body.
-  Paths are matched as bytes, so case is significant. A box handed over to a
-  new host process loses its broker until it is re-acquired.
+  Paths are matched as bytes, so case is significant. A keep-boxes handover
+  keeps a box's broker (its binding made again in the successor).
+
+  The broker's listener is the box's own only where its network namespace
+  is: a bwrap or lima box with network full shares the host's (the guest's),
+  so `Spec.Broker` is refused for it at Resolve (`ErrUnavailable`, the reason
+  naming it), as for host and landlock. Before (security review 4), any
+  process on the host and any other NetFull box called that box's routes
+  with its credential, recorded as the box's. docker always has a namespace
+  of its own.
+
+  Headers the box sends with "_" in the name are dropped (an upstream's
+  CGI/WSGI/Rack layer reads `X_Forwarded_For` as `X-Forwarded-For`), and a
+  path that decodes to a control character (`%00`), or to bytes that are not
+  UTF-8 (an overlong form), is refused. An upstream that routes on other
+  headers than those dropped (docs/isolation-broker.md lists them) should
+  not be given a route.
+- **Moving a workspace** (`MoveWorkspace`, design §22). B's Acquire is the
+  caller's: a mover who is not the box's owner is asked every op of it
+  (acquire, secrets, resources) Sideways, and may not give B a secret,
+  resource, lease, named mount or broker route A did not have. B is still
+  the owner's box. What A's box wrote into a `.git`, and its escaping links,
+  are never carried; an entry the rules refuse goes to B only when it is
+  byte for byte what the host pushed (the host's own record, never the box
+  agent's word). After a handover that record is gone, so the next move
+  refuses a pushed tree's `.git` rather than carry it. `MoveReport.Jobs`
+  and `Refused` are box-authored (capped at 256 and 1000).
 
 ## Masking
 

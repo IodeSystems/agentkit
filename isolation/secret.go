@@ -504,7 +504,7 @@ func (h *LocalHost) boxSecrets(ctx context.Context, id string, spec Spec) ([]str
 	if err := h.checkSpecSecrets(spec); err != nil {
 		return nil, nil, err
 	}
-	t := secretTarget{box: id, owner: IdentityFrom(ctx).ID, labels: spec.Labels}
+	t := secretTarget{box: id, owner: boxOwnerFor(ctx, IdentityFrom(ctx)), labels: spec.Labels}
 	if err := h.authorizeSecretRefs(ctx, t, spec.SecretRefs); err != nil {
 		return nil, nil, err
 	}

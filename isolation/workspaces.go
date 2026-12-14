@@ -1006,7 +1006,10 @@ func (w *hostWorkspace) treeRef(dir string) TreeRef {
 // PushTree marks the tree pushed: the box's Release then wants Apply or
 // Discard, and Apply is told the workspace.
 func (w *hostWorkspace) PushTree(ctx context.Context, dir string, tar io.Reader) error {
-	if err := w.RemoteScope.PushTree(ctx, dir, tar); err != nil {
+	rec, tee := newPushRecorder(w.treeRef(dir).Dir, tar)
+	err := w.RemoteScope.PushTree(ctx, dir, tee)
+	w.b.recordPushed(rec.done(err != nil))
+	if err != nil {
 		return err
 	}
 	w.b.mu.Lock()
