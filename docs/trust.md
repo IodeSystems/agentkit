@@ -510,7 +510,7 @@ kind, replacing `GrantBytes`/`Granted` and `Admit`:
 
 ### The local agent's defaults
 
-The vault keeps its two keys (`VaultData.Seed`, `GrantSeed`), now with
+The vault keeps its two keys (`VaultData.SigningSeed`, `GrantSeed`), now with
 scopes, so the stock agent signs exactly what it signed before:
 
 | key | scope |

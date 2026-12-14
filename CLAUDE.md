@@ -89,8 +89,8 @@ trust/minisign/  NESTED MODULE (own go.mod; the one place x/crypto is allowed: b
                  Products (a trust.ProductSigners: Hooks.Signers / Agent.Signers), and
                  cmd/trust-sign. Requires the root via `replace => ../..`; the root never
                  imports it. Test it from its own directory.
-secretmask/      THIN placeholder of the output masker (New/Extend/String/Stream);
-                 the real package replaces it whole.
+secretmask/      the output masker (New/Extend/String/Stream): an accident guard,
+                 not a boundary (docs/isolation-security.md "Masking").
 isolation/trustisolation/  the glue of isolation and trust (imports both; neither imports it):
                  New(trust.Trust, Options) + Apply(*LocalHostConfig) wires trust:// secrets per box,
                  profile grants (owner-loosen ops → Trust.Grant via Pending; signed grant layers
@@ -452,7 +452,7 @@ plan/     living plan. plan.md = current state + active work + decisions;
   on `Requester.ID` (host = securelink.KeyID, token = "token:"+id), never a name.
   Enrollment: the key is the LINK's, never a body field; Standing never answers it;
   approval re-checks names, aliases and the replaced key. Trust's signing key signs
-  only under `DomainGrant`/`DomainPermit`/`DomainProfile` (DomainSigner), checked before each
+  only under `DomainGrant`/`DomainPermit`/`DomainProfile`/`DomainProposal` (DomainSigner), checked before each
   signature (`checkKey`). `Decision.Fresh` is the embedder's word (the agent: a TOTP
   code); TOTP gates the running agent, never the vault file (the KDF does).
 - **`AGENTKIT_WIRE_DUMP=<dir>` captures raw wire bytes** (wiredump.go), read per

@@ -283,3 +283,25 @@ list is still placed by hand. Today rotation is a hand edit of every host's
 exec.json `keys` (and every consumer's TrustKeys).
 
 **Resume:** scheduled by Carl for Tuesday night, 2026-12-15, after v0.50.
+
+## isolation-provider-aws (design §10c)
+
+A nested module providing fleet machines on AWS (its own go.mod, like
+trust/minisign, so the root stays dependency-free). Not built for v0.50 (Carl,
+2026-12-14); building and testing it needs AWS spend, which needs Carl's OK.
+
+**Resume:** when a consumer needs cloud boxes, with Carl's OK for the spend.
+
+## WorkspaceSpec.Parent
+
+A workspace derived from another (today `ErrNotImplemented`). Not built for v0.50
+(Carl, 2026-12-14).
+
+**Resume:** when a consumer needs nested workspaces.
+
+## KindSeatbelt (macOS sandbox-exec boxes)
+
+The kind is a stub; Mac boxes go through lima. Not built for v0.50 (Carl,
+2026-12-14).
+
+**Resume:** when Mac boxes must run without a VM.
