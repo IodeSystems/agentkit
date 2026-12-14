@@ -37,7 +37,8 @@
 //   - Resubmit needs a reason (the asker must know what to fix);
 //   - expiry of every state that waits;
 //   - claim-once, decide-once and finish-once, each one Store.Update (a
-//     compare-and-swap), never Get-then-Put;
+//     compare-and-swap), never Get-then-Put (a product signature, being
+//     public and the outcome itself, is claimable again: ClaimSign);
 //   - an Audit event for every step, which never carries a value.
 //
 // The transport is securelink (Noise IK, both ends pinned): wire.md's §6

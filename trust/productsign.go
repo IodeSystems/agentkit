@@ -38,10 +38,15 @@ package trust
 //     ceremony, in as many HTTP calls as it takes, and hands the finished
 //     signature file to Signed, which verifies it (stdlib Ed25519 over
 //     the ask's prehash: no BLAKE2b needed) and records the approval.
-//     Either way the signature is kept on the request until its asker
-//     claims it, once, within ClaimWindow, and a signer or a signature
-//     that fails leaves the request pending, so the person can try again
-//     or deny it (Decide).
+//     Either way a signer or a signature that fails leaves the request
+//     pending, so the person can try again or deny it (Decide).
+//   - The stored signature IS the outcome. An approved sign request does
+//     not expire after ClaimWindow, as a secret's approval does: the
+//     signature exists, it is public, and taking it away from its asker
+//     would only make the person sign again. Its asker claims it
+//     (ClaimSign, or AskSign with the request id) as often as it likes,
+//     the same bytes each time, until Sweep deletes the request, keep
+//     after the approval.
 
 import (
 	"bytes"
@@ -62,10 +67,22 @@ type SignAsk struct {
 	// and dashes, 1..40 (iodesystems/trust's product names).
 	Product string `json:"product"`
 	// Version is the release, as the person reads it ("v0.50.0").
-	Version string `json:"version"`
+	// Optional: "" is shown as "-". The trusted comment is what is signed,
+	// so an embedder whose asks carry the version only there (minisign's
+	// "dun v0.50.0 linux/amd64") may derive it from the comment, or leave
+	// it empty.
+	Version string `json:"version,omitempty"`
 	// File is the artifact's file name, shown to the person (optional;
 	// a base name: no slashes).
 	File string `json:"file,omitempty"`
+	// FileSHA256 and FileSize are the artifact's SHA-256 (64 lowercase
+	// hex digits) and size in bytes, as the REQUESTER states them
+	// (optional; 0 is "not given"). They are shown to the person, so a
+	// release page's familiar hash can be compared at a glance, and are
+	// NOT trusted: the signature covers Prehash (BLAKE2b-512) only, and
+	// nothing here checks that the three name one file.
+	FileSHA256 string `json:"file_sha256,omitempty"`
+	FileSize   int64  `json:"file_size,omitempty"`
 	// Prehash is the artifact's BLAKE2b-512, 128 lowercase hex digits:
 	// what a prehashed minisign signature signs.
 	Prehash string `json:"prehash"`
@@ -84,10 +101,14 @@ type SignAsk struct {
 // signer sees it.
 type SignSpec struct {
 	Product string `json:"product"`
-	Version string `json:"version"`
+	Version string `json:"version,omitempty"`
 	File    string `json:"file,omitempty"`
-	Prehash string `json:"prehash"`
-	Comment string `json:"comment"`
+	// FileSHA256 and FileSize are SignAsk's: the requester's word, shown,
+	// never signed nor checked against Prehash.
+	FileSHA256 string `json:"file_sha256,omitempty"`
+	FileSize   int64  `json:"file_size,omitempty"`
+	Prehash    string `json:"prehash"`
+	Comment    string `json:"comment"`
 	// KeyID is the product key that will sign, as ProductSigners.Check
 	// named it at the ask: shown to the person, and checked again when
 	// the approval signs (a key rotated since is refused, not used).
@@ -99,13 +120,15 @@ type SignSpec struct {
 
 // ProductSignature is an approved, signed sign request.
 type ProductSignature struct {
-	Request string `json:"request"`
-	Product string `json:"product"`
-	Version string `json:"version"`
-	File    string `json:"file,omitempty"`
-	Prehash string `json:"prehash"`
-	Comment string `json:"comment"`
-	KeyID   string `json:"key_id"`
+	Request    string `json:"request"`
+	Product    string `json:"product"`
+	Version    string `json:"version,omitempty"`
+	File       string `json:"file,omitempty"`
+	FileSHA256 string `json:"file_sha256,omitempty"`
+	FileSize   int64  `json:"file_size,omitempty"`
+	Prehash    string `json:"prehash"`
+	Comment    string `json:"comment"`
+	KeyID      string `json:"key_id"`
 	// Signature is the signature file, as the signer made it.
 	Signature []byte `json:"signature"`
 }
@@ -117,7 +140,12 @@ type ProductSigners interface {
 	// Check answers at the ask, before any person is shown it: whether s's
 	// product has a key, and whether that key may sign s.Comment (a
 	// product's comment rules). It returns the key's ID, shown to the
-	// person; an error refuses the ask unasked (*Denied).
+	// person; an error refuses the ask unasked: one that wraps ErrInvalid,
+	// ErrForbidden or ErrConflict is returned as itself (wrapped, so the
+	// link's status is 400, 403 or 409), any other is a *Denied. Either
+	// way its message reaches the REQUESTER, prefixed with the product's
+	// name, and nothing else of it: say only what a requester may read
+	// (no key path, no vault entry, no secret).
 	Check(ctx context.Context, s SignSpec) (keyID string, err error)
 	// SignProduct signs prehash (s.Prehash decoded, 64 bytes) with s's
 	// product key and the trusted comment s.Comment, and returns the
@@ -151,6 +179,13 @@ var ErrSignExternal = errors.New("trust: this product is signed by the embedder'
 // the ceremony can run again.
 var ErrBadSignature = errors.New("trust: the signature does not verify")
 
+// ErrKeyRotated is an approval's refusal (Decide's whole-key path and
+// Signed) when the product's key is no longer the one the person was
+// shown at the ask: the request stays pending, and the asker asks again
+// so the person sees the new key ID. It is not ErrConflict, which is
+// "decided already": a caller that retries on one must not on the other.
+var ErrKeyRotated = errors.New("trust: the product's key was rotated since the ask")
+
 // Limits on a sign ask.
 const (
 	// MaxSignComment bounds the trusted comment (minisign's own buffer is
@@ -173,7 +208,7 @@ func ValidProductName(n string) bool { return productNameRE.MatchString(n) }
 
 // checkSignAsk is q's content, checked for shape.
 func checkSignAsk(q SignAsk) (SignSpec, error) {
-	s := SignSpec{Product: q.Product, Prehash: q.Prehash, Comment: q.Comment}
+	s := SignSpec{Product: q.Product, Prehash: q.Prehash, Comment: q.Comment, FileSHA256: q.FileSHA256, FileSize: q.FileSize}
 	if !ValidProductName(q.Product) {
 		return s, fmt.Errorf("%w: product %q: lowercase letters, digits and dashes, 1..40", ErrInvalid, q.Product)
 	}
@@ -181,14 +216,17 @@ func checkSignAsk(q SignAsk) (SignSpec, error) {
 	if s.Version, err = checkLine("version", q.Version, MaxSignVersion); err != nil {
 		return s, err
 	}
-	if s.Version == "" {
-		return s, fmt.Errorf("%w: a sign ask needs a version", ErrInvalid)
-	}
 	if s.File, err = checkLine("file", q.File, MaxSignFile); err != nil {
 		return s, err
 	}
 	if strings.ContainsAny(s.File, `/\`) {
 		return s, fmt.Errorf("%w: file %q: a base name, no slashes", ErrInvalid, s.File)
+	}
+	if q.FileSHA256 != "" && !lowerHex(q.FileSHA256, 64) {
+		return s, fmt.Errorf("%w: file_sha256: the file's SHA-256, 64 lowercase hex digits (or none)", ErrInvalid)
+	}
+	if q.FileSize < 0 {
+		return s, fmt.Errorf("%w: file_size %d: a size in bytes, 0 or more", ErrInvalid, q.FileSize)
 	}
 	if len(q.Prehash) != 128 || strings.ToLower(q.Prehash) != q.Prehash {
 		return s, fmt.Errorf("%w: prehash: the artifact's BLAKE2b-512, 128 lowercase hex digits", ErrInvalid)
@@ -200,6 +238,19 @@ func checkSignAsk(q SignAsk) (SignSpec, error) {
 		return s, err
 	}
 	return s, nil
+}
+
+// lowerHex reports whether s is n lowercase hex digits.
+func lowerHex(s string, n int) bool {
+	if len(s) != n {
+		return false
+	}
+	for _, c := range []byte(s) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // checkSignComment: one line, tabs allowed (minisign's default comment
@@ -214,7 +265,16 @@ func checkSignComment(c string) error {
 }
 
 func (s SignSpec) same(o SignSpec) bool {
-	return s.Product == o.Product && s.Version == o.Version && s.File == o.File && s.Prehash == o.Prehash && s.Comment == o.Comment
+	return s.Product == o.Product && s.Version == o.Version && s.File == o.File && s.FileSHA256 == o.FileSHA256 &&
+		s.FileSize == o.FileSize && s.Prehash == o.Prehash && s.Comment == o.Comment
+}
+
+// versionShown is s's version as a person reads it: "-" for none.
+func (s SignSpec) versionShown() string {
+	if s.Version == "" {
+		return "-"
+	}
+	return s.Version
 }
 
 // AskSign asks for a product signature for who (see AskSecret for
@@ -230,16 +290,98 @@ func (a *Authority) AskSign(ctx context.Context, who Requester, q SignAsk, reque
 	}
 	if request == "" {
 		if spec.KeyID, err = a.h.Signers.Check(ctx, spec); err != nil {
-			return ProductSignature{}, Pending{}, &Denied{Reason: "product " + spec.Product + ": " + err.Error()}
+			return ProductSignature{}, Pending{}, checkRefusal(spec.Product, err)
 		}
 	}
 	r, p, err := a.ask(ctx, who, Request{Kind: KindSign, Sign: &spec, Reason: q.Reason, ResubmitOf: q.ResubmitOf, Ctx: q.Ctx}, request)
 	if err != nil || p.ID != "" {
 		return ProductSignature{}, p, err
 	}
+	return productSignature(r), Pending{}, nil
+}
+
+// checkRefusal is the requester's answer to a Check that refused an
+// ask: the hook's own sentinel when it chose one of the three a requester
+// can act on (malformed, refused, conflicting), so the link says 400, 403
+// or 409; else a *Denied, as before. The message is the hook's, after the
+// product's name, either way: nothing is added that it did not say.
+func checkRefusal(product string, err error) error {
+	for _, s := range []error{ErrInvalid, ErrForbidden, ErrConflict} {
+		if errors.Is(err, s) {
+			return fmt.Errorf("product %s: %w", product, err)
+		}
+	}
+	return &Denied{Reason: "product " + product + ": " + err.Error()}
+}
+
+func productSignature(r Request) ProductSignature {
 	s := r.Sign
-	return ProductSignature{Request: r.ID, Product: s.Product, Version: s.Version, File: s.File, Prehash: s.Prehash,
-		Comment: s.Comment, KeyID: s.KeyID, Signature: s.Signature}, Pending{}, nil
+	return ProductSignature{Request: r.ID, Product: s.Product, Version: s.Version, File: s.File, FileSHA256: s.FileSHA256,
+		FileSize: s.FileSize, Prehash: s.Prehash, Comment: s.Comment, KeyID: s.KeyID, Signature: bytes.Clone(s.Signature)}
+}
+
+// signHeld reports whether r is an approved sign request holding its
+// signature: the outcome, kept until Sweep, never expired.
+func signHeld(r Request) bool {
+	return r.Kind == KindSign && r.State == StateApproved && r.Sign != nil && len(r.Sign.Signature) > 0
+}
+
+// ClaimSign is who's signature for sign request id, by the id alone: a
+// `trust sign` that lost its link (a restart, a dropped socket) takes up
+// its request without resending the ask. The first claim moves the
+// request from approved to claimed; every claim after it, by the same
+// requester, returns the same signature (the signature is public, and a
+// requester that crashed between the claim and writing the file must be
+// able to claim again). Until Sweep deletes the request, keep after it
+// ended.
+//
+// Another requester's request is ErrNotFound (as if absent), a request
+// that is not a sign request ErrInvalid, a pending one ErrNotYet, a
+// denied one its *Denied, an expired one ErrExpired.
+func (a *Authority) ClaimSign(ctx context.Context, who Requester, id string) (ProductSignature, error) {
+	var out Request
+	first, settled := false, false
+	err := a.h.Store.Update(ctx, id, func(r *Request) error {
+		if who.ID == "" || r.Requester.ID != who.ID {
+			return ErrNotFound // not yours: as if absent
+		}
+		if r.Kind != KindSign || r.Sign == nil {
+			return fmt.Errorf("%w: request %s is a %s request, not a sign request", ErrInvalid, id, r.Kind)
+		}
+		settled = settle(r, a.now())
+		if !settled && signHeld(*r) {
+			r.State, r.Ended, first = StateClaimed, a.now(), true
+		}
+		out = *r
+		return nil
+	})
+	if err != nil {
+		return ProductSignature{}, err
+	}
+	if settled {
+		a.signal(id)
+		a.audit(ctx, out, string(out.State), nil)
+	}
+	switch out.State {
+	case StateClaimed:
+		if out.Sign == nil || len(out.Sign.Signature) == 0 {
+			return ProductSignature{}, fmt.Errorf("%w: request %s was claimed with no signature", ErrGone, id)
+		}
+		if first {
+			a.signal(id)
+			a.audit(ctx, out, "claimed", nil)
+		} else {
+			a.audit(ctx, out, "reclaimed", nil)
+		}
+		return productSignature(out), nil
+	case StatePending:
+		return ProductSignature{}, fmt.Errorf("%w: request %s waits for a person", ErrNotYet, id)
+	case StateRejected, StateResubmit:
+		return ProductSignature{}, deniedOf(out)
+	case StateExpired:
+		return ProductSignature{}, fmt.Errorf("%w: request %s", ErrExpired, id)
+	}
+	return ProductSignature{}, fmt.Errorf("%w: request %s is %s", ErrGone, id, out.State)
 }
 
 // signProduct is the approval's signature over pre's artifact: the key
@@ -277,7 +419,8 @@ func (a *Authority) signProduct(ctx context.Context, pre Request) ([]byte, error
 // Before anything is recorded, sig is verified, with the standard
 // library only, against the product's public key (ProductSigners.Public,
 // whose key ID, and Check's, must still be the one shown at the ask: a
-// key rotated since is ErrConflict): exactly the four-line file with
+// key rotated since is ErrKeyRotated; a request decided already is
+// ErrConflict): exactly the four-line file with
 // nothing after it, a PREHASHED ("ED") signature (a legacy one signs the
 // whole file, which the ask never named), by that key ID, whose Ed25519
 // signature is over the ask's 64-byte prehash, whose global signature is
@@ -357,5 +500,5 @@ func (a *Authority) checkKey(ctx context.Context, s SignSpec) error {
 }
 
 func rotated(s SignSpec, kid string) error {
-	return fmt.Errorf("%w: product %s's key is %s now, but the request was shown with key %s: ask again", ErrConflict, s.Product, kid, s.KeyID)
+	return fmt.Errorf("%w: product %s's key is %s now, but the request was shown with key %s: ask again", ErrKeyRotated, s.Product, kid, s.KeyID)
 }

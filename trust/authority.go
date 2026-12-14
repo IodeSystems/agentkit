@@ -42,6 +42,12 @@ const (
 	// session) can make the Store hold. Enrollments are not counted: they
 	// have MaxPendingEnrolls.
 	DefaultMaxWaitingOverall = 64
+	// DefaultMaxWaitingSign bounds the waiting sign requests of every
+	// requester together, when the Policy sets no KindSign limit (it is
+	// no KindWaitingLimiter, or answers 0). Signing is a pool of its own,
+	// outside DefaultMaxWaitingOverall: a release waits on a person, and a
+	// queue of runs must not stand in front of it.
+	DefaultMaxWaitingSign = 16
 	// MaxPendingEnrolls bounds pending enroll and replace requests across
 	// ALL requesters: a key is free to make, so a per-key count would let
 	// N fresh keys file N requests.
@@ -185,6 +191,21 @@ func (a *Authority) maxWaitingOverall(ctx context.Context) int {
 	return DefaultMaxWaitingOverall
 }
 
+// maxWaitingForKind is the limit on waiting requests of kind k from
+// everyone: the Policy's, when it is a KindWaitingLimiter, else the
+// default for k (DefaultMaxWaitingSign for a sign, none for the rest);
+// noCap for none.
+func (a *Authority) maxWaitingForKind(ctx context.Context, k Kind) int {
+	def := noCap
+	if k == KindSign {
+		def = DefaultMaxWaitingSign
+	}
+	if wl, ok := a.h.Policy.(KindWaitingLimiter); ok {
+		return limitOr(wl.MaxWaitingForKind(ctx, k), def)
+	}
+	return def
+}
+
 // ── waking waiters ──
 
 // MaxWatched bounds the requests with a waiter at once. Each Wait holds
@@ -269,6 +290,9 @@ func settle(r *Request, now time.Time) bool {
 			return true
 		}
 	case StateApproved:
+		if signHeld(*r) {
+			return false // the signature is the outcome: it never expires (Sweep removes it)
+		}
 		deadline := r.Decided.Add(ClaimWindow)
 		if r.Kind == KindRun {
 			deadline = r.GrantExpires
@@ -364,12 +388,15 @@ func (a *Authority) Sweep(ctx context.Context, keep time.Duration) error {
 		return err
 	}
 	cut := a.now().Add(-keep)
+	// An approved sign request holding its signature is an outcome as
+	// final as a claimed one (it never expires: productsign.go), so it is
+	// swept keep after its approval, claimed or not.
 	sweepable := func(r Request) bool {
 		end := r.Ended
 		if end.IsZero() {
 			end = r.Decided
 		}
-		return r.State.Final() && !end.IsZero() && end.Before(cut)
+		return (r.State.Final() || signHeld(r)) && !end.IsZero() && end.Before(cut)
 	}
 	held := map[string]bool{}
 	for _, r := range all {
@@ -526,10 +553,10 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 			return got, false, err
 		}
 	}
-	limit, overall := a.maxWaiting(ctx, who), a.maxWaitingOverall(ctx)
+	limit, overall, perKind := a.maxWaiting(ctx, who), a.maxWaitingOverall(ctx), a.maxWaitingForKind(ctx, r.Kind)
 	for attempt := 0; ; attempt++ {
 		err := a.h.Store.CreateIf(ctx, r, func(pending []Request) error {
-			mine, enrolls, all := 0, 0, 0
+			mine, enrolls, all, kind := 0, 0, 0, 0
 			for _, w := range pending {
 				if settle(&w, now) {
 					continue // expired: the next read persists it
@@ -541,11 +568,18 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 				// are not in the overall count: counted there, runs that
 				// filled the overall cap left a new host no way to enroll,
 				// though no enrollment was waiting at all.
+				// Sign requests are a pool of their own too (the KindSign
+				// limit): counted there, 16 waiting runs under an
+				// embedder's overall cap of 16 blocked every release.
 				isEnroll := w.Kind == KindEnroll || w.Kind == KindReplace
-				if isEnroll {
+				switch {
+				case isEnroll:
 					enrolls++
-				} else {
+				case w.Kind != KindSign:
 					all++
+				}
+				if w.Kind == r.Kind {
+					kind++
 				}
 				if isEnroll && r.Enroll != nil && w.Enroll.Name == r.Enroll.Name {
 					return fmt.Errorf("%w: an enrollment of %s is waiting already", ErrConflict, r.Enroll.Name)
@@ -559,8 +593,11 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 			}
 			// Counted to the end of the loop, so a merge found later in
 			// pending still wins over this limit.
-			if r.Enroll == nil && overall != noCap && all >= overall {
+			if r.Enroll == nil && r.Kind != KindSign && overall != noCap && all >= overall {
 				return fmt.Errorf("%w: %d waiting in all", ErrTooMany, all)
+			}
+			if perKind != noCap && kind >= perKind {
+				return fmt.Errorf("%w: %d %s requests waiting", ErrTooMany, kind, r.Kind)
 			}
 			if r.Enroll != nil && enrolls >= MaxPendingEnrolls {
 				return fmt.Errorf("%w: %d enrollments waiting", ErrTooMany, enrolls)
@@ -849,10 +886,10 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 
 // claim is the follow-up: request id must be who's, ask the same as want
 // (else ErrConflict: an approval for one ask never claims another), be
-// approved and unclaimed; it becomes claimed, once.
-func (a *Authority) claim(ctx context.Context, who Requester, id string, want Request) (Request, error) {
-	var out Request
-	err := a.h.Store.Update(ctx, id, func(r *Request) error {
+// approved and unclaimed; it becomes claimed, once. A sign request's
+// signature is handed out again (again reports it: audited "reclaimed").
+func (a *Authority) claim(ctx context.Context, who Requester, id string, want Request) (out Request, again bool, err error) {
+	err = a.h.Store.Update(ctx, id, func(r *Request) error {
 		if r.Requester.ID != who.ID {
 			return ErrNotFound // not yours: as if absent
 		}
@@ -872,18 +909,22 @@ func (a *Authority) claim(ctx context.Context, who Requester, id string, want Re
 			out = *r
 			return nil
 		case StateClaimed:
+			if r.Kind == KindSign {
+				again = true
+				return nil // a signature is handed out again, the same bytes (ClaimSign)
+			}
 			return fmt.Errorf("%w: request %s was claimed already: an approval is claimed once", ErrConflict, id)
 		}
 		return nil // pending, rejected, resubmit, expired: reported below
 	})
 	if err != nil {
-		return out, err
+		return out, false, err
 	}
 	if out.State == StateExpired {
 		a.signal(id)
 		a.audit(ctx, out, "expired", nil)
 	}
-	return out, nil
+	return out, again, nil
 }
 
 // outcome turns a request that is not claimable into the caller's answer:
@@ -917,13 +958,17 @@ func (a *Authority) ask(ctx context.Context, who Requester, want Request, reques
 		}
 		request = r.ID
 	}
-	r, err = a.claim(ctx, who, request, want)
+	r, again, err := a.claim(ctx, who, request, want)
 	if err != nil {
 		return r, Pending{}, err
 	}
 	if r.State != StateClaimed {
 		p, err := a.outcome(r)
 		return r, p, err
+	}
+	if again {
+		a.audit(ctx, r, "reclaimed", nil)
+		return r, Pending{}, nil
 	}
 	a.audit(ctx, r, "claimed", nil)
 	return r, Pending{}, nil
@@ -1132,6 +1177,9 @@ func (r Request) deadline() time.Time {
 	case StateApproved:
 		if r.Kind == KindRun {
 			return r.GrantExpires
+		}
+		if signHeld(r) {
+			return time.Time{}
 		}
 		return r.Decided.Add(ClaimWindow)
 	case StateRunning:

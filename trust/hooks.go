@@ -65,7 +65,8 @@ type Hooks struct {
 	Signers ProductSigners
 }
 
-// The waiting limits (WaitingLimiter, OverallWaitingLimiter) read the
+// The waiting limits (WaitingLimiter, OverallWaitingLimiter,
+// KindWaitingLimiter) read the
 // same way: 0 is the package's default (as is a Policy without the
 // method), a negative is no cap, a positive is the cap. A zero value is
 // never "off": an embedder who wants no cap says so with a negative.
@@ -82,9 +83,11 @@ type WaitingLimiter interface {
 // OverallWaitingLimiter is an optional Policy method: how many requests
 // may wait at once from everyone together (0, or a Policy without it:
 // DefaultMaxWaitingOverall; negative: no overall cap, only the
-// per-requester one). Enrollments are outside this count: they have
-// their own cap, MaxPendingEnrolls, so a full queue of runs never keeps a
-// new host from enrolling. A per-requester limit bounds one requester; it
+// per-requester one). Enrollments and sign requests are outside this
+// count: each is a pool of its own (MaxPendingEnrolls; the KindSign
+// limit of KindWaitingLimiter, DefaultMaxWaitingSign), so a full queue of
+// runs never keeps a new host from enrolling nor a release from being
+// signed. A per-requester limit bounds one requester; it
 // does not bound an embedder whose requesters are cheap to make (a token
 // per session, a uid per local user): N of them hold N times the slots,
 // and the person's queue and the Store grow with N. The Authority checks it in the same CreateIf check as the
@@ -92,6 +95,26 @@ type WaitingLimiter interface {
 // into a waiting run adds no request, so it is never refused by it.
 type OverallWaitingLimiter interface {
 	MaxWaitingOverall(ctx context.Context) int
+}
+
+// KindWaitingLimiter is an optional Policy method: how many requests of
+// kind k may wait at once, from everyone together. It is checked beside
+// the others, in the same CreateIf check (racing asks cannot both slip
+// under it), and binds only asks of kind k. 0 (or a Policy without it)
+// is the package's default for k: DefaultMaxWaitingSign for KindSign,
+// and no per-kind cap for every other kind (the overall cap bounds
+// those); a negative is no per-kind cap; a positive is the cap.
+//
+// KindSign is its own pool: sign requests are not in the overall count,
+// as enrollments are not, so 16 waiting runs under an overall cap of 16
+// never block a release signature, and this limit is what bounds them
+// (with the per-requester one, which counts every kind). A negative
+// answer for KindSign leaves only the per-requester cap on signing.
+// Enroll and replace keep MaxPendingEnrolls (counted together) whatever
+// this answers; a positive answer for either is a further cap on that
+// kind alone.
+type KindWaitingLimiter interface {
+	MaxWaitingForKind(ctx context.Context, k Kind) int
 }
 
 // Keys holds trust's two keys. Neither private half need leave it.
@@ -279,7 +302,7 @@ type Audit interface {
 type Event struct {
 	RequestID string    `json:"request_id"`
 	Kind      Kind      `json:"kind"`
-	Action    string    `json:"action"` // asked, merged, standing, refused, decided, claimed, finished, expired, enrolled, unnotified
+	Action    string    `json:"action"` // asked, merged, standing, refused, decided, claimed, reclaimed (a sign's signature again), finished, expired, enrolled, unnotified
 	Requester Requester `json:"requester"`
 	Box       string    `json:"box,omitempty"`
 	For       string    `json:"for,omitempty"`

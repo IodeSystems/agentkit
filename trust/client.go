@@ -222,6 +222,19 @@ func (c *Client) askSign(ctx context.Context, q SignAsk, id string) (ProductSign
 	return unwrap(r)
 }
 
+// ClaimSign is this client's signature for sign request id, by the id
+// alone (Authority.ClaimSign, `sign.claim`): a requester that lost its
+// link takes up its request without resending the ask. ErrNotYet while
+// it waits for a person (Wait, then claim again); the same signature on
+// every claim once it is approved.
+func (c *Client) ClaimSign(ctx context.Context, id string) (ProductSignature, error) {
+	var ps ProductSignature
+	if err := c.Call(ctx, mSignClaim, idParams{ID: id}, &ps); err != nil {
+		return ProductSignature{}, err
+	}
+	return ps, nil
+}
+
 func unwrap[T any](r askResult[T]) (T, Pending, error) {
 	var zero T
 	switch {

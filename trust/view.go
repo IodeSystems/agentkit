@@ -97,15 +97,25 @@ type EnrollView struct {
 
 // SignView is a sign request as a page shows it: the product, version,
 // file, hash and trusted comment, the key that signs, and whether the
-// approval signed it yet.
+// approval signed it yet. Signed stays true once it is: an approved sign
+// request holds its signature until Sweep, and never turns "expired"
+// (State is approved until its asker claims it, then claimed).
 type SignView struct {
 	Product string `json:"product"`
+	// Version is "" when the ask gave none; a page shows "-".
 	Version string `json:"version"`
 	File    string `json:"file,omitempty"`
-	Prehash string `json:"prehash"` // BLAKE2b-512, hex
-	Comment string `json:"comment"`
-	KeyID   string `json:"key_id"`
-	Signed  bool   `json:"signed"`
+	// FileSHA256 and FileSize are the REQUESTER's statement of the file's
+	// SHA-256 and size (0: not given), shown to help the person recognize
+	// the artifact. NOT trusted: the signature covers Prehash only, and
+	// nothing checks that they describe the same file. A page should say
+	// "as the requester states it".
+	FileSHA256 string `json:"file_sha256,omitempty"`
+	FileSize   int64  `json:"file_size,omitempty"`
+	Prehash    string `json:"prehash"` // BLAKE2b-512, hex: what is signed
+	Comment    string `json:"comment"`
+	KeyID      string `json:"key_id"`
+	Signed     bool   `json:"signed"`
 }
 
 // unusual counts characters in a script that are not printable ASCII, tab
@@ -160,8 +170,8 @@ func ViewOf(r Request, url string) View {
 	}
 	if r.Sign != nil {
 		s := r.Sign
-		v.Sign = &SignView{Product: s.Product, Version: s.Version, File: s.File, Prehash: s.Prehash, Comment: s.Comment,
-			KeyID: s.KeyID, Signed: len(s.Signature) > 0}
+		v.Sign = &SignView{Product: s.Product, Version: s.Version, File: s.File, FileSHA256: s.FileSHA256, FileSize: s.FileSize,
+			Prehash: s.Prehash, Comment: s.Comment, KeyID: s.KeyID, Signed: len(s.Signature) > 0}
 	}
 	v.Warnings = Explain(r)
 	return v

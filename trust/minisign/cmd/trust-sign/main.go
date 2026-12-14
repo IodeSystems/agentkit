@@ -5,7 +5,7 @@
 //	trust-sign sign    -s KEY.key -m FILE [-x SIG] [-t TRUSTED] [-c UNTRUSTED] [-l] [-W]
 //	trust-sign verify  (-p KEY.pub | -P BASE64) -m FILE [-x SIG] [-H] [-q]
 //	trust-sign hash    -m FILE
-//	trust-sign request --product P --version V -m FILE [-t TRUSTED] [-x SIG] [-p KEY.pub]
+//	trust-sign request --product P [--version V] -m FILE [-t TRUSTED] [-x SIG] [-p KEY.pub] [--request ID]
 //	                   [--socket S | --url U --trust-link HEX] [--client-key F] [--reason R] [--timeout D]
 //
 // keygen, sign and verify are the reference tool's -G, -S and -V, in its
@@ -19,7 +19,15 @@
 // product P's key, waits for a person to approve, and writes the
 // signature file. With -p it checks the signature against the product's
 // public key before writing anything. The file itself never leaves this
-// machine; the key never reaches it.
+// machine; the key never reaches it. Its SHA-256 and size go with the ask
+// for the person to recognize the file by; they are not what is signed.
+// The version is optional (shown as "-").
+//
+// --request ID takes up a request this command filed before (its id is
+// printed while it waits): it claims the signature by the id alone
+// (sign.claim), waiting while a person has not decided, so a run that
+// lost its link need not ask again. Claiming again returns the same
+// signature until the trust sweeps the request.
 //
 // The link comes from flags only (or the defaults: the local agent's
 // socket, $XDG_RUNTIME_DIR/trust/agent.sock, pinned by the agent.sock.pub
@@ -40,6 +48,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -49,6 +58,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -353,16 +363,36 @@ func (a *app) verify(args []string) error {
 }
 
 func hashFile(p string) (string, error) {
+	h, _, _, err := hashFileAll(p)
+	return h, err
+}
+
+// hashFileAll is p's BLAKE2b-512 prehash, and its SHA-256 and size (for
+// the person: not what is signed), in one read.
+func hashFileAll(p string) (prehash, sha string, size int64, err error) {
 	f, err := os.Open(p)
 	if err != nil {
-		return "", err
+		return "", "", 0, err
 	}
 	defer f.Close()
-	h, err := minisign.PrehashReader(f)
+	sh := sha256.New()
+	cr := &countReader{r: io.TeeReader(f, sh)}
+	h, err := minisign.PrehashReader(cr)
 	if err != nil {
-		return "", err
+		return "", "", 0, err
 	}
-	return hex.EncodeToString(h[:]), nil
+	return hex.EncodeToString(h[:]), hex.EncodeToString(sh.Sum(nil)), cr.n, nil
+}
+
+type countReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countReader) Read(b []byte) (int, error) {
+	n, err := c.r.Read(b)
+	c.n += int64(n)
+	return n, err
 }
 
 func (a *app) hash(args []string) error {
@@ -392,6 +422,7 @@ func (a *app) request(args []string) error {
 	out := fs.String("x", "", "the signature file (default FILE.minisig; - is stdout)")
 	pubPath := fs.String("p", "", "the product's public key file: check the signature before writing it")
 	reason := fs.String("reason", "", "why, for the person")
+	reqID := fs.String("request", "", "take up this earlier request by its id (claim its signature) instead of asking again")
 	socket := fs.String("socket", filepath.Join(runtimeDir(), "agent.sock"), "the local agent's socket")
 	url := fs.String("url", "", "a delegated trust's link (wss://..., unix:///...): instead of the socket")
 	trustLink := fs.String("trust-link", "", "with --url: trust's X25519 link key, hex (trust identity prints it)")
@@ -400,8 +431,8 @@ func (a *app) request(args []string) error {
 	if err := parse(fs, args); err != nil {
 		return err
 	}
-	if *product == "" || *version == "" || *file == "" {
-		return errors.New("--product, --version and -m FILE are required")
+	if *file == "" || (*product == "" && *reqID == "") {
+		return errors.New("--product and -m FILE are required (with --request, -m FILE)")
 	}
 	var pub *minisign.PublicKey
 	if *pubPath != "" {
@@ -411,15 +442,15 @@ func (a *app) request(args []string) error {
 		}
 		pub = &p
 	}
-	pre, err := hashFile(*file)
+	pre, sha, size, err := hashFileAll(*file)
 	if err != nil {
 		return err
 	}
 	if *name == "" {
 		*name = filepath.Base(*file)
 	}
-	if *trusted == "" {
-		*trusted = *product + " " + *version + " " + *name
+	if *trusted == "" && *reqID == "" {
+		*trusted = strings.Join(slices.DeleteFunc([]string{*product, *version, *name}, func(s string) bool { return s == "" }), " ")
 	}
 	c, err := dial(a.ctx, *socket, *url, *trustLink, *clientKey)
 	if err != nil {
@@ -428,13 +459,32 @@ func (a *app) request(args []string) error {
 	defer c.Close()
 	ctx, cancel := context.WithTimeout(a.ctx, *timeout)
 	defer cancel()
-	host, _ := os.Hostname()
-	q := trust.SignAsk{Product: *product, Version: *version, File: *name, Prehash: pre, Comment: *trusted, Reason: *reason,
-		Ctx:       trust.Context{Name: "trust-sign on " + strings.SplitN(host, ".", 2)[0]},
-		OnPending: func(id, url string) { fmt.Fprintf(a.stderr, "trust-sign: %s waits for a person: %s\n", id, url) }}
-	ps, err := c.Sign(ctx, q)
-	if err != nil {
-		return err
+	var ps trust.ProductSignature
+	if *reqID != "" {
+		if ps, err = claimSign(ctx, c, *reqID); err != nil {
+			return err
+		}
+		// The claim names its artifact: it must be this file, and the
+		// product and comment asked for here, if any were.
+		switch {
+		case ps.Prehash != pre:
+			return fmt.Errorf("request %s signs another file (BLAKE2b-512 %s), not %s", *reqID, ps.Prehash, *file)
+		case *product != "" && ps.Product != *product:
+			return fmt.Errorf("request %s is product %s's, not %s", *reqID, ps.Product, *product)
+		case *trusted != "" && ps.Comment != *trusted:
+			return fmt.Errorf("request %s's trusted comment is %q, not %q", *reqID, ps.Comment, *trusted)
+		}
+		*trusted = ps.Comment
+	} else {
+		host, _ := os.Hostname()
+		q := trust.SignAsk{Product: *product, Version: *version, File: *name, FileSHA256: sha, FileSize: size, Prehash: pre,
+			Comment: *trusted, Reason: *reason, Ctx: trust.Context{Name: "trust-sign on " + strings.SplitN(host, ".", 2)[0]},
+			OnPending: func(id, url string) {
+				fmt.Fprintf(a.stderr, "trust-sign: %s waits for a person: %s (if this run ends, take it up with --request %s)\n", id, url, id)
+			}}
+		if ps, err = c.Sign(ctx, q); err != nil {
+			return err
+		}
 	}
 	if pub != nil {
 		if _, err := minisign.VerifyProductSignature(*pub, ps); err != nil {
@@ -448,6 +498,19 @@ func (a *app) request(args []string) error {
 	}
 	fmt.Fprintf(a.stderr, "signed by product %s key %s (request %s)\n", ps.Product, ps.KeyID, ps.Request)
 	return nil
+}
+
+// claimSign claims request id's signature, waiting while it is pending.
+func claimSign(ctx context.Context, c *trust.Client, id string) (trust.ProductSignature, error) {
+	for {
+		ps, err := c.ClaimSign(ctx, id)
+		if !errors.Is(err, trust.ErrNotYet) {
+			return ps, err
+		}
+		if _, err := c.Wait(ctx, id, trust.StatePending, trust.MaxWait); err != nil {
+			return ps, err
+		}
+	}
 }
 
 // dial is the link: --url with its pin, else the local agent's socket,

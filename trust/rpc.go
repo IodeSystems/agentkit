@@ -52,7 +52,7 @@ var errKinds = []struct {
 	{ErrConflict, "conflict", 409}, {ErrExpired, "expired", 410}, {ErrGone, "gone", 410}, {ErrLocked, "locked", 423}, {ErrTooMany, "too_many", 429},
 	{ErrNeedFresh, "need_fresh", 401}, {ErrBadCode, "bad_code", 401}, {ErrCodeReplayed, "code_replayed", 401},
 	{ErrLockedOut, "locked_out", 429}, {ErrBadPassphrase, "bad_passphrase", 401},
-	{ErrBadSignature, "bad_signature", 400}, {ErrSignExternal, "sign_external", 409},
+	{ErrBadSignature, "bad_signature", 400}, {ErrSignExternal, "sign_external", 409}, {ErrKeyRotated, "key_rotated", 409},
 }
 
 func toRPCError(err error) *rpcError {
@@ -139,6 +139,7 @@ const (
 	mPermitAsk     = "permit.ask"
 	mGrantAsk      = "grant.ask"
 	mSignAsk       = "sign.ask"
+	mSignClaim     = "sign.claim"
 	mRunRequest    = "run.request"
 	mRequestStatus = "request.status"
 	mRequestWait   = "request.wait"

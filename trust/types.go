@@ -668,7 +668,17 @@ func Explain(r Request) []string {
 		if s.File != "" {
 			file = " (" + s.File + ")"
 		}
-		out = append(out, fmt.Sprintf("SIGN %s %s%s with product key %s: BLAKE2b-512 %s, trusted comment %q", s.Product, s.Version, file, s.KeyID, s.Prehash, s.Comment))
+		out = append(out, fmt.Sprintf("SIGN %s %s%s with product key %s: BLAKE2b-512 %s, trusted comment %q", s.Product, s.versionShown(), file, s.KeyID, s.Prehash, s.Comment))
+		if s.FileSHA256 != "" || s.FileSize > 0 {
+			sha, size := "(not given)", "(not given)"
+			if s.FileSHA256 != "" {
+				sha = s.FileSHA256
+			}
+			if s.FileSize > 0 {
+				size = fmt.Sprintf("%d bytes", s.FileSize)
+			}
+			out = append(out, fmt.Sprintf("the requester states the file's SHA-256 %s, size %s: NOT checked, the signature covers the BLAKE2b-512 only", sha, size))
+		}
 	}
 	if r.Kind == KindEnroll && r.Enroll != nil {
 		out = append(out, fmt.Sprintf("ENROLL %s, key %s: it will answer to %s, and claim runs for each", r.Enroll.Name, r.Enroll.Fingerprint(),

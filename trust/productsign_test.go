@@ -26,6 +26,8 @@ type fakeSigners struct {
 	external bool
 	pubID    string
 	pub      []byte
+	// checkErr, set, is Check's answer for every product.
+	checkErr error
 }
 
 func (f *fakeSigners) Public(_ context.Context, s SignSpec) (string, []byte, error) {
@@ -43,6 +45,9 @@ func (f *fakeSigners) Public(_ context.Context, s SignSpec) (string, []byte, err
 func (f *fakeSigners) Check(_ context.Context, s SignSpec) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.checkErr != nil {
+		return "", f.checkErr
+	}
 	if s.Product != "dun" {
 		return "", errors.New("no such product")
 	}
@@ -137,7 +142,7 @@ func TestASignerThatFailsOrReturnsTooMuchLeavesTheRequestPending(t *testing.T) {
 		t.Fatalf("%s %q", r.State, r.Sign.Signature)
 	}
 	f.keyID = "ROTATED"
-	if err := w.a.Decide(t.Context(), p.ID, Decision{Verdict: Approve}); !errors.Is(err, ErrConflict) {
+	if err := w.a.Decide(t.Context(), p.ID, Decision{Verdict: Approve}); !errors.Is(err, ErrKeyRotated) || errors.Is(err, ErrConflict) {
 		t.Fatalf("a rotated key: %v", err)
 	}
 }
@@ -179,7 +184,7 @@ func TestASignAskIsCheckedForShape(t *testing.T) {
 	for name, mut := range map[string]func(*SignAsk){
 		"a product with a slash":    func(q *SignAsk) { q.Product = "dun/x" },
 		"a 41-byte product":         func(q *SignAsk) { q.Product = strings.Repeat("d", 41) },
-		"no version":                func(q *SignAsk) { q.Version = " " },
+		"a 65-byte version":         func(q *SignAsk) { q.Version = strings.Repeat("v", MaxSignVersion+1) },
 		"a two-line version":        func(q *SignAsk) { q.Version = "v1\nv2" },
 		"a file with a slash":       func(q *SignAsk) { q.File = "a/b" },
 		"a file with a backslash":   func(q *SignAsk) { q.File = `a\b` },

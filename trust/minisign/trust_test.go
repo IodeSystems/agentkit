@@ -7,6 +7,7 @@ package minisign_test
 // the link (Server + Dial), and through the local agent (trust.Agent).
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ed25519"
@@ -210,9 +211,13 @@ func TestASignRequestInProcessIsShownApprovedAndSignedByTheProductKey(t *testing
 	if got.State != trust.StateClaimed {
 		t.Errorf("after the claim: %s", got.State)
 	}
-	// Claimed once: the same follow-up again is refused.
-	if _, _, err := w.a.AskSign(t.Context(), trust.HostRequester(w.host), q, r.ID); !errors.Is(err, trust.ErrConflict) {
+	// The signature is the outcome: the same follow-up again returns it
+	// again (trust.Authority.ClaimSign too), audited "reclaimed".
+	if again, _, err := w.a.AskSign(t.Context(), trust.HostRequester(w.host), q, r.ID); err != nil || !bytes.Equal(again.Signature, a.sig.Signature) {
 		t.Errorf("a second claim: %v", err)
+	}
+	if again, err := w.a.ClaimSign(t.Context(), trust.HostRequester(w.host), r.ID); err != nil || !bytes.Equal(again.Signature, a.sig.Signature) {
+		t.Errorf("ClaimSign: %v", err)
 	}
 	// The audit names the artifact by hash.
 	w.audit.mu.Lock()
@@ -224,7 +229,7 @@ func TestASignRequestInProcessIsShownApprovedAndSignedByTheProductKey(t *testing
 		}
 		actions = append(actions, e.Action)
 	}
-	if strings.Join(actions, ",") != "asked,decided,claimed" {
+	if strings.Join(actions, ",") != "asked,decided,claimed,reclaimed,reclaimed" {
 		t.Errorf("audited %v", actions)
 	}
 }
@@ -267,7 +272,6 @@ func TestAnUnknownProductOrAForbiddenCommentIsRefusedUnasked(t *testing.T) {
 			return q
 		}(),
 		"a two-line comment":     askFor(artifact, "dun v1\ntrusted comment: dun v2"),
-		"no version":             func() trust.SignAsk { q := askFor(artifact, "dun v1"); q.Version = ""; return q }(),
 		"a path for a file":      func() trust.SignAsk { q := askFor(artifact, "dun v1"); q.File = "../dun"; return q }(),
 		"a product name in caps": func() trust.SignAsk { q := askFor(artifact, "dun v1"); q.Product = "Dun"; return q }(),
 	} {
@@ -334,7 +338,7 @@ func TestAKeyRotatedAfterTheAskIsNotUsedForIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := w.a.Decide(t.Context(), r.ID, trust.Decision{Verdict: trust.Approve})
-	if !errors.Is(err, trust.ErrConflict) || !strings.Contains(err.Error(), w.dun.ID.String()) {
+	if !errors.Is(err, trust.ErrKeyRotated) || !strings.Contains(err.Error(), w.dun.ID.String()) {
 		t.Fatalf("approving after a rotation: %v", err)
 	}
 	if got, _ := w.a.Get(t.Context(), r.ID); got.State != trust.StatePending {

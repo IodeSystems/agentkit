@@ -6,6 +6,7 @@ import (
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"net"
@@ -97,6 +98,20 @@ type keys struct {
 func (k keys) X25519() securelink.Identity { return k.x }
 func (k keys) Signer() crypto.Signer       { return k.s }
 
+// spyStore says when a request is updated (a claim is an Update).
+type spyStore struct {
+	trust.Store
+	updates chan string
+}
+
+func (s *spyStore) Update(ctx context.Context, id string, f func(*trust.Request) error) error {
+	select {
+	case s.updates <- id:
+	default:
+	}
+	return s.Store.Update(ctx, id, f)
+}
+
 type noPolicy struct{}
 
 func (noPolicy) Standing(context.Context, trust.Request) (trust.Decision, bool) {
@@ -136,8 +151,9 @@ func TestRequestHashesHereAsksTrustAndWritesTheApprovedSignature(t *testing.T) {
 	x, _ := securelink.GenerateKeypair()
 	_, s, _ := ed25519.GenerateKey(rand.Reader)
 	notes := make(approver, 4)
+	spy := &spyStore{Store: trust.NewMemStore(), updates: make(chan string, 64)}
 	a, err := trust.NewAuthority(trust.Hooks{Keys: keys{x, s}, Hosts: trust.NewMemHosts(trust.HostRecord{Name: "ci", Pub: me.PublicKey()}),
-		Store: trust.NewMemStore(), Policy: noPolicy{}, Approver: notes, Secrets: nothing{}, Runner: nothing{}, Audit: nothing{}, Signers: ps})
+		Store: spy, Policy: noPolicy{}, Approver: notes, Secrets: nothing{}, Runner: nothing{}, Audit: nothing{}, Signers: ps})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +188,9 @@ func TestRequestHashesHereAsksTrustAndWritesTheApprovedSignature(t *testing.T) {
 			t.Fatal("no person was asked")
 		}
 		p := minisign.Prehash([]byte("the binary"))
-		if r.Sign.Prehash != hex.EncodeToString(p[:]) || r.Sign.Comment != "dun v0.50.0 dun-linux-amd64" || r.Sign.File != "dun-linux-amd64" {
+		sha := sha256.Sum256([]byte("the binary"))
+		if r.Sign.Prehash != hex.EncodeToString(p[:]) || r.Sign.Comment != "dun v0.50.0 dun-linux-amd64" || r.Sign.File != "dun-linux-amd64" ||
+			r.Sign.FileSHA256 != hex.EncodeToString(sha[:]) || r.Sign.FileSize != int64(len("the binary")) {
 			t.Errorf("the person is shown %+v", r.Sign)
 		}
 		if err := a.Decide(t.Context(), r.ID, trust.Decision{Verdict: verdict}); err != nil {
@@ -197,5 +215,58 @@ func TestRequestHashesHereAsksTrustAndWritesTheApprovedSignature(t *testing.T) {
 	}
 	if _, err := os.Stat(file + ".minisig"); err == nil {
 		t.Error("a denied request wrote a signature file")
+	}
+
+	// A run that lost its link takes its request up by id (--request):
+	// it waits while the request is pending, then claims the signature,
+	// and claiming again gives the same file. The ask is filed here as
+	// the CLI's own host, with no version (optional now).
+	p := minisign.Prehash([]byte("the binary"))
+	ci := trust.HostRequester(trust.HostRecord{Name: "ci", Pub: me.PublicKey()})
+	_, pd, err := a.AskSign(t.Context(), ci, trust.SignAsk{Product: "dun", File: "dun-linux-amd64", Prehash: hex.EncodeToString(p[:]),
+		Comment: "dun dun-linux-amd64"}, "")
+	if err != nil || pd.ID == "" {
+		t.Fatal(pd, err)
+	}
+	<-notes
+	takeUp := func(extra ...string) (int, string) {
+		args := append([]string{"request", "--request", pd.ID, "-m", file, "-p", pubPath, "--url", "unix://" + sock,
+			"--trust-link", hex.EncodeToString(x.Public), "--client-key", keyPath, "--timeout", "30s"}, extra...)
+		code, _, e := cli(t, "", args...)
+		return code, e
+	}
+	for len(spy.updates) > 0 {
+		<-spy.updates
+	}
+	ch := make(chan int, 1)
+	go func() { code, e := takeUp(); t.Log(e); ch <- code }()
+	// Decided once the CLI has claimed (and been told to wait): whether
+	// its Wait starts before or after the decision, it claims after.
+	select {
+	case <-spy.updates:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the CLI never claimed")
+	}
+	if err := a.Decide(t.Context(), pd.ID, trust.Decision{Verdict: trust.Approve}); err != nil {
+		t.Fatal(err)
+	}
+	if code := <-ch; code != 0 {
+		t.Fatalf("--request exits %d", code)
+	}
+	first, err := os.ReadFile(file + ".minisig")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, err := minisign.Verify(dun.Public(), []byte("the binary"), first); err != nil || s.TrustedComment != "dun dun-linux-amd64" {
+		t.Fatal(err)
+	}
+	if code, e := takeUp("-x", file+".again"); code != 0 {
+		t.Fatal(code, e)
+	}
+	if again, _ := os.ReadFile(file + ".again"); !bytes.Equal(again, first) {
+		t.Fatalf("a second claim wrote another signature")
+	}
+	if code, e := takeUp("-t", "dun other"); code == 0 || !strings.Contains(e, "trusted comment") {
+		t.Fatalf("another comment than the request's: %d %s", code, e)
 	}
 }
