@@ -779,6 +779,9 @@ func TestHealthShowsTheDiskNumbersAndWarnings(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer h.Close()
+	// The entry is an hour old by diskNow; on the real clock it ages past
+	// MinAge a day after diskNow and the sweep evicts it.
+	h.disk.now = func() time.Time { return diskNow }
 	hl, _ := h.Health(t.Context())
 	if !slices.ContainsFunc(hl.Warnings, func(w string) bool {
 		return strings.Contains(w, "Mounts[bare]") && strings.Contains(w, "no Cache budget")
