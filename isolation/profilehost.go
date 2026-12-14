@@ -873,17 +873,23 @@ func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpda
 		return authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: "box.profile", Box: b.id,
 			Target: "profile", Owner: b.owner, TargetLabels: labels, TargetGuarantees: b.pv.Guarantees, TargetProvided: b.provided()})
 	}
-	// fail is an error found before the direction is: the gate is asked
-	// first (with the box's labels, no direction), so a caller it refuses
-	// learns nothing of the box's profile.
+	// fail is an error found before the direction is, other than a
+	// malformed update (below): the gate is asked first (with the box's
+	// labels, no direction), so a caller it refuses learns nothing of the
+	// box's state from the resolution.
 	fail := func(err error) error {
 		if gerr := gate(profileDelta(nil).labels(boxLabels)); gerr != nil {
 			return gerr
 		}
 		return err
 	}
+	// An update that is malformed in itself is refused as it is, the gate
+	// not asked: asked now it would see no direction labels, and a Policy
+	// that refuses on that (dun: "no direction labels") would hide the
+	// reason. The caller here is not sideways (that was decided above), so
+	// the box's profile the error is measured against is its own to read.
 	if len(u.Layers) == 0 {
-		return fail(errors.New("isolation: a profile update needs layers"))
+		return errors.New("isolation: a profile update needs layers")
 	}
 	// The box's syscall lock (UpdateSyscalls, secreview-3 M5) from the read
 	// of the profile to the store of the new one: two profile updates, or
@@ -903,6 +909,12 @@ func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpda
 	}
 	j, err := h.judgeProfileUpdate(ctx, b, old, u.Layers)
 	if err != nil {
+		// A layer refused for what it says (the wrong part, an allow that
+		// changes nothing, an unknown item, a loosening with no reason):
+		// the update's own error, the gate not asked, as above.
+		if le := (*profileLayerError)(nil); errors.As(err, &le) {
+			return fmt.Errorf("isolation: box %s: %w", box, err)
+		}
 		return fail(err)
 	}
 	labels := j.changes.labels(boxLabels)

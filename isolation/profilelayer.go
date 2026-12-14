@@ -364,8 +364,19 @@ type profileState struct {
 
 // profileErr is a refusal of a malformed layer.
 func profileErr(where, format string, a ...any) error {
-	return fmt.Errorf("isolation: profile %s: %s", where, fmt.Sprintf(format, a...))
+	return &profileLayerError{where: where, why: fmt.Sprintf(format, a...)}
 }
+
+// profileLayerError is a layer refused for what it says (profileErr): an
+// entry in the wrong part, an allow that changes nothing, an unknown item,
+// a loosening with no reason. Its own type so UpdateProfile can tell it
+// from a resolution that failed for another reason: it is the caller's
+// own layer measured against the box's profile, so it is returned as it
+// is, before box.profile is asked (which would see no direction labels,
+// and whose refusal would hide the reason).
+type profileLayerError struct{ where, why string }
+
+func (e *profileLayerError) Error() string { return "isolation: profile " + e.where + ": " + e.why }
 
 // orderLayers is the spec's and the host's layers by rank (stable within
 // one), each labelled source[i].
