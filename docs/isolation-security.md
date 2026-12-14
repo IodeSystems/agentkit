@@ -69,6 +69,26 @@ measured each). The design doc's §19 is the same list.
 - **Box-authored output**: what Apply and Release hand back (the tree's
   changes) is written by the box; apply it as untrusted data. **Box.Events** is
   driven by the box: a feed, not an audit log.
+- **The host's git on a box-written tree** (`fs.git-ro`, `isolation/gitro.go`).
+  A box cannot write the tree's git config, hooks, refs or the files that
+  redirect git, but the work tree, the index and a linked worktree's gitdir
+  are its output, and the host's git reads them. Run git there as
+  `isolation.HostGit(ctx, dir, args...)`, or with `isolation.HostGitArgs()`
+  before the subcommand: no submodule or nested-repository recursion (git
+  would run inside it with the box's config), no `core.fsmonitor`, no hooks
+  (a husky tree's are box-written), no `ext::` transport. A driver the
+  owner's config defines and the box's `.gitattributes` selects still runs.
+  **Never `git rebase --continue` or `git am --continue`** (nor cherry-pick or
+  revert `--continue`) on a box-written tree, including a rebase the HOST
+  started: `rebase-merge/`, `rebase-apply/` and `sequencer/` are in the
+  gitdir the box writes, and `--continue` runs the todo as it finds it, `exec`
+  lines included. Drop the state (`--quit`) and restart the operation from the
+  base and commits the host holds.
+- **A dropped `fs.git-ro` says why** (`Probe.Narrowed`, and
+  `UnmetError.Narrowed` in the refusal of a Require): the config file and key
+  (husky's `core.hooksPath=.husky`), or the Mount, that broke it. The config
+  reader errs toward dropping: `~user/` and `%(prefix)/` paths are judged
+  box-written, and `includeIf` is followed whatever its condition.
 - **Budgets** (ScratchMax, cache budgets) count a box's bytes whatever mode,
   name or mtime it gives them; `MinAge` still keeps an entry the box keeps
   touching.

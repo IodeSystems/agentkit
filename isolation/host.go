@@ -1199,12 +1199,19 @@ func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts 
 	var errs []error
 	var lost []string
 	if !opts.Discard && opts.Apply != nil {
-		ctx, cancel := context.WithCancel(context.Background())
-		if t := opts.ApplyTimeout; t >= 0 {
-			if t == 0 {
-				t = defaultApplyTimeout
-			}
+		// One ctx, one cancel, made once: negative ApplyTimeout = no
+		// deadline. (A WithCancel overwritten by the WithTimeout left its
+		// cancel uncalled.)
+		t := opts.ApplyTimeout
+		if t == 0 {
+			t = defaultApplyTimeout
+		}
+		var ctx context.Context
+		var cancel context.CancelFunc
+		if t > 0 {
 			ctx, cancel = context.WithTimeout(context.Background(), t)
+		} else {
+			ctx, cancel = context.WithCancel(context.Background())
 		}
 		// Every other box process stopped while its trees are read
 		// (quiesce.go); best effort: an agent that cannot (ErrNotImplemented)

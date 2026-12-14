@@ -91,7 +91,22 @@ type options struct {
 	verbose  bool
 	extraEnv stringsFlag
 	ro, rw   stringsFlag
-	argv     []string
+	// hostPorts are host loopback ports the box reaches (Spec.HostPorts).
+	hostPorts portsFlag
+	argv      []string
+}
+
+// portsFlag is a repeatable -host-port.
+type portsFlag []int
+
+func (p *portsFlag) String() string { return fmt.Sprint([]int(*p)) }
+func (p *portsFlag) Set(v string) error {
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 || n > 65535 {
+		return fmt.Errorf("%q is not a port", v)
+	}
+	*p = append(*p, n)
+	return nil
 }
 
 func parse(args []string, e env, stderr io.Writer) (options, error) {
@@ -125,6 +140,7 @@ func parse(args []string, e env, stderr io.Writer) (options, error) {
 	fs.Var(&o.extraEnv, "env", "pass this variable through too (repeat)")
 	fs.Var(&o.ro, "ro", "bind this host path read-only (repeat)")
 	fs.Var(&o.rw, "rw", "bind this host path read-write (repeat)")
+	fs.Var(&o.hostPorts, "host-port", "reach this host loopback TCP port at 127.0.0.1 (repeat; implies -net egress)")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
@@ -142,6 +158,21 @@ func parse(args []string, e env, stderr io.Writer) (options, error) {
 	case "none", "egress", "full":
 	default:
 		return o, fmt.Errorf("-net %q: want none, egress or full", o.net)
+	}
+	if len(o.hostPorts) > 0 {
+		// A host port is forwarded by egress networking only (pasta's
+		// loopback map): the narrowest way for a DB test to reach a host
+		// postgres, where -net full would hand it every host port and the
+		// LAN. -net none asked outright contradicts it; full needs none.
+		netSet := false
+		fs.Visit(func(f *flag.Flag) { netSet = netSet || f.Name == "net" })
+		switch {
+		case o.net == "full":
+			return o, errors.New("-host-port with -net full: full already reaches every host port (drop one)")
+		case o.net == "none" && netSet:
+			return o, errors.New("-host-port needs egress networking, and -net none was asked")
+		}
+		o.net = "egress"
 	}
 	return o, nil
 }
@@ -220,7 +251,9 @@ func runBox(ctx context.Context, o options, cg *runCgroup, argv, cmdEnv []string
 		Tree:    o.tree,
 		Network: isolation.Network(o.net),
 		Env:     cmdEnv,
-		Labels:  map[string]string{"boxrun.pid": strconv.Itoa(os.Getpid())},
+		// Only with egress (parse made sure).
+		HostPorts: o.hostPorts,
+		Labels:    map[string]string{"boxrun.pid": strconv.Itoa(os.Getpid())},
 	}
 	if cg != nil {
 		cfg.CgroupParent = cg.dir

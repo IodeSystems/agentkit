@@ -12,6 +12,7 @@ go install github.com/iodesystems/agentkit/cmd/boxrun@latest   # or go build ./c
 boxrun -- go test ./...
 boxrun -cpus 8 -mem 16G -- go test -race ./isolation/...
 boxrun -net egress -- go mod download
+boxrun -host-port 5433 -- go test ./store/...   # reach a host postgres at 127.0.0.1:5433
 boxrun -nest -- go test ./isolation/...     # a command that makes boxes of its own
 boxrun -status
 ```
@@ -55,6 +56,12 @@ output streams as it would, and boxrun exits with the command's code.
    which is enough for tests with a warm module cache; `GOPROXY=off` is set
    so a missing module fails by name. `-net egress` reaches the internet but
    not the LAN or the host's loopback; `-net full` is the host's network.
+   `-host-port N` (repeat it) lets the box reach the host's loopback TCP
+   port N at `127.0.0.1:N` (`Spec.HostPorts`), so a DB test reaches a host
+   postgres on 5433 without `-net full`'s every host port and the LAN. It
+   implies `-net egress` (the forwarding is egress networking's), so the box
+   also reaches the internet; with `-net none` asked outright, or with
+   `-net full` (which reaches every port already), it is a usage error.
 4. **Fits Go to the slot.** `GOMAXPROCS=-cpus` in the box (Go reads CPU
    affinity, not `cpu.max`, and would otherwise run 24 threads into a
    4-CPU quota), and `go test` / `go build` get `-p=-cpus` unless the

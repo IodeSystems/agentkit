@@ -198,6 +198,18 @@ func TestGitROIsNotClaimedWhereTheTreesGitIsBoxWritable(t *testing.T) {
 			hostGit(t, d, "config", "includeIf.onbranch:main.path", filepath.Join(d, "x.cfg"))
 			return d
 		},
+		"a ~user/ hooksPath this reader does not expand": func(t *testing.T) string {
+			d := t.TempDir()
+			hostGit(t, d, "init", "-q")
+			hostGit(t, d, "config", "core.hooksPath", "~nobody/hooks")
+			return d
+		},
+		"a %(prefix)/ include this reader does not expand": func(t *testing.T) string {
+			d := t.TempDir()
+			hostGit(t, d, "init", "-q")
+			hostGit(t, d, "config", "include.path", "%(prefix)/etc/x.cfg")
+			return d
+		},
 		"an fsmonitor command in the tree": func(t *testing.T) string {
 			d := t.TempDir()
 			hostGit(t, d, "init", "-q")
@@ -248,5 +260,33 @@ func TestReadGitConfigReadsGitsSyntax(t *testing.T) {
 	want := []string{"core|hookspath|a b", "includeif.gitdir:~/x/|path|p2", "core|fsmonitor|x"}
 	if !slices.Equal(got, want) {
 		t.Errorf("got %q want %q", got, want)
+	}
+}
+
+// A dropped fs.git-ro says which config file and key dropped it, both on
+// the narrowed probe and in the refusal a Require of it gets: "lacks
+// fs.git-ro" alone read as a wall on a husky repository, when the fix is
+// one line of the user's config.
+func TestADroppedGitRONamesTheConfigThatDroppedIt(t *testing.T) {
+	needGit(t)
+	d := t.TempDir()
+	hostGit(t, d, "init", "-q")
+	hostGit(t, d, "config", "core.hooksPath", ".husky")
+	p := narrow(bwrapHere, Spec{Tree: d, CgroupParent: "/x"}, nil)
+	why := p.Narrowed[GFSGitRO]
+	cfg, _ := filepath.EvalSymlinks(filepath.Join(d, ".git", "config"))
+	if !strings.Contains(why, "core.hooksPath") || !strings.Contains(why, ".husky") ||
+		!(strings.Contains(why, cfg) || strings.Contains(why, filepath.Join(d, ".git", "config"))) {
+		t.Fatalf("Narrowed[fs.git-ro] = %q, want the key, value and %s", why, cfg)
+	}
+	_, err := resolve(ask{require: []need{{g: GFSGitRO}}}, []Probe{p}, Distro{}, nil)
+	if err == nil || !strings.Contains(err.Error(), "fs.git-ro is dropped for this box: "+why) {
+		t.Fatalf("the refusal does not carry the reason: %v", err)
+	}
+	// A clean tree has no reason recorded: none is invented.
+	plain := t.TempDir()
+	hostGit(t, plain, "init", "-q")
+	if p := narrow(bwrapHere, Spec{Tree: plain, CgroupParent: "/x"}, nil); len(p.Narrowed) != 0 {
+		t.Errorf("a clean tree's probe has Narrowed %v", p.Narrowed)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -390,6 +391,71 @@ func TestBadFlagsAreAUsageErrorNotARun(t *testing.T) {
 		if code := run(context.Background(), args, e, "/", &out, &errb); code != 2 {
 			t.Errorf("%q: exit %d, want 2", args, code)
 		}
+	}
+}
+
+// -host-port is the narrow way to a host service: it implies egress (a
+// -net none box has no route to forward it on), and it is refused beside a
+// -net none asked outright or a -net full that makes it meaningless,
+// rather than quietly widening or ignoring the network the caller named.
+func TestHostPortImpliesEgressAndRefusesANetworkThatContradictsIt(t *testing.T) {
+	e, _ := testEnv(t)
+	o, err := parse([]string{"-host-port", "5433", "-host-port", "6379", "--", "true"}, e, io.Discard)
+	if err != nil || o.net != "egress" || !slices.Equal([]int(o.hostPorts), []int{5433, 6379}) {
+		t.Fatalf("parse: %+v %v", o, err)
+	}
+	for _, args := range [][]string{
+		{"-net", "none", "-host-port", "5433", "--", "true"},
+		{"-net", "full", "-host-port", "5433", "--", "true"},
+		{"-host-port", "0", "--", "true"},
+		{"-host-port", "pg", "--", "true"},
+	} {
+		if _, err := parse(args, e, io.Discard); err == nil {
+			t.Errorf("%q parsed", args)
+		}
+	}
+}
+
+// A boxed command reaches the host loopback port it was given, and not
+// another one listening beside it: what a DB test needs of a host
+// postgres, without -net full's every port and LAN.
+func TestABoxReachesTheHostPortItWasGivenAndNoOther(t *testing.T) {
+	needBox(t)
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("no bash (its /dev/tcp is the client)")
+	}
+	listen := func() (net.Listener, string) {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { l.Close() })
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				c.Close()
+			}
+		}()
+		_, port, _ := net.SplitHostPort(l.Addr().String())
+		return l, port
+	}
+	_, given := listen()
+	_, other := listen()
+	e, _ := testEnv(t)
+	var out, errb bytes.Buffer
+	script := `for p in ` + given + ` ` + other + `; do if (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; then echo "$p open"; else echo "$p shut"; fi; done`
+	code := run(context.Background(), []string{"-host-port", given, "--", "bash", "-c", script}, e, t.TempDir(), &out, &errb)
+	if code == exitNeverRan && strings.Contains(errb.String(), "no bwrap box here") {
+		t.Skip(errb.String())
+	}
+	if code != 0 {
+		t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, out.String(), errb.String())
+	}
+	if want := given + " open\n" + other + " shut\n"; out.String() != want {
+		t.Fatalf("stdout %q, want %q (stderr: %s)", out.String(), want, errb.String())
 	}
 }
 
