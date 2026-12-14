@@ -316,7 +316,7 @@ type hoProc struct {
 func startHO(t *testing.T, cfg hoChildConfig) *hoProc {
 	t.Helper()
 	dir := t.TempDir()
-	cfg.Socket = filepath.Join(dir, "host.sock")
+	cfg.Socket = filepath.Join(sockDir(t), "host.sock")
 	cfg.Agent = agentPath(t)
 	if cfg.ScratchDir == "" {
 		cfg.ScratchDir = t.TempDir()

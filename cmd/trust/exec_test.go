@@ -345,7 +345,8 @@ func TestTheOwnershipChecksCoverTheKeysTheUsedFileAndSecrets(t *testing.T) {
 	}
 	os.Chmod(tg.cfg.HostKey, 0o600)
 	os.MkdirAll(filepath.Dir(tg.cfg.Used), 0o700)
-	os.WriteFile(tg.cfg.Used, nil, 0o666)
+	os.WriteFile(tg.cfg.Used, nil, 0o600)
+	os.Chmod(tg.cfg.Used, 0o666) // explicit: WriteFile's mode is under the umask (022 on macOS)
 	if o := execGrant(tg.cfg, id, tg.deps()); !strings.Contains(o.Error, "writable by others") || tg.ran != 0 {
 		t.Fatalf("a world-writable used file: %+v", o)
 	}

@@ -39,7 +39,7 @@ func newLinked(t *testing.T, allowEnroll bool) *linked {
 	putOver(t, w.hosts, w.h)
 	putOver(t, w.hosts, w.h2)
 	l.srv = &Server{Static: w.keys.X25519(), Authority: func() (*Authority, error) { return w.a, nil }, AllowEnroll: allowEnroll}
-	l.sock = filepath.Join(t.TempDir(), "trust.sock")
+	l.sock = filepath.Join(sockDir(t), "trust.sock")
 	ln, err := net.Listen("unix", l.sock)
 	if err != nil {
 		t.Fatal(err)

@@ -142,8 +142,8 @@ type cliWorld struct {
 func newCLIWorld(t *testing.T, setup ...func(*trust.Agent, *trust.Vault)) *cliWorld {
 	t.Helper()
 	dir := tdir(t)
-	os.Mkdir(filepath.Join(dir, "xdg"), 0o700)
-	w := &cliWorld{dir: dir, sock: filepath.Join(dir, "xdg", "trust", "agent.sock")}
+	xdg := sockDir(t) // short: the socket's path is under macOS's 104 bytes
+	w := &cliWorld{dir: dir, sock: filepath.Join(xdg, "trust", "agent.sock")}
 	v, err := trust.CreateVault(filepath.Join(dir, "vault"), []byte("correct horse"), 1000, true)
 	if err != nil {
 		t.Fatal(err)
@@ -163,7 +163,7 @@ func newCLIWorld(t *testing.T, setup ...func(*trust.Agent, *trust.Vault)) *cliWo
 	t.Cleanup(func() { cancel(); <-done })
 	// The socket is found where the CLI looks by default: no TRUST_*
 	// variable is read (link.go).
-	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(dir, "xdg"))
+	t.Setenv("XDG_RUNTIME_DIR", xdg)
 	return w
 }
 

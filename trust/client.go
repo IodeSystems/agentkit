@@ -95,6 +95,9 @@ func (c *Client) conn(ctx context.Context) (securelink.Conn, error) {
 		if p == "" {
 			p = u.Opaque
 		}
+		if err := checkSocketPath(p); err != nil {
+			return nil, err
+		}
 		var d net.Dialer
 		nc, err := d.DialContext(ctx, "unix", p)
 		if err != nil {

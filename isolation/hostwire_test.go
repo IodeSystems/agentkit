@@ -29,7 +29,7 @@ type hostLink struct {
 
 func serveHostLink(t *testing.T, h Host) *hostLink {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "agent.sock")
+	path := filepath.Join(sockDir(t), "agent.sock")
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		t.Fatal(err)

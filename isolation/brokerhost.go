@@ -20,6 +20,21 @@ type boxBroker struct {
 	x    interface{ Close() error }
 }
 
+// brokerAdmit refuses a Spec.Broker this HOST cannot serve whatever the
+// kind: no broker, or a route it does not have (ErrDenied). Acquire asks
+// it before the pick, so the caller learns the policy's reason on every
+// OS, not that the kind cannot run here (bwrap on macOS) and, after
+// fixing that, the real one.
+func (h *LocalHost) brokerAdmit(spec Spec) error {
+	if len(spec.Broker) == 0 {
+		return nil
+	}
+	if h.cfg.Broker == nil {
+		return fmt.Errorf("isolation: Spec.Broker %v: this host has no egress broker (LocalHostConfig.Broker): %w", spec.Broker, ErrDenied)
+	}
+	return h.cfg.Broker.Check(spec.Broker)
+}
+
 // brokerStart refuses a Spec.Broker this host or kind cannot serve, and
 // names the broker in the box's environment (start is what the driver
 // starts, not the record).
@@ -27,16 +42,13 @@ func (h *LocalHost) brokerStart(spec Spec, kind Kind, start *Spec) error {
 	if len(spec.Broker) == 0 {
 		return nil
 	}
-	if h.cfg.Broker == nil {
-		return fmt.Errorf("isolation: Spec.Broker %v: this host has no egress broker (LocalHostConfig.Broker): %w", spec.Broker, ErrDenied)
+	if err := h.brokerAdmit(spec); err != nil {
+		return err
 	}
 	// The pick already left out a kind or network mode that cannot hold
 	// the listener (brokerRule); checked again here, on what starts.
 	if why := brokerNamespace(kind, spec); why != "" {
 		return fmt.Errorf("isolation: Spec.Broker: %s: %w", why, ErrNotImplemented)
-	}
-	if err := h.cfg.Broker.Check(spec.Broker); err != nil {
-		return err
 	}
 	start.Env = append(slices.Clone(start.Env), BrokerEnv+"="+h.cfg.Broker.URL())
 	return nil

@@ -401,11 +401,28 @@ func (a *fileAudit) Record(_ context.Context, e Event) error {
 
 // ── serving the socket ──
 
+// maxSocketPath is sun_path's size on macOS (104; Linux has 108), the
+// smaller one on every OS so a path that works here works on a Mac too.
+// A longer path is a bare EINVAL from bind (or connect), so it is refused
+// first with its length and the limit: $XDG_RUNTIME_DIR or $TMPDIR (the
+// fallback's base) is what to shorten.
+const maxSocketPath = 104
+
+func checkSocketPath(path string) error {
+	if len(path) >= maxSocketPath {
+		return fmt.Errorf("trust: socket path %s is %d bytes, at most %d (a unix socket path's limit on macOS): a shorter directory fixes it ($XDG_RUNTIME_DIR, $TMPDIR)", path, len(path), maxSocketPath-1)
+	}
+	return nil
+}
+
 // Listen makes the agent's socket at path: its directory this user's
 // own, 0700, not a symlink (MakePrivateDir: one found that is not is
 // refused, never used), the socket 0600, a stale socket replaced, and the
 // agent's link key written to path+".pub".
 func (ag *Agent) Listen(path string) (net.Listener, error) {
+	if err := checkSocketPath(path); err != nil {
+		return nil, err
+	}
 	pub, err := ag.LinkKey()
 	if err != nil {
 		return nil, err
