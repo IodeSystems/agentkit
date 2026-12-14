@@ -113,13 +113,13 @@ type server struct {
 // stat, or the record is noise).
 var recordedOps = map[string]bool{
 	"exec.start": true, "exec.job": true, "fs.write": true, "fs.remove": true, "fs.put": true,
-	"fs.get": true, "fs.edit": true, "tree.push": true, "tree.changes": true,
+	"fs.get": true, "fs.edit": true, "tree.push": true, "tree.changes": true, "tree.export": true, "tree.import": true,
 	"net.dial": true, "net.expose": true, "mcp.open": true, "mcp.set": true,
 	"workspace.start": true, "workspace.end": true, OpSecretUse: true, OpSetLimits: true, OpRaiseLimits: true,
 }
 
 // ownerOnly ops change configuration.
-var ownerOnly = map[string]bool{"mcp.set": true}
+var ownerOnly = map[string]bool{"mcp.set": true, "tree.export": true, "tree.import": true}
 
 // owns is the ONE ownership predicate (ServeConfig.Owner).
 func (s *server) owns(id Identity) bool {
@@ -456,6 +456,9 @@ func (s *server) handle(ctx context.Context, p *Peer, method string, raw json.Ra
 		}
 		_ = st.CloseWithError(err)
 		return map[string][]string{"deleted": deleted}, err
+
+	case "tree.export", "tree.import":
+		return s.treeMove(ctx, p, method, raw) // a workspace move's (movetree.go)
 
 	case "scope.lookup":
 		var in lookupParams

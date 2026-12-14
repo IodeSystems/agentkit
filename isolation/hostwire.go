@@ -306,6 +306,8 @@ type hostParams struct {
 	Syscalls *SyscallUpdate `json:"syscalls,omitempty"`
 	// Profile is a host.profile update (profilehost.go).
 	Profile *ProfileUpdate `json:"profile,omitempty"`
+	// Move is a host.move's (move.go); Spec is the new box's.
+	Move *moveParams `json:"move,omitempty"`
 }
 
 type openResult struct {
@@ -513,26 +515,7 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 	case "host.release":
 		opts := ReleaseOptions{Discard: in.Discard}
 		if in.Apply != "" {
-			token := in.Apply
-			opts.Apply = func(where TreeRef, tar io.Reader, deleted []string) error {
-				enc := treeEncoding(p)
-				st := p.OpenStream(false)
-				go func() {
-					w := treeWriter(st, enc)
-					_, err := io.Copy(w, tar)
-					if err == nil {
-						err = w.Close()
-					}
-					if err != nil {
-						_ = st.CloseWithError(err)
-						return
-					}
-					_ = st.CloseWrite()
-				}()
-				err := p.Call(ctx, "host.apply", applyParams{Token: token, Stream: st.ID(), Where: where, Deleted: deleted, Encoding: enc, Refused: RefusedOf(tar)}, nil)
-				st.Close()
-				return err
-			}
+			opts.Apply = s.applyBack(ctx, p, in.Apply)
 		}
 		rep, err := s.h.Release(hctx, in.ID, opts)
 		rep = rep.counted() // a Host outside this package may not count
@@ -548,6 +531,8 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 			out.Error = encodeErr(err)
 		}
 		return out, nil
+	case "host.move":
+		return s.move(ctx, hctx, p, who, in)
 	case "host.resources":
 		ih, ok := s.h.(ResourceInventoryHost)
 		if !ok {

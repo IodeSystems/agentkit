@@ -2365,3 +2365,60 @@ docs/isolation-profiles.md; revisions: docs/isolation-profiles-changelog.md.
 
 Trust's design (iodesystems/trust's agentkit draft; plan/trust-api-draft.md) is §21: §20 is isolation profiles,
 which it builds on (its grant layer is §20's `SourceGrant`).
+
+## 22. Moving a workspace into a new box (as built; Carl, v0.50.0, trust-integration's "its own item")
+
+A session's work in box A (Spec A) moves into a NEW box B (Spec B) without losing it. The model's rule stands
+(only Acquire and Release): a move IS acquire B, carry the tree, release A, as one host-agent step. Files:
+isolation/move.go (host side, policy, wire), isolation/movetree.go (box agent: tree.export, tree.import), small
+hunks in host.go (Acquire takes handed grants), hostwire.go (host.move, the Apply callback factored out), serve.go.
+
+- **API.** `LocalHost.MoveWorkspace(ctx, WorkspaceRef{Box, Workspace}, Spec, MoveOptions{Release ReleaseOptions})
+  (Box, MoveReport, error)`; `RemoteHost.MoveWorkspace` (wire `host.move`: hostParams.Spec + `move {from, discard,
+  apply, apply_timeout}`, answer `{open, report, error}`; A's Apply runs at the client through host.apply);
+  `WorkspaceMover`; `OpMove = "box.move"`, `OpMoveLoosen = "box.move-loosen"`. `MoveReport{From, To, Workspace,
+  Resolution, Trees []MovedTree{From, To, Pushed, Copied, Entries, Bytes, Digest}, References, Jobs []MovedJob,
+  Refused []RefusedChange, Loosened []MoveLoosening{Dimension, Item, From, To, Op}, Released *CleanupReport}`.
+  Workspace "" moves the box's own scope (its pushed trees).
+- **What moves.** As files: the workspace's Dir when it is in A's private scratch, and every pushed tree in A's
+  scratch, each with its manifest (B's Changes reports what changed since the ORIGINAL push: changed paths left out
+  of B's manifest, deleted ones put in as a stamp no file has). By reference: A's Tree (B gets the same one; another
+  Tree is refused), a tree inside one of A's Mounts (B's Spec must mount the same Src at the same Dst, else refused),
+  named mounts and caches (B is acquired as A's owner, so owner-keyed caches are the same), and the workspace's lease
+  grants, HANDED to B's Acquire (their mounts B's binds), never released and re-acquired. Not implicitly: Env,
+  SecretRefs, resources, profile grants (box-scoped): B's Acquire asks again. Empty directories and the workspace's
+  tmp are not carried.
+- **What does not.** Processes. MoveReport.Jobs is every job running in A (box and workspace), argv included; they
+  end with A's release.
+- **Order and atomicity.** Refusals first (another workspace in A, a pushed tree with neither Apply nor Discard, a
+  changed workspace spec or leases, another Tree, a mount B lacks); B acquired; judged (below); A's other processes
+  stopped (quiesce) while each tree streams A → host filter → B; B sums what landed read back from its disk and the
+  host what it sent (sha256 per entry, sorted), unequal fails. Only then: B marks the trees pushed, A's workspace
+  gives up its grants (refused if it ended meanwhile), A is released with MoveOptions.Release (its normal
+  semantics: Apply brings A's trees back too). Any failure before that: B's workspace gives the grants back to A
+  unreleased, B is released (Discard), A is as it was. A failed release of A returns B and the error.
+- **Policy.** A move is the box's owner op (Host.owns, "box.move"). B is judged against A on what each IS after
+  start: a guarantee A had that B lacks, a looser network preset, a new host port, rules that are not A's with
+  denies put in front, a new tree/mount/overlay/named mount, a hidden dir no longer hidden, a new GPU or profiling,
+  a limit above A's current one (unset = unlimited), a syscall filter dropped, in observe, or allowing a call A's
+  denied, and §20's per-item diff (an item A's profile denies that B's allows or B has no profile). Each is asked
+  with its live op (liveOps: OpRaiseLimits with limits.<field> labels, OpSyscallsLoosen, OpSecretsLoosen) or
+  OpMoveLoosen, once per op, Sideways, TargetLabels A's plus move.from, move.to and move.<dim>.<item> = "loosen" (A's
+  own move.* labels dropped). The host's owner is never asked. A tighter move asks nothing.
+- **Never-allowed.** Every box-written entry (all of an unpushed tree; a pushed tree's changed and new ones) is
+  judged by applyNever (a .git entry, an absolute, escaping or into-.git link), and .git deletions are dropped: not
+  carried, in MoveReport.Refused with their tree and "box.move-refused" events. The engine's pushed entries the box
+  left alone are carried (an engine-pushed repository keeps its .git in B; B's release never reports them). A's
+  release still hands the box's own .git writes to the engine's Apply, under its ApplyOptions.
+- **Tests** (move_test.go): TestABwrapMoveCarriesTheWorkspaceIntoABoxWithItsOwnLimitsAndNetwork (files, a 300 KB
+  blob's hash, a link, a pushed /tmp tree, B's memory.max and pids.max read from its cgroup, loopback-only network,
+  A's cgroup gone, B's release returns A's changes since the push, an unpushed .git refused),
+  TestAFailedMoveLeavesTheOldBoxAsItWas, TestALooserMoveWithoutTheOpIsRefusedAndATighterOneIsAllowed,
+  TestABwrapMoveToAWeakerProfileIsAskedPerDimension, TestAMoveOverTheLinkCarriesAPushedWorkspaceTreeAndItsManifest,
+  TestAMoveReportsTheJobsItStops, TestAMoveDoesNotCarryABoxWrittenGit, TestAMoveRefusesWhatItCannotCarry.
+  Mutations (each failed a test, reverted): handed grants acquired again, the manifest not carried, no loosening
+  check, unpushed and pushed entries never judged box-written, B kept on failure, A's workspace keeping its grants,
+  the profile diff skipped. Survived: the digest comparison removed (no test corrupts a landing).
+- **Open.** The fleet's sessionHost does not forward host.move; a move between two hosts (fleet members) is not
+  built (both boxes on one LocalHost); a named mount's path is not known to the plan, so a pushed tree inside one is
+  copied rather than referenced; a moved tree's empty directories are dropped.
