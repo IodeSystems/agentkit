@@ -47,7 +47,9 @@ func TestTheWrongSigningKeyIsRefusedBeforeSigningNamingBothKeyIDs(t *testing.T) 
 	}
 	// A key swapped after NewAuthority (a split key reconfigured) is
 	// caught at the signature.
+	// The run-grant key's pin (GrantPub) is checked the same way.
 	h.SigningPub = w.keys.s.Public().(ed25519.PublicKey)
+	h.GrantPub = w.keys.grantPriv().Public().(ed25519.PublicKey)
 	sw := &swapKeys{testKeys: w.keys}
 	h.Keys = sw
 	a, err := NewAuthority(h)
@@ -70,11 +72,11 @@ type swapKeys struct {
 	other ed25519.PrivateKey
 }
 
-func (s *swapKeys) Signer() crypto.Signer {
+func (s *swapKeys) GrantSigner() crypto.Signer {
 	if s.other != nil {
 		return s.other
 	}
-	return s.s
+	return s.g
 }
 
 func TestAnApproveNeedsFreshProofWhenPolicySaysButADenyNever(t *testing.T) {

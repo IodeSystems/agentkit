@@ -49,6 +49,10 @@ type domainSigner struct {
 
 func (d domainSigner) Public() crypto.PublicKey { return d.s.Public() }
 
+// GrantExternal passes the wrapped signer's answer through
+// (ExternalGrantSigner), so wrapping an external key keeps it external.
+func (d domainSigner) GrantExternal() bool { return isGrantExternal(d.s) }
+
 func (d domainSigner) Sign(r io.Reader, msg []byte, opts crypto.SignerOpts) ([]byte, error) {
 	for _, dom := range d.domains {
 		if strings.HasPrefix(string(msg), dom) && len(msg) > len(dom) {

@@ -240,14 +240,14 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 		// An unenrolled key (AllowEnroll) may enroll and follow that.
 		who = Requester{Kind: RequesterHost, ID: securelink.KeyID(pub[:]), Name: "unenrolled " + securelink.Fingerprint(pub[:]), Host: &HostRecord{Pub: pub}}
 		switch method {
-		case mHostEnroll, mRequestStatus, mRequestWait, mTrustKeys:
+		case mHostEnroll, mRequestStatus, mRequestWait, mRequestWithdraw, mTrustKeys:
 		default:
 			return nil, fmt.Errorf("%w: this key is not enrolled", ErrUnknown)
 		}
 	}
 	switch method {
 	case mTrustKeys:
-		return KeysInfo{Ed25519: a.SigningKey(), X25519: a.LinkKey()}, nil
+		return KeysInfo{Ed25519: a.SigningKey(), Grant: a.GrantKey(), X25519: a.LinkKey()}, nil
 	case mSecretAsk:
 		q, err := decode[askParams[SecretAsk]](raw)
 		if err != nil {
@@ -297,6 +297,19 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 	case mRequestStatus:
 		q, err := decode[idParams](raw)
 		if err != nil {
+			return nil, err
+		}
+		r, err := a.Status(ctx, who, q.ID)
+		if err != nil {
+			return nil, err
+		}
+		return a.View(r), nil
+	case mRequestWithdraw:
+		q, err := decode[idParams](raw)
+		if err != nil {
+			return nil, err
+		}
+		if err := a.Withdraw(ctx, who, q.ID); err != nil {
 			return nil, err
 		}
 		r, err := a.Status(ctx, who, q.ID)

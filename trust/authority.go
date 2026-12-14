@@ -13,7 +13,9 @@ package trust
 
 import (
 	"context"
+	"crypto"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -88,11 +90,20 @@ func NewAuthority(h Hooks) (*Authority, error) {
 			return nil, fmt.Errorf("trust: NewAuthority: Hooks.%s is nil: every hook is required", name)
 		}
 	}
-	if h.Keys.X25519() == nil || h.Keys.Signer() == nil {
-		return nil, errors.New("trust: NewAuthority: Keys has no X25519 key or no Signer")
+	if h.Keys.X25519() == nil || h.Keys.Signer() == nil || h.Keys.GrantSigner() == nil {
+		return nil, errors.New("trust: NewAuthority: Keys has no X25519 key, no Signer or no GrantSigner")
 	}
 	if err := checkKey("NewAuthority", h.SigningPub, h.Keys.Signer()); err != nil {
 		return nil, err
+	}
+	if err := checkKey("NewAuthority's run-grant key", h.GrantPub, h.Keys.GrantSigner()); err != nil {
+		return nil, err
+	}
+	// One key in both roles would let whoever holds the permit key (the
+	// server: standing approvals sign with it) sign a root grant too.
+	if h.Keys.Signer().Public().(ed25519.PublicKey).Equal(h.Keys.GrantSigner().Public()) {
+		return nil, fmt.Errorf("%w: NewAuthority: Keys.GrantSigner is Keys.Signer's key (%s): run grants need a key of their own (hooks.go Keys)",
+			ErrInvalid, KeyID(h.Keys.Signer().Public().(ed25519.PublicKey)))
 	}
 	// 0 is the default; a negative lifetime has no meaning a person would
 	// want (a request that never expires holds its slot for good, a Wait
@@ -110,15 +121,18 @@ func NewAuthority(h Hooks) (*Authority, error) {
 	return a, nil
 }
 
-// signGrant signs g after checking the Signer is still trust's key.
-func (a *Authority) signGrant(g RunGrant) ([]byte, []byte, error) {
-	if err := checkKey("a run grant", a.h.SigningPub, a.h.Keys.Signer()); err != nil {
-		return nil, nil, err
+// signGrant signs canon (a RunGrant's) with the GrantSigner, after
+// checking it is still the pinned grant key. An external one answers
+// ErrGrantExternal.
+func (a *Authority) signGrant(canon []byte) ([]byte, error) {
+	if err := checkKey("a run grant", a.h.GrantPub, a.h.Keys.GrantSigner()); err != nil {
+		return nil, err
 	}
-	return SignRunGrant(a.h.Keys.Signer(), g)
+	return a.h.Keys.GrantSigner().Sign(rand.Reader, append([]byte(DomainGrant), canon...), crypto.Hash(0))
 }
 
-// SigningKey is the public key grants and permits verify with (trust.pub).
+// SigningKey is the public key permits and profile grants verify with
+// (Keys.Signer's). Run grants verify with GrantKey.
 func (a *Authority) SigningKey() ed25519.PublicKey {
 	return a.h.Keys.Signer().Public().(ed25519.PublicKey)
 }
@@ -580,8 +594,10 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 	// reach a person, whatever the embedder's Policy says. Nor does it
 	// sign a product: a signature outlives every request and cannot be
 	// narrowed (productsign.go).
+	// Nor does it approve a run whose grant key is external: only the
+	// person's ceremony can sign it (grantsign.go); a standing Deny holds.
 	if r.Kind != KindEnroll && r.Kind != KindReplace && r.Kind != KindSign {
-		if d, ok := a.h.Policy.Standing(ctx, r); ok {
+		if d, ok := a.h.Policy.Standing(ctx, r); ok && !(r.Kind == KindRun && d.Verdict == Approve && a.grantExternal()) {
 			if d.By == "" {
 				d.By = "policy"
 			}
@@ -807,12 +823,14 @@ const MaxDecidedBy = 200
 var errStale = errors.New("trust: the request changed meanwhile")
 
 func (a *Authority) decide(ctx context.Context, id string, d Decision, action string) error {
-	return a.decideWith(ctx, id, d, action, nil)
+	return a.decideWith(ctx, id, d, action, nil, nil)
 }
 
 // decideWith is decide; signed, when not nil, is the signature file an
-// embedder's ceremony made (Signed): verified here instead of signing.
-func (a *Authority) decideWith(ctx context.Context, id string, d Decision, action string, signed []byte) error {
+// embedder's ceremony made (Signed): verified here instead of signing;
+// granted, when not nil, is a run grant's canon and signature the same
+// way (Granted).
+func (a *Authority) decideWith(ctx context.Context, id string, d Decision, action string, signed []byte, granted *grantedSig) error {
 	switch d.Verdict {
 	case Approve, Deny:
 	case Resubmit:
@@ -851,10 +869,13 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 			return err
 		}
 		now := a.now()
-		var g *RunGrant
-		var canon, sig, productSig []byte
+		var dr grantDraft
+		var sig, productSig []byte
 		if signed != nil && pre.Kind != KindSign {
 			return fmt.Errorf("%w: %s is a %s request: Signed approves a sign request", ErrInvalid, id, pre.Kind)
+		}
+		if granted != nil && pre.Kind != KindRun {
+			return fmt.Errorf("%w: %s is a %s request: Granted approves a run", ErrInvalid, id, pre.Kind)
 		}
 		if pre.State == StatePending {
 			if err := checkNarrowing(pre.asked(), d.Narrowed); err != nil {
@@ -866,11 +887,22 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 			if d.Verdict == Approve {
 				switch pre.Kind {
 				case KindRun:
-					g = &RunGrant{V: 1, Kind: "run", ID: pre.ID, ScriptSHA256: pre.Run.ScriptSHA256, Host: pre.Run.Host, RunAs: pre.Run.RunAs,
-						Args: pre.Run.Args, Secrets: pre.Run.Secrets, NotBefore: now.UTC().Format(time.RFC3339),
-						NotAfter: now.Add(a.grantTTL()).UTC().Format(time.RFC3339), Nonce: randomHex(16)}
-					if canon, sig, err = a.signGrant(*g); err != nil {
-						return fmt.Errorf("trust: signing the grant: %w", err)
+					// The grant is the drafted one (GrantBytes), signed
+					// here outside the Store's lock; or the embedder's
+					// ceremony signed it already (Granted), and its bytes
+					// and signature are checked here instead.
+					if granted != nil {
+						if dr, err = a.checkGranted(pre, d, granted, now); err != nil {
+							return fmt.Errorf("trust: %s's grant: %w", id, err)
+						}
+						sig = granted.sig
+					} else {
+						if dr, err = a.draft(pre, d, now); err != nil {
+							return err
+						}
+						if sig, err = a.signGrant(dr.canon); err != nil {
+							return fmt.Errorf("trust: signing the grant of %s: %w", id, err)
+						}
 					}
 				case KindSign:
 					// The approval signs: the signer runs here, outside the
@@ -924,7 +956,8 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 				r.Granted = applyNarrowing(r.asked(), d.Narrowed)
 				switch r.Kind {
 				case KindRun:
-					r.GrantCanon, r.GrantSig, r.GrantExpires = canon, sig, now.Add(a.grantTTL())
+					r.GrantCanon, r.GrantSig, r.GrantExpires = dr.canon, sig, dr.expires
+					r.GrantFrom, r.GrantNonce = dr.from, dr.nonce
 				case KindSign:
 					signed := *r.Sign
 					signed.Signature = productSig
@@ -1042,6 +1075,8 @@ func (a *Authority) outcome(r Request) (Pending, error) {
 		return Pending{}, deniedOf(r)
 	case StateExpired:
 		return Pending{}, fmt.Errorf("%w: request %s", ErrExpired, r.ID)
+	case StateRevoked, StateWithdrawn:
+		return Pending{}, fmt.Errorf("%w: request %s was %s", ErrGone, r.ID, r.State)
 	}
 	return Pending{}, fmt.Errorf("%w: request %s is %s", ErrConflict, r.ID, r.State)
 }
@@ -1216,7 +1251,7 @@ func (a *Authority) RequestRunMerged(ctx context.Context, who Requester, q LiftA
 	if err := CheckRunFields(q.Script, q.Host, q.RunAs, q.Args, q.Secrets); err != nil {
 		return Request{}, false, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
-	return a.openMerged(ctx, who, Request{Kind: KindRun, Reason: q.Reason, ResubmitOf: q.ResubmitOf, Ctx: q.Ctx,
+	return a.openMerged(ctx, who, Request{Kind: KindRun, Reason: q.Reason, ResubmitOf: q.ResubmitOf, Ctx: q.Ctx, TTL: a.grantTTL(),
 		Run: &RunSpec{Host: q.Host, RunAs: q.RunAs, Script: q.Script, ScriptSHA256: ScriptSHA256(q.Script), Args: q.Args, Secrets: q.Secrets}})
 }
 
@@ -1382,7 +1417,8 @@ func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string) (RunC
 // claimStateErr is why run id in state st cannot be claimed, as one of
 // three answers a target acts on differently: ErrNotYet (pending: wait
 // and claim again), ErrClaimed (running, or claimed: it is someone's,
-// never run it), ErrGone (finished, denied or expired: drop it; an
+// never run it), ErrGone (finished, denied, revoked, withdrawn or
+// expired: drop it; an
 // expired grant is also ErrExpired). ErrConflict is no longer all three.
 func claimStateErr(id string, st State) error {
 	switch st {

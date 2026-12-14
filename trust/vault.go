@@ -1,7 +1,8 @@
 package trust
 
 // The vault: the local agent's one encrypted file. It holds the secrets,
-// trust's Ed25519 signing key, trust's X25519 link key, the TOTP seed and
+// trust's two Ed25519 signing keys (permits and profile grants; run
+// grants: a separate key, hooks.go Keys), trust's X25519 link key, the TOTP seed and
 // the enrolled hosts. AES-256-GCM under a KEK from the passphrase by
 // PBKDF2-SHA256 (crypto/pbkdf2, stdlib) with a stored salt and iteration
 // count; written atomically (a 0600 temp file in the same directory,
@@ -69,11 +70,17 @@ type TOTPState struct {
 
 // VaultData is the vault's plaintext.
 type VaultData struct {
-	SigningSeed []byte                 `json:"signing_seed"` // Ed25519
-	LinkKey     []byte                 `json:"link_key"`     // X25519 private
-	TOTP        *TOTPState             `json:"totp,omitempty"`
-	Secrets     map[string]VaultSecret `json:"secrets"`
-	Hosts       []HostRecord           `json:"hosts"`
+	SigningSeed []byte `json:"signing_seed"` // Ed25519: permits and profile grants
+	// GrantSeed is the run-grant key's (Ed25519): what targets pin as
+	// trust.pub. A vault from before the split had none; OpenVault adds
+	// it (grantSeedFor) and saves, and its hosts must be re-pinned
+	// (`trust pubkey > /etc/trust/trust.pub` on each), since the key
+	// their trust.pub names no longer signs runs.
+	GrantSeed []byte                 `json:"grant_seed"`
+	LinkKey   []byte                 `json:"link_key"` // X25519 private
+	TOTP      *TOTPState             `json:"totp,omitempty"`
+	Secrets   map[string]VaultSecret `json:"secrets"`
+	Hosts     []HostRecord           `json:"hosts"`
 }
 
 type vaultFile struct {
@@ -124,12 +131,16 @@ func CreateVault(path string, passphrase []byte, iterations int, allowWeak bool)
 	if err != nil {
 		return nil, err
 	}
+	_, gk, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
 	lk, err := securelink.GenerateKeypair()
 	if err != nil {
 		return nil, err
 	}
 	v := &Vault{path: path, hdr: vaultFile{V: 1, KDF: "pbkdf2-sha256", Iter: iterations, Salt: make([]byte, 16)},
-		data: VaultData{SigningSeed: sk.Seed(), LinkKey: lk.Private, Secrets: map[string]VaultSecret{}}}
+		data: VaultData{SigningSeed: sk.Seed(), GrantSeed: gk.Seed(), LinkKey: lk.Private, Secrets: map[string]VaultSecret{}}}
 	if _, err := rand.Read(v.hdr.Salt); err != nil {
 		return nil, err
 	}
@@ -194,6 +205,18 @@ func OpenVault(path string, passphrase []byte) (*Vault, error) {
 	}
 	if len(v.data.SigningSeed) != ed25519.SeedSize || len(v.data.LinkKey) != 32 {
 		return nil, fmt.Errorf("trust: %s: the vault's keys are malformed", path)
+	}
+	if len(v.data.GrantSeed) == 0 {
+		// The migration to two keys: a vault made before the run-grant
+		// key was split from the permit key. Its hosts pin the old key
+		// and refuse runs until re-pinned (VaultData.GrantSeed).
+		v.data.GrantSeed = grantSeedFor(v.data.SigningSeed)
+		if err := v.save(); err != nil {
+			return nil, fmt.Errorf("trust: %s: adding the run-grant key: %w", path, err)
+		}
+	}
+	if len(v.data.GrantSeed) != ed25519.SeedSize || bytes.Equal(v.data.GrantSeed, v.data.SigningSeed) {
+		return nil, fmt.Errorf("trust: %s: the vault's run-grant key is malformed", path)
 	}
 	return v, nil
 }
@@ -299,12 +322,33 @@ func (v *Vault) Update(f func(*VaultData) error) error {
 	return nil
 }
 
-// Signer is trust's signing key. Callers wrap it in DomainSigner, so
-// it signs only grants and permits.
+// Signer is trust's permit and profile-grant key. Callers wrap it in
+// DomainSigner(k, DomainPermit, DomainProfile), so it never signs a run.
 func (v *Vault) Signer() ed25519.PrivateKey {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return ed25519.NewKeyFromSeed(v.data.SigningSeed)
+}
+
+// GrantSigner is trust's run-grant key (trust.pub on targets). Callers
+// wrap it in DomainSigner(k, DomainGrant).
+func (v *Vault) GrantSigner() ed25519.PrivateKey {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return ed25519.NewKeyFromSeed(v.data.GrantSeed)
+}
+
+// grantSeedFor is the run-grant seed a pre-split vault is given: derived
+// from its signing seed, so every process that migrates the same vault
+// (the agent, and `trust pubkey --config` beside it) arrives at the same
+// key, and no race between their saves leaves two. Deriving it costs the
+// local agent nothing it had: both seeds sit in the one file under one
+// passphrase. A new vault's grant key is random (CreateVault). The split
+// that keeps a server from granting root is an EXTERNAL grant key, which
+// the vault tier does not have (docs/trust.md).
+func grantSeedFor(signing []byte) []byte {
+	h := sha256.Sum256(append([]byte("trust run-grant key v1\n"), signing...))
+	return h[:]
 }
 
 // LinkKey is trust's X25519 link key.
@@ -321,6 +365,7 @@ func (v *Vault) Close() {
 	defer v.mu.Unlock()
 	clear(v.kek)
 	clear(v.data.SigningSeed)
+	clear(v.data.GrantSeed)
 	clear(v.data.LinkKey)
 	v.data = VaultData{}
 }

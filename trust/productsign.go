@@ -493,7 +493,7 @@ func (a *Authority) Signed(ctx context.Context, id string, d Decision, sig []byt
 	if len(sig) == 0 {
 		return fmt.Errorf("%w: no signature file", ErrBadSignature)
 	}
-	return a.decideWith(ctx, id, d, "decided", bytes.Clone(sig))
+	return a.decideWith(ctx, id, d, "decided", bytes.Clone(sig), nil)
 }
 
 // verifySigned is Signed's check of sig against pre's ask, run in decide

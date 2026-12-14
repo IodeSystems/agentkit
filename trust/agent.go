@@ -265,9 +265,9 @@ func (ag *Agent) hooks(v *Vault) Hooks {
 	if ag.Policy != nil {
 		pol = ag.Policy
 	}
-	sk := v.Signer()
+	sk, gk := v.Signer(), v.GrantSigner()
 	return Hooks{
-		Keys:       vaultKeys{x: v.LinkKey(), s: DomainSigner(sk, DomainGrant, DomainPermit, DomainProfile)},
+		Keys:       vaultKeys{x: v.LinkKey(), s: DomainSigner(sk, DomainPermit, DomainProfile), g: DomainSigner(gk, DomainGrant)},
 		Hosts:      &vaultHosts{v: v, ag: ag},
 		Store:      NewMemStore(),
 		Policy:     pol,
@@ -277,6 +277,7 @@ func (ag *Agent) hooks(v *Vault) Hooks {
 		Audit:      &fileAudit{path: ag.AuditPath},
 		Clock:      ag.Clock,
 		SigningPub: sk.Public().(ed25519.PublicKey),
+		GrantPub:   gk.Public().(ed25519.PublicKey),
 		Signers:    ag.Signers,
 	}
 }
@@ -290,10 +291,12 @@ func (noPolicy) NeedsFresh(context.Context, Request) bool           { return fal
 type vaultKeys struct {
 	x securelink.Keypair
 	s crypto.Signer
+	g crypto.Signer
 }
 
 func (k vaultKeys) X25519() securelink.Identity { return k.x }
 func (k vaultKeys) Signer() crypto.Signer       { return k.s }
+func (k vaultKeys) GrantSigner() crypto.Signer  { return k.g }
 
 // noRunner: the local agent submits nothing; the target's `trust exec`
 // claims an approved run over its own link.

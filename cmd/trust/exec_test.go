@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"net/http/httptest"
@@ -30,6 +31,11 @@ type keys struct {
 
 func (k keys) X25519() securelink.Identity { return k.x }
 func (k keys) Signer() crypto.Signer       { return k.s }
+func (k keys) GrantSigner() crypto.Signer {
+	// a run-grant key of its own, never the permit key (NewAuthority refuses one key in both roles)
+	seed := sha256.Sum256(append([]byte("test grant key\n"), k.s.Seed()...))
+	return ed25519.NewKeyFromSeed(seed[:])
+}
 
 type standing struct{}
 
@@ -100,7 +106,8 @@ func newTarget(t *testing.T, hooks ...func(*trust.Hooks)) *target {
 	}
 	tg.cfg = ExecConfig{URL: "unix:///unused", TrustLink: hex.EncodeToString(x.Public), TrustPub: filepath.Join(dir, "trust.pub"),
 		Used: filepath.Join(dir, "lib", "used"), Names: []string{"target"}, HostKey: filepath.Join(dir, "host.key"), Timeout: "1m", MaxOutput: 4096}
-	os.WriteFile(tg.cfg.TrustPub, []byte(trust.PubText(s.Public().(ed25519.PublicKey))), 0o644)
+	// trust.pub is the RUN-GRANT key, never the permit key s.
+	os.WriteFile(tg.cfg.TrustPub, []byte(trust.PubText(tg.a.GrantKey())), 0o644)
 	os.WriteFile(tg.cfg.HostKey, []byte(hostKeyHeader+hex.EncodeToString(hk.Private)+"\n"), 0o600)
 	return tg
 }
@@ -563,5 +570,24 @@ func TestAnOutOfBandClaimOverTheLinkCarriesNoValuesAndExecReadsOnlyTheGrantsName
 	id = tg.approved(t, "TOKEN", "NPM")
 	if o := execGrant(tg.cfg, id, d); o.State != "error" || !strings.Contains(o.Error, "EXTRA") || tg.ran != ran {
 		t.Fatalf("a claim adding EXTRA out of band: %+v (ran %d times)", o, tg.ran-ran)
+	}
+}
+
+// Revocation is enforced at the claim: exec runs only what a claim hands
+// out, so a run revoked after its approval (its grant's signature still
+// valid) never runs.
+func TestExecRefusesARevokedRunWhoseGrantIsStillValid(t *testing.T) {
+	tg := newTarget(t)
+	id := tg.approved(t)
+	r, _ := tg.a.Get(t.Context(), id)
+	if _, err := trust.ParseRunGrant(tg.a.GrantKey(), r.GrantCanon, r.GrantSig); err != nil {
+		t.Fatal("the grant should still verify:", err)
+	}
+	if err := tg.a.Revoke(t.Context(), id, "carl"); err != nil {
+		t.Fatal(err)
+	}
+	o := execGrant(tg.cfg, id, tg.deps())
+	if tg.ran != 0 || o.State != "error" || !strings.Contains(o.Error, "revoked") {
+		t.Fatalf("ran %d: %+v", tg.ran, o)
 	}
 }

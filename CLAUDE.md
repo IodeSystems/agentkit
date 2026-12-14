@@ -64,6 +64,14 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  SignProduct in Decide (whole key), or Authority.Signed (an embedder's
                  ceremony's .minisig, verified by stdlib Ed25519 over the ask's prehash;
                  SignProduct answers ErrSignExternal; wire `sign.signed`, owner only).
+                 Two signing keys, never one (NewAuthority refuses): Keys.Signer (permits,
+                 profile grants; server-held) and Keys.GrantSigner (run grants = trust.pub;
+                 may be ExternalGrantSigner: GrantBytes drafts the canon, Granted takes a
+                 FROST signature; grantsign.go; wire `run.grant_bytes`/`run.granted`).
+                 Revoke (owner, approved+unclaimed run/secret/permit/grant -> revoked, wire
+                 `run.revoke`) and Withdraw (requester's own pending or unclaimed -> withdrawn,
+                 `request.withdraw`; merged refused): revoke.go. Enforced at the claim: exec
+                 runs only what ClaimRun hands out.
 trust/internal/minisig/  the ONE strict .minisig/key-line parser (stdlib), used by trust
                  (Signed) and by trust/minisign across the module line (internal is by path).
 trust/minisign/  NESTED MODULE (own go.mod; the one place x/crypto is allowed: blake2b +

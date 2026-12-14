@@ -3,7 +3,7 @@ package trust
 // View is a request as its asker sees it: trust's run view (wire §2), so
 // `trust status --json` prints the fields it always did, plus the
 // decision fields of wire §5 and the non-run kinds' asks. It never holds
-// a value, a grant or a token.
+// a value, a signed grant or a token.
 
 import (
 	"context"
@@ -28,9 +28,14 @@ type View struct {
 	Created      string   `json:"created"`
 	Expires      string   `json:"expires"`
 	GrantExpires string   `json:"grant_expires,omitempty"`
-	ApprovedBy   string   `json:"approved_by,omitempty"`
-	ClaimedFrom  string   `json:"claimed_from,omitempty"`
-	ClaimVouched string   `json:"claim_vouched,omitempty"` // "vouched: <how>": the claim rests on the embedder's word (cut-over)
+	// GrantDraft is a PENDING run's drafted grant (Authority.GrantBytes),
+	// the canonical bytes an external signer signs: unsigned, so not a
+	// grant anyone can run. Empty until drafted, and once decided.
+	GrantDraft   []byte `json:"grant_draft,omitempty"`
+	ApprovedBy   string `json:"approved_by,omitempty"`
+	RevokedBy    string `json:"revoked_by,omitempty"`
+	ClaimedFrom  string `json:"claimed_from,omitempty"`
+	ClaimVouched string `json:"claim_vouched,omitempty"` // "vouched: <how>": the claim rests on the embedder's word (cut-over)
 	// HostKeyed: a run whose claim rests on the host's own pinned key. For
 	// a claimed run, a securelink claim (not vouched); for an unclaimed
 	// one (Authority.View), that an enrolled host answers to its host
@@ -141,8 +146,11 @@ func rfc(t time.Time) string {
 func ViewOf(r Request, url string) View {
 	v := View{ID: r.ID, URL: url, State: r.State, Kind: r.Kind, From: r.Requester.Label(), Reason: r.Reason,
 		Args: []string{}, Secrets: []string{}, Created: rfc(r.Created), Expires: rfc(r.Expires),
-		GrantExpires: rfc(r.GrantExpires), ClaimedFrom: r.ClaimedBy, ClaimVouched: r.Vouched, Result: r.Result, Refusal: r.Refusal,
+		GrantExpires: rfc(r.GrantExpires), ClaimedFrom: r.ClaimedBy, RevokedBy: r.RevokedBy, ClaimVouched: r.Vouched, Result: r.Result, Refusal: r.Refusal,
 		ResubmitOf: r.ResubmitOf, OriginalRemoved: r.OriginalRemoved, Ref: r.Ref, Aud: r.Aud, Method: r.Method, Path: r.Path, Box: r.Ctx.Box, For: r.Ctx.For, Diff: r.Diff}
+	if r.Kind == KindRun && r.State == StatePending && len(r.GrantSig) == 0 {
+		v.GrantDraft = r.GrantCanon
+	}
 	if r.Run != nil {
 		v.Host, v.RunAs, v.Script, v.ScriptSHA256 = r.Run.Host, r.Run.RunAs, r.Run.Script, r.Run.ScriptSHA256
 		v.Args, v.Secrets, v.Unusual = append(v.Args, r.Run.Args...), append(v.Secrets, r.Run.Secrets...), unusual(r.Run.Script)

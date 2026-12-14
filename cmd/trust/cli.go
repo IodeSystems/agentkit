@@ -17,9 +17,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/iodesystems/agentkit/trust"
@@ -34,6 +36,9 @@ const (
 	exitExpired  = 4 // not approved in time, or approved but not run in time
 	exitWaiting  = 5 // still pending, approved or running when the wait ended
 	exitResubmit = 6 // denied: refine and resubmit (the reason says what to change)
+	// exitWithdrawn: the request was withdrawn (by its requester: this
+	// CLI, interrupted while it waited on a request it filed).
+	exitWithdrawn = 7
 )
 
 const exitCodesHelp = `Exit codes (request run --wait, status, wait, exec):
@@ -41,11 +46,15 @@ const exitCodesHelp = `Exit codes (request run --wait, status, wait, exec):
   1  ran, and the script failed; its own exit code is in the output (--json: exit_code)
   2  error: usage, trust unreachable, or trust exec refused the grant
      (serve, enroll, sign and the agent's commands exit 1 on an error)
-  3  denied (rejected)
+  3  denied (rejected), or its approval revoked before it ran
   4  expired: not approved in time, or approved but not run before the grant expired
   5  still waiting (pending, approved or running) when the wait ended
   6  denied: refine and resubmit; the reason says what to change
-     (--resubmit-of ID on the next request shows the approver what changed)`
+     (--resubmit-of ID on the next request shows the approver what changed)
+  7  withdrawn by its requester: request run --wait interrupted (Ctrl-C,
+     SIGTERM) withdraws the request it filed, if still pending or approved
+     and unclaimed (--keep: leave it; then 5). A request it only joined,
+     and one waited on with trust wait, are never withdrawn.`
 
 type exitErr struct {
 	code int
@@ -64,8 +73,10 @@ func stateExit(st trust.State, approvedIsOK bool) int {
 		return exitFailed
 	case trust.StateError:
 		return exitError
-	case trust.StateRejected:
+	case trust.StateRejected, trust.StateRevoked:
 		return exitRejected
+	case trust.StateWithdrawn:
+		return exitWithdrawn
 	case trust.StateResubmit:
 		return exitResubmit
 	case trust.StateExpired:
@@ -89,6 +100,9 @@ type app struct {
 	connect             func(o linkOpts) (*trust.Client, error) // nil: dialLink
 	execDeps            *execDeps
 	interactivePassword bool
+	// onWait, for tests, sees the request just before --wait starts
+	// waiting on it (a test cancels ctx there: no real signal).
+	onWait func(trust.View)
 }
 
 type command struct {
@@ -103,11 +117,11 @@ func commands() []*command {
 	return []*command{
 		serveCmd(), enrollCmd(), signCmd(),
 		{name: "request", short: "ask for something that needs your approval", sub: []*command{requestRunCmd()}},
-		statusCmd(), waitCmd(), execCmd(), pubkeyCmd(),
+		statusCmd(), waitCmd(), withdrawCmd(), execCmd(), pubkeyCmd(),
 		initCmd(), identityCmd(), unlockCmd(), lockCmd(),
 		{name: "secret", short: "the vault's secrets (the unlocked agent's owner)", sub: secretCmds()},
 		{name: "totp", short: "the second factor", sub: []*command{totpEnrollCmd()}},
-		verifyCmd(), decideCmd(), pendingCmd(),
+		verifyCmd(), decideCmd(), revokeCmd(), pendingCmd(),
 	}
 }
 
@@ -301,13 +315,13 @@ func (o *askOpts) flags(fs *flag.FlagSet) {
 
 // waitView asks until the request is final (or approved, with approved),
 // or the timeout passes.
-func (a *app) waitView(c *trust.Client, v trust.View, timeout time.Duration, approved bool) (trust.View, error) {
+func (a *app) waitView(ctx context.Context, c *trust.Client, v trust.View, timeout time.Duration, approved bool) (trust.View, error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		if v.State.Final() || (approved && (v.State == trust.StateApproved || v.State == trust.StateRunning)) || !time.Now().Before(deadline) {
 			return v, nil
 		}
-		nv, err := c.Wait(a.ctx, v.ID, v.State, min(time.Until(deadline), trust.MaxWait))
+		nv, err := c.Wait(ctx, v.ID, v.State, min(time.Until(deadline), trust.MaxWait))
 		if err != nil {
 			return v, err
 		}
@@ -373,7 +387,7 @@ func requestRunCmd() *command {
 			var in trust.LiftAsk
 			var args, secrets listFlag
 			var script string
-			var wait bool
+			var wait, keep bool
 			var timeout time.Duration
 			o.flags(fs)
 			fs.StringVar(&in.Host, "host", "", "the host it runs on (as its trust exec knows itself: exec.json names)")
@@ -384,6 +398,7 @@ func requestRunCmd() *command {
 			fs.StringVar(&in.Reason, "reason", "", "why, in a line: shown to the approver as yours")
 			fs.BoolVar(&wait, "wait", false, "wait for the result")
 			fs.DurationVar(&timeout, "timeout", 30*time.Minute, "with --wait: how long to wait")
+			fs.BoolVar(&keep, "keep", false, "with --wait: an interrupt (Ctrl-C, SIGTERM) leaves the request waiting rather than withdrawing it")
 			co.flags(fs)
 			return func(pos []string) error {
 				if err := nArgs(pos, 0, "no arguments"); err != nil {
@@ -429,7 +444,64 @@ func requestRunCmd() *command {
 					}
 					return nil
 				}
-				if v, err = a.waitView(c, v, timeout, false); err != nil {
+				// Ctrl-C or SIGTERM while waiting withdraws the request,
+				// but only one THIS invocation filed (not one it merged
+				// into: other askers wait on that), and only with --wait.
+				sctx, stop := signal.NotifyContext(a.ctx, os.Interrupt, syscall.SIGTERM)
+				defer stop()
+				if a.onWait != nil {
+					a.onWait(v)
+				}
+				nv, err := a.waitView(sctx, c, v, timeout, false)
+				if err != nil && sctx.Err() != nil {
+					return a.interrupted(c, v, !v.Merged && !keep)
+				}
+				if err != nil {
+					return usage("%v", err)
+				}
+				return a.report(nv, o.json, false)
+			}
+		}}
+}
+
+// interrupted ends a --wait the user interrupted: the request is
+// withdrawn when withdraw (this invocation filed it, and no --keep), on a
+// fresh short ctx, since the wait's is canceled.
+func (a *app) interrupted(c *trust.Client, v trust.View, withdraw bool) error {
+	if !withdraw {
+		why := "--keep"
+		if v.Merged {
+			why = "it was joined, not filed, here"
+		}
+		fmt.Fprintf(a.stderr, "interrupted: %s %s left waiting (%s)\n", v.Kind, v.ID, why)
+		return &exitErr{code: exitWaiting}
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(a.ctx), 10*time.Second)
+	defer cancel()
+	if _, err := c.Withdraw(ctx, v.ID); err != nil {
+		fmt.Fprintf(a.stderr, "interrupted: %s %s was NOT withdrawn: %s\n", v.Kind, v.ID, esc(err.Error()))
+		return &exitErr{code: exitWaiting}
+	}
+	fmt.Fprintf(a.stderr, "interrupted: %s %s withdrawn\n", v.Kind, v.ID)
+	return &exitErr{code: exitWithdrawn}
+}
+
+func withdrawCmd() *command {
+	return &command{name: "withdraw", short: "take back your own request ID: pending, or approved and not yet claimed",
+		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
+			var o askOpts
+			o.flags(fs)
+			return func(pos []string) error {
+				if err := nArgs(pos, 1, "ID"); err != nil {
+					return err
+				}
+				c, err := a.link(o.linkOpts)
+				if err != nil {
+					return usage("%v", err)
+				}
+				defer c.Close()
+				v, err := c.Withdraw(a.ctx, pos[0])
+				if err != nil {
 					return usage("%v", err)
 				}
 				return a.report(v, o.json, false)
@@ -482,7 +554,7 @@ func waitCmd() *command {
 				if err != nil {
 					return usage("%v", err)
 				}
-				if v, err = a.waitView(c, v, timeout, approved); err != nil {
+				if v, err = a.waitView(a.ctx, c, v, timeout, approved); err != nil {
 					return usage("%v", err)
 				}
 				return a.report(v, o.json, approved)

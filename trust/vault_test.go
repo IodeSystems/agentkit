@@ -346,3 +346,32 @@ func TestAPolicyFileNeverStandsForEnrollmentAndRefusesFirst(t *testing.T) {
 		t.Fatal("require_totp")
 	}
 }
+
+func TestAVaultHasADistinctGrantKeyAndAPreSplitVaultGainsOneOnOpen(t *testing.T) {
+	v, p := newVault(t)
+	sk, gk := v.Signer(), v.GrantSigner()
+	if sk.Public().(ed25519.PublicKey).Equal(gk.Public()) {
+		t.Fatal("a new vault's grant key is its permit key")
+	}
+	// A vault from before the split: no grant seed.
+	if err := v.Update(func(d *VaultData) error { d.GrantSeed = nil; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+	w, err := OpenVault(p, []byte("correct horse"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g1 := w.GrantSigner().Public().(ed25519.PublicKey)
+	if g1.Equal(sk.Public()) || !bytes.Equal(w.Data().GrantSeed, grantSeedFor(sk.Seed())) {
+		t.Fatal("the migration's grant key is not the derived one, or is the permit key")
+	}
+	w.Close()
+	x, err := OpenVault(p, []byte("correct horse"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !x.GrantSigner().Public().(ed25519.PublicKey).Equal(g1) {
+		t.Fatal("the migrated grant key moved across a reopen")
+	}
+}

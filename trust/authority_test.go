@@ -33,10 +33,17 @@ func (c *clock) add(d time.Duration) {
 type testKeys struct {
 	x securelink.Keypair
 	s ed25519.PrivateKey
+	// g is the run-grant key: its own, never s (NewAuthority refuses one
+	// key in both roles); a test may set an external one.
+	g crypto.Signer
 }
 
 func (k testKeys) X25519() securelink.Identity { return k.x }
 func (k testKeys) Signer() crypto.Signer       { return k.s }
+func (k testKeys) GrantSigner() crypto.Signer  { return k.g }
+
+// grantPriv is k's run-grant key as a private key (it must be one).
+func (k testKeys) grantPriv() ed25519.PrivateKey { return k.g.(ed25519.PrivateKey) }
 
 func newTestKeys(t testing.TB) testKeys {
 	x, err := securelink.GenerateKeypair()
@@ -44,7 +51,8 @@ func newTestKeys(t testing.TB) testKeys {
 		t.Fatal(err)
 	}
 	_, s, _ := ed25519.GenerateKey(rand.Reader)
-	return testKeys{x, s}
+	_, g, _ := ed25519.GenerateKey(rand.Reader)
+	return testKeys{x, s, g}
 }
 
 type policy struct {
@@ -622,7 +630,7 @@ func TestARunIsClaimedByItsHostOnceAndFinishedOnce(t *testing.T) {
 	}
 	canon, _ := base64.StdEncoding.DecodeString(c.Grant)
 	sig, _ := base64.StdEncoding.DecodeString(c.Signature)
-	g, err := ParseRunGrant(w.a.SigningKey(), canon, sig)
+	g, err := ParseRunGrant(w.a.GrantKey(), canon, sig)
 	if err != nil || g.ID != r.ID || g.Host != "hz" || g.Args[0] != "a b" || ScriptSHA256(c.Script) != g.ScriptSHA256 {
 		t.Fatalf("%+v %v", g, err)
 	}

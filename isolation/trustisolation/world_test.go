@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"os"
 	"sync"
 	"testing"
@@ -29,6 +30,11 @@ type keys struct {
 
 func (k keys) X25519() securelink.Identity { return k.x }
 func (k keys) Signer() crypto.Signer       { return trust.DomainSigner(k.s) }
+func (k keys) GrantSigner() crypto.Signer {
+	// a run-grant key of its own, never the permit key (NewAuthority refuses one key in both roles)
+	seed := sha256.Sum256(append([]byte("test grant key\n"), k.s.Seed()...))
+	return ed25519.NewKeyFromSeed(seed[:])
+}
 
 // policy asks a person about everything.
 type policy struct{}
