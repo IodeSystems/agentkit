@@ -2345,6 +2345,78 @@ docs/isolation-profiles.md; revisions: docs/isolation-profiles-changelog.md.
   appends layers: a change to a fixed dimension (kinds, network, filesystem, caches, accept, gpus) is refused
   (ErrNotImplemented, naming it); syscalls go through UpdateSyscalls (its OpSyscallsLoosen and measurement); a
   loosening of limits is OpRaiseLimits, of secrets OpSecretsLoosen; the host owner passes, anyone else is Sideways.
+- **Direction** (profiledirection.go; dun, 2026-12-13: a session tightens its own box). `box.profile` is asked
+  AFTER the new resolution is known (it was asked before, blind), as §16a's limits are, with TargetLabels
+  `profile.<dim>` = `tighten` | `loosen` | `same` for every dimension and `profile.<dim>.<item>` = `tighten` |
+  `loosen` per changed item (syscalls: the call's name, by its base verdict or any of its argument rules; an errno
+  change among denials is a tighten). The box's own `profile.*` labels are dropped from that Access. A caller
+  sideways to the box, or any caller with no Authorizer, is decided first by `owns` as before (box.sideways), before
+  anything resolves on its behalf; an error found before the direction (no layers, no profile, a malformed layer)
+  asks box.profile with the box's labels and no direction first, so a refused caller learns nothing. Then, whoever
+  allowed it: fixed dimensions, refusals, and the per-op re-asks (OpRaiseLimits, OpSecretsLoosen, OpSyscallsLoosen,
+  the last also when the box's filter already allows the call, so no filter change asks it). An update cannot change
+  the profile's name or revision (ProfileUpdate is Layers only; a changed stamp is refused). The "box.profile" event
+  carries the labels, and so does each per-op ask (with §21's Access.Profile); an approver's Decision.Layers are
+  judged again, their labels then the event's. With §21 the order is: resolve (judgeProfileUpdate), box.profile with
+  labels, the fixed-dimension and refusal checks, then each loosened op. `approvedWithin` and the move's loosening
+  judge (move.go) use the same `itemDirection` and `syscallChanges`, so an approver's answer or a move that allows an
+  argument rule the ask denied is wider (it was judged by call name only), and the grant-expiry timer
+  (`expireSyscallGrantsLocked`) runs the tighten-only delta that now carries rules. A host Policy rule "a session may
+  tighten its own box":
+
+  ```go
+  func(ctx context.Context, a isolation.Access) (isolation.Decision, error) {
+      if a.Op == "box.profile" && !a.Sideways {
+          for k, v := range a.TargetLabels {
+              if strings.HasPrefix(k, "profile.") && v == "loosen" {
+                  return isolation.Decision{Verdict: isolation.Deny, Reason: "a session tightens its own box only"}, nil
+              }
+          }
+          return isolation.Decision{Verdict: isolation.Allow}, nil
+      }
+      ...
+  }
+  ```
+
+  The audit behind it (every item of every dimension, profileItems): allow is the looser verdict for each. The
+  items a Spec field asks for are refused when denied; filesystem host-data and git-writable and limits unmeasured
+  require a guarantee when denied; an unset memory_max, pids, cpu_weight, memory_high, scratch_max is a cap required
+  when denied; over-tight holds paranoid's bounds at SetLimits when denied. None has the inverse sense; a layer
+  carries no numeric bound (the tight bounds are the revision's, a layer only allows or denies over-tight); a grant
+  layer is judged as any layer, its loosening re-asked. `itemDirection` is the one place the sense lives
+  (`TestEveryProfileItemsAllowIsItsLooserVerdict` makes a new item declare it). The gaps it found, all in syscalls,
+  fixed: (1) an override of a preset deny RULE to allow (secure's CLONE_NEWUSER) was judged against the call's base
+  (allow), so it was no loosening: an untrusted project's applied, at Acquire too; now judged against the rule it
+  overrides, and a layer's deny rule stands. (2) syscallDelta matched rules by (arg, mask) only: a changed verdict
+  never reached the box's filter, while the record took it, with no OpSyscallsLoosen; now an Override rule.
+  (3) a grant's argument rules were not undone at expiry; the tighten-only delta now carries rules (back to deny, or
+  a rule the profile no longer has set to the call's base when that tightens). (4) a person could not take back a
+  grant's allow of a call the preset denies: an Override deny "changed nothing" against the preset, an Add was the
+  wrong part. A deny (or enosys) of a call the preset decides exactly so is now a PIN, as every item's (rule 1): it
+  holds against any other layer's allow, in any order; an invalid grant's pin is not one; an exec may pin.
+  **Override or Add** for a syscalls entry is decided against the profile's PRESET alone, never against other layers
+  or the box's updates: Override for a call the preset names, Add for one it leaves to its default (open names
+  none: every open entry is an Add). An Override deny never loosens anything. The wrong part is refused naming the
+  preset's decision and the right part (`override.syscalls` / `add.syscalls`). Tests (profiledirection_test.go,
+  profiledirection_linux_test.go): TestEveryProfileItemsAllowIsItsLooserVerdict, TestAProfileUpdateCarriesLayersOnly,
+  TestAnUntrustedProjectCannotOverrideAPresetDenyRuleToAllow, TestASyscallPinTakesBackAnotherLayersAllowOfAPresetDeny,
+  TestAWrongPartSyscallEntryNamesThePresetAndTheRightPart, TestTheLiveDeltaCarriesARuleWhoseVerdictChanged,
+  TestAnExpiredGrantsArgumentRulesAreUndone, TestTheDirectionLabelsSayWhichWayEachDimensionMoves,
+  TestASessionMayTightenItsOwnBoxAndIsRefusedALoosening, TestAProfileUpdateAllowingADenyRuleIsAskedAsASyscallsLoosening,
+  TestAProfileLooseningIsAskedWhenTheFilterAlreadyAllowsIt, TestALimitsOrSecretsLooseningIsStillItsOwnOpBehindBoxProfile.
+  Mutations (each failed a test, reverted): allow not the looser verdict, the gate before the resolution, the box's
+  profile.* labels kept, a rule's loosening judged on the base, changed rules out of the delta, the tighten-only
+  delta without rules, no pins, pins not standing, an exec pin not skipped, rules out of the direction, no syscalls
+  ask when the filter already allows, no limits/secrets re-ask, fixed dimensions unchecked; after §21's merge, the
+  per-op asks without the labels, and the move's own item sense. TestAnApproversAnswerAllowingADenyRuleIsWiderThanTheAsk
+  and TestAMoveToAFilterAllowingADenyRuleIsASyscallsLoosening guard the approver and move paths.
+  BEHAVIOR CHANGES: box.profile is asked after the resolution, with direction labels (an Authorizer that keyed on
+  Target "profile" still sees it); a syscalls deny of what the preset already denies is accepted (a pin) where it was
+  refused; an untrusted project's override of a preset deny rule is ignored; a profile update re-sets an existing
+  rule's verdict on the box's filter. Not changed: a profile update reconciles the box's filter to the profile by
+  name, so a call the host owner denied directly (UpdateSyscalls) and the profile allows is re-allowed on the way:
+  the labels describe the PROFILE's change (tighten), and that filter loosening is asked as OpSyscallsLoosen, so a
+  session's update there fails closed without a grant.
 - **Explain**: one `ProfileRecord` per decision or refusal (dimension, item, verdict, deciding layer + source +
   kind + reason, Was/WasBy, Ignored, Field, Requires, Patch + PatchLoosens, Fix, Loosen, Op, Sentence). Patches: a
   profile denial → add a project layer allowing it (loosens); a project's deny → remove it; nothing for a host's,
@@ -2358,9 +2430,9 @@ docs/isolation-profiles.md; revisions: docs/isolation-profiles-changelog.md.
   limits.cgroup required; "this host only" holds by resolving at the host agent that starts the box (a fleet member
   resolves against its own probes); secure denies writable named mounts in both filesystem and caches;
   `Spec.Cgroup` cannot meet a required cap.
-- **Not in it.** Fleet's sessionHost does not forward host.profile yet; a grant's syscall argument rules are not
-  undone at expiry (only calls by name). A grant that reached the box through UpdateProfile or the Spec re-tightens
-  at its Expires (a timer, §21); one that did not (a handover's successor) at the box's next exec.
+- **Not in it.** Fleet's sessionHost does not forward host.profile yet. A grant that reached the box through
+  UpdateProfile or the Spec re-tightens at its Expires (a timer, §21; argument rules included); one that did not (a
+  handover's successor) at the box's next exec.
 
 ## 21. Trust integration (as built; Carl, 2026-12-13: "Everything in v0.50")
 
@@ -2385,7 +2457,7 @@ profilelayer.go, host.go, trust/{types,sign,agent,authority}.go. Consumer doc: d
   `InstallStep.Matches`, `InstallStepsFor(table, distro, KindMissing)`. UpdateProfile now judges the update once
   (`judgeProfileUpdate`), asks each loosened op (limits, secrets, syscalls, in that order) with the update, and
   takes an approver's `Layers` only when `approvedWithin` holds: no item and no system call allowed that the ask did
-  not allow, every grant layer among them honoured. Its syscall step is not asked again (`withProfileAuthorized`).
+  not allow (by call AND argument rule: `syscallChanges`, §20 Direction), every grant layer among them honoured. Its syscall step is not asked again (`withProfileAuthorized`).
   UpdateSyscalls takes `Decision.Syscalls` only when `syscallsWithin` holds.
 - **Grants (Carl's (d)).** `Integration.Authorize`, for OpRaiseLimits / OpSecretsLoosen / OpSyscallsLoosen with
   Access.Profile or Access.Syscalls, Sideways: maps the ask to `trust.Change`s (diff.go: an allow list is Subset,

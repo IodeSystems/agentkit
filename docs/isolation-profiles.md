@@ -65,6 +65,14 @@ syscalls dimension uses the filter's own `SyscallSet`. The entry types are class
 An entry in the wrong part is refused, and so is an allow of something the profile already allows. A deny of
 something the profile already denies is a **pin**: it holds against any other layer's allow.
 
+For syscalls, the part is decided against the profile's **preset** alone, never against the box's other layers or
+its updates. Use `Override` for a call the preset names (balanced's `bpf`) and `Add` for one it leaves to its
+default (every call under `open`, which names none). So a deny of `getppid` under `open` is an `Add`, even when
+another layer has decided `getppid`. An `Override` deny never loosens anything. A deny of a call the preset already
+denies the same way is a pin, as for every other item: it takes back a grant's or another layer's allow of that
+call. The wrong part is refused, and the error names the preset's decision and the right part
+(`override.syscalls` or `add.syscalls`).
+
 | Source | Who | Rules |
 |---|---|---|
 | `host` | `HostPolicy.Profiles[name]` | The ceiling: its denials hold against every other source. It may also loosen the profile, its locks included. |
@@ -138,8 +146,49 @@ The rules do not depend on layer order:
   - The host owner's own call passes. Anyone else's call is Sideways to the Authorizer, asked with the update
     (`Access.Profile`), which is where a trust grant can approve it (isolation/trustisolation, docs/trust.md). An
     Allow may answer with other layers (`Decision.Layers`: a narrowed approval as grant layers); the host takes them
-    only when they allow nothing the update did not ask and every grant among them is honoured.
+    only when they allow nothing the update did not ask (an item, a call, or an argument rule on one) and every
+    grant among them is honoured.
   - A tightening needs only the box.
+  - An update changes layers only. It never changes the profile's name or revision.
+
+### Which way an update moves the box
+
+The Authorizer is asked `box.profile` after the new profile is resolved, so the Access says which way each
+dimension moves. `TargetLabels` has the box's labels, plus:
+
+| Label | Value |
+|---|---|
+| `profile.<dim>` | `tighten`, `loosen` or `same`, for every dimension (kinds, network, filesystem, caches, syscalls, limits, accept, gpus, secrets) |
+| `profile.<dim>.<item>` | `tighten` or `loosen`, for each item that changes. For syscalls the item is the call's name, and covers its argument rules too. |
+
+A dimension is `loosen` when any of its items loosens. An errno change between two denials is a `tighten`. The box's
+own labels under `profile.` are dropped first, so whoever acquired the box cannot answer the question in advance.
+
+A caller sideways to the box is asked `box.sideways` first, before anything is resolved, as before. The per-dimension
+ops (`OpSyscallsLoosen`, `OpRaiseLimits`, `OpSecretsLoosen`) are still asked after `box.profile`, so allowing
+`box.profile` alone never allows a loosening. Each of those asks carries the same direction labels, with the
+update in `Access.Profile`. `OpSyscallsLoosen` is asked even when the box's filter already allows
+the call, because later resolutions start from the profile.
+
+For example, this rule lets a session tighten its own box and nothing else:
+
+```go
+func authorize(ctx context.Context, a isolation.Access) (isolation.Decision, error) {
+	if a.Op == "box.profile" && !a.Sideways {
+		for k, v := range a.TargetLabels {
+			if strings.HasPrefix(k, "profile.") && v == "loosen" {
+				return isolation.Decision{Verdict: isolation.Deny, Reason: "a session tightens its own box only"}, nil
+			}
+		}
+		return isolation.Decision{Verdict: isolation.Allow}, nil
+	}
+	// ... the host's other rules
+}
+```
+
+An update reconciles the box's filter with the profile, call by call. If the host owner denied a call directly
+(`UpdateSyscalls`) that the profile allows, the update allows it again. That is asked as `OpSyscallsLoosen`, even
+though the labels say `tighten` (they describe the profile's change, not the filter's).
 
 ## Safe readings
 
@@ -177,7 +226,6 @@ Some table cells were ambiguous for a driver. For each, the stricter reading was
 ## Not built yet
 
 - The fleet's session host does not yet forward `host.profile`.
-- When a grant expires, its syscall argument rules are not undone: only its calls by name are.
 - A grant that reached a box through `UpdateProfile` or the Spec is dropped at its `Expires` (a timer tightens the
-  box's filter then, event `box.grant-expired`); one that reached it another way (a handover's successor) at the
-  box's next exec.
+  box's filter then, its argument rules included, event `box.grant-expired`); one that reached it another way (a
+  handover's successor) at the box's next exec.

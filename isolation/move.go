@@ -812,13 +812,19 @@ func (h *LocalHost) moveLoosenings(ctx context.Context, a, b *localBox) ([]MoveL
 			if err != nil {
 				return nil, nil, err
 			}
-			delta, err := syscallDelta(ap, br, false)
+			ar, _, err := ap.resolve()
 			if err != nil {
 				return nil, nil, err
 			}
+			// By call, its base verdict and its argument rules both
+			// (syscallChanges): a rule B allows where A's denied (secure's
+			// CLONE_NEWUSER overridden) is a loosening too, not only a call
+			// allowed by name.
 			var allowed []string
-			for _, l := range delta {
-				allowed = append(append(allowed, l.Override.Allow...), l.Add.Allow...)
+			for n, dir := range syscallChanges(ar, br) {
+				if dir == dirLoosen {
+					allowed = append(allowed, n)
+				}
 			}
 			if len(allowed) > 0 {
 				sort.Strings(allowed)
@@ -851,10 +857,12 @@ func (h *LocalHost) moveLoosenings(ctx context.Context, a, b *localBox) ([]MoveL
 				continue
 			}
 			for _, it := range profileItems[dim] {
-				if pa.st.items[dim][it].Verdict != verdictDeny {
-					continue
+				// No profile on B denies nothing: every item is allowed there.
+				to := verdictAllow
+				if pb != nil {
+					to = pb.st.items[dim][it].Verdict
 				}
-				if pb != nil && pb.st.items[dim][it].Verdict != verdictAllow {
+				if itemDirection(dim, it, pa.st.items[dim][it].Verdict, to) != dirLoosen {
 					continue
 				}
 				op := liveOps[dim]
