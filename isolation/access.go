@@ -357,9 +357,10 @@ type Event struct {
 	// "mcp.auth-needed" and "mcp.auth-done" (MCPAuth), "net.dns-deny"
 	// (DNS: a name the box's resolver refused, rate-limited per name),
 	// "box.grant-expired" (a profile grant layer's Expires: the box's
-	// filter tightened again; Denied when it could not be) and
+	// filter tightened again; Denied when it could not be),
 	// "box.syscalls-expired" (an UpdateSyscalls approval's Decision.Until:
-	// Target the calls denied again).
+	// Target the calls denied again) and "net.broker" (Broker: one call
+	// through the egress broker).
 	Kind   string  `json:"kind"`
 	Access *Access `json:"access,omitempty"`
 	Denied string  `json:"denied,omitempty"`
@@ -394,6 +395,9 @@ type Event struct {
 	// Profile is a box.acquire's or box.profile's isolation profile:
 	// name, revision and content hash (profile.go).
 	Profile *ProfileStamp `json:"profile,omitempty"`
+	// Broker is a net.broker event's subject (broker.go): one call
+	// through the egress broker, never a credential.
+	Broker *BrokerCall `json:"broker,omitempty"`
 }
 
 // Conn is a proxied connection: a net.Conn whose addresses are the box

@@ -2446,3 +2446,58 @@ profilelayer.go, host.go, trust/{types,sign,agent,authority}.go. Consumer doc: d
   nested isolation-provider-trust module, and moving a workspace into a new box are their own items. The default
   InstallSteps rows are `sudo apt-get install -y …` (they said `sudo apt install` without `-y`, which asks and
   aborts under `trust exec`, stdin /dev/null). The timers are not stopped at release (they find the box gone).
+
+Trust's design (iodesystems/trust's agentkit draft; plan/trust-api-draft.md) is §21: §20 is isolation profiles,
+which it builds on (its grant layer is §20's `SourceGrant`).
+
+### 21c. The egress broker (as built; Carl, 2026-12-13: "the box talks to an in-box broker endpoint and the host makes the upstream TLS call with the permit attached; no MITM CA")
+
+**Files.** isolation/broker.go holds the mechanism, isolation/brokerhost.go the LocalHost's side. The doc is
+docs/isolation-broker.md. Hunks elsewhere:
+- `Spec.Broker` (isolation.go);
+- `LocalHostConfig.Broker`, plus Acquire and release (host.go);
+- `Event.Broker` (access.go);
+- the bwrap hosts line (bwrap.go, hostsfile.go);
+- Command's refusal (command.go).
+
+**API.**
+- `NewBroker(BrokerConfig{Routes, Port, MaxConcurrent, Rate, Burst, Transport, OnEvent, Clock}) → *Broker`, with
+  `.Routes()`, `.Check(names)`, `.Port()`, `.URL()` and `.Attach(BrokerBox{ID, Owner, Labels, Routes, Record}) → *BrokerBinding`
+  (`.Dial(ctx) net.Conn`, `.Close()`).
+- `BrokerRoute{Name; Upstream "https://host[:port][/base]"; Methods; Paths; Headers; Permit; Authorize func(ctx,
+  BrokerRequest) (http.Header, error); KeepSetCookie; MaxRequestBody; MaxResponseBody; Timeout; FirstByteTimeout;
+  StallTimeout}`.
+- `BrokerRequest{Box, Owner, Labels, Route, Aud, Method, Path, Query}`: Aud and Path are a `trust.PermitAsk`'s.
+- `BrokerCall` (Event kind `net.broker`).
+- Constants: `BrokerHostname` "broker.isolation", `DefaultBrokerPort` 4480, `BrokerEnv` "ISOLATION_BROKER",
+  `BrokerPermitHeader` "Trust-Permit".
+- A trust-backed Authorize (`Trust.Permit` for a permit route, `Trust.Secret` for a static credential) belongs to
+  the trust glue package. isolation imports neither. broker_trust_test.go shows the permit flow against an
+  in-process `trust.Authority`.
+
+**Mechanism.**
+- The box agent listens at 127.0.0.1:<port> in the box's own network namespace (`Scope.Expose`), and each
+  connection is ferried over the box's agent link to that box's binding.
+- So identity comes from the transport (never a header), the broker is reachable in none, egress, domain rules and
+  full alike (lo is always accepted), and no other box or LAN host can reach it: there is no host listener at all.
+- bwrap is measured end to end; docker and lima take the same path but are not measured. host, landlock and
+  Command are refused.
+- Acquire checks the route names, kind and broker before the box starts, sets `$ISOLATION_BROKER` on what starts,
+  and attaches after the box is registered (a failure releases the box). Release closes the binding first.
+
+**Checks.**
+- Requests: origin form only (absolute form, `*`, CONNECT and Upgrade refused; Host never read); the path by
+  NormalizePath's rules (a copy, held to trust's by a test), the route name exact, the rest under a route path.
+- Headers: the box's credential, routing, hop-by-hop, override and Accept-Encoding headers are dropped, along with
+  every header the route adds. Authorize may set only the route's Headers (plus Trust-Permit on a Permit route,
+  where it is required).
+- Responses: Set-Cookie is dropped unless the route keeps it; headers and body are masked with the values
+  Authorize returned; an encoding the mask cannot read is refused; no redirect is followed.
+- Bounds: body caps (413; 502 or a cut response), a whole-call timeout, first-byte and per-read stall watchdogs,
+  and per-box concurrency and token-bucket rate (429).
+- Records: an Event per call, refusals included, into the box's record and OnEvent.
+
+**Not in it.**
+- A handover's thaw does not re-register the box's expose, so the broker is lost until the box is re-acquired.
+- `net.broker` as a guarantee or profile item waits for the next profile revision, since v0.50's hashes are frozen.
+- Docker and lima are unmeasured, there are no per-route rate limits, and routes do not come from HostPolicy.

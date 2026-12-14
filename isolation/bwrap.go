@@ -642,7 +642,7 @@ func (d bwrapDriver) prepareWith(spec Spec, ex ExecSpec, agent string, o bwrapNe
 	unlock := func() { lock.Close() }
 	if h.hosts != "" {
 		// The name bwrapArgv's --hostname gives the box.
-		if err := writeBoxHosts(filepath.Join(scratch, "hosts"), h.hostname); err != nil {
+		if err := writeBoxHosts(filepath.Join(scratch, "hosts"), h.hostname, len(spec.Broker) > 0); err != nil {
 			_ = os.RemoveAll(scratch)
 			unlock()
 			return nil, &UnavailableError{Kind: KindBwrap, Reason: "cannot write the box's hosts file", Err: err}

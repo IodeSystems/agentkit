@@ -157,6 +157,14 @@ measured each). The design doc's §19 is the same list.
   see it. A failed Static recreate taints the machine (`Via`
   `recreate-failed`) and keeps its tenants; a Manager that dies mid-recreate
   leaves that taint, for a person to clear.
+- **The egress broker** (`Spec.Broker`, docs/isolation-broker.md) keeps a
+  credential out of the box, but the box can still use the route for
+  anything its methods and paths allow. Masking its answers catches an
+  echoed credential, not intent.
+
+  A permit binds the method and path only, never the query or the body.
+  Paths are matched as bytes, so case is significant. A box handed over to a
+  new host process loses its broker until it is re-acquired.
 
 ## Masking
 
