@@ -269,6 +269,9 @@ func (b *localBox) setLimits(ctx context.Context, asked Limits) (err error) {
 	if err := b.keepsClaims(next); err != nil {
 		return err
 	}
+	if err := b.profileLimits(next); err != nil {
+		return err
+	}
 	if err := b.st.SetLimits(asked); err != nil {
 		return err
 	}

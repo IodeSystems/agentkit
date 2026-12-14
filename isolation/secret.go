@@ -441,8 +441,15 @@ func (h *LocalHost) execSecrets(ctx context.Context, t secretTarget, ex ExecSpec
 // Exec resolves the exec's SecretRefs here, at the host agent, and sends
 // on only values (secret.go).
 func (x *boxHandle) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
-	spec, err := x.b.h.execSecrets(ctx, x.b.secretTarget(""), spec)
+	pa, err := x.b.profileExec(ctx, &spec)
 	if err != nil {
+		return nil, err
+	}
+	spec, err = x.b.h.execSecrets(ctx, x.b.secretTarget(""), spec)
+	if err != nil {
+		return nil, err
+	}
+	if err := profileArgv(pa, spec); err != nil {
 		return nil, err
 	}
 	return x.b.flushOnWait(x.RemoteScope.Exec(ctx, spec))
@@ -450,8 +457,15 @@ func (x *boxHandle) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 
 // Exec resolves the exec's SecretRefs at the host agent, as the box's.
 func (w *hostWorkspace) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
-	spec, err := w.b.h.execSecrets(ctx, w.b.secretTarget(w.spec.Name), spec)
+	pa, err := w.b.profileExec(ctx, &spec)
 	if err != nil {
+		return nil, err
+	}
+	spec, err = w.b.h.execSecrets(ctx, w.b.secretTarget(w.spec.Name), spec)
+	if err != nil {
+		return nil, err
+	}
+	if err := profileArgv(pa, spec); err != nil {
 		return nil, err
 	}
 	return w.b.flushOnWait(w.RemoteScope.Exec(ctx, spec))

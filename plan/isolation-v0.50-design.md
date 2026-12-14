@@ -2282,3 +2282,82 @@ is the same list for callers.
 - **Fleet members' "probed" claims are self-reported:** a member's probe is measured on the member, by the member's
   own agent; the manager has the member's word (and its enrollment's Attestor, where there is one), not its own
   measurement.
+
+## 20. Isolation profiles (as built; Carl, 2026-12-13: "they are basically isolation profiles - that can have their policies adjusted")
+
+open, loose, balanced, secure and paranoid are graded settings of EVERY dimension of a box, not only its syscall
+filter. Off unless named: a Spec with no `Profile` behaves exactly as before (no rewrite, no check, the golden argv
+tests byte-identical). Files: isolation/profile.go (the tables, revisions, hashes), profilelayer.go (layers, sources,
+the rules, the composed filter), profileexplain.go (uses, the spec layer, records, Explain), profilehost.go (the
+LocalHost's side: pick rules, unmet errors, exec, limits, apply, live updates). Small hunks in access.go, command.go,
+exec.go, guarantee.go, host.go, hostwire.go, isolation.go, limits.go, policy.go, secret.go. Consumer doc:
+docs/isolation-profiles.md; revisions: docs/isolation-profiles-changelog.md.
+
+- **API.** `Spec.Profile *ProfileSpec{Name ("balanced", "secure@v0.50"); Layers []ProfileLayer; Reason}`;
+  `ProfileLayer{Source; Name; Layer[ProfileSet]; Grant *ProfileGrant}` (layer.go's generic `Layer[T]`, the template
+  §18 set); `ProfileSet{Kinds, Network, Filesystem, Caches, Limits, Accept, GPUs, Secrets ProfileItems{Allow, Deny};
+  Syscalls SyscallSet}`; `ProfileGrant{ID, Scope ("box:<id>" | "label:k=v"), Expires, Diff}`. `LayerSource`: host,
+  grant, user, project, spec (automatic), exec. `HostPolicy.Profiles map[name][]ProfileLayer` (the host ceiling),
+  `.TrustedProjects []string` (ProfileLayer.Hash), `.VerifyGrant`. `ExecSpec.Profile []ProfileLayer` (tightening).
+  `ParseProfileRef`, `LookupProfile → ProfileStamp{Name, Revision, Hash}`, `ProfileRevisions()`, `ProfileRevision =
+  "v0.50"`, `ParseProfileSpec` (strict). `ExplainProfile(spec, ProfileOptions, ...ProfileAsk) → ProfileExplanation`
+  (`.JSON()`, `.Text()`), `LocalHost.ExplainBox`. `Resolution.Profile`, `BoxInfo.Profile` (`*ProfileResolved`: stamp,
+  Effective hash, Settings per dimension with basis, Records), `Event.Profile` (box.acquire, box.profile).
+  `*ProfileRefusedError` (ErrDenied, records), `*ProfileUnmetError{Dimension, Item, Missing}` (ErrUnavailable).
+  `LocalHost.UpdateProfile` / `RemoteHost.UpdateProfile` (wire "host.profile"), `OpSecretsLoosen`.
+- **The table** is profile.go's, as data, each entry with its reason (Explain prints it). Per dimension the items
+  are what a Spec field asks for (network: full, egress, host-ports, domain-rules; caches: shared-rw, owner-rw,
+  shared-ro; limits: an unset memory_max, pids, cpu_weight, memory_high, an unbounded scratch_max, over-tight;
+  gpus: gpu, gpu-profiling; secrets: env, file; kinds: the kind names; accept: declared, attested), or a property
+  whose denial is a guarantee required (filesystem host-data → fs.hide-host-data, git-writable → fs.git-ro;
+  limits unmeasured → limits.cgroup; the filter in enforce → proc.syscalls). Graded: every dimension of a stronger
+  profile denies every item a weaker one does (`TestEachDimensionOfAStrongerProfileDeniesEveryItemAWeakerOneDenies`).
+- **Versioning.** `name@vX.Y`; a bare name is `ProfileRevision`. A revision's hash is 16 hex of sha256 of its tables
+  and the syscall preset of the same name. Released revisions are frozen (`TestProfileRevisionHashesAreStable` pins
+  v0.50's); a change is a new revision in the changelog (`TestTheChangelogListsEveryRevisionAndHash`).
+- **Layers and the rules** (order-free): classification Override/Add is against the PROFILE, never another layer.
+  (1) a deny from any source stands, and a deny of what the profile denies is a pin; (2) an allow loosens only the
+  profile's denial: a layer's deny is a ceiling, the host's for every source; (3) a reason is required only for a
+  loosening; (4) a profile lock (secure's gpu-profiling) is loosened by the host layer only; (5) never-negotiables
+  are refused in any allow. Ranks host > grant > user > project > spec > exec name the deciding layer. A project
+  layer's loosening is IGNORED (and recorded, with its content hash) unless the host trusts that hash; its tightening
+  applies. A grant is honoured only with a verifier, in scope, before Expires, and when its Diff is the layer's
+  DiffHash. The spec layer: an explicit Spec field asking for a profile-denied item is allowed with
+  `Spec.Profile.Reason`, refused without; it never passes a layer's deny or a lock. An exec layer only tightens.
+- **Syscalls** compose: the profile's preset (or the Spec's own, when stronger; weaker or observe are the spec
+  layer's loosening), then each layer's SyscallSet by rank, each entry re-classified against what the layers before
+  it left, under the same rules (`composeSyscalls`). The result is Spec.Syscalls, Check'ed; the Spec's own filter is
+  kept in `Spec.Profile.AskedSyscalls` (`Composed`), so a re-resolution starts from the ask.
+- **At the host** (Resolve, Acquire, after the Filter, before the pick): refusals are a `*ProfileRefusedError`
+  (a missing required cap names the field: "Spec.Limits.MemoryMax"); the Spec is rewritten (default Network, the
+  composed filter, Require, Accept, paranoid's VM-first Providers) on the record and on what starts; the pick sees
+  only allowed kinds (`filterKinds`); an unmet profile is `*ProfileUnmetError` naming kinds (no allowed kind
+  available: their install tokens), syscalls (no allowed kind takes a filter) or the dimension of a required
+  guarantee the pick lacks. Never a downgrade.
+- **Live.** Each exec: an expired grant's syscall loosening undone by a tightening UpdateSyscalls; the exec's own
+  layers; its secrets against the box's secrets dimension; no secret value (≥ 6 bytes) of the exec in its argv.
+  SetLimits keeps paranoid's tight bounds. Release under a profile drops .git entries, links out of the tree or into
+  a .git, and .git deletions before the engine's Apply sees them (events "box.apply-refused"). `UpdateProfile`
+  appends layers: a change to a fixed dimension (kinds, network, filesystem, caches, accept, gpus) is refused
+  (ErrNotImplemented, naming it); syscalls go through UpdateSyscalls (its OpSyscallsLoosen and measurement); a
+  loosening of limits is OpRaiseLimits, of secrets OpSecretsLoosen; the host owner passes, anyone else is Sideways.
+- **Explain**: one `ProfileRecord` per decision or refusal (dimension, item, verdict, deciding layer + source +
+  kind + reason, Was/WasBy, Ignored, Field, Requires, Patch + PatchLoosens, Fix, Loosen, Op, Sentence). Patches: a
+  profile denial → add a project layer allowing it (loosens); a project's deny → remove it; nothing for a host's,
+  a user's, a lock or a never-negotiable. Sorted by dimension, item, rank; at most 256 records and 200 bytes a
+  field (Truncated counts the cut); a named mount is named, never its path.
+- **Safe readings** (cells ambiguous for a driver), listed in docs/isolation-profiles.md: paranoid without lima is
+  unavailable (kinds), not bwrap; paranoid's "removed after first read" is not built, so paranoid denies file
+  secrets too; open's host kind cannot carry the never-negotiable ABI block, so a profiled box there is unavailable
+  (syscalls); loose = balanced on network differs by host-ports; paranoid's "allowlist only" denies domain rules;
+  secure's "no profiling" is a host-owner lock; paranoid's "tight, measured" is memory_max ≤ 8 GiB, pids ≤ 1024 and
+  limits.cgroup required; "this host only" holds by resolving at the host agent that starts the box (a fleet member
+  resolves against its own probes); secure denies writable named mounts in both filesystem and caches;
+  `Spec.Cgroup` cannot meet a required cap.
+- **Not in it.** Fleet's sessionHost does not forward host.profile yet; a grant's syscall argument rules are not
+  undone at expiry (only calls by name); a live grant expiry re-tightens at the box's next exec, not at the instant.
+
+## 21. Trust integration
+
+Trust's design (iodesystems/trust's agentkit draft; plan/trust-api-draft.md) is §21: §20 is isolation profiles,
+which it builds on (its grant layer is §20's `SourceGrant`).

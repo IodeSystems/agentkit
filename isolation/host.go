@@ -596,6 +596,10 @@ func (h *LocalHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) 
 	if err != nil {
 		return Resolution{}, err
 	}
+	filtered, box, prof, err := h.applySpecProfile(filtered, box, hr)
+	if err != nil {
+		return Resolution{}, err
+	}
 	if err := h.disk.refuseOverlap(filtered); err != nil {
 		return Resolution{}, err
 	}
@@ -603,6 +607,9 @@ func (h *LocalHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) 
 		return Resolution{}, err
 	}
 	res, _, err := pick(box, hr)
+	if err == nil && prof != nil {
+		res.Profile = prof.resolved
+	}
 	return res, err
 }
 
@@ -663,6 +670,11 @@ func cloneForFilter(s Spec) Spec {
 		s.Resources[i].Params = maps.Clone(s.Resources[i].Params)
 	}
 	s.SecretRefs = slices.Clone(s.SecretRefs)
+	if s.Profile != nil {
+		p := *s.Profile
+		p.Layers = slices.Clone(p.Layers)
+		s.Profile = &p
+	}
 	if s.Labels != nil {
 		l := make(map[string]string, len(s.Labels))
 		for k, v := range s.Labels {
@@ -729,6 +741,12 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	// The owner's policy: spec becomes the Filter's rewrite (the box's
 	// record), bound the same with its named mounts as binds (what starts).
 	spec, bound, hr, err := h.applyPolicy(ctx, who, spec, true)
+	if err != nil {
+		return nil, Resolution{}, err
+	}
+	// The profile (profilehost.go): after the owner's Filter, before the
+	// pick, on the record and on what starts alike.
+	spec, bound, prof, err := h.applySpecProfile(spec, bound, hr)
 	if err != nil {
 		return nil, Resolution{}, err
 	}
@@ -946,7 +964,13 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	}
 	h.boxes[id] = b
 	h.mu.Unlock()
-	h.event(Event{Kind: "box.acquire", Access: &Access{Who: who, Op: OpAcquire, Box: id}})
+	acq := Event{Kind: "box.acquire", Access: &Access{Who: who, Op: OpAcquire, Box: id}}
+	if prof != nil {
+		res.Profile = prof.resolved
+		st := prof.st.stamp
+		acq.Profile = &st
+	}
+	h.event(acq)
 	// The runtime resources, in Spec order, before the box is handed out
 	// (so before its Main): all or none, the box with them.
 	if err := h.acquireSpecRuntime(ctx, b); err != nil {
@@ -1054,7 +1078,7 @@ func (b *localBox) info() BoxInfo {
 	u, _ := b.st.Usage()
 	u.WallMS = time.Since(b.created).Milliseconds()
 	return BoxInfo{ID: b.id, Spec: b.spec.Redacted(), Provided: b.pv, Owner: b.owner, Created: b.created, Attached: attached, Usage: u, Workspaces: nws,
-		Reattach: b.spec.Reattach, TreeResolved: b.treeResolved, Hostname: b.hostname, GPUs: slices.Clone(b.gpus), Limits: b.curLimits()}
+		Reattach: b.spec.Reattach, TreeResolved: b.treeResolved, Hostname: b.hostname, GPUs: slices.Clone(b.gpus), Limits: b.curLimits(), Profile: b.profileInfo()}
 }
 
 // Open is a new handle on a live box; it stops the orphan timer.
@@ -1221,8 +1245,20 @@ func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts 
 		if spool == "" {
 			spool = h.scratchRoot
 		}
+		apply := opts.Apply
+		var applyRefused []RefusedChange
+		if b.spec.Profile != nil {
+			// The never-negotiable apply rules, whatever the engine's own
+			// Apply does (profilehost.go).
+			apply = profileApply(opts.Apply, spool, &applyRefused)
+		}
+		defer func() {
+			for _, r := range applyRefused {
+				h.event(Event{Kind: "box.apply-refused", Access: &Access{Box: b.id, Target: r.Path}, Denied: r.Why})
+			}
+		}()
 		for _, ref := range refs {
-			read, err := applyChanges(ctx, b.scope, ref, spool, opts.Apply)
+			read, err := applyChanges(ctx, b.scope, ref, spool, apply)
 			switch {
 			case err == nil:
 			case !read:

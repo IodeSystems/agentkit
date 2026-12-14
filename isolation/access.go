@@ -162,6 +162,13 @@ const (
 	// grant, and a fleet member's Ceiling is asked it. Never above the
 	// host's HostPolicy.MaxLimits, whoever asks.
 	OpRaiseLimits = "box.raise-limits"
+	// OpSecretsLoosen: a Host.UpdateProfile that loosens a live box's
+	// secrets dimension (an environment secret where its profile allowed
+	// files only), Box and Target the box. The owner is never asked;
+	// anyone else is Sideways. The profile's other live dimensions reuse
+	// OpSyscallsLoosen and OpRaiseLimits; the rest are fixed at Acquire
+	// (profileexplain.go: liveOps).
+	OpSecretsLoosen = "box.secrets-loosen"
 )
 
 // Verdict is an Authorizer's answer.
@@ -335,6 +342,9 @@ type Event struct {
 	// event's subject (seccomp.go): the call, the process, its exec, how
 	// often.
 	Syscall *SyscallEvent `json:"syscall,omitempty"`
+	// Profile is a box.acquire's or box.profile's isolation profile:
+	// name, revision and content hash (profile.go).
+	Profile *ProfileStamp `json:"profile,omitempty"`
 }
 
 // Conn is a proxied connection: a net.Conn whose addresses are the box

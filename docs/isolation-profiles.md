@@ -1,0 +1,169 @@
+# Isolation profiles
+
+A box can name one of five isolation profiles: `open`, `loose`, `balanced`, `secure` or `paranoid`. A profile is
+a graded setting of every dimension of the box:
+
+- the kinds that may run it;
+- its network, file system and caches;
+- its system-call filter and its limits;
+- which provenance of a guarantee counts;
+- its GPUs and its secrets.
+
+Each stronger profile denies everything a weaker one denies, dimension by dimension. Layers adjust a profile per
+box, and every decision can be explained as data. The design is §20 of plan/isolation-v0.50-design.md, and the
+revisions are listed in docs/isolation-profiles-changelog.md.
+
+A Spec that names no profile behaves exactly as it did before profiles existed.
+
+```go
+spec := isolation.Spec{
+	Tree:   dir,
+	Limits: isolation.Limits{MemoryMax: 4 << 30, Pids: 512, CPUWeight: 100},
+	Profile: &isolation.ProfileSpec{
+		Name:   "balanced",         // or "balanced@v0.50": pinned to a revision
+		Layers: layersFromConfig,   // user, project and grant layers
+		Reason: "the recipe serves its model on the LAN", // the Spec's own loosening, if any
+	},
+	Network: isolation.NetFull, // past balanced's ceiling: allowed because Reason says why
+}
+box, res, err := host.Acquire(ctx, spec)
+// res.Profile and the BoxInfo's Profile carry "balanced", "v0.50", the hash and each dimension's setting.
+```
+
+## The table (revision v0.50)
+
+| Dimension | open | loose | balanced | secure | paranoid |
+|---|---|---|---|---|---|
+| kinds | any, the host kind included | any box kind, never host | bwrap, docker-rootless, lima | as balanced | lima; bwrap only by an addition |
+| network (default) | egress | egress | egress | none | none |
+| network denies | nothing | full | full, host-ports | + egress | + domain-rules |
+| filesystem | as asked | host data hidden | + fs.git-ro | + no writable mount outside the tree | + no writable tree (`Spec.Tree`): writes come back through Apply |
+| caches | shared read-write | shared read-write | no read-write host cache bind | + no writable named mount | none |
+| syscalls | open | loose | balanced | secure | paranoid |
+| limits | none required | the host's defaults | memory_max, pids, cpu_weight required | + memory_high and a scratch bound | + memory_max ≤ 8 GiB, pids ≤ 1024, limits.cgroup measured |
+| accept | probed, declared, attested | as open | probed only | probed only | probed, by the host that runs the box |
+| GPUs | allowed, with profiling | as open | allowed; profiling denied | allowed; profiling only by the host owner | denied |
+| secrets | env or files | env or files | env or files | files only | none |
+
+These rules bind every profiled box, `open` included, and no layer can loosen them:
+
+- no `.git` entry, `.git` deletion or link out of the tree (or into a `.git`) reaches the host through a Release's
+  Apply, whatever the engine's `ApplyOptions` say;
+- no call from a non-native syscall ABI;
+- no secret value in an exec's argv.
+
+Explain reports each of these as "never allowed", with no patch.
+
+## Layers
+
+A layer is a reason plus `Override` and `Add` entries. Each entry allows or denies items of a dimension, and the
+syscalls dimension uses the filter's own `SyscallSet`. The entry types are classified against the **profile**:
+
+- An `Override` changes what the profile decided with an entry.
+- An `Add` decides what the profile left to its default.
+
+An entry in the wrong part is refused, and so is an allow of something the profile already allows. A deny of
+something the profile already denies is a **pin**: it holds against any other layer's allow.
+
+| Source | Who | Rules |
+|---|---|---|
+| `host` | `HostPolicy.Profiles[name]` | The ceiling: its denials hold against every other source. It may also loosen the profile, its locks included. |
+| `grant` | A trust approval, in `Spec.Profile.Layers` or an update | Honoured only when `HostPolicy.VerifyGrant` accepts it, the box is in its `Scope`, the grant is before `Expires`, and `Diff` equals the layer's `DiffHash()`. |
+| `user` | The person's config | Trusted. |
+| `project` | A file in the repository | **Untrusted.** Its loosening is ignored, and reported as ignored with its content hash, unless that hash is in `HostPolicy.TrustedProjects` (`ProfileLayer.Hash()`). Its tightening always applies. |
+| `spec` | Automatic | When a Spec field (`Network`, `GPUProfiling`, a `SecretRef`'s `Env`, a weaker `Syscalls`, `observe`) asks for something the profile denies, this layer allows it if `Spec.Profile.Reason` is set. Otherwise the Spec is refused. |
+| `exec` | `ExecSpec.Profile` | Tightens only, and only syscalls and secrets. |
+
+The rules do not depend on layer order:
+
+1. A deny from any source stands.
+2. An allow loosens only something the profile itself denies. If any layer denies an item, the item stays denied,
+   and the allow is reported as ignored, naming the layer that denies it.
+3. A reason is required only for a loosening.
+4. Secure locks GPU profiling, so only the host layer can loosen it there.
+
+## Refused, unmet, explained
+
+- **Refused.** If the Spec asks for something the profile denies and no layer allows it, the result is
+  `*ProfileRefusedError`, which wraps `ErrDenied`. A missing required cap names the field, for example
+  `Spec.Limits.MemoryMax`.
+- **Unmet.** If this host cannot meet the profile, the result is `*ProfileUnmetError`, which matches
+  `ErrUnavailable`:
+  - `Dimension` names what is missing: `kinds` (no allowed kind is available; `Missing` holds their install tokens,
+    such as `bin:limactl`), `syscalls` (no allowed kind takes a filter), or the dimension of a required guarantee
+    (`filesystem` for fs.git-ro, `limits` for limits.cgroup).
+  - The host never falls back to a weaker kind.
+- **Explained.** `ExplainProfile(spec, opts, asks...)` runs without a host. `LocalHost.ExplainBox(ctx, id, asks...)`
+  explains a live box. The result is one `ProfileRecord` per decision or refusal:
+  - the dimension, the item and the verdict;
+  - the deciding layer, its source, its kind and its reason;
+  - what the profile had decided (`Was`, `WasBy`) and, for an ignored entry, why (`Ignored`);
+  - the Spec field that asked (`Field`);
+  - the smallest project-file patch that would allow the item (`Patch`), and whether that patch loosens
+    (`PatchLoosens`);
+  - a fix that is not a loosening (`Fix`);
+  - who may loosen the item (`Loosen`) and the live owner op (`Op`);
+  - one stable sentence, for example `balanced denies bpf (preset); loosening needs the owner`.
+
+  `JSON()` is for validators and `Text()` is for people. Records are sorted and capped at 256, and each field is
+  capped at 200 bytes. The output names a named mount, never the host path behind it.
+
+  To check that a config does not loosen past what its owner allows, a validator can fail on any record with
+  `Verdict == "refused"`, or any record whose `Source` the validator does not accept with `PatchLoosens` set.
+
+## A live box
+
+- **Each exec:**
+  - Its secrets are checked against the box's secrets dimension.
+  - An exec whose argv contains one of its own secret values (6 bytes or longer) is refused.
+  - A grant that has expired since the box started is dropped: its syscall loosening is undone before the exec
+    runs.
+- **SetLimits** keeps paranoid's tight bounds.
+- **`UpdateProfile(ctx, box, ProfileUpdate{Layers})`** appends layers to the box's profile:
+  - A change to a dimension that is fixed at Acquire (kinds, network, filesystem, caches, accept or GPUs) is
+    refused, naming the dimension. A running box cannot change those, so acquire a new box instead.
+  - A syscalls change goes through `UpdateSyscalls`: a loosening is `OpSyscallsLoosen`, and the new filter is
+    measured.
+  - Loosening limits is `OpRaiseLimits`, and loosening secrets is `OpSecretsLoosen`.
+  - The host owner's own call passes. Anyone else's call is Sideways to the Authorizer, which is where a trust
+    grant can approve it.
+  - A tightening needs only the box.
+
+## Safe readings
+
+Some table cells were ambiguous for a driver. For each, the stricter reading was taken:
+
+- **paranoid on a host without lima** (every Linux host). lima is the only VM kind, so paranoid is unavailable there,
+  naming kinds and lima's install tokens. It does not fall back to bwrap or docker. A layer that adds
+  `kinds: bwrap` makes it available. With no Kind given, paranoid orders the allowed kinds VM first.
+- **paranoid's secrets: "files, removed after first read".** The box agent does not yet remove a secret file after
+  its first read. So paranoid denies file secrets as well as env secrets. An override that allows files gets files
+  that last for the box's life, and Explain says so.
+- **open's "any incl. host" vs the never-negotiable ABI block.** The block is a filter, and host, landlock and
+  seatbelt have no box agent to install one. A profiled box always has a filter, so on those kinds the profile is
+  unavailable, naming syscalls.
+- **loose vs balanced network** ("egress" vs "egress or allowlist"). Both allow egress and allowlists. balanced
+  also denies `HostPorts`, because the host's loopback services belong to the host.
+- **paranoid's "allowlist only"** means an address allowlist. Domain allow rules are denied: they filter names, and
+  every name that shares an address is admitted with it.
+- **secure's "no profiling"** is a lock: only the host owner's layer can loosen it. balanced's "by override" is an
+  ordinary override.
+- **paranoid's "tight, measured"** means memory_max ≤ 8 GiB and pids ≤ 1024 (a layer can raise these), plus
+  limits.cgroup Probed on the host that runs the box.
+- **"probed, this host only"** holds because the profile is resolved at the host agent that starts the box,
+  against that host's own probes. A fleet member resolves the profile itself.
+- **secure's "no writable shared mounts outside the tree"** is enforced in two dimensions. Filesystem denies any
+  writable mount outside the tree, and caches denies a writable named mount, so a writable named cache needs both
+  allowed.
+- **"read-only tree, writes via apply"** means `Spec.Tree` (bound read-write) is denied. Push the tree into the box
+  instead; its changes come back through Release's Apply, under the never-negotiable rules.
+- **`Spec.Cgroup`** (a cgroup owned by someone else) cannot meet a required cap, so it is refused under balanced and
+  above. The fix is `CgroupParent` with `Limits`.
+- **`loose`'s "defaults"** means the host's defaults (`ScratchMax`, `TmpfsMax`). No cap is filled in for you:
+  requiring one names the field and does not imply a value.
+
+## Not built yet
+
+- The fleet's session host does not yet forward `host.profile`.
+- When a grant expires, its syscall argument rules are not undone: only its calls by name are.
+- An expired grant is dropped at the box's next exec, not at the moment it expires.

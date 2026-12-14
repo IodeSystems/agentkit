@@ -237,6 +237,10 @@ type Resolution struct {
 	// Warnings are the Spec's legal-but-likely-unmeant rules (RuleWarnings:
 	// a wildcard over a zone where anyone can make a name). Never a refusal.
 	Warnings []string `json:"warnings,omitempty"`
+	// Profile is the Spec's isolation profile as resolved (Spec.Profile):
+	// name, revision, hash, each dimension's setting and basis, and the
+	// records of every layer entry and loosening.
+	Profile *ProfileResolved `json:"profile,omitempty"`
 }
 
 // UnmetError is Resolve's error when no available provider meets Require.

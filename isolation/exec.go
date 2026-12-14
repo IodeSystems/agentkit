@@ -129,6 +129,12 @@ type ExecSpec struct {
 	// over "open", enforced. Loosening a live box's filter is its owner's
 	// (Host.UpdateSyscalls, OpSyscallsLoosen).
 	Syscalls []SyscallLayer `json:"syscalls,omitempty"`
+	// Profile is this exec's own profile layers (Source exec) on its
+	// box's profile: TIGHTENING only (a loosening entry is refused with
+	// ErrDenied), and only of what an exec has: syscalls (joined to
+	// Syscalls) and secrets (this exec's env or file secrets refused).
+	// Refused on a box with no profile.
+	Profile []ProfileLayer `json:"profile,omitempty"`
 	// sysQuiet: the box's own canary (seccompagent.go): its denials are
 	// its Wait's, never the record's.
 	sysQuiet bool
