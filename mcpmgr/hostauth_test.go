@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -90,15 +91,28 @@ func corpResult(method string) any {
 // laptop does, applying MCPAuth.Headers to every request it sends and
 // reporting a 401 to the engine as an *UnauthorizedError — the only way the
 // engine can hear about one, holding no wire of its own.
+//
+// It RESOLVES its MCPAuth from the manager per request rather than holding a
+// copy, which is how a real host meets the seam: the credential functions are
+// registered under the host's name and looked up when a request needs them.
+// Handing the hook to the host directly would let RegisterMCPAuth do nothing
+// and every test here still pass.
 type laptopHost struct {
+	mgr  *mcpmgr.Manager
+	name string
 	url  string
-	auth mcpmgr.MCPAuth
 	hc   *http.Client
 }
 
 func (h *laptopHost) Reach(_ context.Context, cfg mcpmgr.MCPConfig) (mcpmgr.HostConn, error) {
 	h.url = cfg.URL
 	return &laptopConn{host: h}, nil
+}
+
+// auth is the hook registered for this host, resolved now.
+func (h *laptopHost) auth() mcpmgr.MCPAuth {
+	a, _ := h.mgr.MCPAuthFor(h.name)
+	return a
 }
 
 type laptopConn struct{ host *laptopHost }
@@ -115,12 +129,12 @@ func (c *laptopConn) Call(ctx context.Context, method string, params any) (json.
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if c.host.auth.Headers != nil {
-		hdr, err := c.host.auth.Headers(ctx)
+	if hdr := c.host.auth().Headers; hdr != nil {
+		h, err := hdr(ctx)
 		if err != nil {
 			return nil, err
 		}
-		for k, vs := range hdr {
+		for k, vs := range h {
 			for _, v := range vs {
 				req.Header.Add(k, v)
 			}
@@ -155,11 +169,20 @@ func bearer(tok string) func(*http.Request) bool {
 }
 
 // startCorpRouted starts one host-routed server through the owning host and
-// waits for discovery.
+// waits for discovery. The hook is registered under the host's name and the
+// host resolves it from there — nothing is handed to the host directly, so a
+// RegisterMCPAuth that stopped writing the map would fail every test here.
 func startCorpRouted(t *testing.T, m *mcpmgr.Manager, auth mcpmgr.MCPAuth, url string) {
 	t.Helper()
-	m.RegisterHost("laptop", &laptopHost{auth: auth, hc: &http.Client{}})
 	m.RegisterMCPAuth("laptop", auth)
+	startRouted(t, m, url)
+}
+
+// startRouted registers the owning host and starts the server, and registers NO
+// MCPAuth for it: a 401 then has nobody to refresh for it.
+func startRouted(t *testing.T, m *mcpmgr.Manager, url string) {
+	t.Helper()
+	m.RegisterHost("laptop", &laptopHost{mgr: m, name: "laptop", hc: &http.Client{}})
 	if err := m.StartServer(context.Background(), mcpmgr.MCPConfig{
 		ID: "corp-wiki", Name: "corp-wiki", Host: "laptop", URL: url,
 	}); err != nil {
@@ -340,5 +363,282 @@ func Test401RunsReauthAndPublishesMCPAuthNeededNamingServerAndHost(t *testing.T)
 	if srv.noTok.Load() == 0 || srv.withTok.Load() == 0 {
 		t.Errorf("server saw %d refused and %d authorized request(s), want one of each",
 			srv.noTok.Load(), srv.withTok.Load())
+	}
+}
+
+// TestConcurrent401sPublishOneNoticeAndRunReauthOnce — N tool calls in flight
+// together on one credential that expires under them. The local HTTP path has
+// always cost one refresh for N such requests (auth.go's gate: "N requests that
+// fail together on one expired token cause one refresh, not N"); the
+// host-routed path has to as well, because Reauth is the interactive one — a
+// browser opening N times, and a desk rendering N identical lines, is the bug.
+// Every call still gets its answer: the ones behind the episode retry on what
+// it obtained.
+func TestConcurrent401sPublishOneNoticeAndRunReauthOnce(t *testing.T) {
+	const n = 16
+
+	// Only the fresh token is accepted, so a request sent under the expired
+	// one is refused with the challenge.
+	srv := newCorpServer(bearer(freshToken))
+	defer srv.Close()
+
+	var mu sync.Mutex
+	var challenges []string
+	// The credential starts valid so the handshake and discovery go through;
+	// the test expires it before the N calls, and Reauth restores it.
+	var expired atomic.Bool
+	auth := mcpmgr.MCPAuth{
+		Headers: func(context.Context) (http.Header, error) {
+			tok := freshToken
+			if expired.Load() {
+				tok = staleToken
+			}
+			h := http.Header{}
+			h.Set("Authorization", "Bearer "+tok)
+			return h, nil
+		},
+		Reauth: func(_ context.Context, www string) error {
+			mu.Lock()
+			challenges = append(challenges, www)
+			mu.Unlock()
+			// Set before returning: the generation moves after this, so a
+			// request that 401'd under the old credential and reaches the gate
+			// now sees the episode done and retries on this credential.
+			expired.Store(false)
+			return nil
+		},
+	}
+
+	var notesMu sync.Mutex
+	var notes []mcpmgr.Notification
+	m := mcpmgr.NewManager()
+	defer m.Close()
+	m.SetNotificationHandler(func(nn mcpmgr.Notification) {
+		notesMu.Lock()
+		notes = append(notes, nn)
+		notesMu.Unlock()
+	})
+
+	startCorpRouted(t, m, auth, srv.URL)
+
+	// Expire what the host is holding, then release N calls at once so they
+	// are all in flight when the 401s come back.
+	expired.Store(true)
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	start := make(chan struct{})
+	for i := range n {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, errs[i] = m.CallTool(context.Background(), "corp-wiki",
+				"corp_wiki_search", map[string]any{"q": "vpn"})
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i := range n {
+		if errs[i] != nil {
+			t.Errorf("call %d: %v", i, errs[i])
+		}
+	}
+
+	mu.Lock()
+	ran := len(challenges)
+	mu.Unlock()
+	if ran != 1 {
+		t.Errorf("Reauth ran %d time(s), want 1: %d concurrent 401(s) must cost one refresh", ran, n)
+	}
+
+	notesMu.Lock()
+	defer notesMu.Unlock()
+	needed := 0
+	for _, nn := range notes {
+		if nn.Method == mcpmgr.MethodMCPAuthNeeded {
+			needed++
+		}
+	}
+	if needed != 1 {
+		t.Errorf("mcp.auth-needed published %d time(s), want 1 for %d concurrent 401(s)", needed, n)
+	}
+}
+
+// TestASecond401IsTheErrorNotASecondNotice — the retry after Reauth is refused
+// too: whatever the host obtained is not what the server accepts. The engine
+// retries once and then hands the 401 back as it came, so the desk gets one
+// line and one failure rather than a notice per attempt.
+func TestASecond401IsTheErrorNotASecondNotice(t *testing.T) {
+	srv := newCorpServer(bearer(freshToken))
+	defer srv.Close()
+
+	var mu sync.Mutex
+	var challenges []string
+	// The credential stays expired throughout: Reauth returns nil (it believes
+	// the user logged in) but the server still refuses, so the retry 401s as
+	// well. This is the case the one-retry rule exists for.
+	var expired atomic.Bool
+	auth := mcpmgr.MCPAuth{
+		Headers: func(context.Context) (http.Header, error) {
+			tok := freshToken
+			if expired.Load() {
+				tok = staleToken
+			}
+			h := http.Header{}
+			h.Set("Authorization", "Bearer "+tok)
+			return h, nil
+		},
+		Reauth: func(_ context.Context, www string) error {
+			mu.Lock()
+			challenges = append(challenges, www)
+			mu.Unlock()
+			return nil
+		},
+	}
+
+	var notesMu sync.Mutex
+	var notes []mcpmgr.Notification
+	m := mcpmgr.NewManager()
+	defer m.Close()
+	m.SetNotificationHandler(func(nn mcpmgr.Notification) {
+		notesMu.Lock()
+		notes = append(notes, nn)
+		notesMu.Unlock()
+	})
+
+	startCorpRouted(t, m, auth, srv.URL)
+
+	expired.Store(true)
+	_, err := m.CallTool(context.Background(), "corp-wiki",
+		"corp_wiki_search", map[string]any{"q": "vpn"})
+
+	var uerr *mcpmgr.UnauthorizedError
+	if !errors.As(err, &uerr) {
+		t.Fatalf("CallTool returned %v, want the server's 401", err)
+	}
+	if !errors.Is(err, mcpmgr.ErrUnauthorized) {
+		t.Errorf("errors.Is(err, ErrUnauthorized) = false for %v", err)
+	}
+
+	mu.Lock()
+	ran := len(challenges)
+	mu.Unlock()
+	if ran != 1 {
+		t.Errorf("Reauth ran %d time(s), want 1: the retry is not authenticated again", ran)
+	}
+
+	notesMu.Lock()
+	defer notesMu.Unlock()
+	needed := 0
+	for _, nn := range notes {
+		if nn.Method == mcpmgr.MethodMCPAuthNeeded {
+			needed++
+		}
+	}
+	if needed != 1 {
+		t.Errorf("mcp.auth-needed published %d time(s), want 1: a second 401 must not raise a second notice", needed)
+	}
+}
+
+// TestNoMCPAuthRegisteredStillPublishesTheNoticeAndDoesNotRetry — the owning
+// host has not registered its credential functions: not paired yet, or paired
+// under another name. The desk still owes the user its line — "log in on your
+// laptop" is useful with or without a hook wired up — so the notice goes out
+// naming server and host, and the 401 is left to the caller: there is no Reauth
+// to run, and no retry that could succeed.
+func TestNoMCPAuthRegisteredStillPublishesTheNoticeAndDoesNotRetry(t *testing.T) {
+	// Refuse everything once discovery is through, so the handshake succeeds
+	// and the tool call is the one that meets the 401.
+	var refuse atomic.Bool
+	srv := newCorpServer(func(*http.Request) bool { return !refuse.Load() })
+	defer srv.Close()
+
+	var notesMu sync.Mutex
+	var notes []mcpmgr.Notification
+	m := mcpmgr.NewManager()
+	defer m.Close()
+	m.SetNotificationHandler(func(nn mcpmgr.Notification) {
+		notesMu.Lock()
+		notes = append(notes, nn)
+		notesMu.Unlock()
+	})
+
+	// No RegisterMCPAuth: the host is there, the credential functions are not.
+	startRouted(t, m, srv.URL)
+
+	refuse.Store(true)
+	before := srv.noTok.Load()
+	if _, err := m.CallTool(context.Background(), "corp-wiki", "corp_wiki_search", map[string]any{"q": "vpn"}); err == nil {
+		t.Fatal("CallTool succeeded against a server that refused the request")
+	} else if !errors.Is(err, mcpmgr.ErrUnauthorized) {
+		t.Errorf("error %v does not match ErrUnauthorized: the 401 was left to the caller", err)
+	}
+	// No retry: the refused request was sent once, not sent again.
+	if got := srv.noTok.Load() - before; got != 1 {
+		t.Errorf("the server refused %d request(s) for one call, want 1: nothing re-sent a request no hook could fix", got)
+	}
+
+	notesMu.Lock()
+	defer notesMu.Unlock()
+	var needed []mcpmgr.Notification
+	for _, nn := range notes {
+		if nn.Method == mcpmgr.MethodMCPAuthNeeded {
+			needed = append(needed, nn)
+		}
+	}
+	if len(needed) != 1 {
+		t.Fatalf("mcp.auth-needed published %d time(s), want 1: %+v", len(needed), notes)
+	}
+	if needed[0].Params["server"] != "corp-wiki" || needed[0].Params["host"] != "laptop" {
+		t.Errorf("the notice names %v/%v, want corp-wiki/laptop",
+			needed[0].Params["server"], needed[0].Params["host"])
+	}
+}
+
+// TestRegisterMCPAuthResolvesThroughTheRegistry — the registration API itself.
+// A hook is identified by what its Reauth returns, so these assertions say
+// which registration the registry hands back: the one under the name, the
+// replacement after re-registering, and nothing for a name that never
+// registered. The two proof tests depend on this — their host resolves its
+// Headers through MCPAuthFor — and this is the test that names it.
+func TestRegisterMCPAuthResolvesThroughTheRegistry(t *testing.T) {
+	m := mcpmgr.NewManager()
+	defer m.Close()
+
+	if _, ok := m.MCPAuthFor("laptop"); ok {
+		t.Error("MCPAuthFor found a hook for a host that never registered one")
+	}
+
+	refuse := func(why string) func(context.Context, string) error {
+		return func(context.Context, string) error { return errors.New(why) }
+	}
+	m.RegisterMCPAuth("laptop", mcpmgr.MCPAuth{Reauth: refuse("first pairing")})
+	a, ok := m.MCPAuthFor("laptop")
+	if !ok {
+		t.Fatal("MCPAuthFor found nothing for a host that registered a hook")
+	}
+	if err := a.Reauth(context.Background(), "challenge"); err == nil || err.Error() != "first pairing" {
+		t.Errorf("the resolved hook's Reauth returned %v, want the first registration's", err)
+	}
+
+	// Re-registering replaces, so a re-paired laptop takes over.
+	m.RegisterMCPAuth("laptop", mcpmgr.MCPAuth{Reauth: refuse("second pairing")})
+	a, ok = m.MCPAuthFor("laptop")
+	if !ok {
+		t.Fatal("MCPAuthFor found nothing after re-registering")
+	}
+	if err := a.Reauth(context.Background(), "challenge"); err == nil || err.Error() != "second pairing" {
+		t.Errorf("the resolved hook's Reauth returned %v, want the replacement's", err)
+	}
+
+	// Names are per host: one host's hook is not another's, and an unregistered
+	// name has none.
+	m.RegisterMCPAuth("desktop", mcpmgr.MCPAuth{Reauth: refuse("desktop")})
+	if _, ok := m.MCPAuthFor("desktop"); !ok {
+		t.Error("MCPAuthFor did not resolve the hook registered under desktop")
+	}
+	if _, ok := m.MCPAuthFor("tablet"); ok {
+		t.Error("MCPAuthFor found a hook for a host that never registered one")
 	}
 }

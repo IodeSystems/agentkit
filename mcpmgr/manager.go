@@ -208,6 +208,10 @@ type Manager struct {
 	// engine never holds a credential — it publishes mcp.auth-needed and runs
 	// the host's Reauth.
 	hostAuth map[string]MCPAuth
+	// hostAuthGates is the one-refresh gate per owning host, so N requests
+	// that 401 together cost one notice and one Reauth. Created lazily by
+	// hostAuthGateFor; held by each hostTransport from spawn.
+	hostAuthGates map[string]*hostAuthGate
 }
 
 // Notification is one server→client message, flattened to what a consumer
@@ -459,7 +463,7 @@ func (m *Manager) spawn(ctx context.Context, cfg MCPConfig) (*MCPServer, error) 
 		if err != nil {
 			return nil, err
 		}
-		t = &hostTransport{conn: conn, mgr: m, cfg: cfg}
+		t = &hostTransport{conn: conn, mgr: m, cfg: cfg, gate: m.hostAuthGateFor(cfg.Host)}
 	} else {
 		if cfg.SecretRef != "" {
 			var err error

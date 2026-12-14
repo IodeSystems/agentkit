@@ -111,9 +111,18 @@ type hostTransport struct {
 	conn HostConn
 	mgr  *Manager
 	cfg  MCPConfig
+	// gate is the owning host's one-refresh gate, shared by every transport
+	// of that host's servers: see hostAuthGate.
+	gate *hostAuthGate
 }
 
 func (t *hostTransport) call(ctx context.Context, method string, params, out any) error {
+	// The generation this request goes out under, read before it is sent: a
+	// 401 whose generation has moved on means another request already ran the
+	// episode, so this one takes that outcome instead of asking the host
+	// again. See hostAuthGate.
+	sent := t.gate.generation()
+
 	raw, err := t.conn.Call(ctx, method, params)
 	if err != nil {
 		// A 401 from this server is the host's report of one, not a wire the
@@ -125,7 +134,7 @@ func (t *hostTransport) call(ctx context.Context, method string, params, out any
 		if !errors.As(err, &uerr) {
 			return err
 		}
-		if !t.mgr.hostAuthNeeded(ctx, t.cfg, uerr.WWWAuthenticate) {
+		if !t.mgr.hostAuthNeeded(ctx, t.cfg, uerr.WWWAuthenticate, sent) {
 			return err
 		}
 		if raw, err = t.conn.Call(ctx, method, params); err != nil {

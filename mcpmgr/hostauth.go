@@ -26,6 +26,7 @@ package mcpmgr
 import (
 	"context"
 	"net/http"
+	"sync"
 )
 
 // MethodMCPAuthNeeded is the method of the notice the engine publishes when a
@@ -76,9 +77,83 @@ func (m *Manager) MCPAuthFor(host string) (MCPAuth, bool) {
 	return a, ok
 }
 
+// hostAuthGate is the host-routed half of authHooks (auth.go): the one-slot
+// semaphore that makes N requests failing together on one expired credential
+// cost one refresh, not N. The host-routed path has no Authorization value to
+// re-read and compare, so the generation counter stands in for it: a request
+// that 401s after a Reauth already completed takes that episode's outcome
+// instead of publishing a second notice and running the interactive Reauth a
+// second time.
+//
+// The gate is per owning host, because that is the name Reauth is registered
+// under: one laptop answering 401 for two of its servers refreshes once.
+type hostAuthGate struct {
+	// slot is a one-slot semaphore rather than a mutex so a caller waiting
+	// behind a refresh (which may be an interactive login) can give up on its
+	// own ctx.
+	slot chan struct{}
+	// mu guards gen and ok together: a caller waiting behind an episode needs
+	// its outcome, not merely that one happened.
+	mu sync.Mutex
+	// gen counts completed episodes. A request reads it before its request is
+	// sent and compares after the 401 comes back.
+	gen uint64
+	// ok is the last episode's outcome — whether a retry is worth making. It
+	// is recorded even when the episode failed, so the requests behind it do
+	// not each publish a notice and each run a hook that already refused.
+	ok bool
+}
+
+// generation is the episode count as of now, to be compared once the request's
+// 401 comes back.
+func (g *hostAuthGate) generation() uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.gen
+}
+
+// ahead reports whether an episode completed while the request counted at sent
+// was in flight, and if so what that episode concluded. A request whose
+// generation moved on carries the credential that episode obtained, so it does
+// not publish a notice and does not run the hook again.
+func (g *hostAuthGate) ahead(sent uint64) (bool, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.gen != sent, g.ok
+}
+
+// record closes one episode: the counter moves, so requests in flight during it
+// see that it happened, and its outcome is kept for the requests behind it.
+func (g *hostAuthGate) record(ok bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.gen++
+	g.ok = ok
+}
+
+// hostAuthGateFor returns the gate for host, creating it on first use.
+func (m *Manager) hostAuthGateFor(host string) *hostAuthGate {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	g, ok := m.hostAuthGates[host]
+	if !ok {
+		g = &hostAuthGate{slot: make(chan struct{}, 1)}
+		if m.hostAuthGates == nil {
+			m.hostAuthGates = map[string]*hostAuthGate{}
+		}
+		m.hostAuthGates[host] = g
+	}
+	return g
+}
+
 // hostAuthNeeded is the engine's half of one host-routed 401: publish the
 // notice, then run the owning host's Reauth. It reports whether the request
 // may be retried — true only when a Reauth was registered and returned nil.
+//
+// sent is the gate generation the failing request was sent under. When a
+// Reauth completed while it was in flight the notice and the hook are skipped
+// and the request is retried: the credential it carries is the new one, and a
+// desk owes the user one line, not one per in-flight request.
 //
 // The notice goes out BEFORE Reauth runs: Reauth is the interactive one (a
 // browser, a keychain prompt), and a desk that is waiting to say "log in on
@@ -87,7 +162,22 @@ func (m *Manager) MCPAuthFor(host string) (MCPAuth, bool) {
 // The params are the server's name and the owning host's name and nothing
 // else, so the notice cannot carry a credential by accident. ServerID is the
 // server's id, as every Notification's is.
-func (m *Manager) hostAuthNeeded(ctx context.Context, cfg MCPConfig, wwwAuthenticate string) bool {
+func (m *Manager) hostAuthNeeded(ctx context.Context, cfg MCPConfig, wwwAuthenticate string, sent uint64) bool {
+	g := m.hostAuthGateFor(cfg.Host)
+
+	// Wait behind any episode already running for this host. Reauth is
+	// interactive: a caller that cannot wait gives up on its own ctx.
+	select {
+	case g.slot <- struct{}{}:
+	case <-ctx.Done():
+		return false
+	}
+	defer func() { <-g.slot }()
+
+	if moved, ok := g.ahead(sent); moved {
+		return ok
+	}
+
 	m.mu.RLock()
 	auth, ok := m.hostAuth[cfg.Host]
 	onNotify := m.onNotify
@@ -100,8 +190,9 @@ func (m *Manager) hostAuthNeeded(ctx context.Context, cfg MCPConfig, wwwAuthenti
 			Params:   map[string]any{"server": cfg.Name, "host": cfg.Host},
 		})
 	}
-	if !ok || auth.Reauth == nil {
-		return false
-	}
-	return auth.Reauth(ctx, wwwAuthenticate) == nil
+	// The episode is recorded whatever the hook did: a request that was in
+	// flight during it must not run the same refusal again.
+	retry := ok && auth.Reauth != nil && auth.Reauth(ctx, wwwAuthenticate) == nil
+	g.record(retry)
+	return retry
 }
