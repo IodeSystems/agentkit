@@ -294,11 +294,16 @@ type Request struct {
 	Ctx       Context   `json:"context"`
 	// Askers is every asker merged into this request (a deduplicated run),
 	// the first included: each may watch it, and the person sees them all.
-	Askers     []Asker   `json:"askers,omitempty"`
-	Reason     string    `json:"reason,omitempty"`
-	ResubmitOf string    `json:"resubmit_of,omitempty"`
-	Created    time.Time `json:"created"`
-	Expires    time.Time `json:"expires"` // the pending deadline
+	Askers     []Asker `json:"askers,omitempty"`
+	Reason     string  `json:"reason,omitempty"`
+	ResubmitOf string  `json:"resubmit_of,omitempty"`
+	// OriginalRemoved: this request refined one that Sweep has since
+	// deleted (it keeps only a live request's immediate predecessor), so
+	// ResubmitOf was cleared rather than left naming nothing. Only ever set
+	// on a final request.
+	OriginalRemoved bool      `json:"original_removed,omitempty"`
+	Created         time.Time `json:"created"`
+	Expires         time.Time `json:"expires"` // the pending deadline
 
 	// secret
 	Ref  string `json:"ref,omitempty"`
@@ -378,7 +383,8 @@ type Requester struct {
 	// Host is the host's record (RequesterHost only).
 	Host *HostRecord `json:"host,omitempty"`
 	// Via is what kind of token a RequesterToken is, as a page shows it
-	// (ViaSocket, ViaSession): "" is ViaProposer, iodesystems/trust's.
+	// (ViaProposer, ViaSocket, ViaSession), stored as given. Never "" for
+	// a token: see TokenRequester.
 	Via string `json:"via,omitempty"`
 }
 
@@ -387,7 +393,7 @@ type Requester struct {
 // shows a label nobody defined.
 const (
 	// ViaProposer is a proposer token (iodesystems/trust's `trust
-	// enroll` tokens): "proposer: ci". "" means the same, and is stored.
+	// enroll` tokens): "proposer: ci".
 	ViaProposer = "proposer"
 	// ViaSocket is a local socket's caller, known by its uid: "socket: carl".
 	ViaSocket = "socket"
@@ -402,33 +408,37 @@ func HostRequester(h HostRecord) Requester {
 }
 
 // TokenRequester is a token the embedder authenticated, as a requester.
-// via says what kind of token it is, as the page labels it: "" or
-// ViaProposer is a proposer token, ViaSocket a local socket's caller
-// ("socket: carl"), ViaSession a web session; it is a label, not part of
-// the identity (ID). Any other via, "Socket" included, is an error: it
+// via says what kind of token it is, as the page labels it: ViaProposer a
+// proposer token, ViaSocket a local socket's caller ("socket: carl"),
+// ViaSession a web session; it is a label, not part of the identity (ID).
+// Any other via, "Socket" and "" included, is ErrInvalid. An unknown via
 // used to be shown as "proposer" silently, so an embedder's typo made a
 // socket caller look like a proposer token on the page a person decides
-// on, and nothing said so.
+// on; "" stayed the one silent default, and a via an embedder forgot to
+// set (a zero field passed through) is the same mistake as a typo, so it
+// is refused the same way: every token names its kind.
 func TokenRequester(via, id, name string) (Requester, error) {
-	switch via {
-	case ViaProposer:
-		via = ""
-	case "", ViaSocket, ViaSession:
-	default:
-		return Requester{}, fmt.Errorf("%w: token via %q: one of %q, %q, %q", ErrInvalid, via, ViaProposer, ViaSocket, ViaSession)
+	if err := checkVia(via); err != nil {
+		return Requester{}, err
 	}
 	return Requester{Kind: RequesterToken, ID: "token:" + id, Name: name, Via: via}, nil
+}
+
+// checkVia is TokenRequester's closed set, also held against a Requester
+// built by hand (the ask checks it).
+func checkVia(via string) error {
+	switch via {
+	case ViaProposer, ViaSocket, ViaSession:
+		return nil
+	}
+	return fmt.Errorf("%w: token via %q: one of %q, %q, %q", ErrInvalid, via, ViaProposer, ViaSocket, ViaSession)
 }
 
 // Label is the requester as a page shows it: "host: hz", "proposer: name",
 // "socket: carl".
 func (r Requester) Label() string {
 	if r.Kind == RequesterToken {
-		via := r.Via
-		if via == "" {
-			via = ViaProposer
-		}
-		return via + ": " + r.Name
+		return r.Via + ": " + r.Name
 	}
 	return "host: " + r.Name
 }

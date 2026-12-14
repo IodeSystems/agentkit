@@ -129,9 +129,20 @@ var reservedEnvNames = map[string]bool{
 	//   code and options; "." back on @INC; Windows' shell for system().
 	"PERL5LIB": true, "PERL5OPT": true, "PERLLIB": true, "PERL5DB": true, "PERLDB_OPTS": true,
 	"PERL_USE_UNSAFE_INC": true, "PERL5SHELL": true,
-	//   ruby: switches (-r loads a file); the lib path and its prefix;
-	//   -S's script path; the shell for system() (Windows).
+	//   ruby: ruby(1)'s ENVIRONMENT: switches (-r loads a file); the lib
+	//   path and its prefix; -S's script path; the shell for system()
+	//   (Windows). Then what ruby(1) lists that is not code (RUBY_GC_*,
+	//   RUBY_THREAD_*, RUBY_YJIT_ENABLE: tuning) is left alone, except
+	//   RUBY_CRASH_REPORT, whose "|cmd" form runs cmd on a crash. irb
+	//   ships with ruby and evaluates IRBRC. RubyGems: GEM_HOME and
+	//   GEM_PATH are where `require` finds gems (a planted gem is
+	//   loaded), GEM_SPEC_CACHE the specs it trusts, GEMRC its config,
+	//   and RUBYGEMS_GEMDEPS makes every ruby start-up evaluate a Gemfile,
+	//   which is Ruby. Exact names again: RUBYGEMS_API_KEY is a secret.
+	//   Bundler and the debug gem are families (reservedEnvPrefixes).
 	"RUBYOPT": true, "RUBYLIB": true, "RUBYLIB_PREFIX": true, "RUBYPATH": true, "RUBYSHELL": true,
+	"RUBY_CRASH_REPORT": true, "IRBRC": true,
+	"GEM_HOME": true, "GEM_PATH": true, "GEM_SPEC_CACHE": true, "GEMRC": true, "RUBYGEMS_GEMDEPS": true,
 	"NODE_OPTIONS": true, "NODE_PATH": true, "JAVA_TOOL_OPTIONS": true, "_JAVA_OPTIONS": true,
 	// git runs these
 	"GIT_SSH": true, "GIT_SSH_COMMAND": true, "GIT_EXEC_PATH": true, "GIT_CONFIG_GLOBAL": true, "GIT_CONFIG_SYSTEM": true,
@@ -140,10 +151,28 @@ var reservedEnvNames = map[string]bool{
 
 // reservedEnvPrefixes are whole families: the dynamic loader (LD_, and
 // DYLD_ on macOS), bash (BASH_ENV, BASH_FUNC_x%%), the locale (LC_ALL
-// overrides LANG), glibc's tunables, sudo's, trust's own and websign's.
-// Only true families, every member of which is the family's: the
-// interpreters' names are listed exactly in reservedEnvNames.
-var reservedEnvPrefixes = []string{"LD_", "DYLD_", "BASH_", "LC_", "GLIBC_", "SUDO_", "TRUST_", "WEBSIGN_"}
+// overrides LANG), glibc's tunables, sudo's, trust's own and websign's,
+// Bundler's and the Ruby debug gem's. Only true families, every member of
+// which is the family's: the interpreters' names are listed exactly in
+// reservedEnvNames.
+//
+// Bundler is a prefix, not a list, because Bundler reads EVERY BUNDLE_X
+// as its config key x (bundle-config(1)): the set is open, grows with
+// each release, and many members choose code. BUNDLE_GEMFILE names the
+// Gemfile Bundler evaluates (Ruby), BUNDLE_PATH and BUNDLE_BIN_PATH where
+// gems and binstubs come from, BUNDLE_APP_CONFIG another config file,
+// BUNDLE_LOCAL__<gem> a local checkout used in place of a gem,
+// BUNDLE_MIRROR__<host> another gem source. Even the credential keys
+// (BUNDLE_<HOST>, the one ordinary secret shape in it) share the
+// namespace with those, so no rule tells them apart reliably. A script
+// that needs one exports it itself (export BUNDLE_X="$MY_SECRET"), in
+// the text the person approves. BUNDLER_ (BUNDLER_VERSION picks which
+// Bundler runs) is its own family, as "BUNDLE_" does not cover it.
+// RUBY_DEBUG_ is the debug gem's (RUBY_DEBUG_INIT_SCRIPT runs a file,
+// RUBY_DEBUG_OPEN opens a remote debugger), loaded by any app whose
+// Gemfile requires it.
+var reservedEnvPrefixes = []string{"LD_", "DYLD_", "BASH_", "LC_", "GLIBC_", "SUDO_", "TRUST_", "WEBSIGN_",
+	"BUNDLE_", "BUNDLER_", "RUBY_DEBUG_"}
 
 // ReservedEnvName reports whether name may not be a run's secret name
 // (see reservedEnvNames): it would set a variable that changes what the

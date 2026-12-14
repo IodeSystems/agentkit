@@ -47,6 +47,10 @@ type View struct {
 	DecisionReason string `json:"decision_reason,omitempty"`
 	DecidedBy      string `json:"decided_by,omitempty"`
 	ResubmitOf     string `json:"resubmit_of,omitempty"`
+	// OriginalRemoved: the request this one refined was swept
+	// (Request.OriginalRemoved); a page shows "original removed" where
+	// it would link resubmit_of.
+	OriginalRemoved bool `json:"original_removed,omitempty"`
 
 	Ref    string   `json:"ref,omitempty"`
 	Aud    string   `json:"aud,omitempty"`
@@ -113,7 +117,7 @@ func ViewOf(r Request, url string) View {
 	v := View{ID: r.ID, URL: url, State: r.State, Kind: r.Kind, From: r.Requester.Label(), Reason: r.Reason,
 		Args: []string{}, Secrets: []string{}, Created: rfc(r.Created), Expires: rfc(r.Expires),
 		GrantExpires: rfc(r.GrantExpires), ClaimedFrom: r.ClaimedBy, ClaimVouched: r.Vouched, Result: r.Result, Refusal: r.Refusal,
-		ResubmitOf: r.ResubmitOf, Ref: r.Ref, Aud: r.Aud, Method: r.Method, Path: r.Path, Box: r.Ctx.Box, For: r.Ctx.For, Diff: r.Diff}
+		ResubmitOf: r.ResubmitOf, OriginalRemoved: r.OriginalRemoved, Ref: r.Ref, Aud: r.Aud, Method: r.Method, Path: r.Path, Box: r.Ctx.Box, For: r.Ctx.For, Diff: r.Diff}
 	if r.Run != nil {
 		v.Host, v.RunAs, v.Script, v.ScriptSHA256 = r.Run.Host, r.Run.RunAs, r.Run.Script, r.Run.ScriptSHA256
 		v.Args, v.Secrets, v.Unusual = append(v.Args, r.Run.Args...), append(v.Secrets, r.Run.Secrets...), unusual(r.Run.Script)

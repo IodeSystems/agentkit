@@ -61,11 +61,15 @@ claimed once (secret, permit, grant), or approved, claimed by its host,
 running, and finished once (run). The rules (lessons from trust):
 
 - **Requester.** Who asked: a pinned host (`RequesterHost`), or a token the
-  embedder checked (`RequesterToken`, shown as "proposer: NAME"). Limits,
+  embedder checked (`RequesterToken`, shown by its via: "proposer: NAME"). Limits,
   dedupe and visibility key on its ID; only a host claims a run or enrolls.
-- **Limits.** At most 8 waiting per requester; at most 3 pending enrollments
-  in all (a key is free to make), one per name; and, when the Policy is an
-  `OverallWaitingLimiter`, at most its number waiting from everyone. Checked
+- **Limits.** At most 8 waiting per requester (a `WaitingLimiter` Policy
+  sets its own); at most 3 pending enrollments in all (a key is free to
+  make), one per name; and at most 64 runs, secrets, permits and grants
+  waiting from everyone (`DefaultMaxWaitingOverall`; an
+  `OverallWaitingLimiter` Policy sets its own). Enrollments are outside
+  the overall count, so runs filling it never stop a host enrolling. For
+  both limiter methods 0 is the default and a negative is no cap. Checked
   atomically (`Store.CreateIf`).
 - **Context is a claim.** Name, hosts (outermost first), links, box, for:
   checked for shape (RFC 1123 names, <= 6 levels, <= 8 IPs and links, length
@@ -166,15 +170,22 @@ line:
   the script's environment under its name, before bash starts, as root's
   child. So a name that a loader, shell or interpreter reads is refused
   as a secret name (`trust.ReservedEnvName`): `LD_*`, `DYLD_*`, `BASH_*`,
-  `LC_*`, `GLIBC_*`, `SUDO_*`, `TRUST_*`, `WEBSIGN_*`; the interpreters'
+  `LC_*`, `GLIBC_*`, `SUDO_*`, `TRUST_*`, `WEBSIGN_*`, `BUNDLE_*`,
+  `BUNDLER_*`, `RUBY_DEBUG_*` (Bundler reads every `BUNDLE_X` as config
+  key x, an open set in which `BUNDLE_GEMFILE`, `BUNDLE_PATH`,
+  `BUNDLE_LOCAL__*` and `BUNDLE_MIRROR__*` choose code and credentials
+  share the namespace: a script that needs one exports it itself, in the
+  text the person approves); the interpreters'
   loaders by exact name (`PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONHOME`,
   `PYTHONINSPECT`, `PYTHONUSERBASE`, `PYTHONEXECUTABLE`,
   `PYTHONPLATLIBDIR`, `PYTHONPYCACHEPREFIX`, `PYTHONBREAKPOINT`,
   `PYTHON_PRESITE`, `PYTHONWARNINGS`, `PYTHONCASEOK`,
   `PYTHON_FROZEN_MODULES`, `BROWSER`, `PERL5LIB`, `PERL5OPT`, `PERLLIB`,
   `PERL5DB`, `PERLDB_OPTS`, `PERL_USE_UNSAFE_INC`, `PERL5SHELL`, `RUBYOPT`,
-  `RUBYLIB`, `RUBYLIB_PREFIX`, `RUBYPATH`, `RUBYSHELL`: so `RUBY_TOKEN`
-  and `PYTHON_PACKAGE_INDEX_TOKEN` are fine); and `ENV`, `IFS`, `PS4`, `SHELLOPTS`, `BASHOPTS`,
+  `RUBYLIB`, `RUBYLIB_PREFIX`, `RUBYPATH`, `RUBYSHELL`,
+  `RUBY_CRASH_REPORT`, `IRBRC`, `GEM_HOME`, `GEM_PATH`, `GEM_SPEC_CACHE`,
+  `GEMRC`, `RUBYGEMS_GEMDEPS`: so `RUBY_TOKEN`, `RUBYGEMS_API_KEY` and
+  `PYTHON_PACKAGE_INDEX_TOKEN` are fine); and `ENV`, `IFS`, `PS4`, `SHELLOPTS`, `BASHOPTS`,
   `GLOBIGNORE`, `CDPATH`, `PROMPT_COMMAND`, `TMPDIR`, `GCONV_PATH`,
   `NLSPATH`, `LOCPATH`, `HOSTALIASES`, `RESOLV_HOST_CONF`, `MALLOC_CHECK_`,
   `NODE_OPTIONS`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, and every
@@ -266,7 +277,8 @@ What an embedder (iodesystems/trust is the first) can rely on and set:
   case-insensitively, or a replacement whose `Previous` is stale), and an
   enrollment it refuses ends `error`, not `claimed`.
 - **Lifetimes and limits.** `Hooks.PendingTTL`, `Hooks.GrantTTL` and
-  `Hooks.MaxWait` (0: the package's 30m, 10m, 25s). Set MaxWait just under
+  `Hooks.MaxWait` (0: the package's 30m, 10m, 25s; a negative is refused by
+  `NewAuthority`, ErrInvalid). Set MaxWait just under
   the transport's own wait (a socket's 60s, a proxy's cut), so one Wait is
   one round trip and the caller loops once per window. A Policy that is a
   `WaitingLimiter` sets each requester's waiting limit (one unix socket
@@ -294,15 +306,19 @@ What an embedder (iodesystems/trust is the first) can rely on and set:
   `By` (one line, at most 200 bytes) refuse control and bidi characters.
 - **Retention.** `Sweep(ctx, keep)` settles deadlines and deletes final
   requests that ended more than keep ago, in ONE `Store.DeleteMany` call.
-  A resubmit chain (linked by resubmit_of) goes whole, once every request
-  in it is final and past keep, so no refinement's resubmit_of dangles;
-  `DeleteMany` refuses (ErrConflict, deleting nothing) a batch that would
-  orphan a refinement filed after the sweep listed. The local agent
+  Along a resubmit chain (linked by resubmit_of), a request kept on its
+  own (live, or final inside keep) keeps its immediate predecessor and
+  nothing older, so a requester refining daily does not keep every
+  version. That predecessor is final; when its own original is swept,
+  Sweep first clears its resubmit_of with one CAS `Store.Update` and sets
+  `OriginalRemoved` (`View.OriginalRemoved`: a page shows "original
+  removed"). `DeleteMany` refuses (ErrConflict, deleting nothing) a batch
+  that would orphan a refinement, filed after the sweep listed or not. The local agent
   keeps 24h (`DefaultRetention`). A result's `Error` is capped at 4 KiB
   (`MaxResultError`), as its streams are at 64 KiB.
 - **Labels.** `TokenRequester(via, id, name) (Requester, error)`: via
-  `ViaSocket` shows as "socket: carl", `ViaSession` as "session: carl", ""
-  or `ViaProposer` as "proposer: name"; any other via (ill-cased
+  `ViaSocket` shows as "socket: carl", `ViaSession` as "session: carl",
+  `ViaProposer` as "proposer: name"; any other via ("" and ill-cased
   included) is ErrInvalid, and a hand-built Requester with one is refused
   at the ask.
 - **A refused enrollment** (an approved enroll or replace that

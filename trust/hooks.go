@@ -37,6 +37,9 @@ type Hooks struct {
 	// Signer that is another key, naming both key IDs.
 	SigningPub ed25519.PublicKey
 	// PendingTTL is how long a request waits for a person (0: PendingTTL).
+	// These three are lifetimes: 0 is the package's default, and a
+	// negative is refused by NewAuthority (ErrInvalid), as no lifetime is
+	// meaningful for any of them.
 	PendingTTL time.Duration
 	// GrantTTL is how long an approved run's grant is valid (0: GrantTTL).
 	GrantTTL time.Duration
@@ -58,21 +61,29 @@ type Hooks struct {
 	RunSecretsOutOfBand func(ctx context.Context, r Request, name string) bool
 }
 
+// The waiting limits (WaitingLimiter, OverallWaitingLimiter) read the
+// same way: 0 is the package's default (as is a Policy without the
+// method), a negative is no cap, a positive is the cap. A zero value is
+// never "off": an embedder who wants no cap says so with a negative.
+
 // WaitingLimiter is an optional Policy method: how many requests may wait
-// at once from who (0: MaxWaitingPerHost). One unix socket can serve every
-// local user, each a requester of its own; an embedder gives each the
-// slots it should have, rather than one number for all.
+// at once from who (0: MaxWaitingPerHost; negative: no per-requester
+// cap). One unix socket can serve every local user, each a requester of
+// its own; an embedder gives each the slots it should have, rather than
+// one number for all.
 type WaitingLimiter interface {
 	MaxWaiting(ctx context.Context, who Requester) int
 }
 
 // OverallWaitingLimiter is an optional Policy method: how many requests
-// may wait at once from everyone together (0, or a Policy without it: no
-// overall limit, only the per-requester one). A per-requester limit
-// bounds one requester; it does not bound an embedder whose requesters are
-// cheap to make (a token per session, a uid per local user): N of them
-// hold N times the slots, and the person's queue and the Store grow with
-// N. The Authority checks it in the same CreateIf check as the
+// may wait at once from everyone together (0, or a Policy without it:
+// DefaultMaxWaitingOverall; negative: no overall cap, only the
+// per-requester one). Enrollments are outside this count: they have
+// their own cap, MaxPendingEnrolls, so a full queue of runs never keeps a
+// new host from enrolling. A per-requester limit bounds one requester; it
+// does not bound an embedder whose requesters are cheap to make (a token
+// per session, a uid per local user): N of them hold N times the slots,
+// and the person's queue and the Store grow with N. The Authority checks it in the same CreateIf check as the
 // per-requester limit, so racing asks cannot both slip under it. A merge
 // into a waiting run adds no request, so it is never refused by it.
 type OverallWaitingLimiter interface {
