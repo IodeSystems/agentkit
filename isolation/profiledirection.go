@@ -1,0 +1,186 @@
+package isolation
+
+// Which way a live profile update moves each dimension (design §20,
+// "Direction"; dun, 2026-12-13: a session tightens its own box).
+//
+// LocalHost.UpdateProfile was gated as "box.profile" BEFORE the new
+// resolution was known, so an Authorizer saw only "this caller changes
+// this box's profile" and could not tell a tightening from a loosening.
+// dun lets a session tighten its own box, and relied on the per-op
+// re-asks (OpSyscallsLoosen, OpRaiseLimits, OpSecretsLoosen) for the
+// rest. Those stay, as defense in depth, and the Access now carries the
+// direction itself, as §16a's limits.<field> labels do for SetLimits:
+//
+//	profile.<dim>        = "tighten" | "loosen" | "same"   (every dimension)
+//	profile.<dim>.<item> = "tighten" | "loosen"            (each changed item)
+//
+// <dim> is a ProfileDimensions name; <item> a profileItems name, or for
+// syscalls the call's name (its base verdict or any of its argument
+// rules: loosen when one of them allowed what was denied). A dimension is
+// "loosen" when any item loosens, else "tighten" when any changes, else
+// "same". The box's own labels under "profile." are dropped from that
+// Access first: they are the acquirer's words and must not pre-answer
+// the direction. So a host Policy can allow box.profile to a session
+// when no label says loosen.
+//
+// The direction of an item. Every item of every dimension was audited
+// (2026-12-13) for the sense of its verdicts: allow is always the looser
+// one. The items a Spec field asks for (a kind, network full, a writable
+// mount, a GPU, an env secret, …) are refused when denied; the property
+// items (filesystem host-data and git-writable, limits unmeasured) and the
+// required caps (an unset memory_max, pids, cpu_weight, memory_high,
+// scratch_max) are a guarantee or a cap REQUIRED when denied; over-tight
+// is paranoid's bounds held at SetLimits when denied. No item is the
+// inverse ("required" allowed = tighter), and the ladder test
+// (TestEachDimensionOfAStrongerProfileDeniesEveryItemAWeakerOneDenies)
+// would see one: a stronger profile would allow it. itemDirection is the
+// one place that sense lives, so an item with the other sense changes it
+// here, never in each caller.
+
+import "strings"
+
+// The directions.
+const (
+	dirTighten = "tighten"
+	dirLoosen  = "loosen"
+	dirSame    = "same"
+)
+
+// profileLabelPrefix is the TargetLabels namespace of a profile update.
+const profileLabelPrefix = "profile."
+
+// itemDirection is the way a verdict change of dim/item moves the box:
+// "" when it does not change.
+func itemDirection(dim, item, was, now string) string {
+	if was == now {
+		return ""
+	}
+	if now == verdictAllow {
+		return dirLoosen
+	}
+	return dirTighten
+}
+
+// profileDelta is what an update changes: per dimension, each changed
+// item's direction.
+type profileDelta map[string]map[string]string
+
+// profileChanges is the delta from old's resolution to nw's: the items by
+// verdict, the syscalls by their composed filters (each call's base
+// verdict and its argument rules).
+func profileChanges(old, nw *profileApplied) profileDelta {
+	d := profileDelta{}
+	for _, dim := range ProfileDimensions {
+		d[dim] = map[string]string{}
+		if dim == DimSyscalls {
+			continue
+		}
+		for _, it := range profileItems[dim] {
+			if dir := itemDirection(dim, it, old.st.items[dim][it].Verdict, nw.st.items[dim][it].Verdict); dir != "" {
+				d[dim][it] = dir
+			}
+		}
+	}
+	for n, dir := range syscallChanges(old.st.sysR, nw.st.sysR) {
+		d[DimSyscalls][n] = dir
+	}
+	return d
+}
+
+// syscallChanges is each call whose decision differs between two filters,
+// by name: loosen when its base or any of its argument rules allowed what
+// was denied, else tighten. An errno change among denials is a tighten:
+// the call is denied either way.
+func syscallChanges(a, b *sysResolved) map[string]string {
+	out := map[string]string{}
+	if a == nil || b == nil {
+		return out
+	}
+	mark := func(n string, was, now sysVerdict) {
+		if was == now {
+			return
+		}
+		if was.denies() && !now.denies() {
+			out[n] = dirLoosen
+		} else if out[n] == "" {
+			out[n] = dirTighten
+		}
+	}
+	names := map[string]bool{}
+	for n := range a.names {
+		names[n] = true
+	}
+	for n := range b.names {
+		names[n] = true
+	}
+	ruleOf := func(r *sysResolved, n string, x sysRuleR) (sysVerdict, bool) {
+		if bn := r.names[n]; bn != nil {
+			for _, y := range bn.rules {
+				if y.Arg == x.Arg && y.MaskSet == x.MaskSet {
+					return verdictOf(y.Action, y.Errno), true
+				}
+			}
+		}
+		return sysVerdict{}, false
+	}
+	for n := range names {
+		wa, _, _ := a.decisionOf(n)
+		wb, _, _ := b.decisionOf(n)
+		mark(n, wa, wb)
+		// A rule present on one side only is measured against the other
+		// side's base: those calls were decided by it there.
+		if bn := b.names[n]; bn != nil {
+			for _, ru := range bn.rules {
+				was, ok := ruleOf(a, n, ru)
+				if !ok {
+					was = wa
+				}
+				mark(n, was, verdictOf(ru.Action, ru.Errno))
+			}
+		}
+		if an := a.names[n]; an != nil {
+			for _, ru := range an.rules {
+				if _, ok := ruleOf(b, n, ru); !ok {
+					mark(n, verdictOf(ru.Action, ru.Errno), wb)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// dim is dimension dim's direction.
+func (d profileDelta) dim(dim string) string {
+	out := dirSame
+	for _, dir := range d[dim] {
+		if dir == dirLoosen {
+			return dirLoosen
+		}
+		out = dirTighten
+	}
+	return out
+}
+
+// loosens reports whether the update loosens dim.
+func (d profileDelta) loosens(dim string) bool { return d.dim(dim) == dirLoosen }
+
+// labels is box's labels with the update's direction labels, box's own
+// "profile." labels dropped (a nil delta: dropped, and no direction).
+func (d profileDelta) labels(box map[string]string) map[string]string {
+	out := make(map[string]string, len(box)+len(ProfileDimensions))
+	for k, v := range box {
+		if !strings.HasPrefix(k, profileLabelPrefix) {
+			out[k] = v
+		}
+	}
+	if d == nil {
+		return out // the direction is not known yet
+	}
+	for _, dim := range ProfileDimensions {
+		out[profileLabelPrefix+dim] = d.dim(dim)
+		for it, dir := range d[dim] {
+			out[profileLabelPrefix+dim+"."+it] = dir
+		}
+	}
+	return out
+}

@@ -511,8 +511,18 @@ func checkProfileLayer(def profileDef, r layerRef) error {
 	if !l.Override.Syscalls.empty() || !l.Add.Syscalls.empty() {
 		// Classified against the profile's own preset, like every other
 		// dimension: the author knows the profile, not the other layers.
+		// A pin (a deny of what the preset denies, the same way) is taken
+		// out first: the filter's own Check calls it "changes nothing",
+		// and here it holds the call against any other layer's allow.
+		over, add, err := sysUnpinned(def, l.Override.Syscalls, l.Add.Syscalls)
+		if err != nil {
+			return profileErr(where, "%v", err)
+		}
+		if over.empty() && add.empty() {
+			return nil
+		}
 		reason := cmpOr(strings.TrimSpace(l.Reason), r.label)
-		ck, err := (SyscallPolicy{Preset: def.Name, Layers: []SyscallLayer{{Reason: reason, Override: l.Override.Syscalls, Add: l.Add.Syscalls}}}).Check()
+		ck, err := (SyscallPolicy{Preset: def.Name, Layers: []SyscallLayer{{Reason: reason, Override: over, Add: add}}}).Check()
 		if err != nil {
 			return profileErr(where, "syscalls: %v", err)
 		}
@@ -529,6 +539,90 @@ func checkProfileLayer(def profileDef, r layerRef) error {
 		}
 	}
 	return nil
+}
+
+// sysUnpinned checks a profile layer's syscall names against the
+// profile's preset ALONE (the part: Override for a call the preset names,
+// Add for one it leaves to its default, whatever another layer did to
+// it) and returns the two parts with the pins taken out. A pin is a deny
+// or enosys of a call the preset already decides exactly so: the same
+// rule 1 as every item's, a deny that holds against any other layer's
+// allow (composeSyscalls: sysPins). Without it a person could not take
+// back a grant's loosening of a call the preset denies: an Override deny
+// "changes nothing" against the preset, and an Add is the wrong part.
+func sysUnpinned(def profileDef, over, add SyscallSet) (SyscallSet, SyscallSet, error) {
+	pr, err := presetResolved(def.Name)
+	if err != nil {
+		return SyscallSet{}, SyscallSet{}, err
+	}
+	out := [2]SyscallSet{}
+	for pi, part := range []struct {
+		kind, field, other string
+		set                SyscallSet
+	}{{"override", "override.syscalls", "add.syscalls", over}, {"addition", "add.syscalls", "override.syscalls", add}} {
+		o := SyscallSet{Errno: part.set.Errno, Rules: part.set.Rules}
+		lists := []struct {
+			names []string
+			a     SyscallAction
+			dst   *[]string
+		}{{part.set.Allow, SysAllow, &o.Allow}, {part.set.Deny, SysDeny, &o.Deny}, {part.set.ENOSYS, SysENOSYS, &o.ENOSYS}}
+		for _, ls := range lists {
+			for _, n := range ls.names {
+				if !knownSyscall(n) {
+					*ls.dst = append(*ls.dst, n) // Check names it
+					continue
+				}
+				cur, _, explicit := pr.decisionOf(n)
+				if explicit != (part.kind == "override") {
+					how := fmt.Sprintf("%s's preset decides it (%s), so it goes in %s, not %s", def.Name, cur, part.other, part.field)
+					if !explicit {
+						how = fmt.Sprintf("%s's preset leaves it to its default (%s), so it goes in %s, not %s", def.Name, cur, part.other, part.field)
+					}
+					return SyscallSet{}, SyscallSet{}, fmt.Errorf("syscalls %s: a layer's entry is classified against the profile's preset alone, never against the box's other layers or updates: %s", n, how)
+				}
+				if now := verdictOf(ls.a, part.set.Errno); now == cur && now.denies() {
+					continue // a pin
+				}
+				*ls.dst = append(*ls.dst, n)
+			}
+		}
+		if len(o.Deny) == 0 {
+			o.Errno = 0
+		}
+		out[pi] = o
+	}
+	return out[0], out[1], nil
+}
+
+// sysPins is every call a layer pins (sysUnpinned), by the label of the
+// highest-ranked layer that pins it: a deny that stands. An invalid
+// grant's pin is not one (its deny is ignored, as every item's).
+func (st *profileState) sysPins() map[string]string {
+	pr, err := presetResolved(st.def.Name)
+	if err != nil {
+		return nil
+	}
+	pins := map[string]string{}
+	for _, lr := range st.layers {
+		if lr.invalid != "" {
+			continue
+		}
+		for _, set := range []SyscallSet{lr.l.Override.Syscalls, lr.l.Add.Syscalls} {
+			for _, ls := range []struct {
+				names []string
+				a     SyscallAction
+			}{{set.Deny, SysDeny}, {set.ENOSYS, SysENOSYS}} {
+				for _, n := range ls.names {
+					if cur, _, _ := pr.decisionOf(n); cur == verdictOf(ls.a, set.Errno) {
+						if _, ok := pins[n]; !ok {
+							pins[n] = lr.label
+						}
+					}
+				}
+			}
+		}
+	}
+	return pins
 }
 
 // layerEntryOf is how layer r decides dim/item: its verdict and part, "" when
@@ -674,7 +768,11 @@ func (st *profileState) composeSyscalls(extra []SyscallLayer, base string) error
 	// Exec sources come last by rank; spec's extra layers are inserted
 	// before them.
 	sort.SliceStable(srcs, func(i, j int) bool { return sourceRank[srcs[i].ref.l.Source] < sourceRank[srcs[j].ref.l.Source] })
+	pins := st.sysPins()
 	presetOf := func(name string) string {
+		if by := pins[name]; by != "" {
+			return by
+		}
 		b := r.names[name]
 		if b != nil && b.explicit && strings.HasPrefix(b.o.Layer, "layer ") {
 			return st.sysBy[b.o.Layer]
@@ -699,6 +797,10 @@ func (st *profileState) composeSyscalls(extra []SyscallLayer, base string) error
 				now := verdictOf(ls.a, s.set.Errno)
 				cur, by, explicit := r.decisionOf(name)
 				if now == cur {
+					if pins[name] == s.ref.label {
+						st.records = append(st.records, ProfileRecord{Dimension: DimSyscalls, Item: name, Verdict: verdictDeny, Layer: s.ref.label,
+							Source: string(s.ref.l.Source), LayerName: s.ref.l.Name, Kind: "pin", Reason: s.reason, Was: cur.String(), WasBy: st.sysLayer(by)})
+					}
 					continue
 				}
 				if cur.denies() && !now.denies() {
@@ -736,21 +838,43 @@ func (st *profileState) composeSyscalls(extra []SyscallLayer, base string) error
 			if b != nil {
 				base = b.base
 			}
+			idx := -1
+			if b != nil {
+				idx = slices.IndexFunc(b.rules, func(x sysRuleR) bool { return x.Arg == ru.Arg && x.MaskSet == ru.MaskSet })
+			}
+			existing := idx >= 0
+			// What the rule loosens is judged against what decided those
+			// calls before it: the rule it overrides when there is one (a
+			// deny rule on an allowed call, secure's CLONE_NEWUSER), else
+			// the call's base. Judged against the base alone, an override
+			// of secure's deny rule to allow was no loosening, and an
+			// untrusted project's applied.
+			was := base
+			wasBy := ""
+			if existing {
+				was, wasBy = verdictOf(b.rules[idx].Action, b.rules[idx].Errno), b.rules[idx].o.Layer
+			}
 			now := verdictOf(ru.Action, ru.Errno)
-			if base.denies() && !now.denies() {
-				if layerBy := presetOf(ru.Name); layerBy != "" {
-					st.sysIgnored(ru.Name, s.ref, base, "", layerBy+" denies it, and a deny stands")
+			if was.denies() && !now.denies() {
+				layerBy := presetOf(ru.Name)
+				if existing {
+					layerBy = ""
+					if strings.HasPrefix(wasBy, "layer ") {
+						layerBy = st.sysBy[wasBy]
+					}
+				}
+				if layerBy != "" {
+					st.sysIgnored(ru.Name, s.ref, was, wasBy, layerBy+" denies it, and a deny stands")
 					continue
 				}
 				if why := st.ignoredWhy(s.ref, false); why != "" {
-					st.sysIgnored(ru.Name, s.ref, base, "", why)
+					st.sysIgnored(ru.Name, s.ref, was, wasBy, why)
 					continue
 				}
 			} else if s.ref.invalid != "" {
-				st.sysIgnored(ru.Name, s.ref, base, "", s.ref.invalid)
+				st.sysIgnored(ru.Name, s.ref, was, wasBy, s.ref.invalid)
 				continue
 			}
-			existing := b != nil && slices.ContainsFunc(b.rules, func(x sysRuleR) bool { return x.Arg == ru.Arg && x.MaskSet == ru.MaskSet })
 			if existing {
 				out.Override.Rules = append(out.Override.Rules, ru)
 			} else if now != base {

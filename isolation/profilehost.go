@@ -28,7 +28,8 @@ package isolation
 // the box's secrets and the never-negotiable argv rule are checked at each
 // exec; SetLimits keeps paranoid's tight bounds; a Release's apply drops
 // .git entries and escaping symlinks, ApplyOptions.Git or not; and
-// UpdateProfile changes the box's layers: tightening needs the box,
+// UpdateProfile changes the box's layers: box.profile is asked with each
+// dimension's direction (profiledirection.go), tightening needs the box,
 // loosening a dimension is its owner op (OpSyscallsLoosen, OpRaiseLimits,
 // OpSecretsLoosen), and a dimension fixed at Acquire is refused. A grant
 // that expires on a live box is dropped at the box's next exec: its
@@ -319,7 +320,9 @@ func (b *localBox) profileExec(ctx context.Context, spec *ExecSpec) (*profileApp
 					// The box checks each one mechanically against the box's
 					// policy (tightenOnly), as every ExecSpec.Syscalls layer.
 					lay := SyscallLayer{Reason: cmpOr(strings.TrimSpace(l.Reason), "exec profile layer"), Add: set}
-					spec.Syscalls = append(spec.Syscalls, reclassifyOn(pa.st.sysR, lay))
+					if rl := reclassifyOn(pa.st.sysR, lay); !rl.Override.empty() || !rl.Add.empty() {
+						spec.Syscalls = append(spec.Syscalls, rl)
+					}
 				}
 			}
 		}
@@ -359,16 +362,21 @@ func reclassifyOn(r *sysResolved, l SyscallLayer) SyscallLayer {
 	for _, set := range []SyscallSet{l.Override, l.Add} {
 		lists := []struct {
 			names []string
+			a     SyscallAction
 			pick  func(*SyscallSet) *[]string
 		}{
-			{set.Allow, func(s *SyscallSet) *[]string { return &s.Allow }},
-			{set.Deny, func(s *SyscallSet) *[]string { return &s.Deny }},
-			{set.ENOSYS, func(s *SyscallSet) *[]string { return &s.ENOSYS }},
+			{set.Allow, SysAllow, func(s *SyscallSet) *[]string { return &s.Allow }},
+			{set.Deny, SysDeny, func(s *SyscallSet) *[]string { return &s.Deny }},
+			{set.ENOSYS, SysENOSYS, func(s *SyscallSet) *[]string { return &s.ENOSYS }},
 		}
 		for _, ls := range lists {
 			for _, n := range ls.names {
 				dst := &out.Add
-				if _, _, explicit := r.decisionOf(n); explicit {
+				cur, _, explicit := r.decisionOf(n)
+				if cur == verdictOf(ls.a, set.Errno) {
+					continue // a pin the box already holds
+				}
+				if explicit {
 					dst = &out.Override
 				}
 				*ls.pick(dst) = append(*ls.pick(dst), n)
@@ -472,7 +480,8 @@ func runsSyscalls(pa *profileApplied) (*sysResolved, error) {
 // syscallDelta is the layers that take cur to want's decisions by name:
 // every call whose base verdict differs, grouped by verdict (each group
 // one layer, its entries placed as cur needs them), and want's rules cur
-// lacks. tightenOnly keeps only the calls cur allows and want denies.
+// lacks or decides otherwise. tightenOnly keeps only the calls (and
+// argument rules) cur allows and want denies.
 func syscallDelta(cur SyscallPolicy, want *sysResolved, tightenOnly bool) ([]SyscallLayer, error) {
 	cr, _, err := cur.resolve()
 	if err != nil {
@@ -520,23 +529,67 @@ func syscallDelta(cur SyscallPolicy, want *sysResolved, tightenOnly bool) ([]Sys
 	for _, v := range order {
 		out = append(out, *groups[v])
 	}
-	if !tightenOnly {
-		var rules SyscallLayer
-		rules.Reason = "profile update: argument rules"
-		for n, b := range want.names {
-			for _, ru := range b.rules {
-				cb := cr.names[n]
-				if cb == nil || !slices.ContainsFunc(cb.rules, func(x sysRuleR) bool { return x.Arg == ru.Arg && x.MaskSet == ru.MaskSet }) {
+	// Argument rules, by (call, arg, mask): want's rule cur lacks is an
+	// Add; one cur has with another verdict (an action or errno) an
+	// Override; one cur has that want lacks is set to want's base for the
+	// call only when that tightens (a grant's allow rule, expired), never
+	// to loosen what the profile does not decide. tightenOnly keeps the
+	// changes from an allow to a deny.
+	var rules SyscallLayer
+	rules.Reason = "profile update: argument rules"
+	key := func(x sysRuleR) func(sysRuleR) bool {
+		return func(y sysRuleR) bool { return x.Arg == y.Arg && x.MaskSet == y.MaskSet }
+	}
+	for _, n := range sorted {
+		wb, cb := want.names[n], cr.names[n]
+		if wb == nil && cb == nil {
+			continue
+		}
+		curBase, _, _ := cr.decisionOf(n)
+		wantBase, _, _ := want.decisionOf(n)
+		if wb != nil {
+			for _, ru := range wb.rules {
+				now := verdictOf(ru.Action, ru.Errno)
+				was, has := curBase, false
+				if cb != nil {
+					if i := slices.IndexFunc(cb.rules, key(ru)); i >= 0 {
+						was, has = verdictOf(cb.rules[i].Action, cb.rules[i].Errno), true
+					}
+				}
+				if was == now || (tightenOnly && (was.denies() || !now.denies())) {
+					continue
+				}
+				if has {
+					rules.Override.Rules = append(rules.Override.Rules, ru.SyscallRule)
+				} else {
 					rules.Add.Rules = append(rules.Add.Rules, ru.SyscallRule)
 				}
 			}
 		}
-		if len(rules.Add.Rules) > 0 {
-			slices.SortFunc(rules.Add.Rules, func(a, b SyscallRule) int {
+		if cb != nil {
+			for _, ru := range cb.rules {
+				if wb != nil && slices.ContainsFunc(wb.rules, key(ru)) {
+					continue
+				}
+				if verdictOf(ru.Action, ru.Errno).denies() || !wantBase.denies() {
+					continue
+				}
+				x := ru.SyscallRule
+				x.Action, x.Errno, x.Reason = wantBase.Action, 0, "the profile no longer allows it"
+				if wantBase.Action == SysDeny {
+					x.Errno = wantBase.Errno
+				}
+				rules.Override.Rules = append(rules.Override.Rules, x)
+			}
+		}
+	}
+	if !rules.Override.empty() || !rules.Add.empty() {
+		for _, rs := range []*[]SyscallRule{&rules.Override.Rules, &rules.Add.Rules} {
+			slices.SortFunc(*rs, func(a, b SyscallRule) int {
 				return strings.Compare(a.Name+fmt.Sprint(a.Arg, a.MaskSet), b.Name+fmt.Sprint(b.Arg, b.MaskSet))
 			})
-			out = append(out, rules)
 		}
+		out = append(out, rules)
 	}
 	return out, nil
 }
@@ -664,24 +717,56 @@ type ProfileUpdate struct {
 var fixedDims = []string{DimKinds, DimNetwork, DimFilesystem, DimCaches, DimAccept, DimGPUs}
 
 // UpdateProfile appends layers to a live box's profile. The change is
-// judged per dimension against the box's profile now: one that changes a
-// dimension fixed at Acquire is refused, naming it; a loosening of
-// syscalls is OpSyscallsLoosen (through UpdateSyscalls, which applies it
-// to the box's filter and measures it), of limits OpRaiseLimits, of
-// secrets OpSecretsLoosen: the host owner's own call passes, anyone else
-// is Sideways to the Authorizer (a trust grant answers there). A
-// tightening needs the box. The box's record (Spec.Profile, BoxInfo) is
-// the new layers; a "box.profile" event carries its stamp.
+// judged per dimension against the box's profile now (profiledirection.go):
+// the caller is asked "box.profile" with each dimension's direction in
+// TargetLabels (profile.<dim> = tighten | loosen | same, profile.<dim>.<item>
+// per changed item), AFTER the new resolution is known, so a host Policy
+// can allow it to a session only when nothing loosens. Then, whoever
+// allowed that: a change to a dimension fixed at Acquire is refused,
+// naming it; a loosening of syscalls is OpSyscallsLoosen (through
+// UpdateSyscalls, which applies it to the box's filter and measures it),
+// of limits OpRaiseLimits, of secrets OpSecretsLoosen: the host owner's
+// own call passes, anyone else is Sideways to the Authorizer (a trust
+// grant answers there). A caller sideways to the box is asked box.sideways
+// first, before anything is resolved, as before. The box's record
+// (Spec.Profile, BoxInfo) is the new layers; a "box.profile" event carries
+// its stamp and the direction labels.
 func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpdate) error {
 	b := h.box(box)
 	if b == nil {
 		return fmt.Errorf("isolation: box %s: %w", box, ErrNotFound)
 	}
-	if err := h.owns(ctx, b, "profile"); err != nil {
+	who := IdentityFrom(ctx)
+	// The gate is asked once the direction is known. A caller sideways to
+	// the box (or any caller with no Authorizer, which owns decides alone)
+	// is decided now, before any resolution runs on its behalf.
+	late := h.cfg.Authorizer != nil && (who.Owner || b.owner == "" || who.ID == b.owner)
+	if !late {
+		if err := h.owns(ctx, b, "profile"); err != nil {
+			return err
+		}
+	}
+	b.mu.Lock()
+	boxLabels := b.spec.Labels
+	b.mu.Unlock()
+	gate := func(labels map[string]string) error {
+		if !late {
+			return nil
+		}
+		return authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: "box.profile", Box: b.id,
+			Target: "profile", Owner: b.owner, TargetLabels: labels, TargetGuarantees: b.pv.Guarantees, TargetProvided: b.provided()})
+	}
+	// fail is an error found before the direction is: the gate is asked
+	// first (with the box's labels, no direction), so a caller it refuses
+	// learns nothing of the box's profile.
+	fail := func(err error) error {
+		if gerr := gate(profileDelta(nil).labels(boxLabels)); gerr != nil {
+			return gerr
+		}
 		return err
 	}
 	if len(u.Layers) == 0 {
-		return errors.New("isolation: a profile update needs layers")
+		return fail(errors.New("isolation: a profile update needs layers"))
 	}
 	// The box's syscall lock (UpdateSyscalls, secreview-3 M5) from the read
 	// of the profile to the store of the new one: two profile updates, or
@@ -692,10 +777,10 @@ func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpda
 	defer b.sysMu.Unlock()
 	old, err := b.profileOf(ctx)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	if old == nil {
-		return fmt.Errorf("isolation: box %s has no profile: a profile is chosen at Acquire", box)
+		return fail(fmt.Errorf("isolation: box %s has no profile: a profile is chosen at Acquire", box))
 	}
 	b.mu.Lock()
 	next := b.spec
@@ -705,11 +790,20 @@ func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpda
 	b.mu.Unlock()
 	nw, err := applyProfile(next, h.profileOptions(ctx, next, b.id))
 	if err != nil {
+		return fail(err)
+	}
+	if nw.st.stamp != old.st.stamp {
+		// Layers only: the profile's name and revision are the Acquire's.
+		return fail(fmt.Errorf("isolation: box %s: an update changes layers only, never the profile (%s, not %s)", box, old.st.stamp, nw.st.stamp))
+	}
+	delta := profileChanges(old, nw)
+	labels := delta.labels(boxLabels)
+	if err := gate(labels); err != nil {
 		return err
 	}
 	for _, dim := range fixedDims {
 		for _, it := range profileItems[dim] {
-			if old.st.items[dim][it].Verdict != nw.st.items[dim][it].Verdict {
+			if delta[dim][it] != "" {
 				return fmt.Errorf("isolation: box %s: the update changes %s %s, and a running box's %s is fixed at Acquire: acquire a new box: %w", box, dim, it, dim, ErrNotImplemented)
 			}
 		}
@@ -717,28 +811,29 @@ func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpda
 	if len(nw.refused) > 0 {
 		return &ProfileRefusedError{Profile: nw.st.stamp, Records: nw.st.finish(nw.refused)}
 	}
-	who := IdentityFrom(ctx)
-	loosens := func(dim string) bool {
-		for _, it := range profileItems[dim] {
-			if old.st.items[dim][it].Verdict == verdictDeny && nw.st.items[dim][it].Verdict == verdictAllow {
-				return true
-			}
+	ask := func(op string) error {
+		if who.Owner {
+			return nil
 		}
-		return false
+		return authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: op,
+			Box: b.id, Target: b.id, Owner: b.owner, Sideways: true, TargetLabels: labels, TargetProvided: b.provided()})
 	}
 	op := "box.profile"
 	for _, dim := range []string{DimLimits, DimSecrets} {
-		if !loosens(dim) {
+		if !delta.loosens(dim) {
 			continue
 		}
 		op = liveOps[dim]
-		if !who.Owner {
-			if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: liveOps[dim],
-				Box: b.id, Target: b.id, Owner: b.owner, Sideways: true, TargetLabels: b.spec.Labels, TargetProvided: b.provided()}); err != nil {
-				return err
-			}
+		if err := ask(liveOps[dim]); err != nil {
+			return err
 		}
 	}
+	// The syscalls loosening is asked by UpdateSyscalls when the box's
+	// filter changes with it; when it does not (no live filter, or one
+	// that already allows it), here, before anything changes: the record
+	// is what a successor and every later resolution start from.
+	var su SyscallUpdate
+	sysLoosens := false
 	if hs := b.sys.Load(); hs != nil {
 		hs.mu.Lock()
 		cur := hs.policy
@@ -747,28 +842,38 @@ func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpda
 		if err != nil {
 			return err
 		}
-		delta, err := syscallDelta(cur, want, false)
-		if err != nil {
+		if su.Layers, err = syscallDelta(cur, want, false); err != nil {
 			return err
 		}
-		if len(delta) > 0 {
-			// UpdateSyscalls decides the op (OpSyscallsLoosen for a
-			// loosening), measures the new filter, and undoes it on a
-			// failure.
-			if err := h.updateSyscallsLocked(ctx, b, SyscallUpdate{Layers: delta}); err != nil {
+		if len(su.Layers) > 0 {
+			if _, sysLoosens, err = su.apply(&cur); err != nil {
 				return err
 			}
-			if slices.ContainsFunc(delta, func(l SyscallLayer) bool { return len(l.Override.Allow)+len(l.Add.Allow) > 0 }) {
-				op = OpSyscallsLoosen
-			}
 		}
+	}
+	if delta.loosens(DimSyscalls) && !sysLoosens {
+		if err := ask(OpSyscallsLoosen); err != nil {
+			return err
+		}
+	}
+	if len(su.Layers) > 0 {
+		// UpdateSyscalls decides the op (OpSyscallsLoosen for a
+		// loosening), measures the new filter, and undoes it on a
+		// failure.
+		if err := h.updateSyscallsLocked(ctx, b, su); err != nil {
+			return err
+		}
+	}
+	if sysLoosens || delta.loosens(DimSyscalls) {
+		op = OpSyscallsLoosen
 	}
 	b.mu.Lock()
 	b.spec.Profile = nw.spec.Profile
 	b.spec.Syscalls = nw.spec.Syscalls
 	b.mu.Unlock()
 	st := nw.st.stamp
-	h.event(Event{Kind: "box.profile", Access: &Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: op, Box: b.id, Target: nw.resolved.Effective}, Profile: &st})
+	h.event(Event{Kind: "box.profile", Access: &Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: op, Box: b.id, Target: nw.resolved.Effective,
+		TargetLabels: labels}, Profile: &st})
 	return nil
 }
 
