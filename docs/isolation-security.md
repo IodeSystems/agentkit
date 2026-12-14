@@ -43,6 +43,28 @@ measured each). The design doc's §19 is the same list.
     stays writable for the agent's secrets, facts and memory dirs;
   - the box cannot reach the agent's descriptors or attach to it: the agent is
     non-dumpable;
+  - the box cannot attach to a trampoline before its filter is installed. A
+    process is dumpable again after an execve, and the trampoline runs
+    unfiltered from its execve to the install: a box process that attached then
+    (ptrace, process_vm_writev, a write to `/proc/<pid>/mem`, `pidfd_getfd` of
+    the listener before it is handed over) could skip the install, or answer
+    the trapped calls itself, while the box kept the claim (secreview-4 M8).
+    The agent copies its executable once, at the first filtered exec, into a
+    sealed execute-only memfd (mode 0111) and starts every trampoline from it:
+    a process exec'd from a file it may not read is born non-dumpable (the
+    kernel's `fs.suid_dumpable`, 0 or 2; at 1 it stays dumpable). The agent
+    execs the copy once first: an LSM may refuse to exec a memfd (Ubuntu's
+    AppArmor profile for bwrap does, measured on Ubuntu with kernel 7.0: it
+    has no path), and then trampolines start from the agent's own descriptor
+    as before, born dumpable. Each trampoline reports what it was born as. The claim then rests on one of:
+    the trampoline born non-dumpable, or Yama's `ptrace_scope` 1 to 3 (a box
+    process is never the trampoline's ancestor). With neither (an agent with
+    CAP_DAC_OVERRIDE reads the copy, `suid_dumpable` 1, the memfd refused, and
+    Yama 0 or absent) the box does not claim `proc.syscalls`, whatever the
+    policy says of ptrace: a `/proc/<pid>/mem` write is open and write, which no
+    filter can deny. The basis says which holds. The copy costs the box the
+    agent binary's size in memory (shmem). A box process with CAP_SYS_PTRACE
+    passes every one of these checks; no box process holds it;
   - a trampoline that answers with no listener for a filter that traps to one
     is refused (the exec is killed, never run unfiltered);
   - in bwrap and lima the claim needs the canary's calls SEEN by the listener
@@ -73,6 +95,28 @@ measured each). The design doc's §19 is the same list.
   handed over without one (an older predecessor) refuses updates. A failed
   first update of a box with no filter leaves the update's policy in place
   (the tighter state) rather than turning the filter off.
+- **An approval's `Decision.Until` takes back every loosening it made**
+  (secreview-4 H5, H6): a call allowed by name, an argument rule (secure's
+  `unshare(CLONE_NEWUSER)` deny overridden), and a switch from enforce to
+  observe. Before, the expiry compared base verdicts by name only, so a rule or
+  a mode approved for an hour held for the box's life. At its time those calls
+  get their verdicts and rules from before the approval back, and the mode is
+  enforce again, as the box's owner, under the box's syscall lock; a later
+  update's own tightening stays. The end is the box's record, not only a timer:
+  every exec applies a due one first (and is refused if it cannot be applied),
+  and a keep-boxes handover carries each (`BoxHandover.SysExpiries`); the
+  successor sets its timers again, an overdue one at once. A predecessor that
+  carried no expiries, whose live policy is looser than the Spec's, may have
+  dropped one: the box is adopted with its policy unknown and refuses updates.
+  A grant layer's expiry timer is set again by the successor too.
+- **An approver's answer** (`Decision.Syscalls`) is refused when it allows a
+  call the ask did not, by name OR by an argument rule, or switches to observe
+  where the ask kept enforce (secreview-4 H7: it was compared by name only, so
+  an answer could add `unshare(CLONE_NEWUSER)`). trustisolation's own check of
+  a signed approval (`checkApproved`) takes each asked dimension once (a
+  repeated `mode#0` stood in for a dropped exact deny), reads every index
+  strictly (`#+1`, `#01` refused), and a grant is not taken before its
+  `not_before` (beyond one minute of clock skew).
 - **Nested user namespaces are allowed** (bwrap) unless the policy is secure
   or paranoid: the code may make its own user, network and mount namespaces,
   which is the whole unprivileged kernel surface.

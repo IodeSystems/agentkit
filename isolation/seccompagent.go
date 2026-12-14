@@ -34,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -65,8 +66,27 @@ type sysSupport struct {
 	Continue bool   `json:"continue"`
 	Arch     string `json:"arch"`
 	Kernel   string `json:"kernel,omitempty"`
-	Why      string `json:"why,omitempty"`
+	// Yama is the kernel's ptrace_scope ("0".."3", "absent", "" unread):
+	// what keeps a box process from attaching to a trampoline that was
+	// born dumpable (sysJudge).
+	Yama string `json:"yama,omitempty"`
+	Why  string `json:"why,omitempty"`
 }
+
+// The trampoline's second answer byte: born dumpable or not.
+const (
+	sysTrampDump    = 'D'
+	sysTrampNonDump = 'U'
+)
+
+// boxSyscallsResult.Trampoline's values.
+const (
+	sysTrampNonDumpable = "non-dumpable"
+	sysTrampDumpable    = "dumpable"
+)
+
+// sysYamaAbsent is sysSupport.Yama with no Yama in the kernel.
+const sysYamaAbsent = "absent"
 
 // detail is s as a probe's Detail["seccomp"].
 func (s sysSupport) detail() string {
@@ -79,7 +99,7 @@ func (s sysSupport) detail() string {
 	} else if s.Notify {
 		n = "user-notify without continue (Linux < 5.5: observe is refused)"
 	}
-	return fmt.Sprintf("filters available; %s; arch %s; kernel %s", n, s.Arch, s.Kernel)
+	return fmt.Sprintf("filters available; %s; arch %s; kernel %s; yama ptrace_scope %s", n, s.Arch, s.Kernel, cmpOr(s.Yama, "unread"))
 }
 
 // observable: observe can run here.
@@ -110,6 +130,14 @@ type sysAgent struct {
 	self string
 	exe  *os.File
 	sup  sysSupport
+	// tramp is what every trampoline is exec'd from: an execute-only copy
+	// of exe (sysExecOnly), so a trampoline is born non-dumpable; exe when
+	// the copy could not be made. Made at the first filtered exec.
+	trampOnce sync.Once
+	tramp     *os.File
+	// trampSeen: a trampoline answered; trampDump: one was born dumpable
+	// (sticky, so a claim is never made on a later, luckier one).
+	trampSeen, trampDump atomic.Bool
 
 	mu    sync.Mutex
 	box   *sysCompiled            // the box's policy; nil: none
@@ -182,6 +210,10 @@ type boxSyscallsResult struct {
 	Support   sysSupport       `json:"support"`
 	NotOnArch []string         `json:"not_on_arch,omitempty"`
 	Canaries  []sysCanaryCheck `json:"canaries,omitempty"`
+	// Trampoline is how the agent's trampolines were born, measured by
+	// each (sysAgent.trampoline): "non-dumpable", "dumpable", "" none
+	// answered yet (judged dumpable).
+	Trampoline string `json:"trampoline,omitempty"`
 	// Lost is the listeners that failed while the agent lived.
 	Lost []string `json:"lost,omitempty"`
 }
@@ -279,8 +311,47 @@ func (a *sysAgent) prepare(id string, cmd *exec.Cmd, spec ExecSpec, record func(
 	}
 	cmd.Args = append([]string{a.self, sysExecArg, bin, "--"}, cmd.Args...)
 	cmd.Path = sysSelfPath
-	cmd.ExtraFiles = []*os.File{child, a.exe}
+	cmd.ExtraFiles = []*os.File{child, a.trampExe()}
 	return x, nil
+}
+
+// trampExe is the file trampolines are exec'd from (sysAgent.tramp).
+func (a *sysAgent) trampExe() *os.File {
+	a.trampOnce.Do(func() {
+		a.tramp = a.exe
+		f, err := sysExecOnly(a.exe)
+		if err != nil {
+			return
+		}
+		// One exec of the copy (the canary's filter count, unfiltered):
+		// an LSM may refuse to exec a memfd (Ubuntu's AppArmor profile for
+		// bwrap does: it has no path), and a trampoline that cannot start
+		// is no trampoline. Refused, the trampolines start from exe, born
+		// dumpable, and the claim rests on Yama (sysJudge).
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		c := exec.CommandContext(ctx, "/proc/self/fd/3", sysCanaryArg, sysCanaryFilters)
+		c.Args[0] = a.self
+		c.ExtraFiles = []*os.File{f}
+		if c.Run() != nil {
+			f.Close()
+			return
+		}
+		a.tramp = f
+	})
+	return a.tramp
+}
+
+// trampoline is what the trampolines so far were born as
+// (boxSyscallsResult.Trampoline): "" before any answered.
+func (a *sysAgent) trampoline() string {
+	switch {
+	case !a.trampSeen.Load():
+		return ""
+	case a.trampDump.Load():
+		return sysTrampDumpable
+	}
+	return sysTrampNonDumpable
 }
 
 // abort undoes prepare when the exec never started.
@@ -300,9 +371,15 @@ func (x *sysAgentExec) abort() {
 // filter and must not run unfiltered (the caller kills it).
 func (x *sysAgentExec) started() error {
 	x.child.Close()
-	fd, err := sysRecvListener(x.link, sysHandoverTimeout)
+	fd, dumpable, err := sysRecvListener(x.link, sysHandoverTimeout)
 	sysClose(x.link)
 	x.link = -1
+	if err == nil && x.a != nil {
+		if dumpable {
+			x.a.trampDump.Store(true)
+		}
+		x.a.trampSeen.Store(true)
+	}
 	if err != nil {
 		close(x.ended)
 		return fmt.Errorf("isolation: syscall filter: %w", err)
@@ -680,6 +757,7 @@ func (a *sysAgent) handle(ctx context.Context, e *execEngine, method string, raw
 			res.Canaries = a.canary(ctx, e, c)
 		}
 	}
+	res.Trampoline = a.trampoline()
 	a.mu.Lock()
 	res.Lost = slices.Clone(a.lost)
 	a.mu.Unlock()

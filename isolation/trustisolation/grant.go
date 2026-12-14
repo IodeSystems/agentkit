@@ -43,7 +43,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -127,6 +126,8 @@ func (in *Integration) grant(ctx context.Context, a isolation.Access, asked []tr
 		return deny(fmt.Errorf("trustisolation: grant %s is for box %s, not %s", g.Request, body.Box, a.Box))
 	case !exp.After(in.o.Now()):
 		return deny(fmt.Errorf("trustisolation: grant %s expired at %s", g.Request, body.NotAfter))
+	case grantNotYet(body, in.o.Now()) != nil:
+		return deny(grantNotYet(body, in.o.Now()))
 	case exp.After(in.o.Now().Add(in.o.GrantExpiry + time.Minute)):
 		return deny(fmt.Errorf("trustisolation: grant %s runs to %s, past the %s asked", g.Request, body.NotAfter, in.o.GrantExpiry))
 	}
@@ -197,8 +198,7 @@ func grantIndex(id, name string) (int, bool) {
 	if !ok {
 		return 0, false
 	}
-	i, err := strconv.Atoi(rest)
-	return i, err == nil && i >= 0
+	return strictIndex(rest)
 }
 
 // grantLayers is the signed approval as grant layers, in the update's
@@ -240,6 +240,8 @@ func (in *Integration) VerifyGrant(g isolation.ProfileGrant, l isolation.Profile
 		return fmt.Errorf("the proof is for box %s, not %s", body.Box, g.Scope)
 	case !g.Expires.Equal(exp):
 		return fmt.Errorf("the proof expires at %s, not %s", body.NotAfter, g.Expires.UTC().Format(time.RFC3339))
+	case grantNotYet(body, in.o.Now()) != nil:
+		return grantNotYet(body, in.o.Now())
 	}
 	i, ok := grantIndex(body.ID, l.Name)
 	if !ok {

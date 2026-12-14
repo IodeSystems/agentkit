@@ -40,7 +40,8 @@ type seccompNotif struct {
 func sysOpenSelf() (*os.File, error)                           { return nil, errNoSeccomp }
 func sysSocketpair() (int, *os.File, error)                    { return -1, nil, errNoSeccomp }
 func sysSendProgram(int, []bpfInsn, bool) error                { return errNoSeccomp }
-func sysRecvListener(int, time.Duration) (int, error)          { return -1, errNoSeccomp }
+func sysRecvListener(int, time.Duration) (int, bool, error)    { return -1, true, errNoSeccomp }
+func sysExecOnly(*os.File) (*os.File, error)                   { return nil, errNoSeccomp }
 func sysNotifValid(int, uint64) bool                           { return false }
 func sysArgv0(uint32) string                                   { return "" }
 func sysPipe() (int, int, error)                               { return -1, -1, errNoSeccomp }

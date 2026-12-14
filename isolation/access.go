@@ -211,9 +211,12 @@ type Decision struct {
 	// allows no call the asked update did not. nil: as asked.
 	Syscalls *SyscallUpdate `json:"syscalls,omitempty"`
 	// Until, on an Allow of an UpdateSyscalls loosening, is when the
-	// approval ends: the host denies again, as the box's owner, every call
-	// the update allowed that the box's filter allowed not before it, at
-	// that time, under the box's syscall lock. Zero: for the box's life.
+	// approval ends: the host takes back, as the box's owner, under the
+	// box's syscall lock, every loosening the update made (a call by name,
+	// an argument rule, enforce to observe): those calls get their
+	// verdicts and rules from before it, and the mode is enforce again.
+	// The end is the box's record, carried by a keep-boxes handover and
+	// checked at every exec, not only a timer. Zero: for the box's life.
 	// (A profile update's approval carries its expiry in its grant
 	// layers: ProfileGrant.Expires.)
 	Until time.Time `json:"until,omitzero"`

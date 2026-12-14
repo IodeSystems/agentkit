@@ -175,11 +175,16 @@ type hostSys struct {
 	mu     sync.Mutex
 	policy SyscallPolicy
 	// unknown: policy is the Spec's, not the box's live one (a handover
-	// that carried none: BoxHandover.Syscalls). The barrier works on it;
-	// an update is refused (UpdateSyscalls).
+	// that carried none: BoxHandover.Syscalls), or a live one looser than
+	// the Spec's from a predecessor that carried no approval ends
+	// (BoxHandover.SysExpiriesCarried). The barrier works on it; an update
+	// is refused (UpdateSyscalls).
 	unknown bool
-	seen    int64         // the newest record seq the watch handed on
-	wake    chan struct{} // closed (and replaced) at each
+	// expiries is every approval with a Decision.Until not yet ended
+	// (sysExpiry): changed under the box's syscall lock, read under mu.
+	expiries []sysExpiry
+	seen     int64         // the newest record seq the watch handed on
+	wake     chan struct{} // closed (and replaced) at each
 }
 
 func newHostSys(p SyscallPolicy) *hostSys { return &hostSys{policy: p, wake: make(chan struct{})} }
@@ -369,7 +374,35 @@ func sysJudge(kind Kind, p *SyscallPolicy, res boxSyscallsResult) (basis, why st
 	if !installed {
 		return "", "the canary's calls were denied, and nothing showed this policy's filter installed (no call reached the listener, no Seccomp_filters count): " + strings.Join(seen, ", ") + "; " + facts
 	}
-	return "canary " + strings.Join(seen, ", ") + "; " + facts, ""
+	tramp, ok := sysTrampolineBasis(res.Trampoline, res.Support.Yama)
+	if !ok {
+		return "", tramp + "; " + facts
+	}
+	return "canary " + strings.Join(seen, ", ") + "; " + facts + "; " + tramp, ""
+}
+
+// sysTrampolineBasis is the claim's part that rests on the trampoline's
+// window (secreview-4 M8): between its execve and its filter's install
+// the trampoline runs unfiltered, and a box process that can attach to
+// it then (ptrace, process_vm_writev, a write to /proc/<pid>/mem,
+// pidfd_getfd of the listener before it is handed over) makes it skip the
+// install, or answer the trapped calls itself, while the box still claims
+// proc.syscalls. Attaching needs the target dumpable (or CAP_SYS_PTRACE,
+// which no box process holds) and, under Yama ptrace_scope 1 or more,
+// to be its ancestor: the agent is the trampoline's parent, never a box
+// process. So: a trampoline born non-dumpable (the execute-only copy,
+// measured by every trampoline) closes the window; else Yama 1..3 does;
+// else (0, no Yama, unread) there is no claim. The policy's own verdict
+// on ptrace does not stand in: a write to /proc/<pid>/mem is open and
+// write, which no filter can deny a box. false: why there is no claim.
+func sysTrampolineBasis(tramp, yama string) (string, bool) {
+	switch {
+	case tramp == sysTrampNonDumpable:
+		return "trampoline non-dumpable from its execve (an execute-only copy of the agent): no box process attaches to it before the install", true
+	case yama == "1" || yama == "2" || yama == "3":
+		return "trampoline dumpable until its install (" + cmpOr(tramp, "not reported") + "); Yama ptrace_scope " + yama + " keeps box processes (never its ancestors) from attaching to it", true
+	}
+	return fmt.Sprintf("the trampoline is dumpable between its execve and its filter's install (%s) and Yama's ptrace_scope is %s: a process in the box could attach to it (ptrace, /proc/<pid>/mem) and skip the install", cmpOr(tramp, "not reported"), cmpOr(yama, "unread")), false
 }
 
 // startSyscalls is Acquire's step, after the box's agent answered and
@@ -428,6 +461,9 @@ type SyscallUpdate struct {
 	Layers []SyscallLayer `json:"layers,omitempty"`
 	Mode   SyscallMode    `json:"mode,omitempty"`
 }
+
+// empty: u changes nothing (no layer, no mode).
+func (u SyscallUpdate) empty() bool { return len(u.Layers) == 0 && u.Mode == "" }
 
 // apply is u on p: the new policy, and whether it loosens.
 func (u SyscallUpdate) apply(p *SyscallPolicy) (SyscallPolicy, bool, error) {
@@ -575,7 +611,11 @@ func (h *LocalHost) updateSyscallsLocked(ctx context.Context, b *localBox, u Sys
 }
 
 // syscallsWithin refuses got (an approver's answer) when it allows a call
-// that asked (the update as asked) does not.
+// that asked (the update as asked) does not: by name, by an argument rule
+// (syscallChanges, the check approvedWithin makes on a profile's answer:
+// an answer that overrides secure's unshare(CLONE_NEWUSER) deny is wider
+// though every call's base verdict is the ask's), or by switching the
+// filter to observe (which denies nothing) where the ask kept enforce.
 func syscallsWithin(asked, got SyscallPolicy) error {
 	ra, _, err := asked.resolve()
 	if err != nil {
@@ -585,46 +625,86 @@ func syscallsWithin(asked, got SyscallPolicy) error {
 	if err != nil {
 		return err
 	}
-	for _, tab := range []map[string]uint32{sysTabX8664, sysTabAArch64} {
-		for n := range tab {
-			if g, _, _ := rg.decisionOf(n); !g.denies() {
-				if a, _, _ := ra.decisionOf(n); a.denies() {
-					return fmt.Errorf("it allows the system call %s, which the update did not ask", n)
-				}
-			}
+	if got.mode() == SysObserve && asked.mode() != SysObserve {
+		return errors.New("it switches the filter to observe (it denies nothing then), which the update did not ask")
+	}
+	var wider []string
+	for n, dir := range syscallChanges(ra, rg) {
+		if dir == dirLoosen {
+			wider = append(wider, n)
 		}
+	}
+	if len(wider) > 0 {
+		slices.Sort(wider)
+		return fmt.Errorf("it allows the system call %s, which the update did not ask (by name or by an argument rule on it)", wider[0])
 	}
 	return nil
 }
 
-// armSyscallsUntil ends an UpdateSyscalls approval at until
-// (Decision.Until): every call that before (the filter the update
-// replaced) denied and granted (what the update applied) allows is
-// denied again, with before's verdict, if the box's filter still allows
-// it then. Under the box's syscall lock, as the box's owner, so it races
-// no update; a call a later update allowed on its own stays denied only
-// if before denied it too (the approval's calls are named, not the box's
-// whole filter rolled back).
-func (b *localBox) armSyscallsUntil(until time.Time, before *sysResolved, granted SyscallPolicy) {
+// sysExpiry is one UpdateSyscalls approval's end (Decision.Until) on a
+// live box: the filter the update replaced (Before), the calls it
+// loosened there (Names: by name OR by an argument rule, syscallChanges),
+// and whether it switched enforce to observe (Mode). It is the box's
+// record (hostSys.expiries), not only a timer: a keep-boxes handover
+// carries it (BoxHandover.SysExpiries) and the successor sets it again,
+// and every exec checks it first (expireSysApprovals), so an approval
+// never outlives its Until because a timer was in a process that is gone.
+type sysExpiry struct {
+	Until  time.Time     `json:"until"`
+	Before SyscallPolicy `json:"before"`
+	Names  []string      `json:"names,omitempty"`
+	Mode   bool          `json:"mode,omitempty"`
+}
+
+// sysExpiryOf is the expiry of an approval that took before to granted:
+// false when it loosened nothing (no timer).
+func sysExpiryOf(until time.Time, before *sysResolved, granted SyscallPolicy) (sysExpiry, bool) {
 	gr, _, err := granted.resolve()
 	if err != nil {
-		return
+		return sysExpiry{}, false
 	}
-	var names []string
-	for _, tab := range []map[string]uint32{sysTabX8664, sysTabAArch64} {
-		for n := range tab {
-			if g, _, _ := gr.decisionOf(n); !g.denies() {
-				if v, _, _ := before.decisionOf(n); v.denies() && !slices.Contains(names, n) {
-					names = append(names, n)
-				}
-			}
+	e := sysExpiry{Until: until, Before: before.policy}
+	e.Before.Layers = slices.Clone(e.Before.Layers)
+	for n, dir := range syscallChanges(before, gr) {
+		if dir == dirLoosen {
+			e.Names = append(e.Names, n)
 		}
 	}
-	slices.Sort(names)
-	if len(names) == 0 {
+	slices.Sort(e.Names)
+	e.Mode = before.policy.mode() == SysEnforce && granted.mode() == SysObserve
+	return e, len(e.Names) > 0 || e.Mode
+}
+
+// what is e's Event.Target: the calls, and "mode" for an observe.
+func (e sysExpiry) what() string {
+	w := slices.Clone(e.Names)
+	if e.Mode {
+		w = append(w, "mode="+string(SysEnforce))
+	}
+	return strings.Join(w, ",")
+}
+
+// armSyscallsUntil ends an UpdateSyscalls approval at until: what it
+// loosened from before (the filter the update replaced) to granted (what
+// it applied), by name, by argument rule, and enforce to observe, is
+// recorded on the box (hostSys.expiries) and a timer set for it.
+func (b *localBox) armSyscallsUntil(until time.Time, before *sysResolved, granted SyscallPolicy) {
+	e, ok := sysExpiryOf(until, before, granted)
+	if !ok {
 		return
 	}
-	d := until.Sub(b.h.clk.Now())
+	if hs := b.sys.Load(); hs != nil {
+		hs.mu.Lock()
+		hs.expiries = append(hs.expiries, e)
+		hs.mu.Unlock()
+	}
+	b.armSysExpiry(until)
+}
+
+// armSysExpiry runs the box's due approval ends at at (the host's clock;
+// at once when it is past: an adopted box's overdue one).
+func (b *localBox) armSysExpiry(at time.Time) {
+	d := at.Sub(b.h.clk.Now())
 	if d < 0 {
 		d = 0
 	}
@@ -633,58 +713,139 @@ func (b *localBox) armSyscallsUntil(until time.Time, before *sysResolved, grante
 		if h.box(b.id) != b {
 			return
 		}
+		if h.clk.Now().Before(at) {
+			b.armSysExpiry(at) // the wall clock is behind the timer's
+			return
+		}
 		b.sysMu.Lock()
 		defer b.sysMu.Unlock()
-		hs := b.sys.Load()
-		if hs == nil || h.box(b.id) != b {
+		if h.box(b.id) != b {
 			return
 		}
-		hs.mu.Lock()
-		cur := hs.policy
-		hs.mu.Unlock()
-		cr, _, err := cur.resolve()
-		if err != nil {
-			return
-		}
-		// One layer per verdict to restore (as syscallDelta groups them),
-		// each entry where cur needs it.
-		groups := map[sysVerdict]*SyscallLayer{}
-		var order []sysVerdict
-		for _, n := range names {
-			now, _, explicit := cr.decisionOf(n)
-			if now.denies() {
-				continue
-			}
-			v, _, _ := before.decisionOf(n)
-			l := groups[v]
-			if l == nil {
-				l = &SyscallLayer{Reason: "an approval ended at " + until.UTC().Format(time.RFC3339)}
-				groups[v] = l
-				order = append(order, v)
-			}
-			dst := &l.Add
-			if explicit {
-				dst = &l.Override
-			}
-			if v.Action == SysENOSYS {
-				dst.ENOSYS = append(dst.ENOSYS, n)
-			} else {
-				dst.Deny, dst.Errno = append(dst.Deny, n), v.Errno
-			}
-		}
-		if len(order) == 0 {
-			return
-		}
-		var layers []SyscallLayer
-		for _, v := range order {
-			layers = append(layers, *groups[v])
-		}
-		ev := Event{Kind: "box.syscalls-expired", Access: &Access{Who: Identity{ID: b.owner, Owner: true}, Op: "box.syscalls", Box: b.id, Target: strings.Join(names, ",")}}
-		if err := h.updateSyscallsLocked(WithIdentity(context.Background(), Identity{ID: b.owner, Owner: true}), b, SyscallUpdate{Layers: layers}); err != nil {
-			ev.Denied = err.Error()
-		}
-		h.event(ev)
+		_ = b.expireSysLocked(context.Background())
 	})
+}
+
+// rearmSysExpiries sets a timer for each approval end the box carries:
+// an adopted box's, once it is the host's (h.boxes), so a timer that fires
+// at once finds it.
+func (b *localBox) rearmSysExpiries() {
+	hs := b.sys.Load()
+	if hs == nil {
+		return
+	}
+	hs.mu.Lock()
+	ats := make([]time.Time, 0, len(hs.expiries))
+	for _, e := range hs.expiries {
+		ats = append(ats, e.Until)
+	}
+	hs.mu.Unlock()
+	for _, at := range ats {
+		b.armSysExpiry(at)
+	}
+}
+
+// expireSysApprovals is the exec's check: every approval end that is due
+// is applied before the exec starts (its error refuses the exec: the box
+// would run it under a filter looser than what is approved now). A timer
+// does the same at its time; this is what holds when no timer fired (a
+// clock that jumped, a successor that adopted it overdue).
+func (b *localBox) expireSysApprovals(ctx context.Context) error {
+	hs := b.sys.Load()
+	if hs == nil {
+		return nil
+	}
+	now := b.h.clk.Now()
+	hs.mu.Lock()
+	due := slices.ContainsFunc(hs.expiries, func(e sysExpiry) bool { return !e.Until.After(now) })
+	hs.mu.Unlock()
+	if !due {
+		return nil
+	}
+	b.sysMu.Lock()
+	defer b.sysMu.Unlock()
+	return b.expireSysLocked(ctx)
+}
+
+// expireSysLocked applies, with b.sysMu held, every approval end that is
+// due: for each, as the box's owner, the calls it loosened get their
+// verdicts AND argument rules from before back, and observe goes back to
+// enforce, wherever the box's filter is still looser there than before
+// was (syscallDelta, tighten only: a later update's own tightening stays;
+// a call a later update allowed on its own is denied again only if the
+// approval had loosened it too). A "box.syscalls-expired" event each
+// (Target what it named, Denied why it could not be). One that fails stays
+// recorded, so the next exec tries again (and is refused until it holds).
+func (b *localBox) expireSysLocked(ctx context.Context) error {
+	hs := b.sys.Load()
+	if hs == nil {
+		return nil
+	}
+	now := b.h.clk.Now()
+	hs.mu.Lock()
+	var due, keep []sysExpiry
+	for _, e := range hs.expiries {
+		if e.Until.After(now) {
+			keep = append(keep, e)
+		} else {
+			due = append(due, e)
+		}
+	}
+	hs.expiries = keep
+	hs.mu.Unlock()
+	slices.SortStableFunc(due, func(x, y sysExpiry) int { return x.Until.Compare(y.Until) })
+	var first error
+	for _, e := range due {
+		ev := Event{Kind: "box.syscalls-expired", Access: &Access{Who: Identity{ID: b.owner, Owner: true}, Op: "box.syscalls", Box: b.id, Target: e.what()}}
+		if err := b.restoreSysLocked(ctx, hs, e); err != nil {
+			ev.Denied = err.Error()
+			hs.mu.Lock()
+			hs.expiries = append(hs.expiries, e)
+			hs.mu.Unlock()
+			if first == nil {
+				first = fmt.Errorf("isolation: box %s: an approval that ended at %s could not be undone: %w", b.id, e.Until.UTC().Format(time.RFC3339), err)
+			}
+		}
+		b.h.event(ev)
+	}
+	return first
+}
+
+// restoreSysLocked is one approval end: the update that takes the box's
+// filter back to e.Before for e's calls and mode.
+func (b *localBox) restoreSysLocked(ctx context.Context, hs *hostSys, e sysExpiry) error {
+	hs.mu.Lock()
+	cur := hs.policy
+	hs.mu.Unlock()
+	cr, _, err := cur.resolve()
+	if err != nil {
+		return err
+	}
+	br, _, err := e.Before.resolve()
+	if err != nil {
+		return err
+	}
+	want := cr.clone()
+	for _, n := range e.Names {
+		if bn := br.names[n]; bn != nil {
+			x := *bn
+			x.rules = slices.Clone(bn.rules)
+			want.names[n] = &x
+		} else {
+			delete(want.names, n)
+		}
+	}
+	if e.Mode {
+		want.policy.Mode = SysEnforce
+	}
+	u, err := syscallDelta(cur, want, true)
+	if err != nil || u.empty() {
+		return err
+	}
+	for i := range u.Layers {
+		u.Layers[i].Reason = "an approval ended at " + e.Until.UTC().Format(time.RFC3339) + ": " + u.Layers[i].Reason
+	}
+	return b.h.updateSyscallsLocked(WithIdentity(ctx, Identity{ID: b.owner, Owner: true}), b, u)
 }
 
 // profileAuthorizedKey marks an UpdateProfile's own syscall step: its

@@ -37,6 +37,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -290,14 +291,22 @@ func checkCount(cs []trust.Change) error {
 }
 
 // checkApproved is the package's own narrowing check, whatever trust
-// said: got must be exactly the asked dimensions, each with its kind and
-// ask unchanged, each Approved within its Ask. A trust that widened (a
-// compromised one, a delegated one with a bug) is refused here.
+// said: got must be exactly the asked dimensions, each once, with its
+// kind and ask unchanged, each Approved within its Ask. A trust that
+// widened (a compromised one, a delegated one with a bug) is refused
+// here. Each once: the count alone let a repeated dimension ("mode#0"
+// twice) stand in for an asked one it dropped (an exact deny, so the
+// approved update allowed what the ask kept denied; secreview-4).
 func checkApproved(asked, got []trust.Change) error {
 	if len(got) != len(asked) {
 		return fmt.Errorf("trustisolation: trust approved %d dimensions; %d were asked", len(got), len(asked))
 	}
+	seen := make(map[string]bool, len(got))
 	for _, g := range got {
+		if seen[g.Dimension] {
+			return fmt.Errorf("%w: %s is approved twice", trust.ErrWidening, g.Dimension)
+		}
+		seen[g.Dimension] = true
 		i := slices.IndexFunc(asked, func(a trust.Change) bool { return a.Dimension == g.Dimension })
 		if i < 0 {
 			return fmt.Errorf("%w: %s was not asked", trust.ErrWidening, g.Dimension)
@@ -327,8 +336,8 @@ func collect(cs []trust.Change, layerPrefix byte) (map[int]collected, string, er
 	mode := ""
 	for _, c := range cs {
 		d, nstr, ok := strings.Cut(c.Dimension, "#")
-		n, err := strconv.Atoi(nstr)
-		if !ok || err != nil || n < 0 {
+		n, nok := strictIndex(nstr)
+		if !ok || !nok {
 			return nil, "", fmt.Errorf("trustisolation: change %q: not a dimension this host asks", c.Dimension)
 		}
 		if d == "mode" && layerPrefix == 'S' {
@@ -342,8 +351,8 @@ func collect(cs []trust.Change, layerPrefix byte) (map[int]collected, string, er
 			return nil, "", fmt.Errorf("trustisolation: change %q: not a dimension this host asks", c.Dimension)
 		}
 		idx, rest, ok := strings.Cut(d[1:], ".")
-		i, err := strconv.Atoi(idx)
-		if !ok || err != nil || i < 0 || i > 64 {
+		i, iok := strictIndex(idx)
+		if !ok || !iok || i > 64 {
 			return nil, "", fmt.Errorf("trustisolation: change %q: not a dimension this host asks", c.Dimension)
 		}
 		if want, ok := kindOf(rest, layerPrefix == 'S'); !ok || want != c.Kind {
@@ -374,6 +383,42 @@ func collect(cs []trust.Change, layerPrefix byte) (map[int]collected, string, er
 		}
 	}
 	return out, mode, nil
+}
+
+// strictIndex is s as an index this file writes (%d): decimal digits,
+// no sign, no leading zero, at most 4 of them. strconv.Atoi takes "+1"
+// and "01" too, which name the same chunk or layer as "1" in another
+// spelling: two dimensions trust tells apart that collect would merge.
+func strictIndex(s string) (int, bool) {
+	if s == "" || len(s) > 4 || (len(s) > 1 && s[0] == '0') {
+		return 0, false
+	}
+	n := 0
+	for _, c := range []byte(s) {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n, true
+}
+
+// grantSkew is how far ahead of this host's clock a grant's NotBefore
+// may be (trust's clock, over a link, against ours).
+const grantSkew = time.Minute
+
+// grantNotYet refuses a signed grant whose NotBefore is still to come
+// (past grantSkew), or that does not parse: ParseProfileGrant checks its
+// form, not its window, and a grant signed for later is not one now.
+func grantNotYet(body trust.ProfileGrantBody, now time.Time) error {
+	nb, err := time.Parse(time.RFC3339, body.NotBefore)
+	if err != nil {
+		return fmt.Errorf("trustisolation: grant %s: not_before %q", body.ID, body.NotBefore)
+	}
+	if nb.After(now.Add(grantSkew)) {
+		return fmt.Errorf("trustisolation: grant %s is valid from %s, not yet", body.ID, body.NotBefore)
+	}
+	return nil
 }
 
 // kindOf is the change kind this file gives rest ("override.secrets.allow",

@@ -152,6 +152,17 @@ type BoxHandover struct {
 	// was dropped by the holder's next update in the successor, which
 	// starts from the record (secreview-3 M1).
 	Syscalls *SyscallPolicy `json:"syscalls,omitempty"`
+	// SysExpiries is every UpdateSyscalls approval on the box whose
+	// Decision.Until has not come (sysExpiry: its time, the filter before
+	// it, what it loosened): a timer is this process's, and without the
+	// record a time-boxed approval was one for the box's life in the
+	// successor (secreview-4 H6). The successor sets each again
+	// (rearmSysExpiries; an overdue one ends at once) and checks them at
+	// every exec. SysExpiriesCarried says the predecessor knew the field:
+	// one that did not, whose live policy is looser than the Spec's, may
+	// have dropped an expiry, so the policy is adopted unknown (adoptSys).
+	SysExpiries        []sysExpiry `json:"sys_expiries,omitempty"`
+	SysExpiriesCarried bool        `json:"sys_expiries_carried,omitempty"`
 	// Broker is the box's in-box broker listener (brokerhost.go): the
 	// box agent keeps listening across the handover, and its connections
 	// arrive as net.accept naming this exposure's id, which the successor
@@ -190,6 +201,23 @@ func lockCtx(ctx context.Context, mu *sync.Mutex) error {
 	}
 }
 
+// carrySysExpiries is b's approval ends for its BoxHandover.
+func carrySysExpiries(b *localBox) []sysExpiry {
+	hs := b.sys.Load()
+	if hs == nil {
+		return nil
+	}
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	out := make([]sysExpiry, 0, len(hs.expiries))
+	for _, e := range hs.expiries {
+		e.Before.Layers = slices.Clone(e.Before.Layers)
+		e.Names = slices.Clone(e.Names)
+		out = append(out, e)
+	}
+	return out
+}
+
 // carrySys is b's live policy for its BoxHandover, nil for none.
 func carrySys(b *localBox) *SyscallPolicy {
 	hs := b.sys.Load()
@@ -209,14 +237,23 @@ func carrySys(b *localBox) *SyscallPolicy {
 }
 
 // adoptSys is a successor's record of an adopted box's filter: the policy
-// the predecessor carried. A box whose Spec has a policy and whose
-// handover carried none (a predecessor that did not know the field, or
-// that adopted it so) gets the Spec's for the barrier, marked unknown: an
-// update on it is refused rather than made on a policy the box may have
-// tightened since.
+// the predecessor carried, with its approval ends (BoxHandover.SysExpiries;
+// their timers are set once the box is the host's: rearmSysExpiries). A
+// box whose Spec has a policy and whose handover carried none (a
+// predecessor that did not know the field, or that adopted it so) gets
+// the Spec's for the barrier, marked unknown: an update on it is refused
+// rather than made on a policy the box may have tightened since. So is a
+// carried policy looser than the Spec's from a predecessor that carried
+// no expiries (SysExpiriesCarried unset): an approval's loosening whose
+// Until was dropped cannot be told from the owner's own.
 func adoptSys(b *localBox, bh BoxHandover) {
 	if bh.Syscalls != nil {
-		b.sys.Store(newHostSys(*bh.Syscalls))
+		hs := newHostSys(*bh.Syscalls)
+		hs.expiries = slices.Clone(bh.SysExpiries)
+		if !bh.SysExpiriesCarried && sysLooserThanSpec(b.spec, *bh.Syscalls) {
+			hs.unknown = true
+		}
+		b.sys.Store(hs)
 		return
 	}
 	if sp, err := effectiveSyscalls(b.spec.Syscalls, b.spec); err == nil && sp != nil {
@@ -224,6 +261,34 @@ func adoptSys(b *localBox, bh BoxHandover) {
 		hs.unknown = true
 		b.sys.Store(hs)
 	}
+}
+
+// sysLooserThanSpec reports whether live allows what the filter spec's
+// box starts with denies (a call, an argument rule) or observes where it
+// enforces. A Spec with no filter: never (a box with none started from
+// open).
+func sysLooserThanSpec(spec Spec, live SyscallPolicy) bool {
+	sp, err := effectiveSyscalls(spec.Syscalls, spec)
+	if err != nil || sp == nil {
+		return err != nil
+	}
+	sr, _, err := sp.resolve()
+	if err != nil {
+		return true
+	}
+	lr, _, err := live.resolve()
+	if err != nil {
+		return true
+	}
+	if sp.mode() == SysEnforce && live.mode() == SysObserve {
+		return true
+	}
+	for _, dir := range syscallChanges(sr, lr) {
+		if dir == dirLoosen {
+			return true
+		}
+	}
+	return false
 }
 
 // HandoverHost is a Host that can hand its boxes to an exec'd successor:
@@ -523,7 +588,7 @@ wait:
 		b.mu.Lock()
 		bh := BoxHandover{ID: b.id, Spec: b.spec, Provided: b.pv, Owner: b.owner, Via: b.via, Created: b.created,
 			Hostname: b.hostname, TreeResolved: b.treeResolved, Seen: b.seen.Load(), Mem: b.mem, DiskScratch: b.diskScratch, Limits: b.limits, Driver: fb.dh.rec, Link: fb.ls,
-			GPUs: slices.Clone(b.gpus), Resources: rc, Syscalls: carrySys(b), Broker: b.brokerCarry(), ExposeNext: b.scope.mux.next()}
+			GPUs: slices.Clone(b.gpus), Resources: rc, Syscalls: carrySys(b), SysExpiries: carrySysExpiries(b), SysExpiriesCarried: true, Broker: b.brokerCarry(), ExposeNext: b.scope.mux.next()}
 		for r := range b.pushed {
 			bh.Pushed = append(bh.Pushed, r)
 		}
@@ -823,7 +888,22 @@ func (h *LocalHost) adoptBox(bh BoxHandover) (err error) {
 	h.mu.Unlock()
 	b.mu.Lock()
 	b.detachedLocked(false) // no handle: its orphan bound starts again here
+	var grants []time.Time
+	if b.spec.Profile != nil {
+		for _, l := range b.spec.Profile.Layers {
+			if l.Source == SourceGrant && l.Grant != nil {
+				grants = append(grants, l.Grant.Expires)
+			}
+		}
+	}
 	b.mu.Unlock()
+	// The timers that were the predecessor's: each approval's Until and
+	// each grant layer's Expires (an overdue one fires at once), set once
+	// the box is the host's so a timer that fires at once finds it.
+	b.rearmSysExpiries()
+	for _, at := range grants {
+		b.armGrantExpiry(at)
+	}
 	h.event(Event{Kind: "box.adopt", Access: &Access{Box: b.id}})
 	return nil
 }

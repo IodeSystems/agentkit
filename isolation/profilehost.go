@@ -284,6 +284,9 @@ func (h *LocalHost) ExplainBox(ctx context.Context, box string, asked ...Profile
 // the exec's SecretRefs are resolved: the values are checked after
 // (profileArgv).
 func (b *localBox) profileExec(ctx context.Context, spec *ExecSpec) (*profileApplied, error) {
+	if err := b.expireSysApprovals(ctx); err != nil {
+		return nil, err
+	}
 	pa, err := b.profileOf(ctx)
 	if err != nil {
 		return nil, err
@@ -463,13 +466,13 @@ func (b *localBox) expireSyscallGrantsLocked(ctx context.Context, pa *profileApp
 		return err
 	}
 	delta, err := syscallDelta(cur, want, true)
-	if err != nil || len(delta) == 0 {
+	if err != nil || delta.empty() {
 		return err
 	}
-	for i := range delta {
-		delta[i].Reason = "a grant expired: " + delta[i].Reason
+	for i := range delta.Layers {
+		delta.Layers[i].Reason = "a grant expired: " + delta.Layers[i].Reason
 	}
-	return b.h.updateSyscallsLocked(WithIdentity(ctx, Identity{ID: b.owner, Owner: true}), b, SyscallUpdate{Layers: delta})
+	return b.h.updateSyscallsLocked(WithIdentity(ctx, Identity{ID: b.owner, Owner: true}), b, delta)
 }
 
 // runsSyscalls is the filter a box with pa's spec runs: the composed one
@@ -485,15 +488,16 @@ func runsSyscalls(pa *profileApplied) (*sysResolved, error) {
 	return r, err
 }
 
-// syscallDelta is the layers that take cur to want's decisions by name:
+// syscallDelta is the update that takes cur to want's decisions by name:
 // every call whose base verdict differs, grouped by verdict (each group
-// one layer, its entries placed as cur needs them), and want's rules cur
-// lacks or decides otherwise. tightenOnly keeps only the calls (and
-// argument rules) cur allows and want denies.
-func syscallDelta(cur SyscallPolicy, want *sysResolved, tightenOnly bool) ([]SyscallLayer, error) {
+// one layer, its entries placed as cur needs them), want's rules cur
+// lacks or decides otherwise, and want's mode where cur's differs.
+// tightenOnly keeps only the calls (and argument rules) cur allows and
+// want denies, and the mode only from observe back to enforce.
+func syscallDelta(cur SyscallPolicy, want *sysResolved, tightenOnly bool) (SyscallUpdate, error) {
 	cr, _, err := cur.resolve()
 	if err != nil {
-		return nil, err
+		return SyscallUpdate{}, err
 	}
 	names := map[string]bool{}
 	for _, tab := range []map[string]uint32{sysTabX8664, sysTabAArch64} {
@@ -599,7 +603,11 @@ func syscallDelta(cur SyscallPolicy, want *sysResolved, tightenOnly bool) ([]Sys
 		}
 		out = append(out, rules)
 	}
-	return out, nil
+	u := SyscallUpdate{Layers: out}
+	if have, w := cur.mode(), want.policy.mode(); have != w && (!tightenOnly || w == SysEnforce) {
+		u.Mode = w
+	}
+	return u, nil
 }
 
 // ---- limits ---------------------------------------------------------
@@ -840,11 +848,11 @@ func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpda
 			break
 		}
 	}
-	if len(j.delta) > 0 {
+	if !j.delta.empty() {
 		// The syscall path measures the new filter and undoes it on a
 		// failure; its op (OpSyscallsLoosen) was asked above, with the
 		// update, so it is not asked again there.
-		if err := h.updateSyscallsLocked(withProfileAuthorized(ctx), b, SyscallUpdate{Layers: j.delta}); err != nil {
+		if err := h.updateSyscallsLocked(withProfileAuthorized(ctx), b, j.delta); err != nil {
 			return err
 		}
 	}
@@ -875,7 +883,7 @@ func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpda
 type profileJudged struct {
 	nw      *profileApplied
 	changes profileDelta
-	delta   []SyscallLayer
+	delta   SyscallUpdate
 	ops     []string
 	bad     error
 }
@@ -931,8 +939,8 @@ func (h *LocalHost) judgeProfileUpdate(ctx context.Context, b *localBox, old *pr
 		if j.delta, err = syscallDelta(cur, want, false); err != nil {
 			return profileJudged{}, err
 		}
-		if len(j.delta) > 0 {
-			_, loosens, err := SyscallUpdate{Layers: j.delta}.apply(&cur)
+		if !j.delta.empty() {
+			_, loosens, err := j.delta.apply(&cur)
 			if err != nil {
 				return profileJudged{}, err
 			}

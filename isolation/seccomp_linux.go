@@ -38,6 +38,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"strconv"
@@ -48,6 +49,7 @@ import (
 )
 
 const (
+	prGetDumpable            = 3
 	prSetNoNewPrivs          = 38
 	prGetSeccomp             = 21
 	secSetModeFilter         = 1
@@ -87,12 +89,27 @@ func sysSupportHere() sysSupport {
 		return s
 	}
 	s.Seccomp = true
+	s.Yama = yamaScopeHere()
 	act := uint32(secRetUserNotif)
 	if _, _, e := syscall.RawSyscall(sysNrHere("seccomp"), secGetActionAvail, 0, uintptr(unsafe.Pointer(&act))); e == 0 {
 		s.Notify = true
 		s.Continue = kernelAtLeast(s.Kernel, 5, 5)
 	}
 	return s
+}
+
+// yamaScopeHere is Yama's ptrace_scope as this kernel reports it
+// ("0".."3"), "absent" with no Yama (the classic rule: same uid and a
+// dumpable target), "" when it cannot be read (judged as absent).
+func yamaScopeHere() string {
+	b, err := os.ReadFile("/proc/sys/kernel/yama/ptrace_scope")
+	if errors.Is(err, os.ErrNotExist) {
+		return sysYamaAbsent
+	}
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }
 
 func utsString(b []int8) string {
@@ -137,6 +154,13 @@ type sockFprog struct {
 // trampoline. It never returns.
 func seccompExecMain(args []string) {
 	runtime.LockOSThread()
+	// Whether this process was born dumpable (the execve's verdict, which
+	// nothing since changed), then not: a dumpable trampoline is one a box
+	// process may attach to before the install (seccompagent.go:
+	// sysExecOnly). Narrowing only; the agent judges the claim on the
+	// first answer.
+	born, _, _ := syscall.RawSyscall(syscall.SYS_PRCTL, prGetDumpable, 0, 0)
+	_, _, _ = syscall.RawSyscall(syscall.SYS_PRCTL, prSetDumpable, 0, 0)
 	const link = sysLinkFd
 	fail := func(format string, a ...any) {
 		msg := fmt.Sprintf(format, a...)
@@ -180,12 +204,15 @@ func seccompExecMain(args []string) {
 	fprog := sockFprog{Len: uint16(len(prog)), Filter: &prog[0]}
 	oob := syscall.UnixRights(0)
 	fdAt := syscall.CmsgLen(0)
-	tag := []byte{'N'}
+	tag := []byte{'N', sysTrampNonDump}
 	if notify {
 		tag[0] = 'L'
 	}
+	if born != 0 {
+		tag[1] = sysTrampDump
+	}
 	iov := syscall.Iovec{Base: &tag[0]}
-	iov.SetLen(1)
+	iov.SetLen(len(tag))
 	var msg syscall.Msghdr
 	msg.Iov = &iov
 	msg.Iovlen = 1
@@ -268,6 +295,54 @@ func sysOpenSelf() (*os.File, error) {
 	return os.Open("/proc/self/exe")
 }
 
+// memfd_create(2)'s flags, and fcntl's seals.
+const (
+	mfdCloexec      = 0x1
+	mfdAllowSealing = 0x2
+	mfdExec         = 0x10 // Linux 6.3: executable whatever vm.memfd_noexec says (when it is not 2)
+	fAddSeals       = 1033
+	fSealSeal       = 0x1
+	fSealShrink     = 0x2
+	fSealGrow       = 0x4
+	fSealWrite      = 0x8
+)
+
+// sysExecOnly is an execute-only copy of the executable self: a sealed
+// memfd with mode 0111. A process exec'd from a file it may not READ is
+// born non-dumpable (the kernel's would_dump: fs.suid_dumpable, 0 or 2,
+// for 1 it stays dumpable), so a box process cannot ptrace it, write its
+// /proc/<pid>/mem or take its descriptors (pidfd_getfd) between its execve
+// and its filter's install: the trampoline's window (secreview-4 M8).
+// Whether it worked is measured, not assumed: the trampoline reports it
+// (seccompExecMain), since an agent with CAP_DAC_OVERRIDE reads the copy
+// anyway. The copy is the box's memory (shmem, the agent's binary's size),
+// made once, at the first filtered exec.
+func sysExecOnly(self *os.File) (*os.File, error) {
+	name := []byte("isolation-trampoline\x00")
+	fd, _, e := syscall.Syscall(sysNrHere("memfd_create"), uintptr(unsafe.Pointer(&name[0])), mfdCloexec|mfdAllowSealing|mfdExec, 0)
+	if e == syscall.EINVAL {
+		fd, _, e = syscall.Syscall(sysNrHere("memfd_create"), uintptr(unsafe.Pointer(&name[0])), mfdCloexec|mfdAllowSealing, 0)
+	}
+	if e != 0 {
+		return nil, os.NewSyscallError("memfd_create", e)
+	}
+	f := os.NewFile(fd, "isolation-trampoline")
+	fail := func(err error) (*os.File, error) {
+		f.Close()
+		return nil, err
+	}
+	if _, err := io.Copy(f, io.NewSectionReader(self, 0, 1<<40)); err != nil {
+		return fail(err)
+	}
+	if err := f.Chmod(0o111); err != nil {
+		return fail(err)
+	}
+	if _, _, e := syscall.Syscall(syscall.SYS_FCNTL, fd, fAddSeals, fSealWrite|fSealGrow|fSealShrink|fSealSeal); e != 0 {
+		return fail(os.NewSyscallError("fcntl(F_ADD_SEALS)", e))
+	}
+	return f, nil
+}
+
 // sysSocketpair is the trampoline's link: the agent's end, and the end fd
 // 3 becomes in the child.
 func sysSocketpair() (agent int, child *os.File, err error) {
@@ -288,8 +363,16 @@ func sysSendProgram(fd int, prog []bpfInsn, notify bool) error {
 }
 
 // sysRecvListener waits (up to timeout) for the trampoline's answer: the
-// listener fd ('L'), none ('N': the RET_ERRNO fallback), or why it failed.
-func sysRecvListener(fd int, timeout time.Duration) (int, error) {
+// listener fd ('L'), none ('N': the RET_ERRNO fallback), or why it failed;
+// and whether the trampoline was born dumpable (its second byte; none:
+// judged dumpable).
+func sysRecvListener(fd int, timeout time.Duration) (int, bool, error) {
+	dumpable := true
+	l, err := sysRecvAnswer(fd, timeout, &dumpable)
+	return l, dumpable, err
+}
+
+func sysRecvAnswer(fd int, timeout time.Duration, dumpable *bool) (int, error) {
 	pfd := []pollFd{{fd: int32(fd), events: pollIn}}
 	if ok, err := ppoll(pfd, timeout); err != nil {
 		return -1, err
@@ -301,6 +384,9 @@ func sysRecvListener(fd int, timeout time.Duration) (int, error) {
 	n, oobn, _, _, err := syscall.Recvmsg(fd, buf, oob, syscall.MSG_CMSG_CLOEXEC)
 	if err != nil {
 		return -1, err
+	}
+	if n >= 2 && (buf[0] == 'L' || buf[0] == 'N') {
+		*dumpable = buf[1] != sysTrampNonDump
 	}
 	switch {
 	case n == 0:

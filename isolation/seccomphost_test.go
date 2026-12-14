@@ -246,7 +246,7 @@ func TestSyscallClaimNeedsEveryCanaryAndTheFilterShownInstalled(t *testing.T) {
 		{"no canary", p, nil, false},
 		{"observe", &SyscallPolicy{Preset: SysPresetSecure, Mode: SysObserve}, []sysCanaryCheck{rep, inst}, false},
 	} {
-		basis, why := sysJudge(KindDocker, c.p, boxSyscallsResult{Support: sup, Canaries: c.chks})
+		basis, why := sysJudge(KindDocker, c.p, boxSyscallsResult{Support: sup, Trampoline: sysTrampNonDumpable, Canaries: c.chks})
 		if (basis != "") != c.claim {
 			t.Errorf("%s: basis %q why %q", c.name, basis, why)
 		}
@@ -280,13 +280,50 @@ func TestSyscallBwrapAndLimaRefuseAClaimTheListenerNeverSaw(t *testing.T) {
 			{"outer and the count: nothing reported", []sysCanaryCheck{outer, inst}, false},
 			{"the rule unreported", []sysCanaryCheck{rep, ruleOuter, inst}, false},
 		} {
-			basis, why := sysJudge(k, p, boxSyscallsResult{Support: sup, Canaries: c.chks})
+			basis, why := sysJudge(k, p, boxSyscallsResult{Support: sup, Trampoline: sysTrampNonDumpable, Canaries: c.chks})
 			if (basis != "") != c.claim {
 				t.Errorf("%s %s: basis %q why %q", k, c.name, basis, why)
 			}
 		}
 	}
-	if basis, why := sysJudge(KindDocker, p, boxSyscallsResult{Support: sup, Canaries: []sysCanaryCheck{outer, ruleOuter, inst}}); basis == "" {
+	if basis, why := sysJudge(KindDocker, p, boxSyscallsResult{Support: sup, Trampoline: sysTrampNonDumpable, Canaries: []sysCanaryCheck{outer, ruleOuter, inst}}); basis == "" {
 		t.Errorf("docker: outer denials and the count no longer claim: %s", why)
+	}
+}
+
+// The claim rests on the trampoline's window too (secreview-4 M8): a
+// trampoline born dumpable is one a box process may attach to between
+// its execve and its filter's install, so with Yama ptrace_scope 0 (or no
+// Yama, or one not read) the box does not claim proc.syscalls, whatever
+// the policy says of ptrace (a /proc/<pid>/mem write is open and write).
+// Born non-dumpable, or Yama 1..3: the claim stands, and its basis says
+// which.
+func TestSyscallClaimRestsOnTheTrampolineBeingUnattachable(t *testing.T) {
+	p := &SyscallPolicy{Preset: SysPresetSecure}
+	rep := sysCanaryCheck{Name: "io_uring_setup", Want: linuxENOSYS, Got: linuxENOSYS, Baseline: linuxEFAULT, Reported: true, OK: true}
+	ruleRep := sysCanaryCheck{Name: "unshare", Flag: "CLONE_NEWUSER", Want: linuxEPERM, Got: linuxEPERM, Baseline: 0, Reported: true, OK: true}
+	inst := sysCanaryCheck{Name: "Seccomp_filters", Installed: true, Got: 3, Baseline: 2, OK: true}
+	for _, c := range []struct {
+		tramp, yama string
+		claim       bool
+		says        string
+	}{
+		{sysTrampNonDumpable, "0", true, "non-dumpable"},
+		{sysTrampNonDumpable, sysYamaAbsent, true, "non-dumpable"},
+		{sysTrampDumpable, "1", true, "ptrace_scope 1"},
+		{sysTrampDumpable, "3", true, "ptrace_scope 3"},
+		{"", "2", true, "ptrace_scope 2"},
+		{sysTrampDumpable, "0", false, "ptrace_scope is 0"},
+		{sysTrampDumpable, sysYamaAbsent, false, "ptrace_scope is absent"},
+		{sysTrampDumpable, "", false, "unread"},
+		{"", "0", false, "not reported"},
+	} {
+		sup := sysSupport{Seccomp: true, Notify: true, Continue: true, Arch: "x86_64", Yama: c.yama}
+		for _, k := range []Kind{KindBwrap, KindDocker} {
+			basis, why := sysJudge(k, p, boxSyscallsResult{Support: sup, Trampoline: c.tramp, Canaries: []sysCanaryCheck{rep, ruleRep, inst}})
+			if (basis != "") != c.claim || !strings.Contains(basis+why, c.says) {
+				t.Errorf("%s trampoline %q yama %q: basis %q why %q", k, c.tramp, c.yama, basis, why)
+			}
+		}
 	}
 }

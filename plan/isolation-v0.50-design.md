@@ -2194,6 +2194,14 @@ agent.go, workspaces.go, serve.go, host.go, dnsbox.go, command.go, handover.go, 
   <bin> -- argv…`. The program comes over fd 3 (SOCK_SEQPACKET), and the trampoline locks its thread and sets
   PR_SET_NO_NEW_PRIVS. It installs with seccomp(SET_MODE_FILTER, NEW_LISTENER) when user-notify exists, sends
   the listener fd back by SCM_RIGHTS, and execs. Between the install and execve only raw syscalls run.
+  - The trampoline is exec'd from an execute-only copy of the agent (a sealed memfd, mode 0111, made at the
+    first filtered exec: `sysExecOnly`), so it is born non-dumpable: no box process attaches to it between its
+    execve and the install (ptrace, `/proc/<pid>/mem`, pidfd_getfd of the listener; secreview-4 M8). It reads
+    PR_GET_DUMPABLE first, sets it 0 (narrowing only), and reports what it was born as in its answer's second
+    byte; the agent keeps the worst seen (`boxSyscallsResult.Trampoline`). The copy is exec'd once before it is
+    used; refused (Ubuntu's AppArmor bwrap profile denies a memfd's exec: it has no path) the trampolines start
+    from the agent's descriptor as before. Without the copy (that, memfd refused, an agent that can read it
+    through CAP_DAC_OVERRIDE, `fs.suid_dumpable` 1) it is born dumpable and the claim rests on Yama.
   - Allowed calls return RET_ALLOW. Denied calls return RET_USER_NOTIF, and the listener answers with the errno
     (enforce), or with CONTINUE (observe, and ONLY observe, as the code says: CONTINUE is a TOCTOU hole for an
     allow decision, so an allowed call never reaches the listener).
@@ -2219,8 +2227,12 @@ agent.go, workspaces.go, serve.go, host.go, dnsbox.go, command.go, handover.go, 
     so).
   - The claim also needs our filter shown installed: a reported call, or Seccomp_filters one above the
     unfiltered count.
-  - Observe and open never claim it. Basis = the policy's Label (name + hash), the arch, the support facts, the
-    names not on the arch, the canary results, and the listener note. Require/Floor fails closed (UnmetError
+  - The trampoline's window (`sysTrampolineBasis`): a claim needs the trampoline born non-dumpable, or Yama's
+    ptrace_scope 1..3 (`sysSupport.Yama`; a box process is never the trampoline's ancestor). Yama 0, absent or
+    unread with a dumpable trampoline: no claim, whatever the policy says of ptrace (a /proc/<pid>/mem write is
+    open + write). The basis names which holds.
+  - Observe and open never claim it. Basis = the policy's Label (name + hash), the arch, the support facts (Yama
+    included), the names not on the arch, the canary results, the listener note and the trampoline's window. Require/Floor fails closed (UnmetError
     at resolve, or the canary's own failure at Acquire).
 - **Kinds.** bwrap, docker, lima (the guest probe carries its kernel's Detail["seccomp"]). host, landlock,
   seatbelt and Command one-shots refuse a policy: no box agent stands between their processes and the host.
@@ -2233,6 +2245,18 @@ agent.go, workspaces.go, serve.go, host.go, dnsbox.go, command.go, handover.go, 
   - The update is re-measured. A box that claims proc.syscalls keeps the claim, or the update is refused and
     undone in the box.
   - It applies to execs started after it, and running processes keep theirs.
+  - An approver's answer (`Decision.Syscalls`) is taken only when `syscallsWithin` holds: no call allowed that
+    the ask did not allow, by name or by argument rule (`syscallChanges`), and no observe the ask did not ask.
+  - `Decision.Until` (secreview-4 H5/H6): `sysExpiryOf` records what the approval loosened from the filter it
+    replaced (calls by name or by rule, enforce → observe) on the box (`hostSys.expiries`), with a timer. At its
+    time (`expireSysLocked`, under the box's syscall lock, as the owner) those calls get their verdicts and rules
+    from before, and the mode enforce, by `syscallDelta` tighten-only; a later tightening stays. Every exec applies
+    a due one first (`expireSysApprovals`; its failure refuses the exec). A keep-boxes handover carries them
+    (`BoxHandover.SysExpiries`, `SysExpiriesCarried`); the successor re-arms them once the box is registered, an
+    overdue one at once. A live policy looser than the Spec's from a predecessor that carried none is adopted
+    unknown (no update made on it).
+  - `syscallDelta` returns a `SyscallUpdate`: the layers and the mode (want's, where it differs; tighten-only:
+    observe → enforce only), so a profile's reconcile and an expiry move a box back to enforce.
 - **Tightening loop.** Run under observe, collect several runs' events, and call `ProposeSyscalls`. It returns one
   layer (never a rewritten preset), the resulting policy, Explain entries, and a diff with per-syscall counts;
   every allow it adds is named. It is deterministic: the same runs in any order give the same bytes.
@@ -2432,8 +2456,10 @@ docs/isolation-profiles.md; revisions: docs/isolation-profiles-changelog.md.
   resolves against its own probes); secure denies writable named mounts in both filesystem and caches;
   `Spec.Cgroup` cannot meet a required cap.
 - **Not in it.** Fleet's sessionHost does not forward host.profile yet. A grant that reached the box through
-  UpdateProfile or the Spec re-tightens at its Expires (a timer, §21; argument rules included); one that did not (a
-  handover's successor) at the box's next exec.
+  UpdateProfile or the Spec re-tightens at its Expires (a timer, §21; argument rules included), and so does one on
+  a box a keep-boxes handover's successor adopted: the successor arms each grant layer's timer again (an overdue
+  one at once), and the box's next exec is the backstop. The reconcile and the exec-time expiry now carry the mode
+  too: a box observing where its profile enforces is moved back to enforce (`syscallDelta`, §18).
 
 ## 21. Trust integration (as built; Carl, 2026-12-13: "Everything in v0.50")
 
@@ -2469,7 +2495,11 @@ profilelayer.go, host.go, trust/{types,sign,agent,authority}.go. Consumer doc: d
   has no domains, mounts or access levels (those dimensions are fixed at Acquire), so Access, Prefix and the
   path kinds are not produced.
   - Narrowing is checked twice: trust's Decide (ErrWidening), and `checkApproved` here on what was SIGNED (exactly
-    the asked dimensions, kinds and asks, each Within), so a delegated trust that widened is refused.
+    the asked dimensions, each once, kinds and asks, each Within), so a delegated trust that widened is refused.
+    Each once: a repeated `mode#0` passed the count in place of a dropped exact deny (secreview-4). Indices
+    (`#<n>`, `L<i>`/`S<i>`, a grant layer's name) are parsed strictly (`strictIndex`: no sign, no leading zero),
+    and a grant whose signed not_before is past this host's now plus a minute is refused at the decision and at
+    VerifyGrant (`grantNotYet`).
   - trust now signs a grant at its claim: `ProfileGrantBody{v, kind "profile", id, box, for, changes, not_before,
     not_after}`, canonical JSON, over `DomainProfile = "trust profile v1\n"` (the third domain: DomainSigner's
     default and the local agent's signer include it), signed form base64url(canon).base64url(sig) in
@@ -2487,7 +2517,8 @@ profilelayer.go, host.go, trust/{types,sign,agent,authority}.go. Consumer doc: d
     `…Locked`), as the owner; event `box.grant-expired`. Reading inside the lock is the race-safety: an update that
     adds a grant either finished first or waits. A released box's timer finds it gone. Secrets and limits need no
     timer: each exec and each SetLimits judges the profile as it is then. An UpdateSyscalls approval with `Until`
-    arms the same kind of timer for exactly the calls it allowed (`box.syscalls-expired`).
+    takes back everything it loosened (calls by name and by argument rule, enforce → observe) at its time, at a due
+    exec, and across a handover (§18; `box.syscalls-expired`).
   - The Pending wait is under the box's syscall lock (as before): a second update of the same box waits for the
     first's answer.
 - **Host lifts (Carl's (b)), opt-in** (`Options.Lift *LiftOptions{Host, Steps, Distro, Rate, Per}`; nil = off).
