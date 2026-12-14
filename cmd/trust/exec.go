@@ -134,6 +134,40 @@ func legacyNotice(path string) string {
 		"replace \"trust_pub\" with \"keys\": `trust pubkey` prints them, with their scopes\n", path)
 }
 
+// legacyMarker is the file next to the used record that says the legacy
+// notice was printed on this host.
+const legacyMarker = "legacy-pin-noticed"
+
+// sayLegacyOnce prints legacyNotice once per HOST, not once per run: every
+// run's stderr goes back to trust in the run's result, and the same line in
+// every result is noise nobody reads. The marker sits next to the used
+// record, in root's directory under the same checks (owned, ancestorsSafe):
+// in a directory another user could write, a planted marker would silence
+// the notice, so there it is neither honoured nor written and the notice is
+// printed every run. It is made O_EXCL, 0600, AFTER the notice is printed;
+// if it cannot be made the notice is still printed (toward telling the
+// admin) and that is no error: the run goes on. Moving to "keys" makes the
+// marker moot; it can stay.
+func sayLegacyOnce(cfg ExecConfig) {
+	safe := false
+	var marker string
+	if cfg.Used != "" {
+		dir := filepath.Dir(cfg.Used)
+		marker = filepath.Join(dir, legacyMarker)
+		safe = os.MkdirAll(dir, 0o700) == nil && owned(dir, false) == nil && ancestorsSafe(filepath.Dir(dir)) == nil
+	}
+	if safe && owned(marker, false) == nil {
+		return
+	}
+	fmt.Fprint(execStderr, legacyNotice(cfg.TrustPub))
+	if !safe {
+		return
+	}
+	if f, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
+		f.Close()
+	}
+}
+
 // geteuid and expectedOwner are os.Geteuid; tests replace them (the
 // ownership checks expect root's files, and tests run as a user).
 var (
@@ -158,7 +192,8 @@ type ExecConfig struct {
 	// TrustPub is the LEGACY pin, a trust.pub file (default
 	// /etc/trust/trust.pub), read only when Keys is absent: ONE key,
 	// scoped to runs with no other limit, the power it had before scopes.
-	// exec says so on stderr. A file with both is refused.
+	// exec says so on stderr, once per host (sayLegacyOnce). A file with
+	// both is refused.
 	TrustPub string `json:"trust_pub,omitempty"`
 	// Used records the grants run here, one line each.
 	Used string `json:"used,omitempty"`
@@ -708,7 +743,7 @@ func execGrant(cfg ExecConfig, id string, d execDeps) execOutcome {
 		return fail("%v", err)
 	}
 	if legacy {
-		fmt.Fprint(execStderr, legacyNotice(cfg.TrustPub))
+		sayLegacyOnce(cfg)
 	}
 	link, err := hex.DecodeString(cfg.TrustLink)
 	if err != nil || len(link) != 32 {
