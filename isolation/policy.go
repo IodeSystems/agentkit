@@ -122,8 +122,8 @@ type NamedMount struct {
 	Dst string `json:"dst,omitempty"` // default Src
 	RW  bool   `json:"rw,omitempty"`
 	// Scope is REQUIRED: there is no default, and an empty Scope is a
-	// config error. A shared mount is never writable (shared RW is an
-	// error); a label scope is also split by owner, so a writable cache is
+	// config error. A shared mount is writable only with SharedRW (shared
+	// RW without it is an error); a label scope is also split by owner, so a writable cache is
 	// never shared across owners (dun). A label- or owner-scoped mount
 	// keys on the caller's identity, so it refuses an in-process caller
 	// with none: in-process callers: isolation.WithIdentity (on the ctx
@@ -132,6 +132,20 @@ type NamedMount struct {
 	// Overlay mounts a READ-ONLY lower with a per-box upper (Spec.Overlays'
 	// mechanism): the box writes, the shared lower never changes.
 	Overlay bool `json:"overlay,omitempty"`
+	// SharedRW is the host owner's explicit opt-in to bind Src itself
+	// read-write into every box that names the mount, whoever its owner:
+	// the user's warm build cache (~/.cache/go-build), shared with the
+	// host and every other box. It needs Scope shared and RW, and refuses
+	// Overlay (that is the safe way to share a cache) and Verified (no
+	// statement makes a directory every box writes trustworthy: box A
+	// plants a go-build action entry, box B and the host link it). A box
+	// that names it loses cache.no-poison outright, never kept as
+	// declared, and its Narrowed says which mount took it; under a
+	// profile it is the caches dimension's shared-rw item (balanced and
+	// stronger deny it unless a layer allows it; open and loose allow it).
+	// Only HostPolicy can say it: a Spec reaches the mount by name
+	// (Spec.Named), never by a path of its own.
+	SharedRW bool `json:"shared_rw,omitempty"`
 	// Verified is the host's statement of why its content can be trusted
 	// ("go.sum + sumdb", "pnpm integrity"). It is recorded as a DECLARED
 	// basis for cache.no-poison, never Probed: a box's env can turn
@@ -166,7 +180,8 @@ type MountScope string
 
 const (
 	// ScopeShared: one directory for every box (<Src>). Read-only, or
-	// read-only with Overlay.
+	// read-only with Overlay, or (SharedRW, the owner's opt-in) Src itself
+	// read-write.
 	ScopeShared MountScope = "shared"
 	// ScopeOwner: one per owner (<Src>/<sha(owner)>).
 	ScopeOwner MountScope = "owner"
@@ -265,14 +280,26 @@ func checkNamedMount(name string, m NamedMount) error {
 	if err := checkMedium("Medium", m.Medium); err != nil {
 		return err
 	}
+	if m.SharedRW {
+		switch {
+		case m.Scope != ScopeShared:
+			return fmt.Errorf("SharedRW is a shared mount's opt-in: Scope %q is keyed, so it is not shared (drop SharedRW, or make Scope shared)", m.Scope)
+		case !m.RW:
+			return errors.New("SharedRW needs RW: a read-only shared mount needs no opt-in")
+		case m.Overlay:
+			return errors.New("SharedRW and Overlay contradict: an Overlay keeps Src read-only (drop SharedRW to keep cache.no-poison)")
+		case m.Verified != "":
+			return errors.New("SharedRW refuses Verified: every box writes Src, so no statement keeps cache.no-poison for it")
+		}
+	}
 	switch {
 	case m.Scope == "":
 		return errors.New("Scope is required (shared, owner or label:<key>): there is no default")
 	case m.Scope == ScopeShared:
 		// A shared directory written from one box is every box's: only an
 		// Overlay (a per-box upper) makes a shared mount writable.
-		if m.RW && !m.Overlay {
-			return errors.New("a shared mount is never writable: make it read-only, or an Overlay (a per-box upper)")
+		if m.RW && !m.Overlay && !m.SharedRW {
+			return errors.New("a shared mount is writable only with SharedRW (every box then writes Src, and loses cache.no-poison): make it read-only, or an Overlay (a per-box upper), or set SharedRW")
 		}
 	case m.Scope == ScopeOwner:
 	case strings.HasPrefix(string(m.Scope), ScopeLabelPrefix):
@@ -368,17 +395,24 @@ func namedDir(name string, m NamedMount, owner string, labels map[string]string)
 	}
 }
 
+// namedRW is one read-write bound named mount, for narrow: its name, its
+// Verified statement ("" when it has none), and whether it is SharedRW.
+type namedRW struct {
+	name     string
+	verified string
+	shared   bool
+}
+
 // resolveNamed is spec with its Named mounts as binds (Mounts, or Overlays
-// for an Overlay mount), and every read-write bound Mount's Verified
-// statement ("" when it has none) by its index in the result's Mounts
-// (narrow). With create, a keyed
+// for an Overlay mount), and every read-write bound Mount's namedRW by its
+// index in the result's Mounts (narrow). With create, a keyed
 // directory is made (0700) under its Src, which must exist: the owner
 // provisions Src, a box never makes it. Without (Resolve), nothing is made.
-func resolveNamed(pol HostPolicy, owner string, spec Spec, create bool) (Spec, map[int]string, error) {
+func resolveNamed(pol HostPolicy, owner string, spec Spec, create bool) (Spec, map[int]namedRW, error) {
 	if len(spec.Named) == 0 {
 		return spec, nil, nil
 	}
-	var verified map[int]string
+	var verified map[int]namedRW
 	spec.Mounts = slices.Clone(spec.Mounts)
 	spec.Overlays = slices.Clone(spec.Overlays)
 	seen := map[string]bool{}
@@ -412,13 +446,14 @@ func resolveNamed(pol HostPolicy, owner string, spec Spec, create bool) (Spec, m
 			continue
 		}
 		if m.RW {
-			// Every writable named mount is keyed by owner or label, so
-			// shared across boxes: narrow drops cache.no-poison for it,
-			// keeping it declared only on a Verified statement.
+			// Every writable named mount is keyed by owner or label, or is
+			// SharedRW, so shared across boxes: narrow drops
+			// cache.no-poison for it, keeping it declared only on a
+			// Verified statement (never for SharedRW).
 			if verified == nil {
-				verified = map[int]string{}
+				verified = map[int]namedRW{}
 			}
-			verified[len(spec.Mounts)] = m.Verified
+			verified[len(spec.Mounts)] = namedRW{name: name, verified: m.Verified, shared: m.SharedRW}
 		}
 		spec.Mounts = append(spec.Mounts, Mount{Src: dir, Dst: dst, RW: m.RW})
 	}

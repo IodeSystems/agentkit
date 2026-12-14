@@ -216,6 +216,12 @@ Some table cells were ambiguous for a driver. For each, the stricter reading was
 - **secure's "no writable shared mounts outside the tree"** is enforced in two dimensions. Filesystem denies any
   writable mount outside the tree, and caches denies a writable named mount, so a writable named cache needs both
   allowed.
+- **"no read-write host cache bind"** (balanced) covers both spellings of one: a raw `Spec.Mounts` entry that is,
+  holds or is held by an owner's cache, and a named mount the host owner marked `SharedRW` (the host's directory
+  itself, read-write in every box, e.g. the user's warm `~/.cache/go-build`). Both are the caches item `shared-rw`:
+  open and loose allow it, balanced and stronger refuse it unless a layer allows it (`override.caches.allow:
+  [shared-rw]`). A `SharedRW` mount is also a writable mount outside the tree, so under secure it needs the
+  filesystem item allowed too. A box with one never claims `cache.no-poison`.
 - **"read-only tree, writes via apply"** means `Spec.Tree` (bound read-write) is denied. Push the tree into the box
   instead; its changes come back through Release's Apply, under the never-negotiable rules.
 - **`Spec.Cgroup`** (a cgroup owned by someone else) cannot meet a required cap, so it is refused under balanced and

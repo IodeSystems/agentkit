@@ -258,6 +258,11 @@ func profileUses(spec Spec, def profileDef, o ProfileOptions) []profileUse {
 		m, ok := o.Mounts[n]
 		field := "Spec.Named[" + n + "]"
 		switch {
+		case ok && m.SharedRW:
+			// The host's directory itself, read-write: the item a raw RW
+			// Mount of a host cache asks for.
+			add(DimCaches, itemCacheSharedRW, field)
+			add(DimFilesystem, itemFSRWOutsideTree, field)
 		case ok && m.RW && !m.Overlay:
 			add(DimCaches, itemCacheOwnerRW, field)
 			add(DimFilesystem, itemFSRWOutsideTree, field)

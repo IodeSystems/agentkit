@@ -87,7 +87,7 @@ func TestANamedMountConfigThatWouldNotMeanWhatItSaysIsRefused(t *testing.T) {
 func TestASharedRWMountIsAConfigError(t *testing.T) {
 	_, err := NewLocalHost(LocalHostConfig{Policy: HostPolicy{Mounts: map[string]NamedMount{
 		"gomod": {Src: "/srv/gomod", RW: true, Scope: ScopeShared}}}})
-	if err == nil || !strings.Contains(err.Error(), "never writable") {
+	if err == nil || !strings.Contains(err.Error(), "writable only with SharedRW") {
 		t.Fatalf("got %v", err)
 	}
 	for _, m := range []NamedMount{{Src: "/srv/gomod", Scope: ScopeShared}, {Src: "/srv/gomod", RW: true, Overlay: true, Scope: ScopeShared}} {

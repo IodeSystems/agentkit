@@ -861,6 +861,13 @@ type Spec struct{ ...; Named []string `json:"named,omitempty"` } // NEW: names f
   GOCACHE: give each box its own GOCACHE (the box's /tmp, the default), or an Overlay of a shared one, or
   accept the sharing with `Verified` + `Accept: [declared]`. go-build has no content verification of its own,
   so its Verified statement is the owner's trust in its other boxes, nothing more.
+- `SharedRW` (dogfooding gap 4, 2026-12-13): the host owner's explicit opt-in for a shared mount to bind Src
+  ITSELF read-write (the user's warm `~/.cache/go-build`, shared with the host and every box). Only HostPolicy can
+  say it (a Spec reaches it by name); it needs Scope shared and RW and refuses Overlay and Verified (no statement
+  makes a directory every box writes trustworthy). The box drops cache.no-poison outright, never declared, with
+  `Probe.Narrowed` (so an UnmetError) naming the mount. Profiles: the caches item `shared-rw`, already in the
+  v0.50 table (a raw RW Mount of a host cache asked for it), so the frozen hashes are unchanged: open/loose allow,
+  balanced+ refuse unless a layer allows it. A shared RW mount without SharedRW is still a config error.
 - A named mount is a separate mount from the box's Tree: a hardlink between them is EXDEV. Tools that hardlink
   out of a cache (uv, pnpm) fall back to copying or need their copy mode (`UV_LINK_MODE=copy`, pnpm's
   `package-import-method=copy`).
@@ -868,6 +875,21 @@ type Spec struct{ ...; Named []string `json:"named,omitempty"` } // NEW: names f
   decides raw paths: it is the one decision hook.
 - Test: TestTheFloorBindsAKindSpec; TestASharedRWMountIsAConfigError; TestASharedOverlayCacheKeepsNoPoison;
   TestVerifiedIsDeclaredNotProbed; TestALabelScopedCacheIsSplitByOwner; TestTheFilterCannotLoosenTheFloor.
+
+### 6a. Admission across processes (dogfooding gap 5, 2026-12-13; slots.go)
+
+boxrun's machine-wide flock slot budget, moved into isolation. `Slots{Dir, N, Poll, OnWait}` with
+`TryAcquire(SlotHolder) (*Slot, error)` (full: `*AtCapacityError{Name: "slots:<dir>", RetryAfter: Poll}`),
+`Acquire(ctx, SlotHolder)` (polls; ctx ends it; OnWait once), `Status()`, `Check()`; `*Slot.Release/Update/Holder`;
+`DefaultSlotsDir(name)`. A slot is an flock on `<Dir>/slot-<i>`: the kernel drops it with its holder's last fd, so a
+SIGKILLed holder frees its slot with no cleanup; flock is per open file description, so two Slots in one process
+exclude each other too. Dir: this uid's, 0700, no symlink; slot files O_NOFOLLOW|O_CLOEXEC and checked to be this
+uid's regular files. `LocalHostConfig.Admission` / `CommandOptions.Admission` = `*Admission{Slots, Hold, Wait}`:
+taken after Acquire's cheap checks and BEFORE the handover gate (a wait holds nothing of the host's); Hold `box`
+(default) keeps it to the box's release (Release, main exit, orphan, Close: next to the disk unhold), `start` only
+until Acquire/Command returns; Wait false is an immediate AtCapacityError (Command: an UnavailableError wrapping
+it). The holder record (pid, cwd, argv, start, box, kind) is for Status/OnWait. A box handed over to a successor
+process runs on outside the budget. Tests: slots_test.go.
 
 ## 7. Guarantee provenance (dun + aw4)
 
