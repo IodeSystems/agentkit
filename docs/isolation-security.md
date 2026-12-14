@@ -161,7 +161,36 @@ measured each). The design doc's §19 is the same list.
   is under "Masking" below.
 - **Box-authored output**: what Apply and Release hand back (the tree's
   changes) is written by the box; apply it as untrusted data. **Box.Events** is
-  driven by the box: a feed, not an audit log.
+  driven by the box: a feed, not an audit log. **Error text on a box link** is
+  box-authored too: a box agent's error frames decode as sentinels only (a
+  typed error it sends is the sentinel its type matches, a `*ConflictError`
+  excepted), and their message is whatever the box wrote. Typed host errors
+  are decoded only from a host peer (`ServeHost`/`RemoteHost`).
+- **Links in a box's changes** (secreview-4). `ApplyChangesWith` judges each
+  link's text, then walks every link it wrote on the tree as written, one
+  component at a time (Lstat, links in the tree followed, 40 at most), and
+  removes the ones that resolve out of the tree or into a `.git`: a chain
+  (`s -> .`, `bin/app -> ../s/../victim`) is each in the tree as text and
+  leaves it as a path. A profiled box's drop has no tree, so it is stricter on
+  text: no absolute or climbing entry name, `..` only leading a target, no
+  climbing link below another link of the same changes. Not covered: an
+  earlier Apply's link is not walked again when a later one changes a path it
+  goes through (a dir it climbs from, made a link); the walk refuses a `..`
+  after a missing name for that reason, and an empty directory replaced by a
+  link is the remaining case. An Apply that is not `ApplyChangesWith` gets only
+  the profile's text rules (or none, unprofiled).
+- **Grants and trust asks bind a host instance** (secreview-4). Box ids
+  restart at box-1 in every LocalHost instance, so a grant's scope and a
+  trust:// ask name `<instance>/<id>` (`LocalHost.Instance()`, carried by a
+  handover), and the signed grant names the host that asked
+  (`ProfileGrantBody.Host`). A grant layer in a Spec is judged at Acquire with
+  the box's id there, and refused if not honoured. A label-scoped grant
+  (`label:k=v`) is still any host's box with that label, under the same trust
+  key.
+- **Host lifts are the owner's** (secreview-4): `HostPolicy.Remedy` is asked
+  only after `host.lift` is allowed (Sideways for a non-owner), one non-owner
+  caller files at most `CallerRate` per hour, and a failed run's output is the
+  owner's to read.
 - **The host's git on a box-written tree** (`fs.git-ro`, `isolation/gitro.go`).
   A box cannot write the tree's git config, hooks, refs or the files that
   redirect git, but the work tree, the index and a linked worktree's gitdir

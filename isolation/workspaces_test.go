@@ -627,9 +627,10 @@ func TestAWorkspaceWithNoPrivateScratchIsRefusedNotPutInTmp(t *testing.T) {
 		}
 	}()
 	_, _, err := h.Acquire(t.Context(), procSpec(d, "", &WorkspaceSpec{Name: name, Owner: "o"}))
-	var ue *UnavailableError
-	if !errors.As(err, &ue) || !strings.Contains(err.Error(), "scratch") {
-		t.Fatalf("got %v, want an UnavailableError naming the scratch", err)
+	// The box agent's refusal crosses its link as the sentinel (a box
+	// link decodes no typed error: wireerr.go), its text naming the scratch.
+	if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "scratch") {
+		t.Fatalf("got %v, want ErrUnavailable naming the scratch", err)
 	}
 	if bs, _ := h.List(t.Context(), ListOptions{}); len(bs) != 0 {
 		t.Errorf("the box outlived its refused workspace: %+v", bs)

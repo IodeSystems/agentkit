@@ -211,3 +211,56 @@ func TestALimitsOrSecretsLooseningIsStillItsOwnOpBehindBoxProfile(t *testing.T) 
 		t.Errorf("a refused loosening reached the record: %+v", info.Spec.Profile.Layers)
 	}
 }
+
+// An approver's answer to one op (Decision.Layers) is not every op's: an
+// update that loosens limits and syscalls is asked both, the second of the
+// first's answer, even when the first is answered with layers.
+func TestAnApproversLayersAnswerDoesNotEndTheOpLoop(t *testing.T) {
+	needSeccomp(t)
+	var log profileAccessLog
+	h, _ := newTestHost(t, LocalHostConfig{CgroupParent: cgroupParent(t), Authorizer: func(ctx context.Context, a Access) (Decision, error) {
+		log.mu.Lock()
+		log.all = append(log.all, a)
+		log.mu.Unlock()
+		switch a.Op {
+		case OpRaiseLimits:
+			return Decision{Verdict: Allow, Layers: a.Profile.Layers}, nil // the rule's answer: as asked
+		case OpSyscallsLoosen:
+			return Decision{Verdict: Deny, Reason: "no syscalls by rule"}, nil
+		}
+		return Decision{Verdict: Allow}, nil
+	}})
+	b := acquire(t, h, Spec{Limits: capped, ScratchMax: 1 << 30, Profile: &ProfileSpec{Name: ProfileSecure}})
+	l := layer(SourceUser, "no memory_high, and acct", ProfileSet{Limits: ProfileItems{Allow: []string{itemLimMemoryHigh}},
+		Syscalls: SyscallSet{Allow: []string{"acct"}}}, ProfileSet{})
+	err := h.UpdateProfile(WithIdentity(t.Context(), me), b.ID(), ProfileUpdate{Layers: []ProfileLayer{l}})
+	if len(log.of(OpRaiseLimits)) != 1 || len(log.of(OpSyscallsLoosen)) != 1 || !errors.Is(err, ErrDenied) {
+		t.Fatalf("raise-limits asked %d, syscalls-loosen asked %d: %v", len(log.of(OpRaiseLimits)), len(log.of(OpSyscallsLoosen)), err)
+	}
+	if info, _ := b.Info(t.Context()); len(info.Spec.Profile.Layers) != 0 {
+		t.Errorf("a loosening the syscalls op refused reached the record: %+v", info.Spec.Profile.Layers)
+	}
+}
+
+// A loosening another layer's deny hides is still a loosening: the
+// direction is each layer's, not only the net result's, so box.profile is
+// asked with "loosen" and the dimension's op is asked too (when the deny
+// goes, a grant's pin expiring, the allow decides).
+func TestALooseningHiddenByAnotherLayersDenyIsLabelledLoosen(t *testing.T) {
+	needSeccomp(t)
+	var log profileAccessLog
+	h, _ := newTestHost(t, LocalHostConfig{CgroupParent: cgroupParent(t), Authorizer: log.authz(func(Access) bool { return true })})
+	b := acquire(t, h, Spec{Limits: capped, ScratchMax: 1 << 30, Profile: &ProfileSpec{Name: ProfileSecure}})
+	allow := layer(SourceUser, "the CLI reads its token from env", ProfileSet{Secrets: ProfileItems{Allow: []string{itemSecretEnv}}}, ProfileSet{})
+	pin := layer(SourceUser, "", ProfileSet{Secrets: ProfileItems{Deny: []string{itemSecretEnv}}}, ProfileSet{})
+	if err := h.UpdateProfile(WithIdentity(t.Context(), me), b.ID(), ProfileUpdate{Layers: []ProfileLayer{allow, pin}}); err != nil {
+		t.Fatal(err)
+	}
+	bp := log.of("box.profile")
+	if len(bp) != 1 || bp[0].TargetLabels[profileLabelPrefix+DimSecrets] != dirLoosen || bp[0].TargetLabels[profileLabelPrefix+DimSecrets+"."+itemSecretEnv] != dirLoosen {
+		t.Fatalf("box.profile asked with %v", bp)
+	}
+	if len(log.of(OpSecretsLoosen)) != 1 {
+		t.Fatalf("the hidden secrets loosening was not asked as its op")
+	}
+}

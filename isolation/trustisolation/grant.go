@@ -17,7 +17,9 @@ package trustisolation
 //  3. The approval's signed form (trust.ParseProfileGrant: DomainProfile,
 //     trust's pinned key) is checked: its id, its box (the call's), its
 //     changes. Each asked layer becomes, as approved, a layer of Source
-//     grant whose ProfileGrant has the request id, scope box:<id>, the
+//     grant whose ProfileGrant has the request id, scope
+//     box:<instance>/<id> (Access.Instance: box ids restart per host
+//     instance, so the scope names the instance too), the
 //     signed expiry, the layer's DiffHash and the signed grant as Proof.
 //     The Decision is an Allow with those Layers: the host applies them in
 //     place of the asked ones, after its own check that they loosen
@@ -77,6 +79,16 @@ func (in *Integration) askLoosen(ctx context.Context, a isolation.Access) (isola
 	if a.Box == "" {
 		return isolation.Decision{Verdict: isolation.Deny, Reason: "a loosening that names no box"}, nil
 	}
+	if a.Instance == "" || strings.Contains(a.Instance, "/") {
+		return isolation.Decision{Verdict: isolation.Deny, Reason: "a loosening that names no host instance (Access.Instance): box " + a.Box + " is not unique without it"}, nil
+	}
+	// The update is trust's own approval already (isolation asks each op
+	// an update loosens, the later ones of an earlier op's answer): every
+	// layer a grant signed for this box, unexpired. Asking again would
+	// page the person twice for one change.
+	if in.allGranted(a) {
+		return isolation.Decision{Verdict: isolation.Allow, Reason: "approved by trust: every layer is a grant for this box"}, nil
+	}
 	var asked []trust.Change
 	var err error
 	if a.Profile != nil {
@@ -106,7 +118,7 @@ func (in *Integration) grant(ctx context.Context, a isolation.Access, asked []tr
 		return isolation.Decision{Verdict: isolation.Deny, Reason: err.Error(), Err: err}
 	}
 	q := trust.GrantAsk{Diff: asked, Expiry: in.o.GrantExpiry, Reason: askReason(a), ResubmitOf: resubmitOf(ctx),
-		Ctx: in.askCtx(a.Box, a.Who), OnPending: in.o.OnPending}
+		Ctx: in.askCtx(boxKey(a), a.Who), OnPending: in.o.OnPending}
 	g, err := in.t.Grant(ctx, q)
 	if err != nil {
 		var d *trust.Denied
@@ -122,8 +134,8 @@ func (in *Integration) grant(ctx context.Context, a isolation.Access, asked []tr
 	switch {
 	case body.ID != g.Request:
 		return deny(fmt.Errorf("trustisolation: grant %s is signed as %s", g.Request, body.ID))
-	case body.Box != a.Box:
-		return deny(fmt.Errorf("trustisolation: grant %s is for box %s, not %s", g.Request, body.Box, a.Box))
+	case body.Box != boxKey(a):
+		return deny(fmt.Errorf("trustisolation: grant %s is for box %s, not %s", g.Request, body.Box, boxKey(a)))
 	case !exp.After(in.o.Now()):
 		return deny(fmt.Errorf("trustisolation: grant %s expired at %s", g.Request, body.NotAfter))
 	case grantNotYet(body, in.o.Now()) != nil:
@@ -154,6 +166,30 @@ func (in *Integration) grant(ctx context.Context, a isolation.Access, asked []tr
 	}
 	return isolation.Decision{Verdict: isolation.Allow, Reason: "approved by trust: grant " + g.Request, Layers: layers}
 }
+
+// allGranted reports whether a is a profile update whose every layer is
+// a grant this host honours on a's box now: trust's signature (VerifyGrant)
+// over this box's scope, unexpired.
+func (in *Integration) allGranted(a isolation.Access) bool {
+	if a.Profile == nil || len(a.Profile.Layers) == 0 {
+		return false
+	}
+	for _, l := range a.Profile.Layers {
+		g := l.Grant
+		if l.Source != isolation.SourceGrant || g == nil || g.Scope != "box:"+boxKey(a) || !in.o.Now().Before(g.Expires) ||
+			g.Diff != l.DiffHash() || in.VerifyGrant(*g, l) != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// boxKey is the box an ask and a grant name: the host instance's id and
+// the box's ("<instance>/box-3"). A box id alone restarts at box-1 in
+// every LocalHost instance, so a grant scoped to it would be honoured on
+// another host's box-1, or the same host's after a restart, and a new
+// box's ask would merge with an old same-named box's waiting one.
+func boxKey(a isolation.Access) string { return a.Instance + "/" + a.Box }
 
 // askReason is what the person reads first: the op, the box, the layers'
 // own reasons, kept to one printable line.
@@ -238,6 +274,8 @@ func (in *Integration) VerifyGrant(g isolation.ProfileGrant, l isolation.Profile
 		return fmt.Errorf("the proof is grant %s's", body.ID)
 	case g.Scope != "box:"+body.Box:
 		return fmt.Errorf("the proof is for box %s, not %s", body.Box, g.Scope)
+	case !strings.Contains(body.Box, "/"):
+		return fmt.Errorf("the proof names box %s with no host instance", body.Box)
 	case !g.Expires.Equal(exp):
 		return fmt.Errorf("the proof expires at %s, not %s", body.NotAfter, g.Expires.UTC().Format(time.RFC3339))
 	case grantNotYet(body, in.o.Now()) != nil:

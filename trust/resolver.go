@@ -34,7 +34,8 @@ type Resolver struct {
 	// BoxOf, when set, names the box each Resolve asks for, from its ctx
 	// (isolation.BoxIDFrom: isolation sets it where it resolves a box's
 	// refs; this package does not import isolation). It overrides
-	// Ctx.Box when it returns one. One Resolver serves every box of a
+	// Ctx.Box; an ask it names no box for ("") is refused. One Resolver
+	// serves every box of a
 	// host, and asks merge when they match, box included: without the
 	// box from the ctx, box A's approved ask for GITHUB/token would be
 	// box B's too.
@@ -60,9 +61,15 @@ func (r *Resolver) Resolve(ctx context.Context, ref string) (map[string]string, 
 	}
 	c := r.Ctx
 	if r.BoxOf != nil {
-		if box := r.BoxOf(ctx); box != "" {
-			c.Box = box
+		box := r.BoxOf(ctx)
+		if box == "" {
+			// A resolve the embedder did not name a box for (a path that
+			// forgot to): asked as Ctx.Box, it would merge with any other
+			// unnamed ask for the ref, and one box's approval would serve
+			// another's.
+			return nil, fmt.Errorf("%w: %q: the ask names no box (BoxOf returned none)", ErrInvalid, ref)
 		}
+		c.Box = box
 	}
 	s, err := r.Trust.Secret(ctx, SecretAsk{Ref: rest, Ctx: c, OnPending: r.OnPending})
 	if err != nil {

@@ -589,6 +589,77 @@ func unpack(ctx context.Context, dir string, r io.Reader, refuse func(h *tar.Hea
 	return nil
 }
 
+// maxLinkHops is how many symlinks linkLeaves follows in one walk: the
+// kernel's own bound (MAXSYMLINKS, 40), past which it is ELOOP.
+const maxLinkHops = 40
+
+// linkLeaves is why the symlink at rel under dir resolves out of dir or
+// into a .git (unless git), "" when it does not: the path walked one
+// component at a time with Lstat, each in-tree symlink followed (its
+// target read from the tree, not a tar), as the kernel would resolve it.
+// An absolute link on the way is refused (it leaves, or is not the box's
+// to point through); a ".." after a name that does not exist is refused
+// too (the kernel fails it now, and a later change that makes the name a
+// link would make the climb real).
+func linkLeaves(dir, rel string, git bool) string {
+	var cur []string
+	queue := strings.Split(filepath.ToSlash(rel), "/")
+	hops, missing := 0, false
+	for len(queue) > 0 {
+		c := queue[0]
+		queue = queue[1:]
+		switch {
+		case c == "" || c == ".":
+			continue
+		case c == "..":
+			if missing {
+				return "a symlink whose path climbs past a name that does not exist"
+			}
+			if len(cur) == 0 {
+				return "a symlink that resolves out of the tree, through the links it names"
+			}
+			cur = cur[:len(cur)-1]
+			continue
+		case !git && strings.EqualFold(c, ".git"):
+			return "a symlink that resolves into a .git"
+		}
+		if missing {
+			cur = append(cur, c)
+			continue
+		}
+		p := filepath.Join(append([]string{dir}, append(cur, c)...)...)
+		fi, err := os.Lstat(p)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			missing = true
+			cur = append(cur, c)
+			continue
+		case err != nil:
+			return "" // ENOTDIR and the like: the kernel stops here too
+		case fi.Mode()&fs.ModeSymlink != 0:
+			if hops++; hops > maxLinkHops {
+				return fmt.Sprintf("a symlink chain longer than %d links", maxLinkHops)
+			}
+			t, err := os.Readlink(p)
+			if err != nil {
+				return "a symlink on the path cannot be read: " + err.Error()
+			}
+			if filepath.IsAbs(t) {
+				return "a symlink that resolves through an absolute link (" + filepath.Join(append(cur, c)...) + " -> " + t + ")"
+			}
+			queue = append(strings.Split(filepath.ToSlash(t), "/"), queue...)
+		case fi.IsDir():
+			cur = append(cur, c)
+		default:
+			if slices.ContainsFunc(queue, func(q string) bool { return q != "" && q != "." }) {
+				return "" // a file in the middle: ENOTDIR
+			}
+			cur = append(cur, c)
+		}
+	}
+	return ""
+}
+
 // exists is true when path is there (a dangling symlink included).
 func exists(path string) bool {
 	_, err := os.Lstat(path)
@@ -920,7 +991,13 @@ func ApplyChangesWith(dir string, tarStream io.Reader, deleted []string, opts Ap
 	for _, r := range RefusedOf(tarStream) {
 		refuse(r.Path, r.Why)
 	}
+	var links []string // the symlinks written: walked once all are
 	check := func(h *tar.Header, rel, why string) string {
+		defer func() {
+			if why == "" && h.Typeflag == tar.TypeSymlink {
+				links = append(links, rel)
+			}
+		}()
 		switch {
 		case why != "":
 		case !opts.Git && gitComponent(rel):
@@ -945,6 +1022,34 @@ func ApplyChangesWith(dir string, tarStream io.Reader, deleted []string, opts Ap
 	}
 	if err := unpack(context.Background(), dir, tarStream, check); err != nil {
 		return err
+	}
+	// Each link's text was judged alone; a chain of them is judged now, on
+	// the tree as written: s -> "." and bin/app -> "../s/../x" are each in
+	// the tree as text, and bin/app resolves past it. Walked again after a
+	// removal, until none is left that leaves (a removal only ever makes a
+	// walk through it stop at a missing name).
+	for len(links) > 0 {
+		var bad, kept []string
+		for _, rel := range links {
+			if why := linkLeaves(dir, rel, opts.Git); why != "" {
+				bad = append(bad, rel)
+				refuse(rel, why)
+				continue
+			}
+			kept = append(kept, rel)
+		}
+		if len(bad) == 0 {
+			break
+		}
+		for _, rel := range bad {
+			p := filepath.Join(dir, rel)
+			if fi, err := os.Lstat(p); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+				if err := os.Remove(p); err != nil {
+					return err
+				}
+			}
+		}
+		links = kept
 	}
 	for _, rel := range deleted {
 		rel = filepath.Clean(rel)

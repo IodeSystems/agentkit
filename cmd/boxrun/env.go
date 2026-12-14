@@ -22,6 +22,7 @@ package main
 // when the caller set them.
 
 import (
+	"net/url"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -37,6 +38,8 @@ var passEnv = []string{"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_
 // GOOGLE_APPLICATION_CREDENTIALS and GODADDY_API_SECRET into every box
 // (secreview-3), which is what the allowlist exists to keep out. GOAUTH
 // is left out on purpose: it is how the go command finds credentials.
+// GOPROXY passes with any user:token@ in its URLs removed (boxEnv), unless
+// the caller names it with -env.
 var passGo = []string{
 	"GO111MODULE", "GOARCH", "GOBIN", "GOCACHE", "GOCACHEPROG", "GODEBUG", "GOENV", "GOEXPERIMENT", "GOFIPS140", "GOFLAGS",
 	"GOINSECURE", "GOMODCACHE", "GONOPROXY", "GONOSUMDB", "GOOS", "GOPATH", "GOPRIVATE", "GOPROXY", "GOROOT", "GOSUMDB",
@@ -61,6 +64,12 @@ func boxEnv(environ []string, extra []string, cpus int, netNone bool) []string {
 		pass := slices.Contains(passEnv, k) || slices.Contains(passGo, k) || slices.Contains(extra, k)
 		if pass {
 			seen[k] = true
+			if k == "GOPROXY" && !slices.Contains(extra, k) {
+				// A proxy URL may carry credentials (https://user:token@host):
+				// they are the caller's, not the box's. -env GOPROXY passes it
+				// as it is.
+				kv = k + "=" + proxyNoUserinfo(kv[len(k)+1:])
+			}
 			out = append(out, kv)
 		}
 	}
@@ -72,6 +81,36 @@ func boxEnv(environ []string, extra []string, cpus int, netNone bool) []string {
 		out = append(out, "GOPROXY=off")
 	}
 	return out
+}
+
+// proxyNoUserinfo is a GOPROXY list (URLs and off/direct, separated by
+// "," or "|") with each URL's userinfo removed. A URL that does not parse
+// is dropped rather than passed with whatever it holds.
+func proxyNoUserinfo(v string) string {
+	var b strings.Builder
+	start := 0
+	for i := 0; i <= len(v); i++ {
+		if i < len(v) && v[i] != ',' && v[i] != '|' {
+			continue
+		}
+		el := v[start:i]
+		if strings.Contains(el, "@") {
+			if u, err := url.Parse(el); err == nil && u.User != nil {
+				u.User = nil
+				el = u.String()
+			} else if err != nil {
+				el = ""
+			}
+		}
+		if el != "" {
+			b.WriteString(el)
+			if i < len(v) {
+				b.WriteByte(v[i])
+			}
+		}
+		start = i + 1
+	}
+	return strings.TrimRight(b.String(), ",|")
 }
 
 // goArgv adds -p=cpus to a `go test` or `go build` that has no -p of its

@@ -301,6 +301,12 @@ func ViaFrom(ctx context.Context) Identity { return viaFrom(ctx) }
 // asks, and the one a wrapper around this host forwards.
 func (h *LocalHost) Authorizer() Authorizer { return h.cfg.Authorizer }
 
+// Instance is this host's random instance id: minted by NewLocalHost,
+// carried by a handover (the successor is the same instance), never
+// reused. Box ids ("box-3") restart in every instance, so a grant's
+// scope, a trust ask and BoxIDFrom name a box as Instance()+"/"+id.
+func (h *LocalHost) Instance() string { return h.instance }
+
 // Decisions is LocalHostConfig.Decisions (DecisionsSource).
 func (h *LocalHost) Decisions() *Decisions { return h.cfg.Decisions }
 
@@ -472,6 +478,16 @@ func newLocalHost(cfg LocalHostConfig, ho *Handover) (*LocalHost, error) {
 		}
 		h.adoptInstance(ho) // the same instance, its locks still held (handover.go)
 	}
+	// Every Access the Authorizer sees names this instance (Access.Instance):
+	// a box id is unique only within it.
+	if az := h.cfg.Authorizer; az != nil {
+		h.cfg.Authorizer = func(ctx context.Context, a Access) (Decision, error) {
+			if a.Instance == "" {
+				a.Instance = h.instance
+			}
+			return az(ctx, a)
+		}
+	}
 	// The cards the host has now, so a Health can say which went missing
 	// (the driver's /proc list: no process run).
 	h.gpus.known, _ = h.gpu.procGPUs()
@@ -620,7 +636,7 @@ func (h *LocalHost) resolveOnce(ctx context.Context, spec Spec) (Resolution, err
 	if err != nil {
 		return Resolution{}, err
 	}
-	filtered, box, prof, err := h.applySpecProfile(ctx, filtered, box, hr)
+	filtered, box, prof, err := h.applySpecProfile(ctx, filtered, box, hr, "")
 	if err != nil {
 		return Resolution{}, err
 	}
@@ -792,9 +808,20 @@ func (h *LocalHost) acquireOnce(ctx context.Context, spec Spec) (_ Box, _ Resolu
 	if err != nil {
 		return nil, Resolution{}, err
 	}
+	// The box's id, minted before its profile is judged: a grant layer is
+	// judged with the id the box will have (and refused when that does not
+	// honour it), never honoured later under an id it did not see here.
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return nil, Resolution{}, ErrClosed
+	}
+	h.next++
+	id := "box-" + strconv.Itoa(h.next)
+	h.mu.Unlock()
 	// The profile (profilehost.go): after the owner's Filter, before the
 	// pick, on the record and on what starts alike.
-	spec, bound, prof, err := h.applySpecProfile(ctx, spec, bound, hr)
+	spec, bound, prof, err := h.applySpecProfile(ctx, spec, bound, hr, id)
 	if err != nil {
 		return nil, Resolution{}, err
 	}
@@ -819,14 +846,6 @@ func (h *LocalHost) acquireOnce(ctx context.Context, spec Spec) (_ Box, _ Resolu
 	}
 	spec.Kind = res.Kind
 	bound.Kind = res.Kind
-	h.mu.Lock()
-	if h.closed {
-		h.mu.Unlock()
-		return nil, Resolution{}, ErrClosed
-	}
-	h.next++
-	id := "box-" + strconv.Itoa(h.next)
-	h.mu.Unlock()
 	// The box's GPUs (gpu.go): resolved on this host and held before
 	// anything starts, freed if it does not; the driver binds exactly
 	// the cards held.

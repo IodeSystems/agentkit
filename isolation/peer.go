@@ -131,6 +131,14 @@ type peerConfig struct {
 	// window is what the Hello states: link.Window, or 0 for a 1.0 end
 	// (which states none, and whose window is then streamWindow).
 	window int
+	// hostErrs: the far end is a host peer (ServeHost / RemoteHost), whose
+	// typed errors (a *ProfileRefusedError's records, a *HostPolicyError)
+	// are decoded as typed. On every other link (a box agent's) only the
+	// sentinels are: a box writes its own error frames, and a typed error
+	// it forges (an *UnmetError naming tokens, a *RefusedChangesError with
+	// paths) must not be read as the host's word. Their text is box-authored
+	// either way.
+	hostErrs bool
 }
 
 // newPeerConfig is this build's end with link's limits; link was checked.
@@ -309,7 +317,10 @@ func (p *Peer) Call(ctx context.Context, method string, params, out any) error {
 			return ErrClosed
 		}
 		if f.Error != nil {
-			return decodeErr(f.Error)
+			if p.cfg.hostErrs {
+				return decodeErr(f.Error)
+			}
+			return decodeSentinelErr(f.Error)
 		}
 		if out != nil && len(f.Result) > 0 {
 			return json.Unmarshal(f.Result, out)

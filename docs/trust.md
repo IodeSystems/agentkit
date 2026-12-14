@@ -747,8 +747,14 @@ h, err := isolation.NewLocalHost(cfg)
 - **Secrets.** `trust://NAME` (every value) or `trust://NAME/KEY` (one)
   in a box's SecretRefs becomes a secret ask that waits for a person or a
   standing rule, per box (the Resolver's `BoxOf` is
-  `isolation.BoxIDFrom`: box A's approved ask is never box B's). Other
-  refs go to the resolver the config had.
+  `isolation.BoxIDFrom`: box A's approved ask is never box B's). The box is
+  named `<host instance>/<box id>` (`LocalHost.Instance()`): box ids restart
+  at box-1 in every host instance, so a new instance's box-3 never merges
+  with an old instance's waiting box-3 ask. A fleet Manager names
+  `<manager instance>/<member>/<box id>` for an exec's refs and a box id
+  minted per Acquire for an Acquire's (`isolation.WithBoxID`). With `BoxOf`
+  set, an ask it names no box for is refused (`ErrInvalid`), never asked as
+  the host's. Other refs go to the resolver the config had.
 - **Grants.** A loosening of a live box by anyone but the host's owner
   (UpdateProfile loosening limits, secrets or syscalls; a loosening
   UpdateSyscalls) is a `Trust.Grant` ask through the host's Authorizer and
@@ -757,12 +763,20 @@ h, err := isolation.NewLocalHost(cfg)
   errnos, rules, reasons) is Exact. The narrowing is checked by trust and
   again by the glue on what trust signed. An approval is signed under
   `DomainProfile` ("trust profile v1\n": a third domain, so it is never a
-  run grant or a permit) over the request id, the box, for, the approved
+  run grant or a permit) over the request id, the host that asked
+  (`ProfileGrantBody.Host`: the requester's id), the box, for, the approved
   changes and the window (`Grant.Signed`, `ParseProfileGrant`), and lands
   on the box as profile layers of source grant (`ProfileGrant{ID, Scope:
-  "box:<id>", Expires, Diff, Proof}`) that `VerifyGrant` re-checks with the
+  "box:<instance>/<id>", Expires, Diff, Proof}`) that `VerifyGrant` re-checks with the
   pinned key at every resolution: a copied, edited, widened, rescoped or
-  re-expired grant layer is ignored. At its expiry the box is tightened
+  re-expired grant layer is ignored. The box is the host instance's
+  (`Access.Instance`, set by the LocalHost on every Access): a grant for one
+  host's box-1 is never honoured on another host's box-1 under the same
+  trust key, nor on this host's box-1 after a restart. A grant layer in a
+  Spec is judged at Acquire with the id the box gets there, and the Acquire
+  is refused if it is not honoured (never ignored then, honoured later). An
+  update whose every layer is already a grant honoured on that box is
+  allowed without a second ask (isolation asks each op an update loosens). At its expiry the box is tightened
   again, then and there (a timer under the box's syscall lock). A denial
   is a `*trustisolation.GrantDeniedError` (`Resubmit`, `Request`):
   refine and call again with `trustisolation.Resubmitting(ctx, Request)`.
@@ -777,9 +791,16 @@ h, err := isolation.NewLocalHost(cfg)
   of its static install table (`isolation.InstallSteps`, or
   `LiftOptions.Steps`), sends their keys as the run's args and their text
   as its script (nothing else is ever put into it), and after `sudo trust
-  exec ID` ran it, re-probes and retries once. Identical step sets share
-  one request; at most 3 requests per hour per host
-  (`DefaultLiftRate`/`DefaultLiftPer`).
+  exec ID` ran it, re-probes and retries once. The remedy is asked only
+  after the Authorizer allows `host.lift` (`isolation.OpHostLift`, Sideways
+  for anyone but the host's owner: owner-only by default), so a caller that
+  may not change the host never files a root lift. Identical step sets share
+  one request, which runs on a ctx detached from the asker that filed it
+  (one asker giving up does not end the others' wait); at most 3 requests
+  per hour per host (`DefaultLiftRate`/`DefaultLiftPer`) and 1 per hour per
+  caller that is not the owner (`LiftOptions.CallerRate`,
+  `DefaultLiftCallerRate`). A failed run's stdout and stderr are the
+  owner's: another caller's `*LiftFailedError` has the exit code only.
 
 Not built: the broker (`SecretRef.Broker`: use without the value
 entering the box).

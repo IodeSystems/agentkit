@@ -784,3 +784,19 @@ func TestWarmCacheTakesGoOrNone(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+// A GOPROXY URL may carry credentials (https://user:token@proxy): the box
+// gets it without them, unless -env GOPROXY names it.
+func TestGOPROXYCredentialsDoNotReachTheBox(t *testing.T) {
+	env := []string{"GOPROXY=https://carl:ghp_secret@proxy.example/go,https://proxy.golang.org|direct"}
+	got := boxEnv(env, nil, 0, false)
+	if len(got) != 1 || got[0] != "GOPROXY=https://proxy.example/go,https://proxy.golang.org|direct" {
+		t.Fatalf("got %v", got)
+	}
+	if got := boxEnv(env, []string{"GOPROXY"}, 0, false); got[0] != env[0] {
+		t.Fatalf("-env GOPROXY changed it: %v", got)
+	}
+	if got := proxyNoUserinfo("off"); got != "off" {
+		t.Fatalf("off: %q", got)
+	}
+}

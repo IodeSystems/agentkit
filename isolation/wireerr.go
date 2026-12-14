@@ -27,6 +27,11 @@ package isolation
 // one does (a wrapper's own %w of ErrBusy) ride as Also, so errors.Is sees
 // them too.
 //
+// Typed errors are decoded only from a host peer (ServeHost, RemoteHost:
+// peerConfig.hostErrs). A box agent's link decodes sentinels only
+// (decodeSentinelErr): the box writes its own frames, so on a box link an
+// error's text, and any typed fields it sent, are box-authored.
+//
 // The one thing that does not cross is identity: a remote error is a new
 // value, so err == ErrDenied fails where errors.Is(err, ErrDenied) holds.
 // The package's own doc says to use errors.Is; this keeps that honest.
@@ -34,6 +39,7 @@ package isolation
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 )
 
 type rpcErrorDetail struct {
@@ -210,6 +216,42 @@ func sentinelOf(kind string) error {
 }
 
 func decodeErr(e *rpcError) error { return decodeErrAt(e, 0) }
+
+// decodeSentinelErr is an error frame from a link whose far end is not a
+// host peer (a box agent): its text, matching the sentinels it names (a
+// typed kind as the one sentinel its type matches), never a rebuilt typed
+// error, but a *ConflictError (the box's own file changed under an Edit).
+// The frame is box-authored: its fields and text are what a
+// process in the box chose to write.
+func decodeSentinelErr(e *rpcError) error {
+	if e.Data == nil {
+		return errors.New(e.Message)
+	}
+	if e.Data.Kind == "conflict" && len(e.Data.Also) == 0 {
+		// A box's own fs conflict (Edit's expected sha): about the box's
+		// own file, no host decision, and what a caller retries on.
+		return decodeErrAt(e, maxErrDepth)
+	}
+	var errs []error
+	kinds := append([]string{e.Data.Kind}, e.Data.Also...)
+	for _, k := range kinds {
+		s := sentinelOf(k)
+		if s == nil {
+			for _, w := range wireTypes {
+				if w.kind == k {
+					s = w.is
+				}
+			}
+		}
+		if s != nil && !slices.Contains(errs, s) {
+			errs = append(errs, s)
+		}
+	}
+	if len(errs) == 0 {
+		return errors.New(e.Message)
+	}
+	return &remoteErr{msg: e.Message, errs: errs}
+}
 
 func decodeErrAt(e *rpcError, depth int) error {
 	if e.Data == nil {

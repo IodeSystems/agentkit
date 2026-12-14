@@ -108,7 +108,7 @@ func (m *Manager) execSecrets(ctx context.Context, pb *placed, ws string, ex iso
 		}
 	}
 	mgr, mem := isolation.SplitSecretRefs(ex.SecretRefs)
-	env, files, err := isolation.ResolveSecretRefs(ctx, m.cfg.Secrets, mgr)
+	env, files, err := isolation.ResolveSecretRefs(isolation.WithBoxID(ctx, m.instance+"/"+pb.id), m.cfg.Secrets, mgr)
 	if err != nil {
 		return isolation.ExecSpec{}, err
 	}

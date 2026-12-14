@@ -26,11 +26,20 @@ package trustisolation
 // Concurrency: asks for the same step set share one request (a singleflight
 // keyed by the sorted keys): ten boxes failing for the same missing
 // package make one request, and every one of them waits for its answer.
+// The request runs on a ctx detached from the asker that filed it (its
+// values kept, its cancel not): a first asker that gives up does not end
+// the request every joined asker waits on. Each asker waits bounded by its
+// own ctx.
 // Rate: at most LiftOptions.Rate requests per LiftOptions.Per per host
-// (default 3 per hour, DefaultLiftRate/DefaultLiftPer), counted when a
-// request is filed (a joined ask is free). Past it, ErrLiftRateLimited,
-// at once: a lift is a person's attention, and a loop that fails, lifts,
-// and fails again must not page them all night.
+// (default 3 per hour, DefaultLiftRate/DefaultLiftPer), and at most
+// LiftOptions.CallerRate per Per per caller that is not the host's owner
+// (Identity.ID, default 1, DefaultLiftCallerRate), counted when a request is filed (a joined ask is
+// free). Past either, ErrLiftRateLimited, at once: a lift is a person's
+// attention, and a loop that fails, lifts, and fails again must not page
+// them all night, nor one caller spend the host's whole budget.
+// isolation asks the Remedy only after OpHostLift is allowed (owner-only
+// by default). A failed run's stderr tail is the host owner's to read: a
+// caller that is not the owner gets the exit code alone.
 
 import (
 	"context"
@@ -45,10 +54,11 @@ import (
 	"github.com/iodesystems/agentkit/trust"
 )
 
-// The default lift rate: 3 requests per hour per host.
+// The default lift rate: 3 requests per hour per host, 1 per caller.
 const (
-	DefaultLiftRate = 3
-	DefaultLiftPer  = time.Hour
+	DefaultLiftRate       = 3
+	DefaultLiftCallerRate = 1
+	DefaultLiftPer        = time.Hour
 )
 
 // ErrLiftRateLimited: the host filed its lift budget already.
@@ -68,9 +78,13 @@ type LiftOptions struct {
 	Steps []isolation.InstallStep
 	// Distro is this host's (zero: isolation.HostDistro()).
 	Distro isolation.Distro
-	// Rate requests per Per (0: DefaultLiftRate per DefaultLiftPer).
-	Rate int
-	Per  time.Duration
+	// Rate requests per Per (0: DefaultLiftRate per DefaultLiftPer), for
+	// the host; CallerRate per Per for one caller (0:
+	// DefaultLiftCallerRate) for one caller that is not the host's owner,
+	// so one caller cannot spend the host's.
+	Rate       int
+	CallerRate int
+	Per        time.Duration
 }
 
 // Lifter files lifts for one host.
@@ -83,6 +97,7 @@ type Lifter struct {
 	mu     sync.Mutex
 	flight map[string]*liftCall
 	filed  []time.Time
+	byWho  map[string][]time.Time // filed, per caller (Identity.ID)
 	// joined, in tests, is told each ask that joined a request in flight.
 	joined func()
 }
@@ -110,16 +125,19 @@ func NewLifter(t trust.Trust, o LiftOptions, c trust.Context, now func() time.Ti
 	if o.Rate == 0 {
 		o.Rate = DefaultLiftRate
 	}
+	if o.CallerRate == 0 {
+		o.CallerRate = DefaultLiftCallerRate
+	}
 	if o.Per == 0 {
 		o.Per = DefaultLiftPer
 	}
-	if o.Rate < 0 || o.Per < 0 {
-		return nil, errors.New("trustisolation: LiftOptions.Rate and Per are 0 (the default) or positive")
+	if o.Rate < 0 || o.CallerRate < 0 || o.Per < 0 {
+		return nil, errors.New("trustisolation: LiftOptions.Rate, CallerRate and Per are 0 (the default) or positive")
 	}
 	if now == nil {
 		now = time.Now
 	}
-	l := &Lifter{t: t, o: o, ctx: c, now: now, byKey: map[string]isolation.InstallStep{}, flight: map[string]*liftCall{}}
+	l := &Lifter{t: t, o: o, ctx: c, now: now, byKey: map[string]isolation.InstallStep{}, flight: map[string]*liftCall{}, byWho: map[string][]time.Time{}}
 	for _, s := range o.Steps {
 		if _, dup := l.byKey[s.Key()]; dup {
 			return nil, fmt.Errorf("trustisolation: LiftOptions.Steps has two rows keyed %s", s.Key())
@@ -207,8 +225,8 @@ func tail(s string, n int) string {
 }
 
 // Lift asks trust to run keys' rows as root on this host, for who, and
-// waits for the run's end. Concurrent asks for the same step set share
-// one request.
+// waits for the run's end (or ctx's). Concurrent asks for the same step
+// set share one request, run on a ctx detached from any one asker's.
 func (l *Lifter) Lift(ctx context.Context, who isolation.Identity, keys []string, reason string) error {
 	script, ks, err := l.Script(keys)
 	if err != nil {
@@ -216,42 +234,77 @@ func (l *Lifter) Lift(ctx context.Context, who isolation.Identity, keys []string
 	}
 	flightKey := strings.Join(ks, "\n")
 	l.mu.Lock()
-	if c := l.flight[flightKey]; c != nil {
+	c := l.flight[flightKey]
+	if c != nil {
 		l.mu.Unlock()
 		if l.joined != nil {
 			l.joined()
 		}
-		select {
-		case <-c.done:
-			return c.err
-		case <-ctx.Done():
-			return ctx.Err()
+	} else {
+		now := l.now()
+		l.filed = within(l.filed, now, l.o.Per)
+		mine := within(l.byWho[who.ID], now, l.o.Per)
+		if len(mine) == 0 {
+			delete(l.byWho, who.ID)
+		} else {
+			l.byWho[who.ID] = mine
 		}
+		if !who.Owner && len(mine) >= l.o.CallerRate {
+			next := mine[0].Add(l.o.Per)
+			l.mu.Unlock()
+			return fmt.Errorf("%w: %s filed %d lift(s) in %s; the next may be filed at %s", ErrLiftRateLimited, who.ID, l.o.CallerRate, l.o.Per, next.UTC().Format(time.RFC3339))
+		}
+		if len(l.filed) >= l.o.Rate {
+			next := l.filed[0].Add(l.o.Per)
+			l.mu.Unlock()
+			return fmt.Errorf("%w: %d lifts in %s; the next may be filed at %s", ErrLiftRateLimited, l.o.Rate, l.o.Per, next.UTC().Format(time.RFC3339))
+		}
+		l.filed = append(l.filed, now)
+		l.byWho[who.ID] = append(mine, now)
+		c = &liftCall{done: make(chan struct{})}
+		l.flight[flightKey] = c
+		l.mu.Unlock()
+		// The request is every joined asker's: the filer's cancel does
+		// not end it (trust's own request expiry bounds it).
+		rctx := context.WithoutCancel(ctx)
+		go func() {
+			c.err = l.run(rctx, who, ks, script, reason)
+			l.mu.Lock()
+			delete(l.flight, flightKey)
+			l.mu.Unlock()
+			close(c.done)
+		}()
 	}
-	now := l.now()
-	keep := l.filed[:0]
-	for _, t := range l.filed {
-		if now.Sub(t) < l.o.Per {
+	select {
+	case <-c.done:
+		return forCaller(c.err, who)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// within is ts less the times at least per before now.
+func within(ts []time.Time, now time.Time, per time.Duration) []time.Time {
+	keep := ts[:0]
+	for _, t := range ts {
+		if now.Sub(t) < per {
 			keep = append(keep, t)
 		}
 	}
-	l.filed = keep
-	if len(l.filed) >= l.o.Rate {
-		next := l.filed[0].Add(l.o.Per)
-		l.mu.Unlock()
-		return fmt.Errorf("%w: %d lifts in %s; the next may be filed at %s", ErrLiftRateLimited, l.o.Rate, l.o.Per, next.UTC().Format(time.RFC3339))
-	}
-	l.filed = append(l.filed, now)
-	c := &liftCall{done: make(chan struct{})}
-	l.flight[flightKey] = c
-	l.mu.Unlock()
+	return keep
+}
 
-	c.err = l.run(ctx, who, ks, script, reason)
-	l.mu.Lock()
-	delete(l.flight, flightKey)
-	l.mu.Unlock()
-	close(c.done)
-	return c.err
+// forCaller is a lift's error as who may read it: a failed run's output
+// is the host's (what the install printed, as root), so a caller that is
+// not the host's owner gets the exit code and trust's refusal, no stderr.
+func forCaller(err error, who isolation.Identity) error {
+	var lf *LiftFailedError
+	if who.Owner || !errors.As(err, &lf) {
+		return err
+	}
+	cp := *lf
+	cp.Result.Stderr, cp.Result.Stdout = "", ""
+	return &cp
 }
 
 func (l *Lifter) run(ctx context.Context, who isolation.Identity, keys []string, script, reason string) error {
