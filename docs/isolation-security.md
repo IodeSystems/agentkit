@@ -187,24 +187,32 @@ deferred (`plan/icebox.md`).
   typed error it sends is the sentinel its type matches, a `*ConflictError`
   excepted), and their message is whatever the box wrote. Typed host errors
   are decoded only from a host peer (`ServeHost`/`RemoteHost`).
-- **Links in a box's changes** (secreview-4). `ApplyChangesWith` judges each
-  link's text, then walks every link it wrote on the tree as written, one
-  component at a time (Lstat, links in the tree followed, 40 at most), and
-  removes the ones that resolve out of the tree or into a `.git`: a chain
-  (`s -> .`, `bin/app -> ../s/../victim`) is each in the tree as text and
-  leaves it as a path. A profiled box's drop has no tree, so it is stricter on
-  text: no absolute or climbing entry name, `..` only leading a target, no
-  climbing link below another link of the same changes. Not covered: an
-  earlier Apply's link is not walked again when a later one changes a path it
-  goes through (a dir it climbs from, made a link); the walk refuses a `..`
-  after a missing name for that reason, and an empty directory replaced by a
-  link is the remaining case: `l -> e/../x` lands while `e` is an empty
-  directory, and a later Apply that makes `e -> .` (in the tree, as text and
-  as a path) turns `l` into a link to the tree's parent. No setting removes
-  it: a host that applies box changes into one long-lived tree, box after
-  box, should apply into a fresh checkout, or check the tree's links itself
-  before its own tools follow one. An Apply that is not `ApplyChangesWith`
-  gets only the profile's text rules (or none, unprofiled).
+- **Links in a box's changes** (secreview-4, N13). `ApplyChangesWith` judges
+  each link's text, then walks it on the tree as written, one component at a
+  time (Lstat, links in the tree followed, 40 at most), and removes the ones
+  that resolve out of the tree or into a `.git`: a chain (`s -> .`,
+  `bin/app -> ../s/../victim`) is each in the tree as text and leaves it as a
+  path. It walks the links ALREADY in the tree too, whenever the apply wrote
+  a link or made a directory where there was none (the only changes that can
+  turn a walk): `l -> e/../x` landed while `e` was an empty directory, and a
+  later apply, from another box perhaps, that makes `e -> .` has its `e`
+  removed and refused, since `l` would now reach the tree's parent. An older
+  link turned only by a directory the apply made (one where an older link
+  was deleted) is removed itself, and reported under its own path. An older
+  link the apply's changes do not touch is left as it is, whatever it points
+  at (a host's `vendor -> /opt/x`, its own link into `.git`). The re-walk is
+  bounded by `ApplyOptions.MaxTreeLinks` (0 = 50000 links, `.git`
+  directories skipped unless `Git`): over it every link the apply wrote is
+  refused, and a directory it made is not checked against the older links.
+  It costs one listing of the tree per such apply, about the Changes scan's
+  order: ~21 ms at 3000 files and 750 links, ~1.5 s with a 20000-link,
+  60000-directory pnpm-like store (2026-12-13, applylinks.go). A profiled
+  box's drop has no tree, so it is stricter on text: no absolute or climbing
+  entry name, `..` only leading a target, no climbing link below another
+  link of the same changes. An Apply that is not `ApplyChangesWith` gets
+  only the profile's text rules (or none, unprofiled), and a host that
+  writes links into the tree itself, between applies, should know that the
+  next apply walks them as the tree's.
 - **Grants and trust asks bind a host instance** (secreview-4). Box ids
   restart at box-1 in every LocalHost instance, so a grant's scope and a
   trust:// ask name `<instance>/<id>` (`LocalHost.Instance()`, carried by a
@@ -315,9 +323,9 @@ deferred (`plan/icebox.md`).
   profiled Apply has (a climbing link below another link of the same
   changes): B's unpack writes nothing through a linked parent, and every
   entry reaches the host only through B's release's Apply, which judges it
-  again (and `ApplyChangesWith` walks it on the tree). The digest that proves
-  a copy landed whole sums each entry's type, name and content, not its mode
-  bits. A move is a LocalHost's: the fleet's session host does not forward
+  again (and `ApplyChangesWith` walks it on the tree, with the links already
+  there). The digest that proves a copy landed whole sums each entry's type,
+  name and content, not its mode bits. A move is a LocalHost's: the fleet's session host does not forward
   `host.move` (nor `host.profile`), and answers `ErrNotImplemented`.
 
 ## Masking

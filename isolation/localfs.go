@@ -602,6 +602,49 @@ const maxLinkHops = 40
 // too (the kernel fails it now, and a later change that makes the name a
 // link would make the climb real).
 func linkLeaves(dir, rel string, git bool) string {
+	return linkWalk{git: git}.leaves(dir, rel)
+}
+
+// linkWalk is one way of walking a link (linkLeaves is the strict one).
+type linkWalk struct {
+	git bool
+	// lenient takes a ".." after a missing name as what the kernel makes
+	// of it today, ENOENT: the walk of a link an earlier Apply wrote
+	// (applylinks.go), which every later Apply that changes a name on its
+	// path walks again, so the strict rule's "a later change" is covered.
+	lenient bool
+	// visit, when set, is told every path the walk Lstats (tree-relative)
+	// and whether it was a symlink there.
+	visit func(rel string, link bool)
+	// index, when set, answers for the directories and links it holds
+	// (one listing of the tree, applylinks.go), so the walks of many
+	// links do not each Lstat the same prefixes; anything else is Lstat'd.
+	index *treeIndex
+}
+
+// lstat is the type of dir/rel, as os.Lstat has it.
+func (w linkWalk) lstat(dir, rel string) (fs.FileMode, error) {
+	if w.index != nil {
+		if m, ok := w.index.lstat(rel); ok {
+			return m, nil
+		}
+	}
+	fi, err := os.Lstat(filepath.Join(dir, rel))
+	if err != nil {
+		return 0, err
+	}
+	return fi.Mode(), nil
+}
+
+// readlink is the target of the symlink dir/rel.
+func (w linkWalk) readlink(dir, rel string) (string, error) {
+	if w.index != nil {
+		return w.index.readlink(rel)
+	}
+	return os.Readlink(filepath.Join(dir, rel))
+}
+
+func (w linkWalk) leaves(dir, rel string) string {
 	var cur []string
 	queue := strings.Split(filepath.ToSlash(rel), "/")
 	hops, missing := 0, false
@@ -613,6 +656,9 @@ func linkLeaves(dir, rel string, git bool) string {
 			continue
 		case c == "..":
 			if missing {
+				if w.lenient {
+					return "" // ENOENT: the kernel stops here
+				}
 				return "a symlink whose path climbs past a name that does not exist"
 			}
 			if len(cur) == 0 {
@@ -620,15 +666,18 @@ func linkLeaves(dir, rel string, git bool) string {
 			}
 			cur = cur[:len(cur)-1]
 			continue
-		case !git && strings.EqualFold(c, ".git"):
+		case !w.git && strings.EqualFold(c, ".git"):
 			return "a symlink that resolves into a .git"
 		}
 		if missing {
 			cur = append(cur, c)
 			continue
 		}
-		p := filepath.Join(append([]string{dir}, append(cur, c)...)...)
-		fi, err := os.Lstat(p)
+		r := filepath.Join(append(cur, c)...)
+		mode, err := w.lstat(dir, r)
+		if w.visit != nil {
+			w.visit(r, err == nil && mode&fs.ModeSymlink != 0)
+		}
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			missing = true
@@ -636,19 +685,19 @@ func linkLeaves(dir, rel string, git bool) string {
 			continue
 		case err != nil:
 			return "" // ENOTDIR and the like: the kernel stops here too
-		case fi.Mode()&fs.ModeSymlink != 0:
+		case mode&fs.ModeSymlink != 0:
 			if hops++; hops > maxLinkHops {
 				return fmt.Sprintf("a symlink chain longer than %d links", maxLinkHops)
 			}
-			t, err := os.Readlink(p)
+			t, err := w.readlink(dir, r)
 			if err != nil {
 				return "a symlink on the path cannot be read: " + err.Error()
 			}
 			if filepath.IsAbs(t) {
-				return "a symlink that resolves through an absolute link (" + filepath.Join(append(cur, c)...) + " -> " + t + ")"
+				return "a symlink that resolves through an absolute link (" + r + " -> " + t + ")"
 			}
 			queue = append(strings.Split(filepath.ToSlash(t), "/"), queue...)
-		case fi.IsDir():
+		case mode.IsDir():
 			cur = append(cur, c)
 		default:
 			if slices.ContainsFunc(queue, func(q string) bool { return q != "" && q != "." }) {
@@ -889,6 +938,11 @@ type ApplyOptions struct {
 	// the apply goes on with no error for it. Unset, the refusals are
 	// returned as one *RefusedChangesError once everything else landed.
 	OnRefused func(path, why string)
+	// MaxTreeLinks bounds the symlinks already in the tree that an apply
+	// walks again (applylinks.go); 0 = 50000. Over it, every symlink the
+	// apply wrote is refused (removed) instead: the walk that would show
+	// it composes with none of them was not made.
+	MaxTreeLinks int
 }
 
 // RefusedChange is one entry ApplyChangesWith did not write.
@@ -974,7 +1028,12 @@ func ApplyChanges(dir string, tarStream io.Reader, deleted []string) error {
 // whose target is absolute or leaves dir (bin/app -> ~/.bashrc made the
 // next write to bin/app the owner's shell rc) or points into a .git; any
 // entry or deletion in a .git unless opts.Git; and a deletion of dir
-// itself ("."). A refusal skips that entry only; the rest land. Entries
+// itself ("."). Links are judged as resolved on the tree, too: one of
+// this apply's that leaves through other links is removed, and so is one
+// that a link ALREADY in the tree goes through to leave (an earlier
+// apply's, perhaps another box's: applylinks.go), or that older link when
+// a directory this apply made is what turned it. A refusal skips that
+// entry only; the rest land. Entries
 // the host already refused (a profiled box's, RefusedOf(tarStream)) are
 // reported the same way, to OnRefused or in the *RefusedChangesError.
 func ApplyChangesWith(dir string, tarStream io.Reader, deleted []string, opts ApplyOptions) error {
@@ -991,11 +1050,11 @@ func ApplyChangesWith(dir string, tarStream io.Reader, deleted []string, opts Ap
 	for _, r := range RefusedOf(tarStream) {
 		refuse(r.Path, r.Why)
 	}
-	var links []string // the symlinks written: walked once all are
+	ch := newApplyLinks(dir) // the symlinks written, the names made: walked once all are
 	check := func(h *tar.Header, rel, why string) string {
 		defer func() {
-			if why == "" && h.Typeflag == tar.TypeSymlink {
-				links = append(links, rel)
+			if why == "" {
+				ch.note(h, rel)
 			}
 		}()
 		switch {
@@ -1024,32 +1083,11 @@ func ApplyChangesWith(dir string, tarStream io.Reader, deleted []string, opts Ap
 		return err
 	}
 	// Each link's text was judged alone; a chain of them is judged now, on
-	// the tree as written: s -> "." and bin/app -> "../s/../x" are each in
-	// the tree as text, and bin/app resolves past it. Walked again after a
-	// removal, until none is left that leaves (a removal only ever makes a
-	// walk through it stop at a missing name).
-	for len(links) > 0 {
-		var bad, kept []string
-		for _, rel := range links {
-			if why := linkLeaves(dir, rel, opts.Git); why != "" {
-				bad = append(bad, rel)
-				refuse(rel, why)
-				continue
-			}
-			kept = append(kept, rel)
-		}
-		if len(bad) == 0 {
-			break
-		}
-		for _, rel := range bad {
-			p := filepath.Join(dir, rel)
-			if fi, err := os.Lstat(p); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
-				if err := os.Remove(p); err != nil {
-					return err
-				}
-			}
-		}
-		links = kept
+	// the tree as written (s -> "." and bin/app -> "../s/../x" are each in
+	// the tree as text, and bin/app resolves past it), and with them every
+	// link already in the tree whose path this apply changed (applylinks.go).
+	if err := ch.recheck(opts.Git, opts.MaxTreeLinks, refuse); err != nil {
+		return err
 	}
 	for _, rel := range deleted {
 		rel = filepath.Clean(rel)

@@ -2498,7 +2498,11 @@ docs/isolation-profiles.md; revisions: docs/isolation-profiles-changelog.md.
   word. Apply: the profile drop refuses absolute or climbing entry names, a non-leading `..` in a link target, and a
   climbing link below another link of the same changes (`applyNeverIn`); `ApplyChangesWith` walks every link it
   wrote on the tree (`linkLeaves`: Lstat per component, in-tree links followed, 40 hops) and removes the ones that
-  leave or enter a `.git`.
+  leave or enter a `.git`. N13: an apply that wrote a link or made a directory walks every older link in the tree
+  too (applylinks.go: one listing, `.git` skipped unless Git, bounded by `ApplyOptions.MaxTreeLinks`, 50000); an
+  older link that now leaves through the apply's changes has the apply's links on its walk removed, or itself when
+  a made directory turned it; one the changes do not touch is the host's and stays. Over the bound the apply's
+  links are refused. A move needs none of it: it unpacks into B, and reaches the host through B's Apply.
 
 ## 21. Trust integration (as built; Carl, 2026-12-13: "Everything in v0.50")
 
