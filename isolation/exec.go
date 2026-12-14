@@ -138,6 +138,10 @@ type ExecSpec struct {
 	// sysQuiet: the box's own canary (seccompagent.go): its denials are
 	// its Wait's, never the record's.
 	sysQuiet bool
+	// sysSelf: Argv[0] names the box agent's own binary, which is run from
+	// the descriptor the agent opened at its start (seccompagent.go), never
+	// looked up by path: the canary. Only through a filter.
+	sysSelf bool
 }
 
 // PtySize is a terminal's size.

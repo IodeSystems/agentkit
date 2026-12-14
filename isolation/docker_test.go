@@ -453,6 +453,7 @@ func TestTheDockerArgvBindsOnlyWhatTheSpecNames(t *testing.T) {
 		}
 	}
 	want := []string{
+		"type=tmpfs,dst=" + dockerAgentDir + ",readonly",
 		"type=bind,src=/opt/agent,dst=" + dockerAgentInBox + ",readonly",
 		"type=bind,src=" + ro + ",dst=" + ro + ",readonly",
 		"type=bind,src=" + rw + ",dst=/data",

@@ -43,6 +43,17 @@ const (
 	sysCanaryArg = "seccomp-canary"
 )
 
+// The trampoline's descriptors: sysLinkFd is its link with the agent, and
+// sysSelfFd the agent's own executable (sysAgent.exe), which the trampoline
+// is started from (sysSelfPath, resolved in the child, where the fd is) and
+// which a canary runs again from the trampoline's side. Both are closed on
+// the command's execve.
+const (
+	sysLinkFd   = 3
+	sysSelfFd   = 4
+	sysSelfPath = "/proc/self/fd/4"
+)
+
 // sysHandoverTimeout bounds the trampoline's install and hand-over: a
 // fork, an exec of the agent's binary, one prctl, one seccomp.
 const sysHandoverTimeout = 30 * time.Second
@@ -85,7 +96,19 @@ type sysCompiled struct {
 // sysAgent is a box agent's filter state, shared by the box's engine and
 // its workspaces' engines.
 type sysAgent struct {
-	self string // the trampoline: this binary
+	// self is the agent's binary as a NAME: the argv[0] a trampoline and a
+	// canary carry, and how a canary's reports are told apart. It is never
+	// exec'd: a path in the box is the box's to rename (a filtered exec
+	// that moved /run/isolation aside and planted a script there made every
+	// later exec run that script as its "trampoline", which answered 'N'
+	// and exec'd the command unfiltered; secreview-3 C1). exe is the
+	// executable itself, opened at the agent's start, before any box
+	// process ran: every trampoline and canary is exec'd from it
+	// (sysSelfPath, or /proc/self/fd/3 for the unfiltered baseline), so
+	// what runs is the inode the box was started with whatever the box did
+	// to its paths since.
+	self string
+	exe  *os.File
 	sup  sysSupport
 
 	mu    sync.Mutex
@@ -96,12 +119,27 @@ type sysAgent struct {
 	lost []string
 }
 
+// newSysAgent is the agent's filter state. Call it first in the agent's
+// life: it opens the agent's own executable, and an executable opened
+// once a box process could run is one the box may have replaced. An agent
+// that cannot open it filters nothing (compile refuses: Seccomp false),
+// never falling back to a path.
 func newSysAgent() *sysAgent {
 	self, err := os.Executable()
 	if err != nil {
 		self = "/proc/self/exe"
 	}
-	return &sysAgent{self: self, sup: sysSupportHere(), cache: map[string]*sysCompiled{}, live: map[*sysAgentExec]bool{}}
+	a := &sysAgent{self: self, sup: sysSupportHere(), cache: map[string]*sysCompiled{}, live: map[*sysAgentExec]bool{}}
+	if a.sup.Seccomp {
+		f, err := sysOpenSelf()
+		if err != nil {
+			a.sup.Seccomp, a.sup.Notify, a.sup.Continue = false, false, false
+			a.sup.Why = "the box agent cannot open its own executable to start its trampoline from: " + err.Error()
+		} else {
+			a.exe = f
+		}
+	}
+	return a
 }
 
 func (a *sysAgent) compile(p SyscallPolicy) (*sysCompiled, error) {
@@ -216,6 +254,11 @@ type sysAgentExec struct {
 // filter; nil when the exec runs unfiltered.
 func (a *sysAgent) prepare(id string, cmd *exec.Cmd, spec ExecSpec, record func(Event) Event) (*sysAgentExec, error) {
 	c, err := a.forExec(spec.Syscalls)
+	if err == nil && c == nil && spec.sysSelf {
+		// The agent's own binary runs only from its descriptor, which only
+		// the trampoline holds.
+		err = errors.New("isolation: the agent's own binary runs only through its filter")
+	}
 	if err != nil || c == nil {
 		return nil, err
 	}
@@ -230,9 +273,13 @@ func (a *sysAgent) prepare(id string, cmd *exec.Cmd, spec ExecSpec, record func(
 	}
 	x := &sysAgentExec{a: a, c: c, id: id, record: record, quiet: spec.sysQuiet, link: link, child: child,
 		entries: map[string]*SyscallEvent{}, dirty: map[string]bool{}, stopW: -1, ended: make(chan struct{})}
-	cmd.Args = append([]string{a.self, sysExecArg, cmd.Path, "--"}, cmd.Args...)
-	cmd.Path = a.self
-	cmd.ExtraFiles = []*os.File{child}
+	bin := cmd.Path
+	if spec.sysSelf {
+		bin = sysSelfPath // the trampoline's fd 4: this binary, the canary
+	}
+	cmd.Args = append([]string{a.self, sysExecArg, bin, "--"}, cmd.Args...)
+	cmd.Path = sysSelfPath
+	cmd.ExtraFiles = []*os.File{child, a.exe}
 	return x, nil
 }
 
@@ -261,8 +308,15 @@ func (x *sysAgentExec) started() error {
 		return fmt.Errorf("isolation: syscall filter: %w", err)
 	}
 	if fd < 0 {
-		close(x.ended) // RET_ERRNO fallback: nothing to listen to
-		return nil
+		close(x.ended)
+		if x.c.notify {
+			// The program traps to a listener and the trampoline handed
+			// none over: whatever answered is not the agent's trampoline
+			// (the real one sends 'N' only for a RET_ERRNO program), and
+			// what it runs may run under no filter at all.
+			return errors.New("isolation: syscall filter: the trampoline answered with no listener for a filter that needs one")
+		}
+		return nil // RET_ERRNO fallback: nothing to listen to
 	}
 	r, w, err := sysPipe()
 	if err != nil {
@@ -322,6 +376,9 @@ func (x *sysAgentExec) note(d sysDecision, pid int, argv0 string) {
 	ev := SyscallEvent{Syscall: name, Nr: d.nr, Action: d.v.Action, Mode: x.c.prof.mode, Argv0: argv0, PID: pid, Exec: x.id}
 	if x.c.prof.mode == SysEnforce {
 		ev.Errno = d.v.Errno
+	}
+	if d.v.denies() {
+		ev.WouldErrno = d.v.Errno
 	}
 	if c, ok := x.c.prof.calls[d.nr]; ok {
 		ev.Layer = c.o.Layer
@@ -509,7 +566,7 @@ func (a *sysAgent) canary(ctx context.Context, e *execEngine, c *sysCompiled) []
 		ctx2, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		filtered, baseline = -1, -1
-		proc, err := e.Exec(ctx2, ExecSpec{Argv: args, Stdout: &buf, Stderr: &buf, sysQuiet: true})
+		proc, err := e.Exec(ctx2, ExecSpec{Argv: args, Stdout: &buf, Stderr: &buf, sysQuiet: true, sysSelf: true})
 		if err != nil {
 			return
 		}
@@ -524,7 +581,11 @@ func (a *sysAgent) canary(ctx context.Context, e *execEngine, c *sysCompiled) []
 			}
 		}
 		var bout bytes.Buffer
-		bc := exec.CommandContext(ctx2, a.self, args[1:]...)
+		// The baseline, unfiltered, from the same descriptor (fd 3 here):
+		// never the path, which the box may have replaced.
+		bc := exec.CommandContext(ctx2, "/proc/self/fd/3", args[1:]...)
+		bc.Args[0] = a.self
+		bc.ExtraFiles = []*os.File{a.exe}
 		bc.Stdout = &bout
 		if bc.Run() == nil {
 			baseline = atoiOr(strings.TrimSpace(bout.String()), -1)
