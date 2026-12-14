@@ -171,3 +171,5 @@ func (c *clock) add(d time.Duration) {
 	c.t = c.t.Add(d)
 	c.mu.Unlock()
 }
+
+func (k keys) ProposalSigner() crypto.Signer { return nil }

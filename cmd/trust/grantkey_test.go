@@ -74,3 +74,5 @@ func TestExecRunsTheCanonAnExternalGrantKeySignedAsStored(t *testing.T) {
 		t.Fatalf("ran %d: %+v; exec parsed %q, stored %q", tg.ran, o, got, canon)
 	}
 }
+
+func (k extKeys) ProposalSigner() crypto.Signer { return nil }

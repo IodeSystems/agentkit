@@ -2,7 +2,8 @@
 
 `agentkit/trust` is consent as a library: an agent, a box or a script
 **asks** (a secret, a permit to call a service, a profile grant, a run of a
-script as a user on a host), and a **person** approves, denies, or asks them
+script as a user on a host, a proposal of one exact action the requester
+runs itself), and a **person** approves, denies, or asks them
 to refine and resubmit. `cmd/trust` is the program: a local agent, the
 requester CLI, and `trust exec`, the target's side of a run.
 
@@ -23,6 +24,10 @@ type Trust interface {
     Sign(ctx, SignAsk) (ProductSignature, error) // product signing, below
 }
 ```
+
+A proposal (an action the requester runs itself, below) is not a `Trust`
+call: its requester files it (`Client.RequestProposal`), waits, claims and
+reports it (`trust.ClaimProposal`, `trust.ReportProposal`).
 
 1. **Embedded.** `NewAuthority(Hooks)` runs every flow in-process over the
    embedder's hooks (Keys, Hosts, Store, Policy, Approver, Secrets, Runner,
@@ -139,8 +144,9 @@ running, and finished once (run). The rules (lessons from trust):
   local user can read it in /proc). `Policy.NeedsFresh` can require it for an
   Approve, never for a Deny. The package cannot check it: the embedder
   vouches for it, as it does for `By`.
-- **Standing policy** answers with no person, except enrollment, which
-  always reaches a person whatever the Policy says. A standing RUN rule
+- **Standing policy** answers with no person, except enrollment, a product
+  signature and a proposal, which always reach a person whatever the Policy
+  says (a standing Deny of a proposal still applies). A standing RUN rule
   (`{"kind": "run", "run_host": "hz", "run_as": "deploy"}`) approves ANY
   script for that host and user: the rule has no script field, so it is
   the sudoers line itself, not a pre-approved script. Write one only for
@@ -315,6 +321,12 @@ trust has two Ed25519 signing keys, and they are different keys
   (`"trust profile v1\n"`, an approved GrantAsk: see isolation below). It
   is server-held: a standing approval signs with it, with no person.
   `Hooks.SigningPub` pins it; `Authority.SigningKey`, `KeysInfo.Ed25519`.
+- `Keys.ProposalSigner()` signs admissions (`"trust proposal v1\n"`, an
+  approved proposal: Proposals below). Optional: nil, `Signer()` signs them
+  (the local agent's choice). Non-nil, it is neither of the other two keys
+  (`NewAuthority` refuses it), and it may be EXTERNAL
+  (`ExternalProposalSigner`, `Authority.Admit`). `Authority.ProposalKey`,
+  `KeysInfo.Proposal`; a consumer pins it as `TrustKeys.Proposal`.
 - `Keys.GrantSigner()` signs run grants (`"trust grant v1\n"`): what
   `trust exec` runs as root. Targets pin ONLY this key, as trust.pub.
   `Hooks.GrantPub` pins it; `Authority.GrantKey`, `KeysInfo.Grant`, and
@@ -322,8 +334,9 @@ trust has two Ed25519 signing keys, and they are different keys
   line). It may be EXTERNAL (below), so that whoever holds the server
   cannot sign a root grant.
 
-Wrap each in `DomainSigner(k, DomainPermit, DomainProfile)` and
-`DomainSigner(k, DomainGrant)`: a key so wrapped refuses any other
+Wrap each in `DomainSigner(k, DomainPermit, DomainProfile)` (add
+`DomainProposal` when it also signs admissions), `DomainSigner(k,
+DomainProposal)` and `DomainSigner(k, DomainGrant)`: a key so wrapped refuses any other
 message, and the authority checks each key is still the pinned one before
 every signature, naming both key IDs when it is not. A grant is canonical JSON; a parser re-encodes
 it and refuses one that does not reproduce byte for byte.
@@ -422,6 +435,119 @@ vault tier both keys are in one file under one passphrase, so the split
 buys separation of roles there, not protection from the vault's holder;
 the external key is what takes root away from a server.
 
+## Proposals: a run whose action is the consumer's own code
+
+A service with no model (e.g. a deploy service) wants a person's yes for
+ONE exact action, and then to do it itself, with the outcome on record.
+trust holds none of its code: the action is a name and JSON args.
+
+| | what is signed | who acts | good for |
+|---|---|---|---|
+| permit | aud, method, path, a window | any request in the window | a timed capability: any body |
+| product signature | an artifact's hash | whoever publishes it | an artifact, forever |
+| **proposal** | the action: name, args, summary | the requester, once, and it reports | one exact action, audited |
+
+The lifecycle is a run's, with the requester in the target's place:
+
+```
+Client.RequestProposal(ProposalAsk{Name, Args, Summary})  pending: a person reads them
+Decide(Approve) / Admit                                    approved: the admission is signed
+trust.ClaimProposal(ctx, link, id)                         running: claimed once, verified
+  ... the consumer runs the action its own way ...
+trust.ReportProposal(ctx, link, token, ProposalResult)     ok | failed: recorded, once
+```
+
+Every step is an Audit event. `Revoke` and `Withdraw` work until the
+claim, as for a run. A claim with no report shows "claimed, no result yet"
+(`trust status`) until `ProposalAsk.ReportWithin` (default and most
+`ResultWait`, 2h) has passed; then it ends `error`, "claimed, never
+reported", so a consumer that crashed mid-action is visible.
+
+- **The ask.** `Name`: one line, at most 200 bytes, no control or format
+  character. `Args`: JSON, at most 64 KiB as sent and canonical, stored in
+  its canonical form (below). `Summary`: what the person reads beside the
+  args, newlines allowed, the text rule above, at most 8 KiB, not trimmed
+  (it is hashed).
+- **The admission** is fixed AT THE ASK and never re-encoded, so what the
+  person was shown is what is signed is what the consumer checks:
+  `ProposalBody{v, kind:"proposal", id, requester, name, args_sha256,
+  summary_sha256, issued_at, nonce}`, canonical as a permit's (struct order,
+  no spaces, no HTML escaping), signed over `"trust proposal v1\n"‖canon`.
+  `args_sha256` is the hex SHA-256 of the canonical args, `summary_sha256` of
+  the summary's bytes, `requester` the filer's `Requester.ID`. It has no
+  window: the server's claim window (`ClaimWindow`, 10m after the approval)
+  and claim-once bound its use. `View.Proposal` shows the name, the args
+  pretty-printed and the summary, all escaped already, and `Canon`, the
+  bytes an external ceremony signs.
+- **No narrowing**: a proposal is admitted as proposed or not at all; a
+  narrowing is `ErrInvalid`. **No standing approval** (above). **Merging**:
+  an identical ask (name, canonical args, summary) from the same requester
+  joins the waiting one; different args never merge. A **Deny's reason**
+  reaches the requester verbatim: `View.DecisionReason`, and the claim's
+  `*Denied.Reason` (`CheckReason` refused any hidden character at the
+  decision).
+- **External key.** With `ExternalProposalSigner(pub)`, `Decide(Approve)`
+  answers `ErrProposalExternal`, naming `Admit(ctx, id, Decision, canon,
+  sig)`: `canon` must be `View.Proposal.Canon` byte for byte and `sig` the
+  Ed25519 signature over `DomainProposal‖canon` by `ProposalKey`, else
+  `ErrBadSignature` and the request stays pending; the approval and the
+  admission are recorded in one CAS. Over the agent's socket:
+  `proposal.admit` (owner only, as `sign.signed`). Whoever holds the server
+  then cannot admit an action the person did not.
+
+**The consumer's side is two calls, and all the checking is trust's.**
+`trust.ClaimProposal(ctx, link, id)` claims once and verifies the admission
+by the proposal key the LINK pins (`Dial(..., TrustKeys{..., Proposal:
+key}, ...)`, configured once, as exec.json pins trust.pub; in process,
+`Authority.ProposalLink(who)` uses the Authority's own key): its signature
+over its canonical bytes, its id, and that the claimed name, args and
+summary are the signed ones. It returns only the verified action
+(`Admitted{ID, Name, Args, Summary, Proposal}`, `Args` canonical: a
+consumer that checks its own body canonicalizes it and compares bytes) and
+a `ReportToken`; the consumer never handles a signature. A Client with no
+`Proposal` pin claims nothing (`ErrNoProposalPin`). A claim that does not
+verify was made all the same, so it is reported refused at once (on a ctx
+of its own, even if the caller's was canceled) and returns an error
+wrapping `ErrNotAdmitted`: the action never runs and the trail is closed.
+`ProposalLink`'s methods are unexported, so a claim cannot be used
+without that check. `trust.ReportProposal(ctx, link, token,
+ProposalResult{OK, Output, Error})` records plaintext as given (valid
+UTF-8, Output at most 64 KiB, Error at most 4 KiB, an OK result has no
+Error: else `ErrInvalid`, nothing cut), escaped wherever it is shown;
+once (a second report is `ErrConflict`), and only by the claimer with its
+token. The library keeps no used record: a consumer that must hold even
+against a server that lies records `Admitted.Proposal.ID` before acting.
+
+Wire: `proposal.request` (a View), `proposal.claim`, `proposal.report`;
+`trust.keys` answers `proposal`. `trust pending` prints a proposal's name,
+args and summary, escaped; `trust status` its result.
+
+### The canonical JSON (`CanonicalJSON`)
+
+The args are named by `SHA256Hex(CanonicalJSON(args))`, so every party
+computes the same bytes from its own parse. The form is RFC 8785 (JCS),
+with refusals where JCS would round or guess:
+
+- input: RFC 8259 JSON, valid UTF-8 throughout (an invalid byte is refused,
+  never replaced), one value, whitespace around it allowed, at most 64
+  arrays and objects deep;
+- objects: members sorted by their names' UTF-16 code units; a name that
+  occurs twice, after unescaping (`"a"` and `"\u0061"`), is refused;
+- strings: `\"` `\\` `\b` `\t` `\n` `\f` `\r`, other controls below
+  U+0020 as `\u00xx` (lower-case hex), everything else (U+007F, U+2028,
+  non-ASCII) as its UTF-8 bytes; a lone surrogate escape is refused;
+- numbers: ECMAScript's `Number.prototype.toString` of the nearest double
+  (JCS 3.2.2.3), REFUSED when that output's decimal value is not exactly
+  the input's: `1.0`, `1e2`, `0.10` and `-0` become `1`, `100`, `0.1`, `0`;
+  `12345678901234567890`, `0.10000000000000001`, `1e400` and `1e-400` are
+  refused. The number a person reads is the number the consumer gets; a
+  value that is not a double belongs in a string;
+- `true`, `false`, `null`; no whitespace.
+
+`trust/testdata/canonical-json-vectors.json` holds vectors (`input` or
+`input_hex`, then `canonical` and `sha256`, or `refused`) for other
+implementations to check theirs against.
+
 ## Revoke and withdraw
 
 Two ways to take something back before it takes effect (trust/revoke.go):
@@ -429,7 +555,7 @@ Two ways to take something back before it takes effect (trust/revoke.go):
 - **`Authority.Revoke(ctx, id, by string) error`**, the OWNER's (the
   embedder authenticates the person, as for Decide; `by` is recorded like
   `Decision.By`, `Request.RevokedBy`, `View.RevokedBy`). An approved
-  request whose effect happens at its claim (a run, a secret, a permit, a
+  request whose effect happens at its claim (a run, a proposal, a secret, a permit, a
   profile grant), not yet claimed, moves to `revoked` in one CAS
   `Store.Update`; audited `revoke`. Its claim then answers `ErrGone`
   (`ClaimRun`, and the follow-up ask of a secret, permit or grant). After
@@ -597,6 +723,11 @@ file.
   is show the device other bytes than the request's: the device must
   parse the canon it signs and show the person its host, run_as, script
   hash and window.
+- trust itself, for proposals: with an EXTERNAL proposal key it cannot admit
+  an action (another name, other args, another summary) the person did not,
+  and the consumer's `ClaimProposal` refuses one it altered. It can still
+  replay a real admission by lying about its state; a consumer that must
+  hold against that records the admission's id.
 - A same-uid local process: reaches the socket, but nothing past the
   handshake without an enrolled key; with the owner's client key it is the
   owner (that key is the user's, 0600).
@@ -607,8 +738,10 @@ file.
 
 What an embedder (iodesystems/trust is the first) can rely on and set:
 
-- **Two signing keys**, `Keys.Signer()` (permits, profile grants) and
-  `Keys.GrantSigner()` (run grants, trust.pub), different keys; the grant
+- **Signing keys**, `Keys.Signer()` (permits, profile grants),
+  `Keys.GrantSigner()` (run grants, trust.pub) and the optional
+  `Keys.ProposalSigner()` (admissions; nil: Signer's), different keys; the
+  proposal key may be external (`ExternalProposalSigner`, `Admit`), the grant
   key may be external (`ExternalGrantSigner`, `GrantBytes`, `Granted`: "The
   external run-grant signer" above).
 - **No hook runs under the Store's lock.** Decide reads the request,

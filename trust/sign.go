@@ -34,10 +34,11 @@ func KeyID(pub ed25519.PublicKey) string {
 }
 
 // DomainSigner wraps s so that it signs only messages that begin with one
-// of domains (default: DomainGrant, DomainPermit and DomainProfile).
+// of domains (default: DomainGrant, DomainPermit, DomainProfile and
+// DomainProposal).
 func DomainSigner(s crypto.Signer, domains ...string) crypto.Signer {
 	if len(domains) == 0 {
-		domains = []string{DomainGrant, DomainPermit, DomainProfile}
+		domains = []string{DomainGrant, DomainPermit, DomainProfile, DomainProposal}
 	}
 	return domainSigner{s: s, domains: domains}
 }
@@ -52,6 +53,10 @@ func (d domainSigner) Public() crypto.PublicKey { return d.s.Public() }
 // GrantExternal passes the wrapped signer's answer through
 // (ExternalGrantSigner), so wrapping an external key keeps it external.
 func (d domainSigner) GrantExternal() bool { return isGrantExternal(d.s) }
+
+// ProposalExternal passes the wrapped signer's answer through
+// (ExternalProposalSigner), as GrantExternal does.
+func (d domainSigner) ProposalExternal() bool { return isProposalExternal(d.s) }
 
 func (d domainSigner) Sign(r io.Reader, msg []byte, opts crypto.SignerOpts) ([]byte, error) {
 	for _, dom := range d.domains {

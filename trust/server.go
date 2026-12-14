@@ -247,7 +247,7 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 	}
 	switch method {
 	case mTrustKeys:
-		return KeysInfo{Ed25519: a.SigningKey(), Grant: a.GrantKey(), X25519: a.LinkKey()}, nil
+		return KeysInfo{Ed25519: a.SigningKey(), Grant: a.GrantKey(), Proposal: a.ProposalKey(), X25519: a.LinkKey()}, nil
 	case mSecretAsk:
 		q, err := decode[askParams[SecretAsk]](raw)
 		if err != nil {
@@ -276,6 +276,28 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 		}
 		v, pd, err := a.AskSign(ctx, who, q.Ask, q.Request)
 		return answer(v, pd, err)
+	case mProposalRequest:
+		q, err := decode[ProposalAsk](raw)
+		if err != nil {
+			return nil, err
+		}
+		r, err := a.RequestProposal(ctx, who, q)
+		if err != nil {
+			return nil, err
+		}
+		return a.View(r), nil
+	case mProposalClaim:
+		q, err := decode[idParams](raw)
+		if err != nil {
+			return nil, err
+		}
+		return a.ClaimProposal(ctx, who, q.ID)
+	case mProposalReport:
+		q, err := decode[reportParams](raw)
+		if err != nil {
+			return nil, err
+		}
+		return struct{}{}, a.ReportProposal(ctx, who, q.ID, q.Token, q.Result)
 	case mSignClaim:
 		q, err := decode[idParams](raw)
 		if err != nil {

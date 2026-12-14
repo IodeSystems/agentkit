@@ -36,11 +36,15 @@ type testKeys struct {
 	// g is the run-grant key: its own, never s (NewAuthority refuses one
 	// key in both roles); a test may set an external one.
 	g crypto.Signer
+	// p is the admission key (Keys.ProposalSigner): nil, Signer signs
+	// admissions; a test may set one of its own, or an external one.
+	p crypto.Signer
 }
 
-func (k testKeys) X25519() securelink.Identity { return k.x }
-func (k testKeys) Signer() crypto.Signer       { return k.s }
-func (k testKeys) GrantSigner() crypto.Signer  { return k.g }
+func (k testKeys) X25519() securelink.Identity   { return k.x }
+func (k testKeys) Signer() crypto.Signer         { return k.s }
+func (k testKeys) GrantSigner() crypto.Signer    { return k.g }
+func (k testKeys) ProposalSigner() crypto.Signer { return k.p }
 
 // grantPriv is k's run-grant key as a private key (it must be one).
 func (k testKeys) grantPriv() ed25519.PrivateKey { return k.g.(ed25519.PrivateKey) }
@@ -52,7 +56,7 @@ func newTestKeys(t testing.TB) testKeys {
 	}
 	_, s, _ := ed25519.GenerateKey(rand.Reader)
 	_, g, _ := ed25519.GenerateKey(rand.Reader)
-	return testKeys{x, s, g}
+	return testKeys{x: x, s: s, g: g}
 }
 
 type policy struct {

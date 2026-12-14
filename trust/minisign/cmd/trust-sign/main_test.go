@@ -301,3 +301,5 @@ func TestVerifyNeverReadsTheKeyFromTheCurrentDirectory(t *testing.T) {
 		t.Fatalf("with -p: %d %s", code, e)
 	}
 }
+
+func (k keys) ProposalSigner() crypto.Signer { return nil }

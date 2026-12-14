@@ -81,6 +81,10 @@ type View struct {
 	Enroll *EnrollView `json:"enroll,omitempty"`
 	// Sign is a sign request's artifact and key: what the person signs.
 	Sign *SignView `json:"sign,omitempty"`
+	// Proposal is a proposal's action, its args pretty-printed and its
+	// summary (escaped already), and the bytes its approval signs. The
+	// call is Aud, Method and Path above.
+	Proposal *ProposalView `json:"proposal,omitempty"`
 	// Warnings is Explain: where the requester's claims disagree with
 	// what is authenticated.
 	Warnings []string `json:"warnings,omitempty"`
@@ -180,6 +184,9 @@ func ViewOf(r Request, url string) View {
 		s := r.Sign
 		v.Sign = &SignView{Product: s.Product, Version: s.Version, File: s.File, FileSHA256: s.FileSHA256, FileSize: s.FileSize,
 			Prehash: s.Prehash, Comment: s.Comment, KeyID: s.KeyID, Signed: len(s.Signature) > 0}
+	}
+	if r.Proposal != nil {
+		v.Proposal = proposalView(r)
 	}
 	v.Warnings = Explain(r)
 	return v

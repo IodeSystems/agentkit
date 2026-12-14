@@ -185,6 +185,19 @@ type Keys interface {
 	// is here), and then every approval of a run is Authority.Granted,
 	// with a signature the embedder's ceremony made over GrantBytes.
 	GrantSigner() crypto.Signer
+	// ProposalSigner signs admissions (proposal.go): Sign(rand,
+	// DomainProposal‖canon, crypto.Hash(0)). It may be EXTERNAL
+	// (ExternalProposalSigner: Sign answers ErrProposalExternal, and every
+	// approval of a proposal is Authority.Admit), and that is its point:
+	// whoever holds the server holds Signer, but cannot admit an action
+	// the person did not, and the consumer's ClaimProposal refuses one the
+	// server altered. Non-nil, it must be neither Signer's
+	// nor GrantSigner's key (NewAuthority refuses it). Nil: Signer signs
+	// admissions too, under DomainProposal (wrap it in DomainSigner(k,
+	// DomainPermit, DomainProfile, DomainProposal)): one server-held key,
+	// and the split buys nothing (the local agent's choice: its server is
+	// the person's own machine).
+	ProposalSigner() crypto.Signer
 }
 
 // HostRecord is an enrolled host: its securelink static key and the names

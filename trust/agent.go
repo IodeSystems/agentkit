@@ -267,7 +267,7 @@ func (ag *Agent) hooks(v *Vault) Hooks {
 	}
 	sk, gk := v.Signer(), v.GrantSigner()
 	return Hooks{
-		Keys:       vaultKeys{x: v.LinkKey(), s: DomainSigner(sk, DomainPermit, DomainProfile), g: DomainSigner(gk, DomainGrant)},
+		Keys:       vaultKeys{x: v.LinkKey(), s: DomainSigner(sk, DomainPermit, DomainProfile, DomainProposal), g: DomainSigner(gk, DomainGrant)},
 		Hosts:      &vaultHosts{v: v, ag: ag},
 		Store:      NewMemStore(),
 		Policy:     pol,
@@ -297,6 +297,10 @@ type vaultKeys struct {
 func (k vaultKeys) X25519() securelink.Identity { return k.x }
 func (k vaultKeys) Signer() crypto.Signer       { return k.s }
 func (k vaultKeys) GrantSigner() crypto.Signer  { return k.g }
+
+// ProposalSigner is nil: the vault's Signer signs admissions too (the
+// local agent's server is the person's own machine).
+func (k vaultKeys) ProposalSigner() crypto.Signer { return nil }
 
 // noRunner: the local agent submits nothing; the target's `trust exec`
 // claims an approved run over its own link.

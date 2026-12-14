@@ -76,6 +76,9 @@ func LoadPolicy(path string) (*PolicyFile, error) {
 		if r.Kind == KindSign {
 			return nil, fmt.Errorf("trust: policy %s: a product signature is never standing: each one reaches a person", path)
 		}
+		if r.Kind == KindProposal {
+			return nil, fmt.Errorf("trust: policy %s: a proposal is never standing: each one reaches a person", path)
+		}
 	}
 	return p, nil
 }
@@ -116,7 +119,7 @@ func (rule PolicyRule) match(r Request) bool {
 
 // Standing approves a request a standing rule matches.
 func (p *PolicyFile) Standing(_ context.Context, r Request) (Decision, bool) {
-	if r.Kind == KindEnroll || r.Kind == KindReplace || r.Kind == KindSign {
+	if r.Kind == KindEnroll || r.Kind == KindReplace || r.Kind == KindSign || r.Kind == KindProposal {
 		return Decision{}, false
 	}
 	for _, rule := range p.StandingRules {

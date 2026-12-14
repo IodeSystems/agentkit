@@ -591,3 +591,5 @@ func TestExecRefusesARevokedRunWhoseGrantIsStillValid(t *testing.T) {
 		t.Fatalf("ran %d: %+v", tg.ran, o)
 	}
 }
+
+func (k keys) ProposalSigner() crypto.Signer { return nil }

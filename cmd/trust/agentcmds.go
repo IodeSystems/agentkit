@@ -719,6 +719,9 @@ func esc(s string) string { return trust.EscapeLine(s) }
 // newlines and tabs kept, the rest as esc.
 func escText(s string) string { return trust.EscapeText(s) }
 
+// indent is text with every line indented four spaces.
+func indent(s string) string { return "    " + strings.ReplaceAll(s, "\n", "\n    ") }
+
 // escList is a list of one-line fields, quoted, as `trust pending` prints
 // args: ["a" "b"].
 func escList(l []string) string {
@@ -746,6 +749,18 @@ func printPending(w io.Writer, v trust.View) {
 		fmt.Fprintf(w, ": secret %s for box \"%s\"\n", esc(v.Ref), esc(v.Box))
 	case trust.KindPermit:
 		fmt.Fprintf(w, ": %s %s%s\n", esc(v.Method), esc(v.Aud), esc(v.Path))
+	case trust.KindProposal:
+		if p := v.Proposal; p != nil {
+			// Escaped already (View.Proposal); esc and escText are
+			// idempotent, and keep this printer safe on its own.
+			fmt.Fprintf(w, ": proposal %s, args sha256 %s\n", esc(p.Name), esc(p.ArgsSHA256))
+			fmt.Fprintf(w, "  args:\n%s\n", indent(escText(p.Args)))
+			if p.Summary != "" {
+				fmt.Fprintf(w, "  summary:\n%s\n", indent(escText(p.Summary)))
+			}
+		} else {
+			fmt.Fprintln(w)
+		}
 	case trust.KindGrant:
 		fmt.Fprintf(w, ": grant for box \"%s\"\n", esc(v.Box))
 		for _, c := range v.Asked {
