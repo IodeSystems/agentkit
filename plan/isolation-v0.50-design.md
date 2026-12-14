@@ -2298,7 +2298,8 @@ docs/isolation-profiles.md; revisions: docs/isolation-profiles-changelog.md.
   §18 set); `ProfileSet{Kinds, Network, Filesystem, Caches, Limits, Accept, GPUs, Secrets ProfileItems{Allow, Deny};
   Syscalls SyscallSet}`; `ProfileGrant{ID, Scope ("box:<id>" | "label:k=v"), Expires, Diff}`. `LayerSource`: host,
   grant, user, project, spec (automatic), exec. `HostPolicy.Profiles map[name][]ProfileLayer` (the host ceiling),
-  `.TrustedProjects []string` (ProfileLayer.Hash), `.VerifyGrant`. `ExecSpec.Profile []ProfileLayer` (tightening).
+  `.TrustedProjects []string` (ProfileLayer.Hash), `.TrustProject func(ctx, hash) bool` (live, asked per resolution,
+  OR'd with the list, host-computed hash only), `.VerifyGrant`. `ExecSpec.Profile []ProfileLayer` (tightening).
   `ParseProfileRef`, `LookupProfile → ProfileStamp{Name, Revision, Hash}`, `ProfileRevisions()`, `ProfileRevision =
   "v0.50"`, `ParseProfileSpec` (strict). `ExplainProfile(spec, ProfileOptions, ...ProfileAsk) → ProfileExplanation`
   (`.JSON()`, `.Text()`), `LocalHost.ExplainBox`. `Resolution.Profile`, `BoxInfo.Profile` (`*ProfileResolved`: stamp,
@@ -2337,7 +2338,10 @@ docs/isolation-profiles.md; revisions: docs/isolation-profiles-changelog.md.
 - **Live.** Each exec: an expired grant's syscall loosening undone by a tightening UpdateSyscalls; the exec's own
   layers; its secrets against the box's secrets dimension; no secret value (≥ 6 bytes) of the exec in its argv.
   SetLimits keeps paranoid's tight bounds. Release under a profile drops .git entries, links out of the tree or into
-  a .git, and .git deletions before the engine's Apply sees them (events "box.apply-refused"). `UpdateProfile`
+  a .git, and .git deletions before the engine's Apply sees them (events "box.apply-refused"); the drops ride with the
+  changes to Apply (`RefusedOf`, so ApplyChangesWith reports them to OnRefused or as `*RefusedChangesError`), and in
+  `CleanupReport.Refused`, over a link too (host.apply's `refused`). Every typed error crosses the link with its
+  fields and its cause (wireerr.go). `UpdateProfile`
   appends layers: a change to a fixed dimension (kinds, network, filesystem, caches, accept, gpus) is refused
   (ErrNotImplemented, naming it); syscalls go through UpdateSyscalls (its OpSyscallsLoosen and measurement); a
   loosening of limits is OpRaiseLimits, of secrets OpSecretsLoosen; the host owner passes, anyone else is Sideways.

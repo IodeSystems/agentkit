@@ -327,6 +327,11 @@ type applyParams struct {
 	Where    TreeRef  `json:"where"`
 	Deleted  []string `json:"deleted,omitempty"`
 	Encoding string   `json:"encoding,omitempty"` // as treeParams.Encoding
+	// Refused is the entries the host dropped from this tree's changes
+	// before the tar was sent (RefusedOf: a profiled box's .git entries
+	// and escaping links). The client hands them to Apply with the tar,
+	// so its ApplyChangesWith reports them as it does in-process.
+	Refused []RefusedChange `json:"refused,omitempty"`
 }
 
 // releaseResult is host.release's answer. A release that ran (it has a
@@ -524,7 +529,7 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 					}
 					_ = st.CloseWrite()
 				}()
-				err := p.Call(ctx, "host.apply", applyParams{Token: token, Stream: st.ID(), Where: where, Deleted: deleted, Encoding: enc}, nil)
+				err := p.Call(ctx, "host.apply", applyParams{Token: token, Stream: st.ID(), Where: where, Deleted: deleted, Encoding: enc, Refused: RefusedOf(tar)}, nil)
 				st.Close()
 				return err
 			}
@@ -774,7 +779,7 @@ func (rh *RemoteHost) handle(ctx context.Context, p *Peer, method string, raw js
 	if err != nil {
 		return nil, err
 	}
-	err = fn(in.Where, tr, in.Deleted)
+	err = fn(in.Where, withRefused(tr, in.Refused), in.Deleted)
 	if lerr := tr.limitErr(); lerr != nil {
 		return nil, lerr // the cause; Apply's error only quotes it
 	}

@@ -19,6 +19,12 @@ package main
 // holds however idle the machine is, so a GOMAXPROCS that matches it is the
 // truth.
 //
+// The run's directory enables cpu, memory, pids and (when offered) io for
+// its children, turning them on in its parent first where the parent
+// offers them unenabled (DelegatedCgroup): a -nest command's own boxes are
+// made BESIDE it, under this directory, and one with memory and pids only
+// could not take a cpu cap, which balanced requires.
+//
 // A run that dies by SIGKILL leaves its empty directory behind; the next
 // run sweeps every boxrun_<pid> whose pid is gone (sweepStale).
 

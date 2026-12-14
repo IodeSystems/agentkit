@@ -120,6 +120,60 @@ func TestDelegatedCgroupFindsTheSameDirectoryAgainAsASliceDockerTakes(t *testing
 	}
 }
 
+// A parent that offered cpu without enabling it for its children (systemd's
+// app.slice before any unit asked for CPU accounting) gave a directory with
+// memory and pids only: a box under it, a boxrun -nest run's nested boxes
+// above all, could not set cpu.max (dun). The parent's offered controllers
+// are now enabled first, io with them when offered.
+func TestADelegatedCgroupUnderAParentThatOffersCPUWithoutEnablingItGetsCPU(t *testing.T) {
+	top := cgroupParent(t)
+	parent := filepath.Join(top, "offers")
+	if err := os.Mkdir(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { removeAllCgroups(parent) })
+	offered, _ := os.ReadFile(filepath.Join(parent, "cgroup.controllers"))
+	if !contains(strings.Fields(string(offered)), "cpu") {
+		t.Skipf("%s offers no cpu here: %q", parent, offered)
+	}
+	if sub, _ := os.ReadFile(filepath.Join(parent, "cgroup.subtree_control")); len(bytes.TrimSpace(sub)) != 0 {
+		t.Fatalf("a fresh cgroup enables %q for its children", sub)
+	}
+	dir, err := delegatedCgroupIn([]string{parent}, "nested_run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl, _ := os.ReadFile(filepath.Join(dir, "cgroup.controllers"))
+	sub, _ := os.ReadFile(filepath.Join(dir, "cgroup.subtree_control"))
+	for _, c := range append(slices.Clone(delegatedControllers), passedControllers...) {
+		if !contains(strings.Fields(string(offered)), c) {
+			continue
+		}
+		if !contains(strings.Fields(string(ctl)), c) || !contains(strings.Fields(string(sub)), c) {
+			t.Errorf("%s: offered by the parent, but the directory has %q and enables %q", c, ctl, sub)
+		}
+	}
+	// What the nested box does with it: a cap of its own.
+	box := filepath.Join(dir, "box")
+	if err := os.Mkdir(box, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(box, "cpu.max"), []byte("50000 100000"), 0); err != nil {
+		t.Errorf("a box under it cannot set cpu.max: %v", err)
+	}
+}
+
+// removeAllCgroups removes dir and every (empty) cgroup under it.
+func removeAllCgroups(dir string) {
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if e.IsDir() {
+			removeAllCgroups(filepath.Join(dir, e.Name()))
+		}
+	}
+	_ = os.Remove(dir)
+}
+
 // dirName is the name DelegatedCgroup was given for dir.
 func dirName(dir string) string {
 	b := strings.TrimSuffix(filepath.Base(dir), ".slice")

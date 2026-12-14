@@ -254,6 +254,10 @@ type ProfileOptions struct {
 	// TrustedProjects are content hashes (ProfileLayer.Hash) of project
 	// layers whose loosening the host honours.
 	TrustedProjects []string
+	// TrustProject, when set, is asked about each project layer's hash
+	// not in TrustedProjects (HostPolicy.TrustProject, with the deciding
+	// call's ctx bound): true trusts it too.
+	TrustProject func(hash string) bool
 	// VerifyGrant checks a grant layer (its signature, its approver):
 	// nil honours none.
 	VerifyGrant func(g ProfileGrant, l ProfileLayer) error
@@ -402,7 +406,8 @@ func resolveProfile(ps *ProfileSpec, o ProfileOptions, execLayers []ProfileLayer
 	for i := range refs {
 		r := &refs[i]
 		if r.l.Source == SourceProject {
-			r.trusted = trusted[r.l.Hash()]
+			h := r.l.Hash()
+			r.trusted = trusted[h] || (o.TrustProject != nil && o.TrustProject(h))
 		}
 		if r.l.Source == SourceGrant {
 			r.invalid = grantInvalid(r.l, o)
@@ -547,7 +552,7 @@ func (st *profileState) ignoredWhy(r layerRef, lock bool) string {
 	case r.invalid != "":
 		return r.invalid
 	case r.l.Source == SourceProject && !r.trusted:
-		return fmt.Sprintf("the project file is not trusted (its content hash %s is not in HostPolicy.TrustedProjects)", r.l.Hash())
+		return fmt.Sprintf("the project file is not trusted (its content hash %s is not in HostPolicy.TrustedProjects, and HostPolicy.TrustProject does not trust it)", r.l.Hash())
 	case lock && r.l.Source != SourceHost:
 		return st.def.Name + " locks it: only the host owner's layer loosens it"
 	}

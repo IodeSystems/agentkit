@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -56,8 +57,16 @@ func delegatedCandidates() []string {
 	return out
 }
 
-// delegatedControllers are the ones a box's Limits use.
+// delegatedControllers are the ones a box's Limits use: a parent must
+// offer all of them to be taken over the fallback.
 var delegatedControllers = []string{"cpu", "memory", "pids"}
+
+// passedControllers are enabled for a directory's children beside
+// delegatedControllers when the directory has them, required by nothing
+// here: io, so a box nested under a box-maker (a boxrun -nest run's
+// isolation tests, a fleet member in a session's cgroup) can set io.max
+// too. A missing one costs nothing.
+var passedControllers = []string{"io"}
 
 // DelegatedCgroup finds or makes a cgroup v2 directory for name that this
 // user owns, with cpu, memory and pids enabled for its children (as many of
@@ -77,6 +86,21 @@ var delegatedControllers = []string{"cpu", "memory", "pids"}
 // rest of the machine (Limits.CPUWeight weighs a box against its siblings
 // under it): write it there.
 func DelegatedCgroup(name string) (string, error) {
+	return delegatedCgroupIn(delegatedCandidates(), name)
+}
+
+// delegatedCgroupIn is DelegatedCgroup over the given candidate parents.
+//
+// A parent that OFFERS a controller (cgroup.controllers) without enabling
+// it for its children (cgroup.subtree_control) has it turned on first, best
+// effort: systemd's user manager enables cpu in app.slice only once some
+// unit there asked for CPU accounting, so a machine where none had got a
+// directory with memory and pids only, every nested box under it (boxrun
+// -nest's isolation tests) could not set cpu.max, and balanced, which
+// requires a cpu cap, was unavailable there (dun). The write is what
+// systemd itself does for a unit with CPUQuota=; a parent that holds
+// processes refuses it (EBUSY) and is judged on what it already enables.
+func delegatedCgroupIn(candidates []string, name string) (string, error) {
 	if name == "" || strings.ContainsFunc(name, func(r rune) bool {
 		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_')
 	}) {
@@ -84,7 +108,12 @@ func DelegatedCgroup(name string) (string, error) {
 	}
 	var errs []error
 	fallback, fallbackMade := "", false
-	for _, parent := range delegatedCandidates() {
+	for _, parent := range candidates {
+		if _, err := os.ReadFile(filepath.Join(parent, "cgroup.subtree_control")); err != nil {
+			errs = append(errs, fmt.Errorf("%s: not a cgroup v2 directory: %w", parent, err))
+			continue
+		}
+		enableControllers(parent)
 		sub, err := os.ReadFile(filepath.Join(parent, "cgroup.subtree_control"))
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: not a cgroup v2 directory: %w", parent, err))
@@ -132,16 +161,18 @@ func childName(parent, name string) string {
 }
 
 // enableControllers turns on, for dir's children, each of
-// delegatedControllers dir has. Best effort: one that cannot be enabled is
-// named by the box that asks a limit on it.
+// delegatedControllers and passedControllers dir has and does not enable
+// yet. Best effort: one that cannot be enabled is named by the box that
+// asks a limit on it.
 func enableControllers(dir string) {
 	ctl, err := os.ReadFile(filepath.Join(dir, "cgroup.controllers"))
 	if err != nil {
 		return
 	}
-	have := strings.Fields(string(ctl))
-	for _, c := range delegatedControllers {
-		if contains(have, c) {
+	on, _ := os.ReadFile(filepath.Join(dir, "cgroup.subtree_control"))
+	have, enabled := strings.Fields(string(ctl)), strings.Fields(string(on))
+	for _, c := range append(slices.Clone(delegatedControllers), passedControllers...) {
+		if contains(have, c) && !contains(enabled, c) {
 			_ = os.WriteFile(filepath.Join(dir, "cgroup.subtree_control"), []byte("+"+c), 0)
 		}
 	}

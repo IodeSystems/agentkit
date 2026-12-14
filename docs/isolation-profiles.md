@@ -70,7 +70,7 @@ something the profile already denies is a **pin**: it holds against any other la
 | `host` | `HostPolicy.Profiles[name]` | The ceiling: its denials hold against every other source. It may also loosen the profile, its locks included. |
 | `grant` | A trust approval, in `Spec.Profile.Layers` or an update | Honoured only when `HostPolicy.VerifyGrant` accepts it, the box is in its `Scope`, the grant is before `Expires`, and `Diff` equals the layer's `DiffHash()`. |
 | `user` | The person's config | Trusted. |
-| `project` | A file in the repository | **Untrusted.** Its loosening is ignored, and reported as ignored with its content hash, unless that hash is in `HostPolicy.TrustedProjects` (`ProfileLayer.Hash()`). Its tightening always applies. |
+| `project` | A file in the repository | **Untrusted.** Its loosening is ignored, and reported as ignored with its content hash, unless the host trusts that hash: it is in `HostPolicy.TrustedProjects` (`ProfileLayer.Hash()`), or `HostPolicy.TrustProject(ctx, hash)` returns true. The callback is asked at each resolution, so a trust granted after the host started applies at the next Acquire; it only adds to the list, never removes a listed hash, and it is given the hash the host computed, never the file's name. Its tightening always applies. |
 | `spec` | Automatic | When a Spec field (`Network`, `GPUProfiling`, a `SecretRef`'s `Env`, a weaker `Syscalls`, `observe`) asks for something the profile denies, this layer allows it if `Spec.Profile.Reason` is set. Otherwise the Spec is refused. |
 | `exec` | `ExecSpec.Profile` | Tightens only, and only syscalls and secrets. |
 
@@ -93,6 +93,11 @@ The rules do not depend on layer order:
     such as `bin:limactl`), `syscalls` (no allowed kind takes a filter), or the dimension of a required guarantee
     (`filesystem` for fs.git-ro, `limits` for limits.cgroup).
   - The host never falls back to a weaker kind.
+- **Over a link.** Both errors cross a `ServeHost`/`RemoteHost` link with their type and every field (stamp,
+  dimension, item, reason, missing tokens, records, and a typed cause in `Err`), so `errors.As` and `errors.Is` give
+  a remote caller the same answers as an in-process one. So do `*UnavailableError` (with its `Err`),
+  `*UnmetError`, `*AtCapacityError`, `*RefusedChangesError`, `*HostPolicyError`, `*GPUBusyError`,
+  `*HostUnavailableError`, `*ConflictError` and `*BootstrapError`.
 - **Explained.** `ExplainProfile(spec, opts, asks...)` runs without a host. `LocalHost.ExplainBox(ctx, id, asks...)`
   explains a live box. The result is one `ProfileRecord` per decision or refusal:
   - the dimension, the item and the verdict;
@@ -119,6 +124,11 @@ The rules do not depend on layer order:
   - A grant that has expired since the box started is dropped: its syscall loosening is undone before the exec
     runs.
 - **SetLimits** keeps paranoid's tight bounds.
+- **Release** drops `.git` entries, links out of the tree or into a `.git`, and `.git` deletions before your Apply
+  sees them, whatever your `ApplyOptions` say. The dropped entries are not lost silently: they come with each tree's
+  changes (`RefusedOf(reader)`), so an Apply that calls `ApplyChangesWith` reports them to its `OnRefused`, or
+  returns them as a `*RefusedChangesError` (which keeps the box, as any Apply error does). They are also listed in
+  `CleanupReport.Refused`, each with its tree. A remote caller gets exactly the same, over the link.
 - **`UpdateProfile(ctx, box, ProfileUpdate{Layers})`** appends layers to the box's profile:
   - A change to a dimension that is fixed at Acquire (kinds, network, filesystem, caches, accept or GPUs) is
     refused, naming the dimension. A running box cannot change those, so acquire a new box instead.

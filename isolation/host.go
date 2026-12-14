@@ -597,7 +597,7 @@ func (h *LocalHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) 
 	if err != nil {
 		return Resolution{}, err
 	}
-	filtered, box, prof, err := h.applySpecProfile(filtered, box, hr)
+	filtered, box, prof, err := h.applySpecProfile(ctx, filtered, box, hr)
 	if err != nil {
 		return Resolution{}, err
 	}
@@ -747,7 +747,7 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	}
 	// The profile (profilehost.go): after the owner's Filter, before the
 	// pick, on the record and on what starts alike.
-	spec, bound, prof, err := h.applySpecProfile(spec, bound, hr)
+	spec, bound, prof, err := h.applySpecProfile(ctx, spec, bound, hr)
 	if err != nil {
 		return nil, Resolution{}, err
 	}
@@ -1223,6 +1223,7 @@ func (h *LocalHost) release(ctx context.Context, b *localBox, opts ReleaseOption
 func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts ReleaseOptions, why string) (CleanupReport, error) {
 	var errs []error
 	var lost []string
+	var applyRefused []RefusedChange
 	if !opts.Discard && opts.Apply != nil {
 		// One ctx, one cancel, made once: negative ApplyTimeout = no
 		// deadline. (A WithCancel overwritten by the WithTimeout left its
@@ -1247,7 +1248,6 @@ func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts 
 			spool = h.scratchRoot
 		}
 		apply := opts.Apply
-		var applyRefused []RefusedChange
 		if b.spec.Profile != nil {
 			// The never-negotiable apply rules, whatever the engine's own
 			// Apply does (profilehost.go).
@@ -1327,6 +1327,7 @@ func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts 
 		errs = append(errs, wsErr)
 		rep.Errors = append(rep.Errors, wsErr.Error())
 	}
+	rep.Refused = applyRefused
 	if len(lost) > 0 {
 		rep.ChangesLost = lost
 		errs = append(errs, fmt.Errorf("isolation: box %s: released, its changes not brought back: %s", b.id, strings.Join(lost, "; ")))
