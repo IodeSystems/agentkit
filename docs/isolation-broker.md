@@ -163,6 +163,10 @@ is not the one the route allows.
   path do (wire §8).
 - **The path is matched as bytes,** so case is significant. If an upstream
   routes paths case-insensitively, give its route exact paths, not prefixes.
+  The same holds for Unicode: an escape that decodes to valid UTF-8 passes
+  (`%ef%bc%8e`, a full-width dot), so an upstream that normalizes Unicode
+  (NFKC) before it routes could read `．．` as `..`. Give such an upstream
+  exact paths too.
 - **There is no WebSocket, `CONNECT` or HTTP/2 to the broker.** Upstream
   calls use HTTP/2 when the upstream offers it.
 

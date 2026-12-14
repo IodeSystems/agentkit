@@ -5,8 +5,12 @@
 of perfect isolation. Each guarantee's definition is in
 `isolation/guarantee.go`; how a box's Spec narrows it is in
 `isolation/narrow.go`. This page is the list of known gaps and allowances a
-caller weighs before running untrusted code (a security review, 2026-12-13,
-measured each). The design doc's §19 is the same list.
+caller weighs before running untrusted code (four security reviews,
+2026-12-13, measured each). The design doc's §19 is the first review's list;
+the later reviews' entries are here and in the design sections they touch
+(§18, §20 to §22). `plan/v0.50-findings.md` is the ledger of every finding:
+fixed (with its commit), accepted (an entry here or in docs/trust.md), or
+deferred (`plan/icebox.md`).
 
 ## Known gaps / allowances
 
@@ -62,9 +66,15 @@ measured each). The design doc's §19 is the same list.
     CAP_DAC_OVERRIDE reads the copy, `suid_dumpable` 1, the memfd refused, and
     Yama 0 or absent) the box does not claim `proc.syscalls`, whatever the
     policy says of ptrace: a `/proc/<pid>/mem` write is open and write, which no
-    filter can deny. The basis says which holds. The copy costs the box the
-    agent binary's size in memory (shmem). A box process with CAP_SYS_PTRACE
-    passes every one of these checks; no box process holds it;
+    filter can deny. The basis says which holds. On a host whose AppArmor
+    refuses the memfd (Ubuntu's stock bwrap profile), the claim rests on Yama
+    alone: a host with `kernel.yama.ptrace_scope` 0 (Debian's and Fedora's
+    default) runs filtered boxes that do not claim `proc.syscalls`. Setting
+    it to 1, or an AppArmor profile for bwrap that allows the memfd exec,
+    gives the claim back. The copy costs the box the agent binary's size in
+    memory (shmem, about 16.5 MB for the stock `box-agent`), for the box's
+    life. A box process with CAP_SYS_PTRACE passes every one of these
+    checks; no box process holds it;
   - a trampoline that answers with no listener for a filter that traps to one
     is refused (the exec is killed, never run unfiltered);
   - in bwrap and lima the claim needs the canary's calls SEEN by the listener
@@ -128,8 +138,19 @@ measured each). The design doc's §19 is the same list.
   - Pathname: /run, /tmp, $HOME and the other hidden directories are empty in
     a box; every host socket outside them that `/proc/net/unix` lists at the
     box's **start** is covered with /dev/null. Still reachable: a socket bound
-    after the start, one bound in another network namespace, one bound by a
-    relative path, one inside a Mount, Overlay or the Tree you gave the box.
+    after the start, one renamed after its bind (`/proc/net/unix` lists it
+    under its old path), one bound in another network namespace, one bound by
+    a relative path, one inside a Mount, Overlay or the Tree you gave the box.
+    NetNone with no socket-holding Mounts is the tightest setting; only a
+    kernel pathname-connect rule (no kernel here has one) would close it.
+- **What a box reads about itself, under /run, it can replace.** The box's
+  `resolv.conf` and `hosts` are read-only binds, but when they live under
+  `/run` (systemd-resolved's stub), the box can rename the directory that
+  holds them and write its own (the trick review 3 used on the trampoline,
+  which is why `/run/isolation` is a mount of its own). They only steer the
+  box's own lookups (which resolver it asks, what its hostname resolves to).
+  No guarantee rests on them: the egress chain and the box's resolver decide
+  what a lookup or a connection reaches, whatever the file says.
 - **NetEgress reaches the internet.** Refused: the private and special ranges
   (RFC 1918, CGNAT, link-local, ULA, multicast, reserved, benchmarking, NAT64)
   and every address of the host's interfaces with its on-link prefix, **as read
@@ -177,16 +198,24 @@ measured each). The design doc's §19 is the same list.
   earlier Apply's link is not walked again when a later one changes a path it
   goes through (a dir it climbs from, made a link); the walk refuses a `..`
   after a missing name for that reason, and an empty directory replaced by a
-  link is the remaining case. An Apply that is not `ApplyChangesWith` gets only
-  the profile's text rules (or none, unprofiled).
+  link is the remaining case: `l -> e/../x` lands while `e` is an empty
+  directory, and a later Apply that makes `e -> .` (in the tree, as text and
+  as a path) turns `l` into a link to the tree's parent. No setting removes
+  it: a host that applies box changes into one long-lived tree, box after
+  box, should apply into a fresh checkout, or check the tree's links itself
+  before its own tools follow one. An Apply that is not `ApplyChangesWith`
+  gets only the profile's text rules (or none, unprofiled).
 - **Grants and trust asks bind a host instance** (secreview-4). Box ids
   restart at box-1 in every LocalHost instance, so a grant's scope and a
   trust:// ask name `<instance>/<id>` (`LocalHost.Instance()`, carried by a
   handover), and the signed grant names the host that asked
   (`ProfileGrantBody.Host`). A grant layer in a Spec is judged at Acquire with
   the box's id there, and refused if not honoured. A label-scoped grant
-  (`label:k=v`) is still any host's box with that label, under the same trust
-  key.
+  (`label:k=v`) names no host: trustisolation never signs one, and its
+  `VerifyGrant` refuses one (the proof must name `box:<instance>/<id>`), but
+  a host's own `HostPolicy.VerifyGrant` that honours label grants honours one
+  on any host's box with that label. Such a verifier should bind its proof to
+  a host, as `ProfileGrantBody.Host` does, or refuse the `label:` scope.
 - **Host lifts are the owner's** (secreview-4): `HostPolicy.Remedy` is asked
   only after `host.lift` is allowed (Sideways for a non-owner), one non-owner
   caller files at most `CallerRate` per hour, and a failed run's output is the
@@ -200,6 +229,11 @@ measured each). The design doc's §19 is the same list.
   would run inside it with the box's config), no `core.fsmonitor`, no hooks
   (a husky tree's are box-written), no `ext::` transport. A driver the
   owner's config defines and the box's `.gitattributes` selects still runs.
+  `objects/` is the box's to write (git writes objects there), so
+  `objects/info/alternates` and the packs are box-written input to the host's
+  git: they redirect what git reads, and are a parser surface, never a
+  command. No setting removes it (git must write objects there): what git
+  finds in them is the box's output, like the commits it made.
   **Never `git rebase --continue` or `git am --continue`** (nor cherry-pick or
   revert `--continue`) on a box-written tree, including a rebase the HOST
   started: `rebase-merge/`, `rebase-apply/` and `sequencer/` are in the
@@ -214,6 +248,12 @@ measured each). The design doc's §19 is the same list.
 - **Budgets** (ScratchMax, cache budgets) count a box's bytes whatever mode,
   name or mtime it gives them; `MinAge` still keeps an entry the box keeps
   touching.
+- **Admission slots are a process's** (`isolation.Slots`, design §6a): a slot
+  is an flock held by the process that acquired the box, so a box handed over
+  to a successor (keep-boxes upgrade) runs on outside the budget, and the
+  successor (or any other process on the Slots dir) can start as many more
+  boxes as were handed over. Drain the host instead of a keep-boxes handover
+  where the budget must hold exactly.
 - **Fleet members' `probed` claims are self-reported**: measured by the
   member's own agent, on the member. The manager has the member's word (and an
   Attestor's, where enrollment has one), not a measurement of its own.
@@ -253,6 +293,13 @@ measured each). The design doc's §19 is the same list.
   UTF-8 (an overlong form), is refused. An upstream that routes on other
   headers than those dropped (docs/isolation-broker.md lists them) should
   not be given a route.
+
+  Two v0.50 gaps: no profile judges `Spec.Broker` (a `network: broker` item
+  waits for the profiles' next revision, since v0.50's hashes are frozen),
+  so a paranoid box can be given a route: the host's route table and its
+  Authorizer's `box.acquire` decide which boxes get which routes. And docker
+  and lima boxes take the broker by the same path as bwrap, but no test has
+  measured it there yet (docs/isolation-broker.md's kind table).
 - **Moving a workspace** (`MoveWorkspace`, design §22). B's Acquire is the
   caller's: a mover who is not the box's owner is asked every op of it
   (acquire, secrets, resources) Sideways, and may not give B a secret,
@@ -261,8 +308,17 @@ measured each). The design doc's §19 is the same list.
   are never carried; an entry the rules refuse goes to B only when it is
   byte for byte what the host pushed (the host's own record, never the box
   agent's word). After a handover that record is gone, so the next move
-  refuses a pushed tree's `.git` rather than carry it. `MoveReport.Jobs`
-  and `Refused` are box-authored (capped at 256 and 1000).
+  refuses a pushed tree's `.git` rather than carry it (push the tree again
+  after a handover, or move before one). `MoveReport.Jobs` and `Refused` are
+  box-authored (capped at 256 and 1000). A moved entry is judged by the
+  never-allowed rules one entry at a time, without the changeset rule a
+  profiled Apply has (a climbing link below another link of the same
+  changes): B's unpack writes nothing through a linked parent, and every
+  entry reaches the host only through B's release's Apply, which judges it
+  again (and `ApplyChangesWith` walks it on the tree). The digest that proves
+  a copy landed whole sums each entry's type, name and content, not its mode
+  bits. A move is a LocalHost's: the fleet's session host does not forward
+  `host.move` (nor `host.profile`), and answers `ErrNotImplemented`.
 
 ## Masking
 
