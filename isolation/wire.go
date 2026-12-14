@@ -22,7 +22,8 @@ package isolation
 //	host.capacity  host.health  host.resolve {spec}  host.acquire {spec}
 //	host.list  host.open {id}  host.release {id, discard, apply} (changes
 //	stream first, for a pushed tree: the host calls host.apply {token,
-//	stream, where, deleted, encoding} back, encoded as tree.changes is)
+//	stream, where, deleted, encoding, refused} back, encoded as tree.changes is;
+//	refused: what a profile dropped from it)
 //	host.mcp {name, stream, dial} → {transport, url}  host.mcp-list → [{name, transport}]
 //	  (the root box's servers alone, gated as mcp.open: no root handle)
 //	mcp.servers  mcp.set {servers} (owner)  mcp.open {name, stream}

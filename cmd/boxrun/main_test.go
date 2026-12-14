@@ -562,6 +562,49 @@ func TestNestRunsUnboxedWithItsRuntimesEnvironment(t *testing.T) {
 	}
 }
 
+// nestScript makes a cgroup beside the -nest command's own (where a nested
+// box's DelegatedCgroup makes its parent), prints the controllers it gets
+// and the run directory offers, sets a cpu cap on it, and removes it.
+const nestScript = `rel=$(sed -n 's/^0:://p' /proc/self/cgroup); run=/sys/fs/cgroup$(dirname "$rel"); n="$run/nest_probe_$$"
+mkdir "$n" || exit 3
+echo "got: $(cat "$n/cgroup.controllers")"
+echo "offered: $(cat "$run/cgroup.controllers")"
+echo 50000 100000 > "$n/cpu.max" && echo "cpu.max: $(cat "$n/cpu.max")"
+rmdir "$n"`
+
+// boxrun -nest's nested boxes got memory and pids only, so one could not
+// set cpu.max and balanced (which requires a cpu cap) was unavailable in
+// isolation's own tests run under it (dun). The run directory now passes
+// cpu, and io when it is offered, to what is made beside the command.
+func TestANestedBoxUnderNestGetsTheCPUAndIOControllers(t *testing.T) {
+	e, _ := testEnv(t)
+	var out, errb bytes.Buffer
+	code := run(context.Background(), []string{"-nest", "--", "sh", "-c", nestScript}, e, t.TempDir(), &out, &errb)
+	if strings.Contains(errb.String(), "WITHOUT") {
+		t.Skip(errb.String())
+	}
+	if code != 0 {
+		t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, out.String(), errb.String())
+	}
+	fields := map[string][]string{}
+	for _, l := range strings.Split(out.String(), "\n") {
+		if k, v, ok := strings.Cut(l, ": "); ok {
+			fields[k] = strings.Fields(v)
+		}
+	}
+	for _, c := range []string{"cpu", "memory", "pids", "io"} {
+		if c == "io" && !slices.Contains(fields["offered"], "io") {
+			continue // the machine does not delegate io: nothing to pass
+		}
+		if !slices.Contains(fields["got"], c) {
+			t.Errorf("a cgroup beside the -nest command has %v, no %s (the run directory offers %v)", fields["got"], c, fields["offered"])
+		}
+	}
+	if got := strings.Join(fields["cpu.max"], " "); got != "50000 100000" {
+		t.Errorf("a nested cgroup's cpu.max: %q\n%s", got, out.String())
+	}
+}
+
 // ---- go.mod replace -----------------------------------------------------
 
 // replaceTree is a module whose go.mod replaces example.com/sib with

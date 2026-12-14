@@ -184,11 +184,15 @@ func (pa *profileApplied) unmetErr(err error) error {
 	return err
 }
 
-// profileOptions is this host's side of a resolution for a box.
-func (h *LocalHost) profileOptions(spec Spec, box string) ProfileOptions {
+// profileOptions is this host's side of a resolution for a box, decided
+// for ctx's call (HostPolicy.TrustProject is asked with it).
+func (h *LocalHost) profileOptions(ctx context.Context, spec Spec, box string) ProfileOptions {
 	pol := h.cfg.Policy
 	o := ProfileOptions{TrustedProjects: pol.TrustedProjects, VerifyGrant: pol.VerifyGrant, Box: box, Labels: spec.Labels,
 		Mounts: pol.Mounts, ScratchMax: h.cfg.ScratchMax}
+	if pol.TrustProject != nil {
+		o.TrustProject = func(hash string) bool { return pol.TrustProject(ctx, hash) }
+	}
 	if spec.Profile != nil {
 		name, _, _ := strings.Cut(spec.Profile.Name, "@")
 		o.Host = pol.Profiles[name]
@@ -202,11 +206,11 @@ func (h *LocalHost) profileOptions(spec Spec, box string) ProfileOptions {
 // applySpecProfile is Resolve's and Acquire's profile step on spec (the
 // box's record) and bound (what starts: named mounts as binds): nil, nil
 // when spec names none, else both rewritten and the pick's rules.
-func (h *LocalHost) applySpecProfile(spec, bound Spec, hr *hostRules) (Spec, Spec, *profileApplied, error) {
+func (h *LocalHost) applySpecProfile(ctx context.Context, spec, bound Spec, hr *hostRules) (Spec, Spec, *profileApplied, error) {
 	if spec.Profile == nil {
 		return spec, bound, nil, nil
 	}
-	pa, err := applyProfile(spec, h.profileOptions(spec, ""))
+	pa, err := applyProfile(spec, h.profileOptions(ctx, spec, ""))
 	if err != nil {
 		return Spec{}, Spec{}, nil, err
 	}
@@ -221,7 +225,7 @@ func (h *LocalHost) applySpecProfile(spec, bound Spec, hr *hostRules) (Spec, Spe
 
 // profileOf is b's profile resolved now (grants judged now), nil when it
 // has none.
-func (b *localBox) profileOf() (*profileApplied, error) {
+func (b *localBox) profileOf(ctx context.Context) (*profileApplied, error) {
 	b.mu.Lock()
 	spec := b.spec
 	if spec.Profile != nil {
@@ -233,12 +237,12 @@ func (b *localBox) profileOf() (*profileApplied, error) {
 	if spec.Profile == nil {
 		return nil, nil
 	}
-	return applyProfile(spec, b.h.profileOptions(spec, b.id))
+	return applyProfile(spec, b.h.profileOptions(ctx, spec, b.id))
 }
 
 // profileInfo is BoxInfo.Profile.
 func (b *localBox) profileInfo() *ProfileResolved {
-	pa, err := b.profileOf()
+	pa, err := b.profileOf(context.Background())
 	if err != nil || pa == nil {
 		return nil
 	}
@@ -256,7 +260,7 @@ func (h *LocalHost) ExplainBox(ctx context.Context, box string, asked ...Profile
 	if err := h.owns(ctx, b, "explain"); err != nil {
 		return ProfileExplanation{}, err
 	}
-	pa, err := b.profileOf()
+	pa, err := b.profileOf(ctx)
 	if err != nil {
 		return ProfileExplanation{}, err
 	}
@@ -275,7 +279,7 @@ func (h *LocalHost) ExplainBox(ctx context.Context, box string, asked ...Profile
 // the exec's SecretRefs are resolved: the values are checked after
 // (profileArgv).
 func (b *localBox) profileExec(ctx context.Context, spec *ExecSpec) (*profileApplied, error) {
-	pa, err := b.profileOf()
+	pa, err := b.profileOf(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +307,7 @@ func (b *localBox) profileExec(ctx context.Context, spec *ExecSpec) (*profileApp
 		b.mu.Lock()
 		ps := *b.spec.Profile
 		b.mu.Unlock()
-		st, err := resolveProfile(&ps, b.h.profileOptions(b.spec, b.id), spec.Profile)
+		st, err := resolveProfile(&ps, b.h.profileOptions(ctx, b.spec, b.id), spec.Profile)
 		if err != nil {
 			return nil, err
 		}
@@ -536,8 +540,8 @@ func syscallDelta(cur SyscallPolicy, want *sysResolved, tightenOnly bool) ([]Sys
 // profileLimits refuses limits l a box's profile does not take: above its
 // tight bounds when it denies over-tight (paranoid). A SetLimits never
 // unsets a field, so the required caps stay set.
-func (b *localBox) profileLimits(l Limits) error {
-	pa, err := b.profileOf()
+func (b *localBox) profileLimits(ctx context.Context, l Limits) error {
+	pa, err := b.profileOf(ctx)
 	if err != nil || pa == nil {
 		return err
 	}
@@ -556,9 +560,22 @@ func (b *localBox) profileLimits(l Limits) error {
 // from spool, its .git entries, escaping symlinks and .git deletions are
 // dropped (ApplyChangesWith's rules, Git off, whatever the engine's
 // ApplyOptions say), and the rest goes to apply. Each drop is appended to
-// refused.
+// refused (with its tree, for CleanupReport.Refused).
+//
+// The drops also ride WITH the changes: the reader apply gets carries
+// them (RefusedOf), so an engine's ApplyChangesWith reports them as its
+// own refusals, to its OnRefused or as a *RefusedChangesError. Dropped
+// silently, a profiled box's refusals were an event on the host only: an
+// engine whose Apply was ApplyChangesWith with OnRefused was told nothing,
+// in-process or over a link (dun).
 func profileApply(apply func(TreeRef, io.Reader, []string) error, spool string, refused *[]RefusedChange) func(TreeRef, io.Reader, []string) error {
 	return func(where TreeRef, in io.Reader, deleted []string) error {
+		var mine []RefusedChange
+		drop := func(path, why string) {
+			mine = append(mine, RefusedChange{Path: path, Why: why})
+			w := where
+			*refused = append(*refused, RefusedChange{Path: path, Why: why, Where: &w})
+		}
 		f, err := os.CreateTemp(spool, ".profile-changes-*.tar")
 		if err != nil {
 			return err
@@ -575,7 +592,7 @@ func profileApply(apply func(TreeRef, io.Reader, []string) error, spool string, 
 				return err
 			}
 			if why := applyNever(h); why != "" {
-				*refused = append(*refused, RefusedChange{Path: h.Name, Why: why})
+				drop(h.Name, why)
 				continue
 			}
 			if err := tw.WriteHeader(h); err != nil {
@@ -591,7 +608,7 @@ func profileApply(apply func(TreeRef, io.Reader, []string) error, spool string, 
 		var keep []string
 		for _, d := range deleted {
 			if gitComponent(filepath.Clean(d)) {
-				*refused = append(*refused, RefusedChange{Path: d, Why: "a deletion in a .git: never allowed under a profile"})
+				drop(d, "a deletion in a .git: never allowed under a profile")
 				continue
 			}
 			keep = append(keep, d)
@@ -599,7 +616,7 @@ func profileApply(apply func(TreeRef, io.Reader, []string) error, spool string, 
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
-		return apply(where, f, keep)
+		return apply(where, withRefused(f, mine), keep)
 	}
 }
 
@@ -660,7 +677,7 @@ func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpda
 	if len(u.Layers) == 0 {
 		return errors.New("isolation: a profile update needs layers")
 	}
-	old, err := b.profileOf()
+	old, err := b.profileOf(ctx)
 	if err != nil {
 		return err
 	}
@@ -673,7 +690,7 @@ func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpda
 	np.Layers = append(slices.Clone(np.Layers), u.Layers...)
 	next.Profile = &np
 	b.mu.Unlock()
-	nw, err := applyProfile(next, h.profileOptions(next, b.id))
+	nw, err := applyProfile(next, h.profileOptions(ctx, next, b.id))
 	if err != nil {
 		return err
 	}

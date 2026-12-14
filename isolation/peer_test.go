@@ -48,7 +48,7 @@ func TestACallRoundTripsAndTheHandshakeNamesTheRole(t *testing.T) {
 func TestSentinelsAndTypedErrorsSurviveTheLink(t *testing.T) {
 	errs := map[string]error{
 		"nf":   ErrNotFound,
-		"deny": &remoteErr{msg: "x", sentinel: ErrDenied},
+		"deny": &remoteErr{msg: "x", errs: []error{ErrDenied}},
 		"una":  &UnavailableError{Kind: KindBwrap, Reason: "r"},
 		"conf": &ConflictError{Path: "/a", CurrentSHA: "abc"},
 		"boot": &BootstrapError{Kind: KindBwrap, Exit: 1, Reason: "r"},

@@ -77,6 +77,20 @@ type HostPolicy struct {
 	// project files whose loosening this host honours. Any other project
 	// layer's loosening is ignored, and said in its records.
 	TrustedProjects []string
+	// TrustProject is the live form of TrustedProjects: asked, at each
+	// profile resolution (Resolve, Acquire, an exec's, BoxInfo, Explain,
+	// UpdateProfile), about each project layer whose hash is NOT in
+	// TrustedProjects, so a person's "trust this file" takes effect at the
+	// next Acquire with no restart. The two are combined: a hash is trusted
+	// when the list has it OR the callback says so; the callback cannot
+	// untrust a listed hash. hash is the one the host computed
+	// (ProfileLayer.Hash) from the layer's whole content, never a name or
+	// path the caller sent (a project file is read from a box-writable
+	// tree; its name proves nothing, its content hash is what was
+	// reviewed). ctx is the deciding call's (IdentityFrom names who asked;
+	// a BoxInfo read is context.Background). Called on the deciding
+	// goroutine: keep it quick, and never call back into the host.
+	TrustProject func(ctx context.Context, hash string) bool
 	// VerifyGrant checks a grant layer (a trust approval: its signature,
 	// who approved it). nil: no grant is honoured.
 	VerifyGrant func(g ProfileGrant, l ProfileLayer) error
@@ -86,7 +100,7 @@ type HostPolicy struct {
 func (p HostPolicy) IsZero() bool {
 	return len(p.Floor.Require) == 0 && len(p.Floor.Prefer) == 0 && len(p.Floor.Providers) == 0 &&
 		len(p.Floor.Accept) == 0 && len(p.Mounts) == 0 && p.Filter == nil && len(p.Resources) == 0 && p.MaxLimits.IsZero() &&
-		len(p.Profiles) == 0 && len(p.TrustedProjects) == 0 && p.VerifyGrant == nil
+		len(p.Profiles) == 0 && len(p.TrustedProjects) == 0 && p.TrustProject == nil && p.VerifyGrant == nil
 }
 
 // NamedMount is one host directory a Spec reaches by name.

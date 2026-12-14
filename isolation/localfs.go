@@ -18,6 +18,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -823,6 +824,39 @@ type ApplyOptions struct {
 type RefusedChange struct {
 	Path string `json:"path"`
 	Why  string `json:"why"`
+	// Where is the pushed tree it was in, set in CleanupReport.Refused
+	// (a box can hold several); nil in an apply's own refusals, which are
+	// one tree's.
+	Where *TreeRef `json:"where,omitempty"`
+}
+
+// refusedTar is a changes tar that comes with entries already refused
+// upstream: a profiled box's never-negotiable drops (profileApply), or the
+// same carried over a link (host.apply's Refused).
+type refusedTar struct {
+	io.Reader
+	refused []RefusedChange
+}
+
+// withRefused is r carrying refused, r itself when there are none.
+func withRefused(r io.Reader, refused []RefusedChange) io.Reader {
+	if len(refused) == 0 {
+		return r
+	}
+	return &refusedTar{Reader: r, refused: refused}
+}
+
+// RefusedOf is the entries refused before the changes tar r reached an
+// Apply (ReleaseOptions.Apply's reader, unwrapped): under a profile the
+// host drops .git entries, links out of the tree or into a .git, and .git
+// deletions whatever the engine's ApplyOptions say, so they are not in the
+// tar. ApplyChangesWith reports them itself; an Apply that writes the tar
+// some other way reads them here. Nil for any other reader.
+func RefusedOf(r io.Reader) []RefusedChange {
+	if rt, ok := r.(*refusedTar); ok {
+		return slices.Clone(rt.refused)
+	}
+	return nil
 }
 
 // RefusedChangesError is every entry an apply refused; the rest landed.
@@ -869,7 +903,9 @@ func ApplyChanges(dir string, tarStream io.Reader, deleted []string) error {
 // whose target is absolute or leaves dir (bin/app -> ~/.bashrc made the
 // next write to bin/app the owner's shell rc) or points into a .git; any
 // entry or deletion in a .git unless opts.Git; and a deletion of dir
-// itself ("."). A refusal skips that entry only; the rest land.
+// itself ("."). A refusal skips that entry only; the rest land. Entries
+// the host already refused (a profiled box's, RefusedOf(tarStream)) are
+// reported the same way, to OnRefused or in the *RefusedChangesError.
 func ApplyChangesWith(dir string, tarStream io.Reader, deleted []string, opts ApplyOptions) error {
 	var refused []RefusedChange
 	refuse := func(path, why string) {
@@ -878,6 +914,11 @@ func ApplyChangesWith(dir string, tarStream io.Reader, deleted []string, opts Ap
 			return
 		}
 		refused = append(refused, RefusedChange{Path: path, Why: why})
+	}
+	// What the host refused before the tar got here (RefusedOf) is this
+	// apply's to report, the same as its own: the engine asked to be told.
+	for _, r := range RefusedOf(tarStream) {
+		refuse(r.Path, r.Why)
 	}
 	check := func(h *tar.Header, rel, why string) string {
 		switch {

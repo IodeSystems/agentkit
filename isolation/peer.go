@@ -115,11 +115,6 @@ type rpcError struct {
 	Data    *rpcErrorDetail `json:"data,omitempty"`
 }
 
-type rpcErrorDetail struct {
-	Kind   string          `json:"kind,omitempty"`
-	Fields json.RawMessage `json:"fields,omitempty"`
-}
-
 // Features this build offers. "tree.gzip": tree.push and tree.changes
 // take encoding "gzip" (treewire.go). "keep-background": exec.start honors
 // ExecSpec.KeepBackground (stray.go); a far end without it would drop the
@@ -491,106 +486,6 @@ func (p *Peer) reply(id *int64, res any, err error) error {
 		return p.write(&frame{ID: id, Error: encodeErr(merr)})
 	}
 	return p.write(&frame{ID: id, Result: raw})
-}
-
-// The sentinels and typed errors that cross the link.
-var errKinds = []struct {
-	kind string
-	err  error
-}{
-	// gone before not_found: an ErrGone is also ErrNotFound, and the
-	// narrower name is the one that says what happened (decodeErr gives
-	// it back matching both).
-	{"gone", ErrGone},
-	{"not_found", ErrNotFound}, {"not_implemented", ErrNotImplemented}, {"closed", ErrClosed},
-	{"denied", ErrDenied}, {"busy", ErrBusy}, {"cgroup_unused", ErrCgroupUnused},
-	{"dirty", ErrDirty},
-	{"tree_limit", ErrTreeLimit},
-}
-
-func encodeErr(err error) *rpcError {
-	e := &rpcError{Code: -32000, Message: err.Error(), Data: &rpcErrorDetail{}}
-	var ue *UnavailableError
-	var me *UnmetError
-	var ce *ConflictError
-	var be *BootstrapError
-	var ac *AtCapacityError
-	switch {
-	case errors.As(err, &ac):
-		e.Data.Kind, e.Data.Fields = "at_capacity", mustJSON(ac)
-	case errors.As(err, &ue):
-		e.Data.Kind, e.Data.Fields = "unavailable", mustJSON(ue)
-	case errors.As(err, &me):
-		e.Data.Kind, e.Data.Fields = "unmet", mustJSON(me)
-	case errors.As(err, &ce):
-		e.Data.Kind, e.Data.Fields = "conflict", mustJSON(ce)
-	case errors.As(err, &be):
-		e.Data.Kind, e.Data.Fields = "bootstrap", mustJSON(be)
-	default:
-		for _, k := range errKinds {
-			if errors.Is(err, k.err) {
-				e.Data.Kind = k.kind
-				break
-			}
-		}
-	}
-	return e
-}
-
-// remoteErr is an error from the far end: its message, and the sentinel it
-// matched there.
-type remoteErr struct {
-	msg      string
-	sentinel error
-}
-
-func (e *remoteErr) Error() string { return e.msg }
-func (e *remoteErr) Unwrap() error { return e.sentinel }
-
-func decodeErr(e *rpcError) error {
-	if e.Data != nil {
-		switch e.Data.Kind {
-		case "unavailable":
-			var v UnavailableError
-			if json.Unmarshal(e.Data.Fields, &v) == nil {
-				return &v
-			}
-		case "unmet":
-			var v UnmetError
-			if json.Unmarshal(e.Data.Fields, &v) == nil {
-				return &v
-			}
-		case "conflict":
-			var v ConflictError
-			if json.Unmarshal(e.Data.Fields, &v) == nil {
-				return &v
-			}
-		case "bootstrap":
-			var v BootstrapError
-			if json.Unmarshal(e.Data.Fields, &v) == nil {
-				return &v
-			}
-		case "at_capacity":
-			var v AtCapacityError
-			if json.Unmarshal(e.Data.Fields, &v) == nil {
-				return &v
-			}
-		}
-		if e.Data.Kind == "gone" {
-			return &remoteErr{msg: e.Message, sentinel: goneError{}}
-		}
-		for _, k := range errKinds {
-			if e.Data.Kind == k.kind {
-				return &remoteErr{msg: e.Message, sentinel: k.err}
-			}
-		}
-	}
-	return errors.New(e.Message)
-}
-
-func mustJSON(v any) json.RawMessage {
-	b, _ := json.Marshal(v)
-	return b
 }
 
 // Stream is one multiplexed stream on a link: ordered bytes, or (Datagram)

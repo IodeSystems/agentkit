@@ -80,6 +80,15 @@ type CleanupReport struct {
 	Resources     []ResourceRelease `json:"resources,omitempty"`
 	ResourcesLeft []string          `json:"resources_left,omitempty"`
 	Errors        []string          `json:"errors,omitempty"`
+	// Refused is every entry of the pushed trees' changes the host
+	// dropped before Apply saw it: under a profile, .git entries, links
+	// out of the tree or into a .git, and .git deletions (each with its
+	// tree in Where). The same entries ride with each tree's changes to
+	// Apply (RefusedOf), so an ApplyChangesWith reports them to its
+	// OnRefused or as a *RefusedChangesError; this is the record of them
+	// for an Apply that does neither. Tree-relative, box-authored names:
+	// kept by Redacted.
+	Refused []RefusedChange `json:"refused,omitempty"`
 	// ChangesLost names each pushed tree (its dir, and why) whose changes
 	// could not be read out of the box at a Release with Apply: the read
 	// failed or missed ReleaseOptions.ApplyTimeout (a box that stopped its

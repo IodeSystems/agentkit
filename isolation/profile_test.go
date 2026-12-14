@@ -10,6 +10,7 @@ package isolation
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -177,7 +179,7 @@ func TestASpecNamingNoProfileIsUnchanged(t *testing.T) {
 		t.Fatalf("a profileless spec was profiled: %+v %v", pa, err)
 	}
 	h := declaredHost(t, LocalHostConfig{})
-	out, bound, prof, err := h.applySpecProfile(spec, spec, &hostRules{})
+	out, bound, prof, err := h.applySpecProfile(t.Context(), spec, spec, &hostRules{})
 	if err != nil || prof != nil || out.Network != NetFull || out.Syscalls != nil || out.Policy != nil || bound.Policy != nil {
 		t.Errorf("rewritten: %+v %+v %v", out, prof, err)
 	}
@@ -645,5 +647,62 @@ func TestAProfiledGPUProfilingBoxsOwnPerfLayerIsNotUndoneAtEachExec(t *testing.T
 	delta, err := syscallDelta(*running, want, true)
 	if err != nil || len(delta) != 0 {
 		t.Errorf("the exec-time delta re-denies what the host's own layer allows: %+v %v", delta, err)
+	}
+}
+
+// HostPolicy.TrustedProjects was the only way to trust a project file, and
+// a LocalHost reads its policy once: a person's "trust this file" waited
+// for a restart. TrustProject is asked at each resolution with the hash
+// the host computed, so a trust granted after start is honoured at the
+// next Acquire; a hash in the static list stays trusted whatever it says.
+func TestATrustGrantedAfterStartTakesEffectAtTheNextAcquire(t *testing.T) {
+	proj := layer(SourceProject, "the e2e suite talks to the host's database", ProfileSet{Network: ProfileItems{Allow: []string{itemNetFull}}}, ProfileSet{})
+	proj.Name = ".dun/isolation.json" // the caller's name for it: never what trust is keyed on
+	var mu sync.Mutex
+	trusted := map[string]bool{}
+	var asked []string
+	var askedBy []string
+	h := declaredHost(t, LocalHostConfig{AgentPath: "/nonexistent/box-agent", Policy: HostPolicy{
+		TrustProject: func(ctx context.Context, hash string) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			asked = append(asked, hash)
+			askedBy = append(askedBy, IdentityFrom(ctx).ID)
+			return trusted[hash]
+		}}})
+	spec := Spec{Kind: KindBwrap, Network: NetFull, Limits: capped, Profile: &ProfileSpec{Name: ProfileBalanced, Layers: []ProfileLayer{proj}}}
+	ctx := WithIdentity(t.Context(), Identity{ID: "session-a"})
+	var pe *ProfileRefusedError
+	if _, _, err := h.Acquire(ctx, spec); !errors.As(err, &pe) || !strings.Contains(err.Error(), "network") {
+		t.Fatalf("before the trust: %v, want the profile's refusal of network full", err)
+	}
+	mu.Lock()
+	trusted[proj.Hash()] = true
+	mu.Unlock()
+	b, _, err := h.Acquire(ctx, spec)
+	if errors.As(err, &pe) {
+		t.Fatalf("after the trust, with no restart: still refused: %v", err)
+	}
+	if b != nil {
+		h.Release(ctx, b.ID(), ReleaseOptions{Discard: true})
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(asked) < 2 || slices.ContainsFunc(asked, func(s string) bool { return s != proj.Hash() }) {
+		t.Errorf("TrustProject was asked %v, want only the host-computed hash %s", asked, proj.Hash())
+	}
+	if !slices.Contains(askedBy, "session-a") {
+		t.Errorf("TrustProject's ctx did not carry the caller: %v", askedBy)
+	}
+
+	// Combined with the list: a listed hash is trusted and never asked.
+	n := len(asked)
+	pol := HostPolicy{TrustedProjects: []string{proj.Hash()}, TrustProject: func(context.Context, string) bool { asked = append(asked, "listed"); return false }}
+	h2 := declaredHost(t, LocalHostConfig{AgentPath: "/nonexistent/box-agent", Policy: pol})
+	if _, err := h2.Resolve(ctx, spec); errors.As(err, &pe) {
+		t.Errorf("a listed hash was untrusted by the callback: %v", err)
+	}
+	if len(asked) != n {
+		t.Errorf("TrustProject was asked about a listed hash: %v", asked[n:])
 	}
 }
