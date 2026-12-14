@@ -1013,7 +1013,11 @@ ledger of every review finding is `plan/v0.50-findings.md`.
   methods and paths bound a permit, and a profile grant never loosens a
   host-owner lock, the never-negotiable rules, or `HostPolicy.MaxLimits`.
   What only a person may sign belongs to an external key (Keys and their
-  scopes).
+  scopes). The same holds for runs: a server-held run key scoped
+  `{"allow":[{"kind":"run"}]}` (the vault's `VaultRunScope`, and
+  iodesystems/trust's interim scope until its device key exists) lets the
+  server alone sign a root grant. Deny `run_as` root on the server run key
+  (by name, and by uid on the target) and give root to an external key.
 - **Claim-once for a proposal is the server's.** The consumer keeps no used
   record of its own, so a lying server can hand the same admission out
   twice (above): a consumer whose action must not run twice records the
