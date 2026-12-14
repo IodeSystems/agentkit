@@ -2289,8 +2289,9 @@ agent.go, workspaces.go, serve.go, host.go, dnsbox.go, command.go, handover.go, 
 ## 19. Known gaps and allowances (security review, 2026-12-13)
 
 Confinement is a set of declared guarantees with a stated basis, not a claim of perfect isolation. What a caller
-weighs, beyond each guarantee's own definition (guarantee.go) and Basis (`Provided.Basis`). docs/isolation-security.md
-is the same list for callers.
+weighs, beyond each guarantee's own definition (guarantee.go) and Basis (`Provided.Basis`). This is the first
+review's list; docs/isolation-security.md is the current one for callers, with every later review's entries (and
+the sections they touch: §18, §20 to §22). plan/v0.50-findings.md is the ledger of all four reviews' findings.
 
 - **Seccomp is opt-in, and it narrows the kernel surface; it does not close it** (§18). With no `Spec.Syscalls`
   every syscall the kernel offers an unprivileged user is open in a box. With one, the calls it allows are still

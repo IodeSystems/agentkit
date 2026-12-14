@@ -734,6 +734,65 @@ file.
 - A network attacker: sees a WebSocket upgrade, then Noise. A proxy that
   blocks the upgrade is reported as such.
 
+### Known gaps / allowances
+
+What v0.50 leaves open on purpose, each with why and what closes it. The
+ledger of every review finding is `plan/v0.50-findings.md`.
+
+- **The server-held key signs permits and profile grants.** `Keys.Signer()`
+  stays with the server, because a standing approval signs with no person.
+  So whoever holds the server (or an unlocked local agent's owner key) can
+  sign a permit for any audience and path, and a profile grant that loosens
+  any box of any host pinning `TrustKey`: syscalls, limits, secrets, for up
+  to `Hooks.MaxGrantTTL`. The external run-grant key took root away from the
+  server (Carl, 2026-12-13); nothing in v0.50 takes these away. What bounds
+  them is on the other side: a broker route's methods and paths bound a
+  permit, and a profile grant never loosens a host-owner lock (a locked
+  item), the never-negotiable rules, or `HostPolicy.MaxLimits`. A host that
+  must not take a server's word for a loosening gives trustisolation no
+  grants (its Authorizer denies the loosen ops instead of asking trust).
+- **A nil `ProposalSigner` falls back to `Signer()`** (the local agent's
+  choice): the server-held key then signs admissions too, so the server's
+  holder can admit an action no person saw, and the "a proposal always
+  reaches a person" rule is the server's to keep. `ExternalProposalSigner`
+  (a key the server does not hold, pinned by the consumer as
+  `TrustKeys.Proposal`) removes it.
+- **Claim-once for a proposal is the server's.** The consumer keeps no used
+  record of its own, so a lying server can hand the same admission out
+  twice (above): a consumer whose action must not run twice records the
+  admission's id itself.
+- **The vault tier holds the grant key and the signing key in one file**
+  under one passphrase: the split is one of roles there, not of holders.
+  Whoever has the vault and its passphrase signs root grants. Only an
+  external `GrantSigner` (iodesystems/trust's FROST split) takes root from
+  the server; the local agent is a single-person tier.
+- **Masking of a run's output is an accident guard.** exec masks every
+  secret value in the output it reports (`secretmask`), so a token a tool
+  prints by mistake does not reach the result. A script that holds a value
+  can print it in a form no masker knows; the person reading the script
+  before approving it is the control (docs/isolation-security.md,
+  "Masking", has the forms and the gaps).
+- **`ReservedEnvName` is the second wall, not the first.** Since secreview-4
+  C1 a secret reaches a script only as `TRUST_SECRET_<NAME>`, so a name the
+  list misses sets nothing a tool reads. The list's interpreter entries
+  (python, perl, ruby, RubyGems) were written from each tool's documented
+  environment; the ruby(1) entries were not checked against a real ruby man
+  page (none on the machine that wrote them): `plan/icebox.md`.
+- **The stock agent signs no products.** `trust serve` sets no `Signers`, so
+  a KindSign ask to it is refused (`ErrForbidden`), never signed by a default;
+  a signing agent is an embedder's `trust.Agent{Signers: ...}` until a
+  stock one exists (`plan/icebox.md`).
+- **On the target, the sudoers line is the gate.** Any local user the
+  `trust exec` sudoers line names can run an approved grant for the host
+  by its id (once: the used record), and sees its masked output. The grant
+  binds the host, user, script and window, not which local user starts it.
+  Name one user (the deploy account) in the line, not a group.
+- **A grant denial's type stays in the process.** `*trustisolation.GrantDeniedError`
+  (`Resubmit`, `Request`) and `Resubmitting(ctx)` are in-process: a
+  `RemoteHost` caller of `UpdateProfile` or `UpdateSyscalls` gets the
+  `ErrDenied` text, and refines by a new call, not by a resubmission of the
+  same request. It fails closed (`plan/icebox.md`).
+
 ## Embedding the Authority
 
 What an embedder (iodesystems/trust is the first) can rely on and set:
@@ -916,9 +975,11 @@ h, err := isolation.NewLocalHost(cfg)
   For is the call's authenticated identity (Access.Who), never a claim.
   An ask's ttl is capped by `Hooks.MaxGrantTTL` (0: 24h,
   `DefaultMaxGrantTTL`; negative: none), refused before a person sees it.
-  The scope is `box:<id>` with no host: a box id is the grant's whole
-  identity, so box ids must be unique across every host that pins this
-  trust key (isolation's are random).
+  The scope is `box:<instance>/<id>` and the signed body names the host
+  that asked (`ProfileGrantBody.Host`): box ids restart at box-1 in every
+  host instance, so the instance is what keeps one host's grant off
+  another's box (trustisolation's `VerifyGrant` refuses a proof that names
+  no instance).
 - **Host lifts (opt-in).** When Resolve or Acquire fails for want of an
   install token, the host asks `Trust.Lift` to run the matching ROOT rows
   of its static install table (`isolation.InstallSteps`, or
@@ -935,8 +996,10 @@ h, err := isolation.NewLocalHost(cfg)
   `DefaultLiftCallerRate`). A failed run's stdout and stderr are the
   owner's: another caller's `*LiftFailedError` has the exit code only.
 
-Not built: the broker (`SecretRef.Broker`: use without the value
-entering the box).
+Not built: `SecretRef.Broker` (reserved: refused with
+`ErrNotImplemented`). The way a box uses a credential it never holds is the
+egress broker (`Spec.Broker`, docs/isolation-broker.md), whose routes can
+attach a trust permit per call.
 
 ## The CLI
 
