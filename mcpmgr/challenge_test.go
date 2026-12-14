@@ -1,11 +1,16 @@
-package isolation
+package mcpmgr_test
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/iodesystems/agentkit/mcpmgr"
+)
 
 // A challenge's resource_metadata is the SERVER's choice, and Reauth
 // fetches it from the host's network: one naming the cloud's metadata
 // service, the host's loopback or a LAN address, or plain http, is not
-// handed to Reauth as Challenge.ResourceMetadata (mcpauth's discovery
+// handed to Reauth as Challenge.ResourceMetadata (NewChallenge, for the
+// relay and a host-routed server alike: mcpauth's discovery
 // rules). Loopback stays for a server that is itself on loopback.
 func TestAChallengesResourceMetadataIsCheckedBeforeReauthSeesIt(t *testing.T) {
 	const remote, local = "https://corp.example/mcp", "http://127.0.0.1:8080/mcp"
@@ -22,11 +27,11 @@ func TestAChallengesResourceMetadataIsCheckedBeforeReauthSeesIt(t *testing.T) {
 		{local, "http://127.0.0.1:8080/.well-known/oauth-protected-resource", "http://127.0.0.1:8080/.well-known/oauth-protected-resource"},
 		{local, "https://169.254.169.254/prm", ""},
 	} {
-		if got := resourceMetadata(ch(c.md), c.server); got != c.want {
+		if got := mcpmgr.NewChallenge(401, ch(c.md), c.server).ResourceMetadata; got != c.want {
 			t.Errorf("server %s, resource_metadata %s: got %q, want %q", c.server, c.md, got, c.want)
 		}
 	}
-	if got := resourceMetadata(`Basic realm="x"`, remote); got != "" {
+	if got := mcpmgr.NewChallenge(401, `Basic realm="x"`, remote).ResourceMetadata; got != "" {
 		t.Errorf("no Bearer challenge: %q", got)
 	}
 }

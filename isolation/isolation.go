@@ -611,7 +611,7 @@ type Host interface {
 	// refused unless the Authorizer allows it). The conn lives until its
 	// Close or the Host's: Close ends every conn it handed out. Over a
 	// link, a drop ends an open conn: its reads and writes return
-	// *HostUnavailableError, never a hang.
+	// *mcpmgr.HostUnavailableError, never a hang.
 	MCP(ctx context.Context, name string) (MCPConn, error)
 	// MCPList is the root box's servers that MCP would open for the
 	// caller, each asked of the same gate: a server it may not open is

@@ -387,7 +387,8 @@ func TestARelay401RunsOnChallengeOnceAndRetriesOnce(t *testing.T) {
 	challenges := 0
 	var gotWWW string
 	e, _ := relayOf(t, f, HTTPRelayConfig{Headers: bearer(&tok, mu, &calls),
-		OnChallenge: func(_ context.Context, status int, www string) error {
+		OnChallenge: func(_ context.Context, ch Challenge) error {
+			www := ch.WWWAuthenticate
 			mu.Lock()
 			defer mu.Unlock()
 			challenges++
@@ -436,7 +437,8 @@ func TestARelay403WithAChallengeRetriesAndABare403DoesNot(t *testing.T) {
 			defer mu.Unlock()
 			return http.Header{"X-Scope": {scope}}, nil
 		},
-		OnChallenge: func(_ context.Context, st int, www string) error {
+		OnChallenge: func(_ context.Context, ch Challenge) error {
+			st, www := ch.Status, ch.WWWAuthenticate
 			mu.Lock()
 			defer mu.Unlock()
 			challenges++
@@ -475,7 +477,7 @@ func TestConcurrentRelayChallengesShareOneRefresh(t *testing.T) {
 	release := make(chan struct{})
 	challenges := 0
 	e, _ := relayOf(t, f, HTTPRelayConfig{Headers: bearer(&tok, mu, &calls),
-		OnChallenge: func(context.Context, int, string) error {
+		OnChallenge: func(context.Context, Challenge) error {
 			<-release
 			mu.Lock()
 			defer mu.Unlock()
@@ -510,7 +512,7 @@ func TestConcurrentRelayChallengesShareOneRefresh(t *testing.T) {
 func TestARelayNeverResendsANonAuthFailure(t *testing.T) {
 	f := newRelayFake()
 	challenges := 0
-	e, _ := relayOf(t, f, HTTPRelayConfig{OnChallenge: func(context.Context, int, string) error { challenges++; return nil }})
+	e, _ := relayOf(t, f, HTTPRelayConfig{OnChallenge: func(context.Context, Challenge) error { challenges++; return nil }})
 	e.initialize()
 	if r := e.call(2, "fail"); r["error"] == nil || !strings.Contains(string(r["error"]), "500") {
 		t.Fatalf("a 500: %v", r)

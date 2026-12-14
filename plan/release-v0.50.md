@@ -237,6 +237,17 @@ commits (aw4's 5e8fea8 especially). Each item says what to do.
 
 ### mcpmgr and mcpauth
 
+- **One MCP sign-in / host-routing model** (isolation's relay and aw4's `MCPConfig.Host`). *Do:*
+  `isolation.MCPAuth` (interface) → `mcpmgr.MCPAuth{Headers(ctx, server), Reauth(ctx, server, Challenge)}`
+  (struct; for a type with those methods: `mcpmgr.MCPAuth{Headers: a.Headers, Reauth: a.Reauth}`);
+  `isolation.Challenge` → `mcpmgr.Challenge`; `isolation.MCPAuthNotice` → `mcpmgr.AuthNotice` (gains `Status`);
+  `isolation.ErrHostUnavailable`/`HostUnavailableError` → `mcpmgr.`'s (gains `Server`, "" for a box/exec/link);
+  `mcpmgr.ChallengeGate`/`NewChallengeGate` → `AuthGate`/`NewAuthGate`; `HTTPRelayConfig.OnChallenge` takes a
+  `Challenge`; aw4's `MCPAuth.Headers(ctx)` / `Reauth(ctx, www)` gain the server name and a `Challenge`. The
+  engine path now also publishes `mcp.auth-done` (`MethodMCPAuthDone`, Outcome) after Reauth, and treats a 403
+  with `WWW-Authenticate` as a challenge (Status 403) like the relay. New: `mcpmgr.NewStreamConn`,
+  `RunReauth`, `AuthNoticeOf`, `NewChallenge`, `isolation.MCPRoute`.
+
 - **The frame cap**: every MCP read stops at `MaxFrameBytes` (`MCPConfig`, `Manager.SetMaxFrameBytes`,
   `HTTPRelayConfig`; default 256 MiB). Over the cap you get `*FrameTooLargeError` / `ErrFrameTooLarge`; stdio
   tears the connection down, and HTTP fails that request only. *Do:* raise the cap for servers that return more.

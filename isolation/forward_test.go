@@ -10,6 +10,8 @@ import (
 	"net"
 	"sync"
 	"testing"
+
+	"github.com/iodesystems/agentkit/mcpmgr"
 )
 
 // forwardingClient is a RemoteHost with Forward on a pipe to h served as
@@ -129,7 +131,7 @@ func TestAForwardedNonOwnerCannotDrain(t *testing.T) {
 }
 
 // A link that drops under a RemoteHost makes EVERY host call a
-// *HostUnavailableError naming the host, not a bare ErrClosed: a caller
+// *mcpmgr.HostUnavailableError naming the host, not a bare ErrClosed: a caller
 // tells "the host is unreachable" from "that box closed" the same way on
 // every path, not only MCP's (aw4: a fleet Release came back as a bare
 // "isolation: closed").
@@ -171,9 +173,9 @@ func TestEveryRemoteHostCallNamesTheHostWhenTheLinkDrops(t *testing.T) {
 	}
 	for name, call := range calls {
 		err := call()
-		var hu *HostUnavailableError
+		var hu *mcpmgr.HostUnavailableError
 		if !errors.As(err, &hu) || hu.Host != "laptop" || !errors.Is(err, ErrClosed) {
-			t.Errorf("%s on a dropped link: %v, want a HostUnavailableError naming laptop", name, err)
+			t.Errorf("%s on a dropped link: %v, want a mcpmgr.HostUnavailableError naming laptop", name, err)
 		}
 	}
 }

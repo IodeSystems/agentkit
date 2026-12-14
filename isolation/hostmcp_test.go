@@ -18,6 +18,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/iodesystems/agentkit/mcpmgr"
 )
 
 // grantBook is a host's grants: session → the servers it may open. The
@@ -67,7 +69,7 @@ func newGrantHost(t *testing.T, tok string, auth *corpAuth, g *grantBook) *corpH
 		cfg.Authorizer = g.az
 	}
 	if auth != nil {
-		cfg.MCPAuth = auth
+		cfg.MCPAuth = auth.mcp()
 	}
 	h, err := NewLocalHost(cfg)
 	if err != nil {
@@ -316,10 +318,10 @@ func TestALinkDropMidConnIsHostUnavailableNotAHang(t *testing.T) {
 
 			c.l.unreachable.Store(true)
 			c.l.drop()
-			var hu *HostUnavailableError
+			var hu *mcpmgr.HostUnavailableError
 			select {
 			case err := <-m.err:
-				if !errors.As(err, &hu) || hu.Host != "laptop" || !errors.Is(err, ErrHostUnavailable) {
+				if !errors.As(err, &hu) || hu.Host != "laptop" || !errors.Is(err, mcpmgr.ErrHostUnavailable) {
 					t.Fatalf("the in-flight call's stream ended with %v", err)
 				}
 				if errors.Is(err, ErrGone) != noRedial {
@@ -411,7 +413,7 @@ func TestHostCloseEndsAnOpenMCPConn(t *testing.T) {
 		}
 		echo(t, conn2.Stdio)
 		rh2.Close()
-		if err := ended(t, conn2.Stdio); errors.Is(err, ErrHostUnavailable) {
+		if err := ended(t, conn2.Stdio); errors.Is(err, mcpmgr.ErrHostUnavailable) {
 			t.Errorf("a conn the client closed reads as the host away: %v", err)
 		}
 	})

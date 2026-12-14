@@ -18,8 +18,8 @@ package mcpmgr
 // sender, so a notifications/cancelled never overtakes what it cancels.
 //
 // Retry is narrow on purpose: on a 401, or a 403 carrying a
-// WWW-Authenticate challenge (MCP's insufficient_scope), OnChallenge runs
-// ONCE (concurrent challenges share it: ChallengeGate, auth.go) and the
+// WWW-Authenticate challenge (MCP's insufficient_scope; isChallenge, auth.go),
+// OnChallenge runs ONCE (concurrent challenges share it: AuthGate) and the
 // request is retried ONCE with fresh Headers. Those rejections come before
 // the server processes the request. Any other response, or a transport
 // error, is never resent: a tools/call runs at most once. That rule is also
@@ -62,13 +62,14 @@ type HTTPRelayConfig struct {
 	// session's own headers.
 	Headers func(ctx context.Context) (http.Header, error)
 	// OnChallenge runs on a 401, or a 403 carrying a WWW-Authenticate
-	// challenge; nil = no refresh (the rejection is returned as an
-	// *UnauthorizedError).
-	OnChallenge func(ctx context.Context, status int, wwwAuthenticate string) error
+	// challenge (NewChallenge, with URL); nil = no refresh (the rejection is
+	// returned as an *UnauthorizedError). A host with an MCPAuth runs
+	// RunReauth here.
+	OnChallenge func(ctx context.Context, ch Challenge) error
 	// Gate, when set, is shared with other relays: a challenge any of them
 	// answered since a request was sent is not answered again. nil: the
 	// relay's own.
-	Gate *ChallengeGate
+	Gate *AuthGate
 	// MaxFrameBytes caps one message either way (framecap.go): a reply
 	// body, an SSE line and an SSE event's data from the server, and a line
 	// the engine writes. 0 = DefaultMaxFrameBytes (256 MiB). Over it, a
@@ -95,7 +96,7 @@ type httpRelay struct {
 	hc   *http.Client
 	life context.Context
 	stop context.CancelFunc
-	auth *ChallengeGate
+	auth *AuthGate
 
 	pr    *io.PipeReader
 	pw    *io.PipeWriter
@@ -156,7 +157,7 @@ func NewHTTPRelay(ctx context.Context, cfg HTTPRelayConfig) (io.ReadWriteCloser,
 		hc: &http.Client{Transport: tr, CheckRedirect: refuseRedirect},
 		pr: pr, pw: pw, calls: map[string]context.CancelFunc{}, queue: make(chan []byte, 64)}
 	if r.auth == nil {
-		r.auth = NewChallengeGate()
+		r.auth = NewAuthGate()
 	}
 	r.worker(r.sender)
 	unwatch := context.AfterFunc(ctx, func() { _ = r.Close() })
@@ -436,7 +437,7 @@ func (r *httpRelay) emitError(id json.RawMessage, err error) {
 }
 
 // newRequest builds a request: Headers first, then what the session needs.
-// gen is the challenge generation it was built in (ChallengeGate).
+// gen is the challenge generation it was built in (AuthGate).
 func (r *httpRelay) newRequest(ctx context.Context, method string, body []byte) (*http.Request, uint64, error) {
 	gen := r.auth.generation()
 	var rd io.Reader
@@ -484,14 +485,6 @@ func (r *httpRelay) newRequest(ctx context.Context, method string, body []byte) 
 	return req, gen, nil
 }
 
-// challenged is an auth rejection the server sent before processing the
-// request: a 401, or a 403 that carries a challenge (insufficient_scope).
-// A bare 403 is a refusal, not a challenge, and is not retried.
-func challenged(resp *http.Response) bool {
-	return resp.StatusCode == http.StatusUnauthorized ||
-		(resp.StatusCode == http.StatusForbidden && resp.Header.Get("WWW-Authenticate") != "")
-}
-
 // do sends method with body, running OnChallenge and retrying ONCE after
 // an auth rejection, and nothing else: any other response or a transport
 // error is returned as it is.
@@ -508,7 +501,9 @@ func (r *httpRelay) do(ctx context.Context, method string, body []byte) (*http.R
 		if err != nil {
 			return nil, scrubURLError(err, relayServer)
 		}
-		if !challenged(resp) {
+		// An auth rejection the server sent before processing the request
+		// (isChallenge); a bare 403 is a refusal, not retried.
+		if !isChallenge(resp.StatusCode, resp.Header.Get("WWW-Authenticate")) {
 			return resp, nil
 		}
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -519,7 +514,7 @@ func (r *httpRelay) do(ctx context.Context, method string, body []byte) (*http.R
 			return nil, uerr
 		}
 		if err := r.auth.refresh(ctx, gen, func(ctx context.Context) error {
-			return r.cfg.OnChallenge(ctx, uerr.Status, uerr.WWWAuthenticate)
+			return r.cfg.OnChallenge(ctx, NewChallenge(uerr.Status, uerr.WWWAuthenticate, r.cfg.URL))
 		}); err != nil {
 			return nil, fmt.Errorf("%w (refresh: %w)", uerr, err)
 		}

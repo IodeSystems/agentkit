@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/iodesystems/agentkit/mcpmgr"
 )
 
 func TestAGuaranteeWithNoProvenanceIsNotMet(t *testing.T) {
@@ -225,8 +227,8 @@ func TestTheRootBoxHoldsNoResourceAndIsTheOwnersToAsk(t *testing.T) {
 }
 
 func TestHostUnavailableIsItsSentinel(t *testing.T) {
-	err := error(&HostUnavailableError{Host: "laptop", Err: ErrClosed})
-	if !errors.Is(err, ErrHostUnavailable) || !errors.Is(err, ErrClosed) || !strings.Contains(err.Error(), "laptop") {
+	err := error(&mcpmgr.HostUnavailableError{Host: "laptop", Err: ErrClosed})
+	if !errors.Is(err, mcpmgr.ErrHostUnavailable) || !errors.Is(err, ErrClosed) || !strings.Contains(err.Error(), "laptop") {
 		t.Fatalf("%v", err)
 	}
 }

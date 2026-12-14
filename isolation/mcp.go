@@ -13,18 +13,14 @@ package isolation
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
 
 	"github.com/iodesystems/agentkit/mcpmgr"
-	"github.com/iodesystems/agentkit/mcpmgr/mcpauth"
 )
 
 // MCPServer is one configured server. Stdio servers have Command; HTTP (or
@@ -75,65 +71,6 @@ func (m MCPServer) checkTransport() error {
 	}
 	return fmt.Errorf("isolation: MCP server %q: transport %s does not fit its command or url", m.Name, m.Transport)
 }
-
-// MCPAuth is the host's credentials for its "http" MCP servers: called at
-// the host agent, never on the engine's side. The gate runs first: an open
-// the Authorizer refuses never reaches Headers or Reauth.
-type MCPAuth interface {
-	// Headers is called before every HTTP request to server (cache, return
-	// fast).
-	Headers(ctx context.Context, server string) (http.Header, error)
-	// Reauth obtains new credentials after a challenge (may be
-	// interactive: a passkey). Bounded by ctx; the library never opens a
-	// browser.
-	Reauth(ctx context.Context, server string, ch Challenge) error
-}
-
-// Challenge is an HTTP MCP server's auth rejection.
-type Challenge struct {
-	Status          int    // 401 or 403
-	WWWAuthenticate string // as sent
-	// ResourceMetadata is the RFC 9728 URL from the challenge, "" if none
-	// or if discovery would not fetch it (mcpauth.CheckURL: https, no
-	// link-local or metadata address, no loopback or private literal
-	// unless the server's own URL is loopback): the server chose it, and a
-	// Reauth that fetched it as given would GET whatever the server named
-	// from the host's network. WWWAuthenticate keeps it as sent; a Reauth
-	// that reads it from there checks it the same way.
-	ResourceMetadata string
-}
-
-// MCPAuthNotice is an mcp.auth-needed or mcp.auth-done event's subject,
-// written into the ROOT box's record of the host that owns the server, so a
-// remote client following Events sees that a person is being asked.
-type MCPAuthNotice struct {
-	Server string `json:"server"`
-	URL    string `json:"url"`
-	Host   string `json:"host"`
-	// Outcome is mcp.auth-done's: "" when Reauth succeeded, else its error.
-	Outcome string `json:"outcome,omitempty"`
-}
-
-// ErrHostUnavailable is a host that owns a server (or a box) and cannot be
-// reached: there is no fallback, and never a direct connection from the
-// engine's side.
-var ErrHostUnavailable = errors.New("isolation: host unavailable")
-
-// HostUnavailableError names the host (RemoteHostOptions.Name).
-type HostUnavailableError struct {
-	Host string
-	Err  error
-}
-
-func (e *HostUnavailableError) Error() string {
-	if e.Err == nil {
-		return fmt.Sprintf("isolation: host %s unavailable", e.Host)
-	}
-	return fmt.Sprintf("isolation: host %s unavailable: %v", e.Host, e.Err)
-}
-
-func (e *HostUnavailableError) Is(t error) bool { return t == ErrHostUnavailable }
-func (e *HostUnavailableError) Unwrap() error   { return e.Err }
 
 // Redacted keeps env keys and drops their values.
 func (m MCPServer) Redacted() MCPServer {
@@ -190,35 +127,36 @@ func errHTTPNotHere(name string) error {
 
 // mcpRelayHost is what lets a scope relay "http" servers: set on the host
 // agent's root box by NewLocalHost, nowhere else. It holds the host's
-// MCPAuth, which never leaves this process: the relay calls Headers and
+// MCPAuth (mcpmgr's: one type for this relay and a host-routed server on the
+// engine), which never leaves this process: the relay calls Headers and
 // Reauth here, and the far end of the link sees MCP messages only.
 type mcpRelayHost struct {
-	auth MCPAuth // nil: no headers, and a challenge is the server's error
-	host string  // MCPAuthNotice.Host
-	rec  *record // the root box's record, for the auth notices
+	auth mcpmgr.MCPAuth // zero: no headers, and a challenge is the server's error
+	host string         // AuthNotice.Host
+	rec  *record        // the root box's record, for the auth notices
 
 	mu sync.Mutex
-	// gates is one challenge gate per server, shared by every relay to
+	// gates is one mcpmgr.AuthGate per server, shared by every relay to
 	// it: one person, one passkey prompt, however many sessions hit the
 	// expired token at once (a request sent before a Reauth finished
 	// retries with its outcome instead of asking again).
-	gates map[string]*mcpmgr.ChallengeGate
+	gates map[string]*mcpmgr.AuthGate
 }
 
-func newMCPRelayHost(auth MCPAuth, rec *record) *mcpRelayHost {
+func newMCPRelayHost(auth mcpmgr.MCPAuth, rec *record) *mcpRelayHost {
 	host, err := os.Hostname()
 	if err != nil || host == "" {
 		host = "localhost"
 	}
-	return &mcpRelayHost{auth: auth, host: host, rec: rec, gates: map[string]*mcpmgr.ChallengeGate{}}
+	return &mcpRelayHost{auth: auth, host: host, rec: rec, gates: map[string]*mcpmgr.AuthGate{}}
 }
 
-func (h *mcpRelayHost) gate(server string) *mcpmgr.ChallengeGate {
+func (h *mcpRelayHost) gate(server string) *mcpmgr.AuthGate {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	g := h.gates[server]
 	if g == nil {
-		g = mcpmgr.NewChallengeGate()
+		g = mcpmgr.NewAuthGate()
 		h.gates[server] = g
 	}
 	return g
@@ -227,57 +165,23 @@ func (h *mcpRelayHost) gate(server string) *mcpmgr.ChallengeGate {
 // open is m's relay. It dials nothing yet: the first message does. It
 // lives until Close, as a stdio server's process does, not as long as ctx.
 func (h *mcpRelayHost) open(ctx context.Context, m MCPServer) (io.ReadWriteCloser, error) {
-	cfg := mcpmgr.HTTPRelayConfig{URL: m.URL}
-	if h.auth != nil {
-		cfg.Gate = h.gate(m.Name)
-		cfg.Headers = func(ctx context.Context) (http.Header, error) { return h.auth.Headers(ctx, m.Name) }
-		cfg.OnChallenge = func(ctx context.Context, status int, www string) error {
-			return h.reauth(ctx, m, Challenge{Status: status, WWWAuthenticate: www, ResourceMetadata: resourceMetadata(www, m.URL)})
-		}
+	cfg := mcpmgr.HTTPRelayConfig{URL: m.URL, Gate: h.gate(m.Name)}
+	if hdr := h.auth.Headers; hdr != nil {
+		cfg.Headers = func(ctx context.Context) (http.Header, error) { return hdr(ctx, m.Name) }
+	}
+	if h.auth.Reauth != nil {
+		cfg.OnChallenge = func(ctx context.Context, ch mcpmgr.Challenge) error { return h.reauth(ctx, m, ch) }
 	}
 	return mcpmgr.NewHTTPRelay(context.WithoutCancel(ctx), cfg)
 }
 
 // reauth runs Reauth for m (the gate makes it one at a time per server),
-// with the notices around it in the root box's record: a remote client
-// following Events sees a person is being asked, and when it ended.
-func (h *mcpRelayHost) reauth(ctx context.Context, m MCPServer, ch Challenge) error {
-	notice := MCPAuthNotice{Server: m.Name, URL: m.URL, Host: h.host}
-	h.rec.add(Event{Kind: "mcp.auth-needed", MCPAuth: &notice})
-	err := h.auth.Reauth(ctx, m.Name, ch)
-	done := notice
-	if err != nil {
-		done.Outcome = err.Error()
-	}
-	h.rec.add(Event{Kind: "mcp.auth-done", MCPAuth: &done})
-	return err
-}
-
-// resourceMetadata is the RFC 9728 URL a Bearer challenge names, "" if
-// none or if mcpauth's discovery rules refuse it (Challenge says why).
-// Loopback is allowed only for a server that is itself on loopback (a
-// local dev server): it names nothing the host's own server could not
-// reach, while a remote one naming the host's loopback is the attack.
-func resourceMetadata(www, serverURL string) string {
-	c, ok := mcpauth.BearerChallenge(www)
-	if !ok || c.Params["resource_metadata"] == "" {
-		return ""
-	}
-	var opts []mcpauth.Option
-	if u, err := url.Parse(serverURL); err == nil && loopbackHostName(u.Hostname()) {
-		opts = append(opts, mcpauth.AllowLoopback())
-	}
-	if mcpauth.CheckURL(c.Params["resource_metadata"], opts...) != nil {
-		return ""
-	}
-	return c.Params["resource_metadata"]
-}
-
-// loopbackHostName: "localhost" or a loopback IP literal (no lookup).
-func loopbackHostName(h string) bool {
-	if strings.EqualFold(h, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(h)
-	return ip != nil && ip.IsLoopback()
+// with mcpmgr's notices around it (RunReauth) in the root box's record: a
+// remote client following Events sees a person is being asked, and when it
+// ended.
+func (h *mcpRelayHost) reauth(ctx context.Context, m MCPServer, ch mcpmgr.Challenge) error {
+	n := mcpmgr.NewAuthNotice(m.Name, h.host, m.URL, ch.Status)
+	return mcpmgr.RunReauth(ctx, h.auth, n, ch, func(method string, n mcpmgr.AuthNotice) {
+		h.rec.add(Event{Kind: method, MCPAuth: &n})
+	})
 }

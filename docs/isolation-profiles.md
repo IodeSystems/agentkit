@@ -105,7 +105,7 @@ The rules do not depend on layer order:
   dimension, item, reason, missing tokens, records, and a typed cause in `Err`), so `errors.As` and `errors.Is` give
   a remote caller the same answers as an in-process one. So do `*UnavailableError` (with its `Err`),
   `*UnmetError`, `*AtCapacityError`, `*RefusedChangesError`, `*HostPolicyError`, `*GPUBusyError`,
-  `*HostUnavailableError`, `*ConflictError` and `*BootstrapError`. Only a host peer's: on a box agent's link (a
+  `*mcpmgr.HostUnavailableError`, `*ConflictError` and `*BootstrapError`. Only a host peer's: on a box agent's link (a
   `Connect`ed scope) an error frame is box-authored, its text included, so a typed error from it decodes as the
   one sentinel its type matches (`*ProfileRefusedError` as `ErrDenied`), never as the type; `*ConflictError` (the
   box's own file changed under an Edit) is the one exception.

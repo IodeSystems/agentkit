@@ -23,18 +23,23 @@ import (
 )
 
 // ErrHostUnavailable is what errors.Is matches for a *HostUnavailableError:
-// the server the engine needs is owned by a host the engine cannot reach. It
-// means "the paired laptop is off, asleep, or not paired", never "the server is
-// broken" — and it is the ONLY outcome for a host-routed server whose host is
-// gone: there is no local address to fall back to.
+// something the caller needs is owned by a host it cannot reach — a
+// host-routed server here, and in isolation a host's boxes, its execs and its
+// relayed MCP conns over a link that dropped. It means "the paired laptop is
+// off, asleep, or not paired", never "the server is broken", and there is no
+// fallback: no local address for a host-routed server, no direct connection
+// from the engine's side for a box.
 var ErrHostUnavailable = errors.New("mcp: host unavailable")
 
-// HostUnavailableError says which server could not be reached, through which
-// host, and why when the host was there to say so. Host is MCPConfig.Host (the
-// owning host's name, as configured); Server is MCPConfig.Name, so a desk can
-// render "corp-wiki (laptop) unreachable" without resolving the id. Err is the
-// host's own error when Reach returned one, nil when no host was registered
-// for the name at all — errors.Is reaches both it and ErrHostUnavailable.
+// HostUnavailableError says which host could not be reached, for which
+// server when it is one, and why when something said so. Host is the owning
+// host's name as configured (MCPConfig.Host, isolation's
+// RemoteHostOptions.Name); Server is MCPConfig.Name, "" when what was lost is
+// not one server (isolation: a box, an exec, the whole link), so a desk can
+// render "corp-wiki (laptop) unreachable" without resolving the id. Err is
+// the cause: the host's own error when Reach returned one, the link's
+// (isolation.ErrClosed) when it dropped, nil when no host was registered for
+// the name at all — errors.Is reaches both it and ErrHostUnavailable.
 type HostUnavailableError struct {
 	Server string
 	Host   string
@@ -42,7 +47,12 @@ type HostUnavailableError struct {
 }
 
 func (e *HostUnavailableError) Error() string {
-	if e.Err != nil {
+	switch {
+	case e.Server == "" && e.Err != nil:
+		return fmt.Sprintf("host %s unavailable: %v", e.Host, e.Err)
+	case e.Server == "":
+		return fmt.Sprintf("host %s unavailable", e.Host)
+	case e.Err != nil:
 		return fmt.Sprintf("mcp: %s is owned by host %s, which could not reach it: %v", e.Server, e.Host, e.Err)
 	}
 	return fmt.Sprintf("mcp: %s is owned by host %s, which is not available (no host registered under that name)", e.Server, e.Host)
@@ -76,6 +86,23 @@ type Host interface {
 // the host translates, it does not interpret. Notify is a message the server
 // is owed (notifications/initialized, notifications/cancelled); a host that
 // cannot deliver one should say so rather than drop it.
+//
+// A challenge from the server (a 401, or a 403 with WWW-Authenticate: MCP's
+// insufficient_scope) comes out of Call as an *UnauthorizedError with Status
+// and WWWAuthenticate set; the engine then runs the host's MCPAuth
+// (hostauth.go). A bare 403 is any other error. A host that answers
+// challenges itself (isolation's relay) never reports one.
+//
+// What the engine guarantees on this path, and what it leaves to the host:
+// a result over the server's frame cap (MCPConfig.MaxFrameBytes, else the
+// Manager's; Reach gets it in cfg.MaxFrameBytes) fails the call with a
+// *FrameTooLargeError, but only once Call returned it: a host that buffers a
+// whole response has held it by then, so a host bounds its own reads under
+// that number. And a call whose ctx is done returns ctx.Err() at once even
+// while Call is still running, so a host that ignores ctx cannot hang the
+// engine; the engine does not send notifications/cancelled (it never saw the
+// request id), so honouring ctx — telling the server — is the host's.
+// NewStreamConn does both for a host that offers a stream.
 type HostConn interface {
 	Call(ctx context.Context, method string, params any) (json.RawMessage, error)
 	Notify(ctx context.Context, method string, params any) error
@@ -110,34 +137,34 @@ func (m *Manager) reachHost(ctx context.Context, cfg MCPConfig) (HostConn, error
 type hostTransport struct {
 	conn HostConn
 	mgr  *Manager
-	cfg  MCPConfig
+	cfg  MCPConfig // MaxFrameBytes resolved (never 0)
 	// gate is the owning host's one-refresh gate, shared by every transport
-	// of that host's servers: see hostAuthGate.
-	gate *hostAuthGate
+	// of that host's servers (hostAuthGateFor).
+	gate *AuthGate
 }
 
 func (t *hostTransport) call(ctx context.Context, method string, params, out any) error {
 	// The generation this request goes out under, read before it is sent: a
-	// 401 whose generation has moved on means another request already ran the
-	// episode, so this one takes that outcome instead of asking the host
-	// again. See hostAuthGate.
+	// challenge whose generation has moved on means another request already
+	// ran the episode, so this one takes that outcome instead of asking the
+	// host again. See AuthGate.
 	sent := t.gate.generation()
 
-	raw, err := t.conn.Call(ctx, method, params)
+	raw, err := t.send(ctx, method, params)
 	if err != nil {
-		// A 401 from this server is the host's report of one, not a wire the
-		// engine saw: the host ran into it, and says so with the challenge.
-		// The engine publishes the notice and retries once when the host
-		// re-authenticated; a second 401 goes back as it came. See
-		// hostauth.go.
+		// A challenge from this server is the host's report of one, not a
+		// wire the engine saw. The engine runs the host's MCPAuth through
+		// the host's gate and retries once when Reauth succeeded; a second
+		// challenge goes back as it came. See hostauth.go.
 		var uerr *UnauthorizedError
-		if !errors.As(err, &uerr) {
+		if !errors.As(err, &uerr) || !isChallenge(uerr.status(), uerr.WWWAuthenticate) {
 			return err
 		}
-		if !t.mgr.hostAuthNeeded(ctx, t.cfg, uerr.WWWAuthenticate, sent) {
+		ch := NewChallenge(uerr.status(), uerr.WWWAuthenticate, t.cfg.URL)
+		if !t.mgr.hostAuthNeeded(ctx, t, ch, sent) {
 			return err
 		}
-		if raw, err = t.conn.Call(ctx, method, params); err != nil {
+		if raw, err = t.send(ctx, method, params); err != nil {
 			return err
 		}
 	}
@@ -145,6 +172,34 @@ func (t *hostTransport) call(ctx context.Context, method string, params, out any
 		return nil
 	}
 	return json.Unmarshal(raw, out)
+}
+
+// send is one Call under the engine's two guarantees (HostConn): ctx done
+// returns at once, and a result over the frame cap is an error.
+func (t *hostTransport) send(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	type result struct {
+		raw json.RawMessage
+		err error
+	}
+	got := make(chan result, 1)
+	go func() {
+		raw, err := t.conn.Call(ctx, method, params)
+		got <- result{raw, err}
+	}()
+	var r result
+	select {
+	case r = <-got:
+	case <-ctx.Done():
+		select {
+		case r = <-got: // it finished in the same instant: keep the answer
+		default:
+			return nil, ctx.Err()
+		}
+	}
+	if r.err == nil && int64(len(r.raw)) > t.cfg.MaxFrameBytes {
+		return nil, &FrameTooLargeError{Limit: t.cfg.MaxFrameBytes, What: "a result from the host", Raise: raiseManager}
+	}
+	return r.raw, r.err
 }
 
 func (t *hostTransport) notify(ctx context.Context, method string, params any) error {

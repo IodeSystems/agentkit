@@ -30,7 +30,7 @@ package isolation
 // HostAgent.Close) closes every conn MCP handed out, without waiting on
 // them: a stuck server, or an HTTP relay's DELETE to a server that went
 // quiet, must not hold up a host agent's shutdown. Over a link, a drop ends
-// an open conn: its reads and writes return *HostUnavailableError (it also
+// an open conn: its reads and writes return *mcpmgr.HostUnavailableError (it also
 // matches ErrGone under RemoteHostOptions.NoRedial, where the drop is
 // final), never a hang, since a conn does not survive a redial: the server
 // side's state (a stdio process, an HTTP session) went with the link.
@@ -44,6 +44,8 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+
+	"github.com/iodesystems/agentkit/mcpmgr"
 )
 
 // MCPTransport is how a server is reached: MCPStdio, MCPDial or MCPHTTP.
@@ -342,9 +344,9 @@ func (s *hostServer) recordingMCP(ctx context.Context, name string) (context.Con
 // MCP opens the host's root box server name over the link (host.mcp), as
 // the session ctx names (WithSession) or RemoteHostOptions.As. The host
 // gates it as mcp.open; no root handle is taken. With the link down the
-// open is a *HostUnavailableError naming RemoteHostOptions.Name, and a
+// open is a *mcpmgr.HostUnavailableError naming RemoteHostOptions.Name, and a
 // drop while the conn is open ends it the same way: reads and writes
-// return *HostUnavailableError (also ErrGone under NoRedial), never a
+// return *mcpmgr.HostUnavailableError (also ErrGone under NoRedial), never a
 // hang. A redial does not revive it: open it again. Close ends it.
 func (rh *RemoteHost) MCP(ctx context.Context, name string) (MCPConn, error) {
 	as, via := rh.as(ctx), rh.via(ctx)
@@ -386,9 +388,9 @@ func (rh *RemoteHost) MCPList(ctx context.Context) ([]MCPEntry, error) {
 // drop is final, as it is for the boxes.
 func (rh *RemoteHost) mcpUnavailable(p *Peer, err error) error {
 	err = rh.unavailable(p, err)
-	var hu *HostUnavailableError
+	var hu *mcpmgr.HostUnavailableError
 	if rh.opts.NoRedial && errors.As(err, &hu) && !errors.Is(err, ErrGone) {
-		return &HostUnavailableError{Host: hu.Host, Err: fmt.Errorf("%w: %w", ErrGone, hu.Err)}
+		return &mcpmgr.HostUnavailableError{Server: hu.Server, Host: hu.Host, Err: fmt.Errorf("%w: %w", ErrGone, hu.Err)}
 	}
 	return err
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/iodesystems/agentkit/isolation"
+	"github.com/iodesystems/agentkit/mcpmgr"
 )
 
 // pair is a handover's overlap on a Static pool "s": two Managers (old,
@@ -285,7 +286,7 @@ func TestARetireWaitsForTheMembersDrainedNotAStaleHeldHint(t *testing.T) {
 // live boxes is what the test checks).
 func releaseRacingTheRecreate(t *testing.T, m *Manager, ctx context.Context, id string) {
 	t.Helper()
-	var hu *isolation.HostUnavailableError
+	var hu *mcpmgr.HostUnavailableError
 	if _, err := m.Release(ctx, id, isolation.ReleaseOptions{Discard: true}); err != nil && !errors.As(err, &hu) {
 		t.Fatal(err)
 	}
