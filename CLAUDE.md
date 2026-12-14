@@ -46,7 +46,8 @@ isolation/       the shared isolation layer for dun and aw4: Driver (bwrap boxes
                  pasta + nft egress, cgroups, landlock; rootless docker
                  containers of a pinned image, docker.go, via the CLI), Scope (exec, fs, net,
                  MCP) served over a link (ServeScope, ServeHost/RemoteHost),
-                 Policy → Resolve, Probes. Boxes are Linux; the package and its
+                 Policy → Resolve, Probes, Slots/Admission (a cross-process flock
+                 budget, slots.go). Boxes are Linux; the package and its
                  client side build and test on macOS too (sys_linux.go /
                  sys_darwin.go). stdlib + securelink only.
 securelink/      Noise_IK_25519_AESGCM_SHA256 on the stdlib, wire-compatible with
@@ -85,8 +86,8 @@ cmd/trust/       the trust program: `trust exec` (iodesystems/trust's exec.go po
 cmd/box-agent/   isolation's agent binary: `box-agent box`, the first process in a
                  box, serving its Scope on stdio.
 cmd/boxrun/      `boxrun -- go test ./...`: a heavy command in a bwrap box (isolation.LocalHost,
-                 its own box agent) under a machine-wide flock slot budget
-                 ($XDG_RUNTIME_DIR/boxrun), cpu.max/weight, GOMAXPROCS + -p. docs/boxrun.md.
+                 its own box agent) under a machine-wide isolation.Slots budget
+                 ($XDG_RUNTIME_DIR/boxrun), -warm-cache go|none (SharedRW GOCACHE), cpu.max/weight, GOMAXPROCS + -p. docs/boxrun.md.
 examples/agentkit-demo/  runnable CLI, one subcommand per feature.
 plan/     living plan. plan.md = current state + active work + decisions;
           done.md = archive of finished work; icebox.md = deferred, opt-in
