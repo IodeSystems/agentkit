@@ -807,6 +807,14 @@ func (h *LocalHost) acquireOnce(ctx context.Context, spec Spec) (_ Box, _ Resolu
 		bound.gpu = gplan
 		bound.Env = gpuEnv(bound.Env, gplan, res.Kind)
 	}
+	// A move judges the new box here (move.go): before its secrets are
+	// asked for, its resources made or anything starts, so a refused
+	// loosening starts nothing.
+	if pc := movePrecheckFor(ctx); pc != nil {
+		if err := pc(id, spec, res, fresh, gholds); err != nil {
+			return nil, Resolution{}, err
+		}
+	}
 	// The box's own secrets, decided and resolved before anything starts:
 	// box.init carries the values, and a refused ref starts nothing.
 	secEnv, secFiles, err := h.boxSecrets(ctx, id, spec)

@@ -152,6 +152,21 @@ type BoxHandover struct {
 	// was dropped by the holder's next update in the successor, which
 	// starts from the record (secreview-3 M1).
 	Syscalls *SyscallPolicy `json:"syscalls,omitempty"`
+	// Broker is the box's in-box broker listener (brokerhost.go): the
+	// box agent keeps listening across the handover, and its connections
+	// arrive as net.accept naming this exposure's id, which the successor
+	// registers again with a binding of its own (made from this record's
+	// ID: the identity is still the link's, never the box's word).
+	Broker *brokerCarry `json:"broker,omitempty"`
+	// ExposeNext is the link's last exposure number: the successor's next
+	// Expose takes a number after it, never one the box agent still holds.
+	ExposeNext int `json:"expose_next,omitempty"`
+}
+
+// brokerCarry is a box's broker exposure in a BoxHandover.
+type brokerCarry struct {
+	Expose string `json:"expose"`
+	Addr   string `json:"addr,omitempty"`
 }
 
 // lockCtx takes mu, or gives up when ctx is done. A poll (the handover's
@@ -508,7 +523,7 @@ wait:
 		b.mu.Lock()
 		bh := BoxHandover{ID: b.id, Spec: b.spec, Provided: b.pv, Owner: b.owner, Via: b.via, Created: b.created,
 			Hostname: b.hostname, TreeResolved: b.treeResolved, Seen: b.seen.Load(), Mem: b.mem, DiskScratch: b.diskScratch, Limits: b.limits, Driver: fb.dh.rec, Link: fb.ls,
-			GPUs: slices.Clone(b.gpus), Resources: rc, Syscalls: carrySys(b)}
+			GPUs: slices.Clone(b.gpus), Resources: rc, Syscalls: carrySys(b), Broker: b.brokerCarry(), ExposeNext: b.scope.mux.next()}
 		for r := range b.pushed {
 			bh.Pushed = append(bh.Pushed, r)
 		}
@@ -567,6 +582,7 @@ func (ho *Handover) thaw() {
 		}
 		if fb.old != nil {
 			rs := &RemoteScope{mux: newClientMux(), owns: true}
+			rs.mux.nextX = b.scope.mux.next()
 			p := resumePeer(fb.link, fb.ls, rs.mux.handle)
 			rs.conn.Store(&scopeConn{p: p})
 			b.mu.Lock()
@@ -574,6 +590,7 @@ func (ho *Handover) thaw() {
 			b.mu.Unlock()
 			fb.old.retire()
 			b.rescope(rs)
+			b.rebindBroker(rs) // the in-box listener's connections reach the new mux
 		}
 		if fb.unprep != nil {
 			// The resolver's reader after the link: its sink records each
@@ -761,6 +778,7 @@ func (h *LocalHost) adoptBox(bh BoxHandover) (err error) {
 	}
 	// From here nothing fails: the driver's goroutines own the files.
 	rs := &RemoteScope{mux: newClientMux(), owns: true}
+	rs.mux.nextX = bh.ExposeNext
 	rs.conn.Store(&scopeConn{p: resumePeer(link, bh.Link, rs.mux.handle)})
 	b := &localBox{h: h, id: bh.ID, spec: bh.Spec, pv: bh.Provided, owner: bh.Owner, via: bh.Via, created: bh.Created,
 		hostname: bh.Hostname, treeResolved: bh.TreeResolved, mem: bh.Mem, diskScratch: bh.DiskScratch, limits: bh.Limits, st: st, scope: rs, pushed: map[TreeRef]bool{},
@@ -794,6 +812,7 @@ func (h *LocalHost) adoptBox(bh BoxHandover) (err error) {
 	}
 	h.adoptWorkspaces(b, bh.Workspaces)
 	h.adoptResources(b, bh.Resources)
+	h.adoptBroker(b, bh.Broker)
 	h.rewatch(b)
 	go func() {
 		_ = st.Wait()

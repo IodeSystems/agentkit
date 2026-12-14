@@ -342,8 +342,19 @@ func TestAMoveToAFilterAllowingADenyRuleIsASyscallsLoosening(t *testing.T) {
 		b.sys.Store(newHostSys(running(t, pa)))
 		return b
 	}
-	var h LocalHost
-	ls, _, err := h.moveLoosenings(t.Context(), box(tight), box(loose))
+	judge := func(a, b *localBox) ([]MoveLoosening, error) {
+		as, err := sideOf(t.Context(), a)
+		if err != nil {
+			return nil, err
+		}
+		bs, err := sideOf(t.Context(), b)
+		if err != nil {
+			return nil, err
+		}
+		ls, _, err := moveLoosenings(as, bs)
+		return ls, err
+	}
+	ls, err := judge(box(tight), box(loose))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +363,7 @@ func TestAMoveToAFilterAllowingADenyRuleIsASyscallsLoosening(t *testing.T) {
 	}) {
 		t.Errorf("the move's loosenings miss the rule: %+v", ls)
 	}
-	if ls, _, _ := h.moveLoosenings(t.Context(), box(loose), box(tight)); len(ls) != 0 {
+	if ls, _ := judge(box(loose), box(tight)); len(ls) != 0 {
 		t.Errorf("the tighter move: %+v", ls)
 	}
 }

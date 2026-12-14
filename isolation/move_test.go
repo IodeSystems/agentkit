@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -104,8 +105,8 @@ func boxIDs(t *testing.T, h Host) []string {
 // TestAMoveOverTheLinkCarriesAPushedWorkspaceTreeAndItsManifest: a
 // workspace pushed into box A, changed there, moved over a link into B:
 // A's release brings A's changes back to the client's Apply, the workspace
-// in B has A's files, and B's release brings back everything since the
-// ORIGINAL push (A's work and B's), deletions included.
+// in B has A's files, and B's release brings back only what changed since
+// the move (A's work was applied once, at A's release).
 func TestAMoveOverTheLinkCarriesAPushedWorkspaceTreeAndItsManifest(t *testing.T) {
 	d := registerProc(t, false)
 	log := &leaseLog{}
@@ -166,17 +167,8 @@ func TestAMoveOverTheLinkCarriesAPushedWorkspaceTreeAndItsManifest(t *testing.T)
 	if _, err := rh.Release(t.Context(), b.ID(), ReleaseOptions{Apply: fromB.apply(t)}); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]string{"a.txt": "two\n", "b.txt": "new\n", "keep.txt": "three\n"}
-	if len(fromB.files) != len(want) {
-		t.Errorf("B brought back %v, want %v", fromB.files, want)
-	}
-	for k, v := range want {
-		if fromB.files[k] != v {
-			t.Errorf("B brought back %s = %q, want %q (all: %v)", k, fromB.files[k], v, fromB.files)
-		}
-	}
-	if !slices.Equal(fromB.deleted, []string{"gone.txt"}) {
-		t.Errorf("B's deletions %v, want gone.txt (deleted in A, since the push)", fromB.deleted)
+	if len(fromB.files) != 1 || fromB.files["keep.txt"] != "three\n" || len(fromB.deleted) != 0 {
+		t.Errorf("B brought back %v, deleted %v: want keep.txt only (A's changes were applied at A's release)", fromB.files, fromB.deleted)
 	}
 	if got := log.get(); !slices.Equal(got, []string{"acquire:web", "release:web"}) {
 		t.Errorf("leases: %v, want the grant released once, with B", got)
@@ -252,7 +244,10 @@ func TestAFailedMoveLeavesTheOldBoxAsItWas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	runIn(t, w, "rm conf; mkdir conf; echo mine > conf/x; echo work > work.txt")
+	// zz.bin sorts after conf/: the export is still streaming it when B's
+	// import refuses conf/x, so the move's teardown cancels the export, and
+	// the error reported must be the import's (the first), not the cancel.
+	runIn(t, w, "rm conf; mkdir conf; echo mine > conf/x; echo work > work.txt; head -c 33554432 /dev/zero > zz.bin")
 	if _, err := w.Exec(ctx, ExecSpec{Argv: []string{"sleep", "603"}, Background: true, Name: "s"}); err != nil {
 		t.Fatal(err)
 	}
@@ -346,9 +341,13 @@ func TestALooserMoveWithoutTheOpIsRefusedAndATighterOneIsAllowed(t *testing.T) {
 	}
 	w, _ := a.Workspace(ctx, WorkspaceSpec{Name: "w", Owner: "o"})
 	runIn(t, w, "echo kept > k.txt")
+	starts := d.starts.Load()
 	_, rep, err := h.MoveWorkspace(ctx, WorkspaceRef{Box: a.ID(), Workspace: "w"}, loose, MoveOptions{Release: ReleaseOptions{Discard: true}})
 	if !errors.Is(err, ErrDenied) || !strings.Contains(err.Error(), "network preset none -> egress") {
 		t.Fatalf("a looser move with no grant: %v", err)
+	}
+	if n := d.starts.Load() - starts; n != 0 {
+		t.Errorf("a refused loosening started %d box(es): it is judged before B starts", n)
 	}
 	if got := boxIDs(t, h); !slices.Equal(got, []string{a.ID()}) {
 		t.Errorf("boxes after the refusal: %v, want only A", got)
@@ -429,7 +428,8 @@ func mustWS(t *testing.T, b Box, name string) Workspace {
 // (a hook, a changed config, a deletion) and its escaping links are not
 // carried, each reported with its tree; the engine's own pushed .git
 // entries the box left alone are. B's release then brings back nothing
-// in a .git, and A's release still reports the box's to its Apply.
+// in a .git, and A's release still reports the box's to its Apply (with
+// A's other changes: B reports only what changed since the move).
 func TestAMoveDoesNotCarryABoxWrittenGit(t *testing.T) {
 	d := registerProc(t, false)
 	h, evs := procHost(t, d)
@@ -487,8 +487,9 @@ ln -s /etc/passwd abs; ln -s .git/config cfg; ln -s ../../outside up; echo ok > 
 	if _, err := os.Stat(filepath.Join(dir, ".git")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("B's release wrote a .git into the host even with ApplyOptions.Git: %v", err)
 	}
-	if got, _ := os.ReadFile(filepath.Join(dir, "new.go")); string(got) != "ok\n" {
-		t.Errorf("B's release: new.go = %q", got)
+	// new.go was A's change, applied at A's release: B reports since the move.
+	if _, err := os.Stat(filepath.Join(dir, "new.go")); !errors.Is(err, os.ErrNotExist) || fromA.files["new.go"] != "ok\n" {
+		t.Errorf("new.go: at B's release %v, at A's %q: want it applied once, at A's", err, fromA.files["new.go"])
 	}
 	// A's release reported the box's own .git writes to its Apply, as any
 	// release does: the move did not hide them.
@@ -713,4 +714,187 @@ func TestABwrapMoveToAWeakerProfileIsAskedPerDimension(t *testing.T) {
 		t.Fatalf("balanced to balanced: %v (loosened %+v)", err, rep.Loosened)
 	}
 	h.Release(ctx, b.ID(), ReleaseOptions{Discard: true})
+}
+
+// countingApply counts, per path, how many times an Apply was given it
+// (a file or a deletion), across every release it is passed to.
+type countingApply struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+func (c *countingApply) apply(t *testing.T) func(TreeRef, io.Reader, []string) error {
+	return func(_ TreeRef, r io.Reader, del []string) error {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.n == nil {
+			c.n = map[string]int{}
+		}
+		for k := range treeOf(t, r) {
+			c.n[k]++
+		}
+		for _, d := range del {
+			c.n["-"+d]++
+		}
+		return nil
+	}
+}
+
+// TestAMoveAppliesEachChangeOnce: across a move and B's release, every
+// change since the original push reaches the caller's Apply exactly once.
+// With Apply at the move, A's changes come back at A's release and B's
+// manifest is rebased (B reports what changed since the move); with
+// Discard, nothing comes back at the move and B's release brings A's work
+// and B's, against the original push. Before the rebase, A's changes rode
+// in B's manifest too and came back twice.
+func TestAMoveAppliesEachChangeOnce(t *testing.T) {
+	for _, mode := range []string{"apply", "discard"} {
+		t.Run(mode, func(t *testing.T) {
+			d := registerProc(t, false)
+			h, _ := procHost(t, d)
+			ctx := WithIdentity(t.Context(), me)
+			a, _, err := h.Acquire(ctx, procSpec(d, "", &WorkspaceSpec{Name: "w", Owner: "o"}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := mustWS(t, a, "w")
+			if err := w.PushTree(ctx, "", tarOf(t, map[string]string{"a.txt": "one\n", "gone.txt": "x", "keep.txt": "same\n", "later.txt": "l\n"}, nil)); err != nil {
+				t.Fatal(err)
+			}
+			runIn(t, w, "echo two > a.txt; echo new > b.txt; rm gone.txt")
+			var c countingApply
+			opts := MoveOptions{Release: ReleaseOptions{Apply: c.apply(t)}}
+			if mode == "discard" {
+				opts.Release = ReleaseOptions{Discard: true}
+			}
+			b, _, err := h.MoveWorkspace(ctx, WorkspaceRef{Box: a.ID(), Workspace: "w"}, procSpec(d, "", nil), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			atMove := len(c.n)
+			runIn(t, mustWS(t, b, "w"), "echo three > keep.txt; rm later.txt")
+			if _, err := h.Release(ctx, b.ID(), ReleaseOptions{Apply: c.apply(t)}); err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]int{"a.txt": 1, "b.txt": 1, "-gone.txt": 1, "keep.txt": 1, "-later.txt": 1}
+			if !maps.Equal(c.n, want) {
+				t.Errorf("applied %v, want each change once: %v", c.n, want)
+			}
+			if mode == "discard" && atMove != 0 {
+				t.Errorf("a Discard move applied %d paths at A's release", atMove)
+			}
+			if mode == "apply" && atMove != 3 {
+				t.Errorf("an Apply move applied %d paths at A's release, want A's 3", atMove)
+			}
+		})
+	}
+}
+
+// TestAMoveWhoseCopyIsCorruptedOnTheWayFails: a tree that lands in B
+// other than it was sent (one byte of one file changed between the host's
+// filter and B's import, the tar still well formed) fails the move on
+// the digests: B is released, A runs on with its workspace, its files and
+// its job, and nothing was applied. Without the comparison the move
+// succeeds with the corrupted file in B.
+func TestAMoveWhoseCopyIsCorruptedOnTheWayFails(t *testing.T) {
+	d := registerProc(t, false)
+	h, evs := procHost(t, d)
+	ctx := WithIdentity(t.Context(), me)
+	a, _, err := h.Acquire(ctx, procSpec(d, "", &WorkspaceSpec{Name: "w", Owner: "o"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release(ctx, a.ID(), ReleaseOptions{Discard: true})
+	w := mustWS(t, a, "w")
+	runIn(t, w, "echo precious > work.txt; echo other > other.txt")
+	if _, err := w.Exec(ctx, ExecSpec{Argv: []string{"sleep", "604"}, Background: true, Name: "s"}); err != nil {
+		t.Fatal(err)
+	}
+	moveImportHook = func(r io.Reader) io.Reader { return corruptTar(r, "work.txt") }
+	t.Cleanup(func() { moveImportHook = nil })
+	var c countingApply
+	_, rep, err := h.MoveWorkspace(ctx, WorkspaceRef{Box: a.ID(), Workspace: "w"}, procSpec(d, "", nil), MoveOptions{Release: ReleaseOptions{Apply: c.apply(t)}})
+	if err == nil || !strings.Contains(err.Error(), "did not land whole") {
+		t.Fatalf("a move whose copy was corrupted: %v", err)
+	}
+	if rep.To == "" || rep.Released != nil || len(c.n) != 0 {
+		t.Fatalf("report %+v, applied %v: want B started, A not released, nothing applied", rep, c.n)
+	}
+	if got := boxIDs(t, h); !slices.Equal(got, []string{a.ID()}) {
+		t.Errorf("boxes after the failed move: %v, want only A (%s)", got, a.ID())
+	}
+	if out := runIn(t, w, "cat work.txt other.txt"); out != "precious\nother\n" {
+		t.Errorf("A's workspace after the failed move: %q", out)
+	}
+	if js, _ := w.Jobs(ctx); len(js) != 1 || js[0].Exit != nil {
+		t.Errorf("A's job after the failed move: %+v", js)
+	}
+	if ev := evs.find("box.move"); ev == nil || ev.Denied == "" {
+		t.Errorf("box.move event %+v, want the failure", ev)
+	}
+}
+
+// corruptTar is r with the first byte of name's content changed.
+func corruptTar(r io.Reader, name string) io.Reader {
+	pr, pw := io.Pipe()
+	go func() {
+		err := func() error {
+			tr, tw := tar.NewReader(r), tar.NewWriter(pw)
+			for {
+				hd, err := tr.Next()
+				if err == io.EOF {
+					return tw.Close()
+				}
+				if err != nil {
+					return err
+				}
+				body, err := io.ReadAll(tr)
+				if err != nil {
+					return err
+				}
+				if hd.Name == name && len(body) > 0 {
+					body[0] ^= 0x20
+				}
+				if err := tw.WriteHeader(hd); err != nil {
+					return err
+				}
+				if _, err := tw.Write(body); err != nil {
+					return err
+				}
+			}
+		}()
+		pw.CloseWithError(err)
+	}()
+	return pr
+}
+
+// TestAMoveCarriesEmptyDirectoriesAndNotTheWorkspacesTmp: a tree's
+// empty directories land in B (a build's output dir, a nested one, an
+// empty dir beside files), counted in the digest; a box-written empty
+// directory in a .git is refused like any .git entry; and the workspace's
+// $TMPDIR is not carried (it is outside the workspace's Dir: B's is new).
+func TestAMoveCarriesEmptyDirectoriesAndNotTheWorkspacesTmp(t *testing.T) {
+	d := registerProc(t, false)
+	h, _ := procHost(t, d)
+	ctx := WithIdentity(t.Context(), me)
+	a, _, err := h.Acquire(ctx, procSpec(d, "", &WorkspaceSpec{Name: "w", Owner: "o"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runIn(t, mustWS(t, a, "w"), `mkdir -p build/out deep/a/b src .git/refs/tags; echo x > src/x.go; echo scratch > "$TMPDIR/t"`)
+	b, rep, err := h.MoveWorkspace(ctx, WorkspaceRef{Box: a.ID(), Workspace: "w"}, procSpec(d, "", nil), MoveOptions{Release: ReleaseOptions{Discard: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release(ctx, b.ID(), ReleaseOptions{Discard: true})
+	out := runIn(t, mustWS(t, b, "w"), `for d in build/out deep/a/b src .git/refs/tags; do test -d $d && echo has $d; done; cat src/x.go; test -e "$TMPDIR/t" && echo HAS-TMP; true`)
+	if out != "has build/out\nhas deep/a/b\nhas src\nx\n" {
+		t.Errorf("in B: %q", out)
+	}
+	if len(rep.Trees) != 1 || rep.Trees[0].Entries != 3 {
+		t.Errorf("trees %+v: want 3 entries (src/x.go, build/out, deep/a/b)", rep.Trees)
+	}
+	if len(rep.Refused) != 1 || rep.Refused[0].Path != ".git/refs/tags" {
+		t.Errorf("refused %+v, want the box-written empty .git/refs/tags", rep.Refused)
+	}
 }
