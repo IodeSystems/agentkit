@@ -2444,6 +2444,5 @@ profilelayer.go, host.go, trust/{types,sign,agent,authority}.go. Consumer doc: d
 - **Not in it.** Decision.Err and the Pending answer do not cross a link: a RemoteHost caller of UpdateProfile gets
   the ErrDenied text, not a *GrantDeniedError (and Resubmitting is in-process ctx). The broker (Carl's (c)), the
   nested isolation-provider-trust module, and moving a workspace into a new box are their own items. The default
-  InstallSteps rows say `sudo apt install …` without `-y`: under `trust exec` (stdin /dev/null) apt asks and aborts
-  when it has something to install; a host lifts its own static table (`LiftOptions.Steps`) until the table rows
-  are non-interactive. The timers are not stopped at release (they find the box gone).
+  InstallSteps rows are `sudo apt-get install -y …` (they said `sudo apt install` without `-y`, which asks and
+  aborts under `trust exec`, stdin /dev/null). The timers are not stopped at release (they find the box gone).
