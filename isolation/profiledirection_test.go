@@ -192,9 +192,9 @@ func wants(t *testing.T, pa *profileApplied) *sysResolved {
 }
 
 // applyDelta is cur after the delta, resolved; and whether it loosens.
-func applyDelta(t *testing.T, cur SyscallPolicy, layers []SyscallLayer) (*sysResolved, bool) {
+func applyDelta(t *testing.T, cur SyscallPolicy, u SyscallUpdate) (*sysResolved, bool) {
 	t.Helper()
-	next, loosens, err := SyscallUpdate{Layers: layers}.apply(&cur)
+	next, loosens, err := u.apply(&cur)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +245,7 @@ func TestAnExpiredGrantsArgumentRulesAreUndone(t *testing.T) {
 	}
 	// And a tighten-only delta never loosens a rule.
 	delta, err = syscallDelta(running(t, plain), wants(t, carve), true)
-	if err != nil || len(delta) != 0 {
+	if err != nil || !delta.empty() {
 		t.Errorf("a tighten-only delta toward a looser rule: %+v %v", delta, err)
 	}
 }

@@ -645,7 +645,7 @@ func TestAProfiledGPUProfilingBoxsOwnPerfLayerIsNotUndoneAtEachExec(t *testing.T
 		t.Fatal(err)
 	}
 	delta, err := syscallDelta(*running, want, true)
-	if err != nil || len(delta) != 0 {
+	if err != nil || !delta.empty() {
 		t.Errorf("the exec-time delta re-denies what the host's own layer allows: %+v %v", delta, err)
 	}
 }
