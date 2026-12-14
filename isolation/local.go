@@ -283,16 +283,37 @@ func (s *LocalScope) MCP(ctx context.Context, name string) (MCPConn, error) {
 	cmd := commandAt(bin, m.Command)
 	cmd.Env, cmd.Dir = env, dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	// Through the box's filter, like every exec (secreview-3 C2): a stdio
+	// server is code the box runs, and one started around the trampoline
+	// ran unfiltered in a box claiming proc.syscalls. Its denials are the
+	// box's record's, under the exec id "mcp:<name>", recorded when the
+	// server ends (its listener does) or at the box's release.
+	sx, err := s.exec.sys.prepare("mcp:"+name, cmd, ExecSpec{}, s.exec.recordSys)
+	if err != nil {
+		return MCPConn{}, fmt.Errorf("isolation: start MCP server %q: %w", name, err)
+	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
+		sx.abort()
 		return MCPConn{}, err
 	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
+		sx.abort()
 		return MCPConn{}, err
 	}
 	if err := cmd.Start(); err != nil {
+		sx.abort()
 		return MCPConn{}, fmt.Errorf("isolation: start MCP server %q: %w", name, err)
+	}
+	if sx != nil {
+		if err := sx.started(); err != nil {
+			// Refused its filter: it must not run unfiltered.
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return MCPConn{}, fmt.Errorf("isolation: start MCP server %q: %w", name, err)
+		}
 	}
 	return MCPConn{Stdio: &procRWC{cmd: cmd, in: in, out: out}}, nil
 }

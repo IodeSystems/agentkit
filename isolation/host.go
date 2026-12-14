@@ -567,8 +567,9 @@ type localBox struct {
 	mem         BoxMemory
 	diskScratch string
 	// sys is the box's system-call filter at the host (seccomphost.go);
-	// nil: none.
-	sys atomic.Pointer[hostSys]
+	// nil: none. sysMu holds one UpdateSyscalls at a time, read to store.
+	sys   atomic.Pointer[hostSys]
+	sysMu sync.Mutex
 	// gpus is the cards the box holds (gpu.go).
 	gpus []GPUHold
 	// limits is the box's limits after a SetLimits (nil: spec.Limits),

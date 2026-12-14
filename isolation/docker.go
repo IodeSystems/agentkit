@@ -92,6 +92,8 @@ import (
 const (
 	// dockerAgentInBox is where the box agent is bound in every container.
 	dockerAgentInBox = "/.isolation/box-agent"
+	// dockerAgentDir is its directory: a read-only tmpfs (dockerBinds).
+	dockerAgentDir = "/.isolation"
 
 	// The labels on every container this driver runs: the instance that
 	// ran it, the box it belongs to, the instance's lock file (the
@@ -949,7 +951,14 @@ func dockerLimitArgs(l Limits) []string {
 // orderedBinds (bwrap's: the Tree, its git binds, Mounts, by depth), then
 // Hide as tmpfs over them. It is every host path the box sees.
 func dockerBinds(spec Spec, agent string) []string {
-	a := []string{"--mount", "type=bind,src=" + agent + ",dst=" + dockerAgentInBox + ",readonly"}
+	// The agent's directory is a read-only tmpfs of its own and the agent a
+	// read-only bind in it. The box is uid 0 on a writable root: with the
+	// file's bind alone it renamed /.isolation aside (no capability needed
+	// on a directory it owns) and planted a binary at the agent's path
+	// (secreview-3 C1). A mount point cannot be renamed (EBUSY), and the
+	// box has no CAP_SYS_ADMIN to unmount either.
+	a := []string{"--mount", "type=tmpfs,dst=" + dockerAgentDir + ",readonly",
+		"--mount", "type=bind,src=" + agent + ",dst=" + dockerAgentInBox + ",readonly"}
 	ob := orderedBinds(spec)
 	for i := 0; i+2 < len(ob); i += 3 {
 		m := "type=bind,src=" + ob[i+1] + ",dst=" + ob[i+2]

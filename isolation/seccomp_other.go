@@ -37,6 +37,7 @@ type seccompNotif struct {
 	Args  [6]uint64
 }
 
+func sysOpenSelf() (*os.File, error)                           { return nil, errNoSeccomp }
 func sysSocketpair() (int, *os.File, error)                    { return -1, nil, errNoSeccomp }
 func sysSendProgram(int, []bpfInsn, bool) error                { return errNoSeccomp }
 func sysRecvListener(int, time.Duration) (int, error)          { return -1, errNoSeccomp }

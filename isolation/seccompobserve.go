@@ -43,6 +43,10 @@ type sysSeen struct {
 	arg   int
 	mask  uint64
 	count int
+	// errno is what enforce returned for it (SyscallEvent.WouldErrno): the
+	// reason a reader can weigh, "io_uring_setup (ENOSYS)" being a call
+	// most callers fall back from. The highest seen, for determinism.
+	errno int
 }
 
 // ProposeSyscalls proposes observed plus a layer allowing every call the
@@ -81,6 +85,7 @@ func ProposeSyscalls(current, observed SyscallPolicy, arch string, runs [][]Sysc
 				n = 1
 			}
 			s.count += n
+			s.errno = max(s.errno, ev.WouldErrno)
 			byName[ev.Syscall] += n
 		}
 	}
@@ -97,7 +102,11 @@ func ProposeSyscalls(current, observed SyscallPolicy, arch string, runs [][]Sysc
 		if s.mask != 0 {
 			what += "(" + ruleMask(s.flag, s.mask) + ")"
 		}
-		why = append(why, fmt.Sprintf("%s x%d", what, s.count))
+		w := fmt.Sprintf("%s x%d", what, s.count)
+		if s.errno != 0 {
+			w += " (enforce: " + errnoName(s.errno) + ")"
+		}
+		why = append(why, w)
 		if s.mask != 0 {
 			// A rule decided: its override to allow, the call's base kept.
 			b := r.names[s.name]

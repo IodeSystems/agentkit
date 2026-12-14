@@ -425,6 +425,11 @@ func profileArgv(pa *profileApplied, spec ExecSpec) error {
 // filter allows that the profile resolved now denies is denied again by
 // a tightening update, before the exec it precedes starts.
 func (b *localBox) expireSyscallGrants(ctx context.Context, pa *profileApplied) error {
+	// The read, the delta and the update under the box's one syscall lock
+	// (UpdateSyscalls): a delta from a policy another update replaced
+	// meanwhile is a delta from the wrong policy.
+	b.sysMu.Lock()
+	defer b.sysMu.Unlock()
 	hs := b.sys.Load()
 	if hs == nil {
 		return nil
@@ -443,7 +448,7 @@ func (b *localBox) expireSyscallGrants(ctx context.Context, pa *profileApplied) 
 	for i := range delta {
 		delta[i].Reason = "a grant expired: " + delta[i].Reason
 	}
-	return b.h.UpdateSyscalls(WithIdentity(ctx, Identity{ID: b.owner, Owner: true}), b.id, SyscallUpdate{Layers: delta})
+	return b.h.updateSyscallsLocked(WithIdentity(ctx, Identity{ID: b.owner, Owner: true}), b, SyscallUpdate{Layers: delta})
 }
 
 // runsSyscalls is the filter a box with pa's spec runs: the composed one
@@ -660,6 +665,13 @@ func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpda
 	if len(u.Layers) == 0 {
 		return errors.New("isolation: a profile update needs layers")
 	}
+	// The box's syscall lock (UpdateSyscalls, secreview-3 M5) from the read
+	// of the profile to the store of the new one: two profile updates, or
+	// one and a syscall update, that read the same state would each store
+	// theirs on it and drop the other's; and a handover (which holds it)
+	// carries the box's filter and its profile as one state.
+	b.sysMu.Lock()
+	defer b.sysMu.Unlock()
 	old, err := b.profileOf()
 	if err != nil {
 		return err
@@ -725,7 +737,7 @@ func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpda
 			// UpdateSyscalls decides the op (OpSyscallsLoosen for a
 			// loosening), measures the new filter, and undoes it on a
 			// failure.
-			if err := h.UpdateSyscalls(ctx, b.id, SyscallUpdate{Layers: delta}); err != nil {
+			if err := h.updateSyscallsLocked(ctx, b, SyscallUpdate{Layers: delta}); err != nil {
 				return err
 			}
 			if slices.ContainsFunc(delta, func(l SyscallLayer) bool { return len(l.Override.Allow)+len(l.Add.Allow) > 0 }) {

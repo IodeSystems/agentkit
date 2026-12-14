@@ -7,7 +7,12 @@ package isolation
 // listener the box agent answers its denials on.
 //
 // The trampoline is the agent's own binary re-executed
-// (`<agent> seccomp-exec <bin> -- <argv...>`, boxagent.go): Go cannot run
+// (`<agent> seccomp-exec <bin> -- <argv...>`, boxagent.go) FROM THE
+// DESCRIPTOR the agent opened at its start (fd 4 in the child,
+// /proc/self/fd/4), never by path: the box can rename and replace any
+// path it can write, and a trampoline it planted would install nothing
+// (secreview-3 C1). The box cannot reach the agent's descriptors
+// (undumpable: boxagent.go). Go cannot run
 // code between fork and exec, and a filter can only be installed by the
 // process it binds. It reads the program from fd 3 (a SOCK_SEQPACKET pair
 // with the agent), locks its thread, sets PR_SET_NO_NEW_PRIVS, installs
@@ -132,7 +137,7 @@ type sockFprog struct {
 // trampoline. It never returns.
 func seccompExecMain(args []string) {
 	runtime.LockOSThread()
-	const link = 3
+	const link = sysLinkFd
 	fail := func(format string, a ...any) {
 		msg := fmt.Sprintf(format, a...)
 		_, _ = syscall.SendmsgN(link, []byte("E"+msg), nil, nil, 0)
@@ -154,6 +159,10 @@ func seccompExecMain(args []string) {
 		fail("%v", err)
 	}
 	syscall.CloseOnExec(link)
+	// The agent's executable (sysSelfFd), this binary: the command never
+	// gets it. It is still open for the execve itself, which is how a
+	// canary is run from it (sysSelfPath) and not from a path in the box.
+	syscall.CloseOnExec(sysSelfFd)
 	binp, err := syscall.BytePtrFromString(bin)
 	if err != nil {
 		fail("%v", err)
@@ -250,6 +259,13 @@ func seccompCanaryMain(args []string) {
 	_, _, e := syscall.RawSyscall6(uintptr(nr), uintptr(a0), 0, 0, 0, 0, 0)
 	fmt.Println(int(e))
 	os.Exit(0)
+}
+
+// sysOpenSelf opens the running executable: /proc/self/exe is the inode
+// this process was started from, not a path that may have moved since.
+// Close-on-exec: it reaches a child only through ExtraFiles.
+func sysOpenSelf() (*os.File, error) {
+	return os.Open("/proc/self/exe")
 }
 
 // sysSocketpair is the trampoline's link: the agent's end, and the end fd

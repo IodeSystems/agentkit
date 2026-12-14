@@ -511,7 +511,10 @@ func (e *execEngine) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 	if dir == "" {
 		dir = "/"
 	}
-	bin, reason := lookArgv0(spec.Argv[0], dir, env)
+	bin, reason := sysSelfPath, ""
+	if !spec.sysSelf {
+		bin, reason = lookArgv0(spec.Argv[0], dir, env)
+	}
 	if reason != "" {
 		removeSecretFiles(files)
 		p.finish(ExitStatus{Code: ExitBootstrap, Bootstrap: true, Reason: reason})
