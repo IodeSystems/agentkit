@@ -680,6 +680,23 @@ id, runs in its own goroutine, and its ctx ends with the connection; return
 `Manager.Notify(serverID, "notifications/roots/list_changed", nil)` tells the
 server the list changed. Works on stdio and HTTP.
 
+**Servers owned by another machine: `MCPConfig.Host`.** A server behind the corp
+VPN, or one whose OAuth flow needs a browser and a keychain, is reached and
+authenticated from the paired laptop while the engine runs elsewhere with no
+GUI. Name the owner in `MCPConfig.Host` and register it with
+`mgr.RegisterHost("laptop", host)` before `StartServer`. The manager then never
+spawns `Command` and never dials `URL` — it asks the host for a `HostConn`
+(raw JSON-RPC `Call`/`Notify`, no wire in sight) and speaks MCP over that,
+exactly as over stdio or HTTP. `URL` stays the server's address, as information
+for the host. An owner that is not registered, or that cannot reach the server,
+fails the start with an `*HostUnavailableError` (`errors.Is
+mcpmgr.ErrHostUnavailable`, the host's own error kept as the cause) and there is
+**no local fallback** — the decision is made before any transport is built, so
+there is no other address for a host-routed server. `secret_ref` with `Host` is
+refused: a rendered secret file is for a process this machine spawns. The seam
+is engine→host only, so a host-routed server pushes nothing and its 401 must be
+reported by the host. See `mcpmgr/host.go`.
+
 ## 10. Reliable typed extraction — `structured`
 
 The features compose. To get *guaranteed* typed data out of a model, the

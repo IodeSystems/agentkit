@@ -64,6 +64,26 @@ type MCPConfig struct {
 	URL     string            `json:"url,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
 
+	// Host names the paired host that OWNS this server: one that is only
+	// reachable or only authenticatable from another machine (corp VPN, an
+	// OAuth flow needing a browser). With Host set the server is
+	// host-routed — the manager registers the host with RegisterHost and the
+	// engine reaches the server through it, never locally: Command is not
+	// spawned and URL is not dialed, whatever they hold. URL stays the
+	// server's address, as information for the host. An unreachable owner
+	// fails the start with an *HostUnavailableError (errors.Is
+	// ErrHostUnavailable) rather than connecting some other way. See host.go.
+	//
+	// The seam is engine→host only. This side holds no connection to the
+	// server, so a host-routed server pushes nothing: its notifications and
+	// its server→client requests are dropped, and neither
+	// Manager.SetNotificationHandler nor Manager.SetRequestHandler reaches
+	// it. A 401 from such a server therefore has to be reported BY the host
+	// (Reach's error, or a notice the host publishes itself) — the engine
+	// cannot surface one off the wire, and OnUnauthorized above does not run
+	// for a host-routed server.
+	Host string `json:"host,omitempty"`
+
 	// Authorization, when set, is called before every HTTP request and its
 	// return value is sent as the Authorization header ("Bearer <token>"),
 	// replacing any in Headers; "" sends none. It is called often and from
@@ -177,6 +197,10 @@ type Manager struct {
 	onNotify func(Notification)
 	// onRequest answers server→client requests; see request.go.
 	onRequest RequestHandler
+	// hosts are the paired machines owning host-routed servers, by
+	// MCPConfig.Host name; see host.go. Nil is the common case: no server is
+	// host-routed unless its config says Host.
+	hosts map[string]Host
 }
 
 // Notification is one server→client message, flattened to what a consumer
@@ -412,21 +436,37 @@ func (m *Manager) spawn(ctx context.Context, cfg MCPConfig) (*MCPServer, error) 
 	args := cfg.Args
 	env := cfg.Env
 	var secretDir string
-	if cfg.SecretRef != "" {
-		var err error
-		args, env, secretDir, err = m.materializeSecret(ctx, cfg)
+	var t transport
+	var stdio *stdioClient
+
+	if cfg.Host != "" {
+		// Host-routed. Decided before any transport is built, so the local
+		// paths below are unreachable for this server rather than skipped by
+		// a condition a later change could drop: there is no fallback.
+		// A rendered secret file is for a process this machine spawns, and
+		// this server has none — the host resolves its own credentials.
+		if cfg.SecretRef != "" {
+			return nil, fmt.Errorf("mcp: %s sets secret_ref and host %q: a host-routed server has no local process; the host must resolve the secret itself", cfg.Name, cfg.Host)
+		}
+		conn, err := m.reachHost(ctx, cfg)
 		if err != nil {
 			return nil, err
 		}
-	}
-
-	var t transport
-	var stdio *stdioClient
-	if cfg.URL != "" {
-		t = newHTTPClient(cfg.URL, cfg.Headers, newAuthHooks(cfg.Authorization, cfg.OnUnauthorized))
+		t = &hostTransport{conn: conn}
 	} else {
-		stdio = newStdioClient(cfg.Command, env, args)
-		t = stdio
+		if cfg.SecretRef != "" {
+			var err error
+			args, env, secretDir, err = m.materializeSecret(ctx, cfg)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if cfg.URL != "" {
+			t = newHTTPClient(cfg.URL, cfg.Headers, newAuthHooks(cfg.Authorization, cfg.OnUnauthorized))
+		} else {
+			stdio = newStdioClient(cfg.Command, env, args)
+			t = stdio
+		}
 	}
 	mc := mcpClient{t}
 
