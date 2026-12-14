@@ -177,6 +177,12 @@ var reservedEnvPrefixes = []string{"LD_", "DYLD_", "BASH_", "LC_", "GLIBC_", "SU
 // ReservedEnvName reports whether name may not be a run's secret name
 // (see reservedEnvNames): it would set a variable that changes what the
 // run executes or overrides exec's own environment.
+//
+// A secret a tool reads under a reserved name (a Bundler credential,
+// BUNDLE_GEMS__EXAMPLE__COM; anything under LD_ or BASH_) is still
+// usable: give the secret a neutral name and let the script export it,
+// `export BUNDLE_GEMS__EXAMPLE__COM="$GEMS_TOKEN"`. The export is then in
+// the text the person approves, not a name chosen at claim time.
 func ReservedEnvName(name string) bool {
 	if reservedEnvNames[name] {
 		return true
@@ -216,7 +222,7 @@ func CheckRunFields(script, host, runAs string, args, secrets []string) error {
 			return fmt.Errorf("secret %q: an environment variable name (A-Z, 0-9, _), once each", s)
 		}
 		if ReservedEnvName(s) {
-			return fmt.Errorf("secret %q: a reserved environment variable (a loader, shell or interpreter setting, or one trust exec sets): rename the secret", s)
+			return fmt.Errorf("secret %q: a reserved environment variable (a loader, shell or interpreter setting, or one trust exec sets): give the secret a neutral name and have the script export it under %q", s, s)
 		}
 		seen[s] = true
 	}

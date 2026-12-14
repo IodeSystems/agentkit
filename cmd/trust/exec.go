@@ -484,7 +484,7 @@ func cleanEnv(u *user.User, id string, secrets map[string]string) []string {
 func secretNamesOK(secrets map[string]string) error {
 	for n := range secrets {
 		if !trust.SecretNameRE.MatchString(n) || trust.ReservedEnvName(n) {
-			return fmt.Errorf("secret %q: a reserved environment variable name: exec does not set it", n)
+			return fmt.Errorf("secret %q: a reserved environment variable name: exec does not set it (give the secret a neutral name and have the script export it)", n)
 		}
 	}
 	return nil
