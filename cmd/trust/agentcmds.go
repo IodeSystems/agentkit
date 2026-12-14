@@ -142,7 +142,7 @@ func enrollCmd() *command {
 			var wait, replace bool
 			o.flags(fs)
 			o.envFlag(fs)
-			fs.StringVar(&product, "product", "", "signing products are reserved: refused when set")
+			fs.StringVar(&product, "product", "", "not served here: product keys are trust-sign's (trust/minisign); refused when set")
 			fs.StringVar(&name, "name", "", "the host name to enroll as (default this machine's)")
 			fs.Var(&names, "also", "another name it answers to (repeat)")
 			fs.BoolVar(&wait, "wait", false, "wait until the enrollment is decided")
@@ -152,7 +152,7 @@ func enrollCmd() *command {
 					return err
 				}
 				if product != "" {
-					return errors.New("--product: signing products are reserved, not served yet")
+					return errors.New("--product: a product's key is not enrolled by a host: products are trust-sign's (github.com/iodesystems/agentkit/trust/minisign/cmd/trust-sign)")
 				}
 				if name == "" {
 					hn, err := os.Hostname()
@@ -187,7 +187,7 @@ func enrollCmd() *command {
 }
 
 func signCmd() *command {
-	return &command{name: "sign", short: "reserved: minisign signatures are not served by this trust yet",
+	return &command{name: "sign", short: "not in this binary: use trust-sign request (trust/minisign/cmd/trust-sign)",
 		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
 			var o linkOpts
 			var co ctxOpts
@@ -202,9 +202,12 @@ func signCmd() *command {
 			fs.DurationVar(&timeout, "timeout", 30*time.Minute, "how long to wait for the signature")
 			co.flags(fs)
 			return func([]string) error {
-				// KindSign is defined and reserved (trust/types.go): a
-				// per-product key, never trust's, through a Signers hook.
-				return errors.New("sign: signing requests are reserved (KindSign) and not served yet; use iodesystems/trust's sign")
+				// KindSign is served (trust/productsign.go), but asking
+				// needs the file's BLAKE2b-512, which is not in the
+				// standard library: this module takes no dependency, so the
+				// requester is trust-sign, in the nested module
+				// trust/minisign (its `request` takes these flags).
+				return errors.New("sign: this binary cannot hash for minisign (BLAKE2b is outside the standard library); use trust-sign request, from github.com/iodesystems/agentkit/trust/minisign/cmd/trust-sign")
 			}
 		}}
 }

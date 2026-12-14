@@ -137,6 +137,7 @@ const (
 	mSecretAsk     = "secret.ask"
 	mPermitAsk     = "permit.ask"
 	mGrantAsk      = "grant.ask"
+	mSignAsk       = "sign.ask"
 	mRunRequest    = "run.request"
 	mRequestStatus = "request.status"
 	mRequestWait   = "request.wait"

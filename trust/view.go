@@ -74,6 +74,8 @@ type View struct {
 	// Enroll is an enrollment's or replacement's host, its names first
 	// and prominent: each is a name it will claim runs for.
 	Enroll *EnrollView `json:"enroll,omitempty"`
+	// Sign is a sign request's artifact and key: what the person signs.
+	Sign *SignView `json:"sign,omitempty"`
 	// Warnings is Explain: where the requester's claims disagree with
 	// what is authenticated.
 	Warnings []string `json:"warnings,omitempty"`
@@ -91,6 +93,19 @@ type EnrollView struct {
 	Names       []string `json:"names"` // every name it will answer to
 	Fingerprint string   `json:"fingerprint"`
 	Previous    string   `json:"previous,omitempty"` // a replacement: the key it replaces
+}
+
+// SignView is a sign request as a page shows it: the product, version,
+// file, hash and trusted comment, the key that signs, and whether the
+// approval signed it yet.
+type SignView struct {
+	Product string `json:"product"`
+	Version string `json:"version"`
+	File    string `json:"file,omitempty"`
+	Prehash string `json:"prehash"` // BLAKE2b-512, hex
+	Comment string `json:"comment"`
+	KeyID   string `json:"key_id"`
+	Signed  bool   `json:"signed"`
 }
 
 // unusual counts characters in a script that are not printable ASCII, tab
@@ -142,6 +157,11 @@ func ViewOf(r Request, url string) View {
 	if r.Enroll != nil {
 		v.Enroll = &EnrollView{Name: r.Enroll.Name, Names: append([]string{r.Enroll.Name}, r.Enroll.Names...),
 			Fingerprint: r.Enroll.Fingerprint(), Previous: r.Enroll.Previous}
+	}
+	if r.Sign != nil {
+		s := r.Sign
+		v.Sign = &SignView{Product: s.Product, Version: s.Version, File: s.File, Prehash: s.Prehash, Comment: s.Comment,
+			KeyID: s.KeyID, Signed: len(s.Signature) > 0}
 	}
 	v.Warnings = Explain(r)
 	return v

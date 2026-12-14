@@ -38,6 +38,9 @@ type PolicyRule struct {
 	Path    string `json:"path,omitempty"`
 	RunHost string `json:"run_host,omitempty"`
 	RunAs   string `json:"run_as,omitempty"`
+	// Product matches a sign request's product (refuse rules only: a
+	// standing rule never signs).
+	Product string `json:"product,omitempty"`
 	Reason  string `json:"reason,omitempty"`
 }
 
@@ -70,6 +73,9 @@ func LoadPolicy(path string) (*PolicyFile, error) {
 		if r.Kind == KindEnroll || r.Kind == KindReplace || r.Kind == "" {
 			return nil, fmt.Errorf("trust: policy %s: a standing rule needs a kind, and enrollment is never standing", path)
 		}
+		if r.Kind == KindSign {
+			return nil, fmt.Errorf("trust: policy %s: a product signature is never standing: each one reaches a person", path)
+		}
 	}
 	return p, nil
 }
@@ -98,14 +104,19 @@ func (rule PolicyRule) match(r Request) bool {
 	if run == nil {
 		run = &RunSpec{}
 	}
+	product := ""
+	if r.Sign != nil {
+		product = r.Sign.Product
+	}
 	return (rule.Kind == "" || rule.Kind == r.Kind) && globMatch(rule.Host, hostName(r.Requester)) && globMatch(rule.Box, r.Ctx.Box) &&
 		globMatch(rule.For, r.Ctx.For) && globMatch(rule.Ref, r.Ref) && globMatch(rule.Aud, r.Aud) &&
-		globMatch(rule.Method, r.Method) && globMatch(rule.Path, r.Path) && globMatch(rule.RunHost, run.Host) && globMatch(rule.RunAs, run.RunAs)
+		globMatch(rule.Method, r.Method) && globMatch(rule.Path, r.Path) && globMatch(rule.RunHost, run.Host) && globMatch(rule.RunAs, run.RunAs) &&
+		globMatch(rule.Product, product)
 }
 
 // Standing approves a request a standing rule matches.
 func (p *PolicyFile) Standing(_ context.Context, r Request) (Decision, bool) {
-	if r.Kind == KindEnroll || r.Kind == KindReplace {
+	if r.Kind == KindEnroll || r.Kind == KindReplace || r.Kind == KindSign {
 		return Decision{}, false
 	}
 	for _, rule := range p.StandingRules {

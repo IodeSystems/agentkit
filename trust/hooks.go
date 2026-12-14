@@ -59,6 +59,10 @@ type Hooks struct {
 	// (Secrets refuses everything) answers true and still serves claims
 	// over the link.
 	RunSecretsOutOfBand func(ctx context.Context, r Request, name string) bool
+	// Signers holds the product signing keys (productsign.go). Optional:
+	// nil, every sign ask is refused (ErrForbidden), never half-served.
+	// The nested module trust/minisign implements it.
+	Signers ProductSigners
 }
 
 // The waiting limits (WaitingLimiter, OverallWaitingLimiter) read the
@@ -288,6 +292,10 @@ type Event struct {
 	By        string    `json:"by,omitempty"` // the embedder vouches for it; recorded, not verified
 	// Vouched is the run's "vouched: <how>" marker once a vouched claim
 	// (ClaimRunVouched) took it: whose word the claimer rests on.
-	Vouched string    `json:"vouched,omitempty"`
+	Vouched string `json:"vouched,omitempty"`
+	// Product, Version and Prehash are a sign request's artifact.
+	Product string    `json:"product,omitempty"`
+	Version string    `json:"version,omitempty"`
+	Prehash string    `json:"prehash,omitempty"`
 	Time    time.Time `json:"time"`
 }

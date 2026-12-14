@@ -87,7 +87,7 @@ func TestTheExitCodesAreTrusts(t *testing.T) {
 		t.Errorf("an unknown command: %d", code)
 	}
 	if code := runCLI([]string{"trust", "sign", "-comment", "x", "f"}, strings.NewReader(""), &out, &errb); code != 1 {
-		t.Errorf("sign (reserved) exits 1 as trust's sign did on an error: %d", code)
+		t.Errorf("sign (in trust-sign, not here) exits 1 as trust's sign did on an error: %d", code)
 	}
 }
 

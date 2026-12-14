@@ -342,8 +342,9 @@ func TestATokenRequesterIsShownAsAProposerKeyedApartAndCannotClaimARun(t *testin
 	}
 }
 
-// #12: reserved, so a request of it is refused, not half-served.
-func TestASigningRequestIsReservedAndRefused(t *testing.T) {
+// #12: a sign request with no artifact (not filed by AskSign) is
+// refused, not half-served.
+func TestASigningRequestWithNoArtifactIsRefused(t *testing.T) {
 	w := newWorld(t)
 	if _, err := w.a.open(t.Context(), HostRequester(w.h), Request{Kind: KindSign}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)

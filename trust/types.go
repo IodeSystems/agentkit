@@ -34,6 +34,9 @@ type Trust interface {
 	Lift(ctx context.Context, q LiftAsk) (LiftResult, error)
 	// Grant is a trusted lift: a profile delta, possibly narrowed.
 	Grant(ctx context.Context, q GrantAsk) (Grant, error)
+	// Sign is a product signature over an artifact named by its hash
+	// (productsign.go), made by the product's key when a person approves.
+	Sign(ctx context.Context, q SignAsk) (ProductSignature, error)
 }
 
 // Context is the asker's account of the ask. Hosts is authenticated only
@@ -216,18 +219,11 @@ const (
 	KindGrant   Kind = "grant"
 	KindEnroll  Kind = "enroll"  // a new host key
 	KindReplace Kind = "replace" // a new key (or names) for an enrolled host name: shown loudly
-	// KindSign is RESERVED: a signing request (product, file sha256,
-	// comment), iodesystems/trust's minisign signatures. Defined so the
-	// kinds are one list; nothing in this package files or decides one
-	// yet (open refuses it). Its planned shape (docs/trust.md):
-	//   - signed by a PER-PRODUCT key, never the trust key, which signs
-	//     grants and permits only;
-	//   - a Signers.For(product) hook, where a split-key product's signer
-	//     is a two-round session the person's device takes part in: an
-	//     interactive signer, not a plain crypto.Signer;
-	//   - per-product rules for what a comment may say;
-	//   - the minisign format, which needs BLAKE2b-512 (not in the stdlib:
-	//     about 200 lines of our own, later).
+	// KindSign is a product signature (productsign.go): an artifact named
+	// by its BLAKE2b-512, signed on approval by the PRODUCT's key (never
+	// trust's, which signs grants and permits only) through
+	// Hooks.Signers. The format lives in the nested module
+	// trust/minisign, since BLAKE2b is not in the standard library.
 	KindSign Kind = "sign"
 )
 
@@ -320,6 +316,9 @@ type Request struct {
 	Expiry time.Duration `json:"expiry,omitempty"`
 	// enroll / replace: the record to Put on approval
 	Enroll *HostRecord `json:"enroll,omitempty"`
+	// sign: the artifact, the comment, the key, and (once approved) the
+	// signature
+	Sign *SignSpec `json:"sign,omitempty"`
 
 	Decision *Decision `json:"decision,omitempty"`
 	Decided  time.Time `json:"decided,omitzero"`
@@ -655,6 +654,14 @@ func Explain(r Request) []string {
 	if r.Kind == KindReplace && r.Enroll != nil {
 		out = append(out, fmt.Sprintf("REPLACEMENT: %s's key %s replaces %s; it answers to %s", r.Enroll.Name, r.Enroll.Fingerprint(),
 			r.Enroll.Previous, strings.Join(append([]string{r.Enroll.Name}, r.Enroll.Names...), ", ")))
+	}
+	if r.Kind == KindSign && r.Sign != nil {
+		s := r.Sign
+		file := ""
+		if s.File != "" {
+			file = " (" + s.File + ")"
+		}
+		out = append(out, fmt.Sprintf("SIGN %s %s%s with product key %s: BLAKE2b-512 %s, trusted comment %q", s.Product, s.Version, file, s.KeyID, s.Prehash, s.Comment))
 	}
 	if r.Kind == KindEnroll && r.Enroll != nil {
 		out = append(out, fmt.Sprintf("ENROLL %s, key %s: it will answer to %s, and claim runs for each", r.Enroll.Name, r.Enroll.Fingerprint(),

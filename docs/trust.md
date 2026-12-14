@@ -20,6 +20,7 @@ type Trust interface {
     Permit(ctx, PermitAsk) (Permit, error)
     Lift(ctx, LiftAsk) (LiftResult, error)
     Grant(ctx, GrantAsk) (Grant, error)
+    Sign(ctx, SignAsk) (ProductSignature, error) // product signing, below
 }
 ```
 
@@ -117,10 +118,59 @@ running, and finished once (run). The rules (lessons from trust):
   is no longer current, is refused. A name or alias held by another host is
   refused; a change to a host's names is a REPLACEMENT, shown as one.
 
-`KindSign` (minisign signatures) is defined and **reserved**: refused today.
-Its planned shape: a per-product key, never trust's; a `Signers.For(product)`
-hook that may be an interactive two-round session (a split key); per-product
-comment rules; BLAKE2b-512 for minisign (~200 lines, not in the stdlib).
+## Product signing (`KindSign`)
+
+A requester (a release job, a build box) asks for a signature over an
+artifact; a person approves; the approval signs it with the PRODUCT's key,
+never trust's. `Trust.Sign(ctx, SignAsk)` (and `Authority.AskSign`, the
+`sign.ask` link method):
+
+```go
+type SignAsk struct {
+    Product, Version, File string // "dun", "v0.50.0", "dun-linux-amd64" (shown)
+    Prehash string                // the file's BLAKE2b-512, 128 lowercase hex
+    Comment string                // the trusted comment: signed, printed by verifiers
+    Reason, ResubmitOf string
+    Ctx Context
+}
+// -> ProductSignature{Request, Product, Version, File, Prehash, Comment, KeyID, Signature}
+```
+
+- **The artifact is named by its hash.** The file never travels: a
+  prehashed minisign signature signs exactly its BLAKE2b-512.
+- **The key is behind a hook.** `Hooks.Signers` (`ProductSigners`:
+  `Check` at the ask, `SignProduct(spec, prehash)` at approval) holds the
+  product keys, in the process that holds the Authority: a key file, a
+  vault, a split key. The box that asks never holds one. Nil: every sign
+  ask is `ErrForbidden`. `Agent.Signers` is the same for the local agent.
+- **The person sees what they sign**: product, version, file, hash, the
+  trusted comment, and the key ID (`View.Sign`, and an `Explain` line
+  "SIGN dun v0.50.0 ... with product key ID: BLAKE2b-512 ..., trusted
+  comment ...").
+- **Refused unasked**: a malformed ask (product `^[a-z0-9][a-z0-9-]{0,39}$`,
+  a one-line version and file name with no slash, a comment of one line,
+  tabs allowed, at most 1024 bytes), a product with no key, or a comment
+  the product's rules do not allow (`Check`'s error, as `*Denied`). A
+  policy refuse rule can match `product`.
+- **Never standing, never narrowed.** A signature outlives every request
+  here, so each one reaches a person (a policy file's standing `sign` rule
+  is refused at load); there is nothing to narrow.
+- **Approval signs.** `SignProduct` runs inside `Decide`, outside the
+  Store's lock (it may wait on the person: a split key's second round).
+  `Check` runs again first: a key rotated since the ask is `ErrConflict`
+  naming both IDs, not used. A signer that fails leaves the request
+  pending. The signature is kept on the request (it is public) and
+  claimed once, within the claim window.
+- **The format is a nested module.** BLAKE2b and scrypt are not in the
+  standard library, and this module takes no dependency, so minisign
+  lives in `github.com/iodesystems/agentkit/trust/minisign` (its own
+  go.mod, golang.org/x/crypto): the key and signature files, `Products`
+  (a `ProductSigners` with per-product comment rules: whole-comment
+  regexps, default "begins with the product's name and a space"),
+  `VerifyProductSignature`, and the `trust-sign` command (keygen, sign,
+  verify, hash, request). `cmd/trust`'s `sign` points there; `trust
+  serve` sets no Signers, so an agent that signs is an embedder's
+  `trust.Agent{Signers: ...}`.
 
 ## Signing
 
@@ -405,7 +455,7 @@ trust request run ... | status ID | wait ID [--approved]
 trust exec ID | exec --init     on the target, as root
 trust verify --permit H --aud A --method M --path P | --grant B64 --signature B64
                                 (offline: single use is the service's to check)
-trust sign ...                  reserved: refuses
+trust sign ...                  not here: trust-sign request (trust/minisign)
 ```
 
 Where the link comes from. Every command takes the link and its pins from

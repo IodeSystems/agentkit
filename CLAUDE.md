@@ -54,12 +54,18 @@ securelink/      Noise_IK_25519_AESGCM_SHA256 on the stdlib, wire-compatible wit
                  resumable Session (ResumeServer/ResumeClient), the static key behind
                  `Identity` (PublicKey/DH: a vault or HSM may hold it), Fingerprint,
                  and a stdlib WebSocket Conn (ws.go: WSDial/WSAccept). No internal deps.
-trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift/Grant)
+trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift/Grant/Sign)
                  in three tiers: NewAuthority(Hooks) embedded, the local Agent
                  (vault + passphrase/TOTP unlock, a SO_PEERCRED-gated unix socket),
                  Dial over securelink. Run grants and permits signed by Ed25519
                  (trust-vectors.json from iodesystems/trust's code), Resolver for
                  isolation's trust:// refs. stdlib + securelink only.
+trust/minisign/  NESTED MODULE (own go.mod; the one place x/crypto is allowed: blake2b +
+                 scrypt, Carl 2026-12-13): minisign key/signature files compatible with the
+                 reference tool (testdata made by minisign 0.12, committed), strict Verify,
+                 Products (a trust.ProductSigners: Hooks.Signers / Agent.Signers), and
+                 cmd/trust-sign. Requires the root via `replace => ../..`; the root never
+                 imports it. Test it from its own directory.
 secretmask/      THIN placeholder of the output masker (New/Extend/String/Stream);
                  the real package replaces it whole.
 cmd/trust/       the trust program: `trust exec` (iodesystems/trust's exec.go ported
@@ -82,7 +88,9 @@ plan/     living plan. plan.md = current state + active work + decisions;
 0. **The module has NO third-party dependencies.** `go.mod` declares a module
    path, a Go version and one `require`: openai-claude-api-shim, which is ours and
    standard-library only (Carl, 2026-11-01). Verify with `go list -m all` — two
-   lines. Adding a `require` is a decision, not a convenience: this library sits
+   lines. The one exception is a NESTED module with its own go.mod
+   (`trust/minisign`: golang.org/x/crypto, Carl 2026-12-13), which the root
+   never imports: an opt-in a host chooses by importing it. Adding a `require` is a decision, not a convenience: this library sits
    under a host's tree where every module it pulls in is one the host cannot
    refuse, and it runs a loop that executes tool calls. Reach for stdlib, or
    write the ~50 lines. (What that bought so far: mark3labs/mcp-go → `mcpmgr`'s
