@@ -46,8 +46,9 @@ by construction; the link tests run the same flows over unix and WSS.
 ## The link
 
 securelink (Noise_IK_25519_AESGCM_SHA256), both ends pinned. The client pins
-trust's X25519 key (and, when given, its Ed25519 signing key, which it
-checks against `trust.keys` after the handshake). The server knows peers by
+trust's X25519 key (and, when given, its Ed25519 signing keys with their
+scopes, `TrustKeys.Keys`, each of which it checks trust still holds through
+`trust.keys` after the handshake). The server knows peers by
 their static key through `Hosts`: an unknown key fails the handshake unless
 `AllowEnroll`, and then may only ask to enroll and follow that request.
 Every call looks the key up again, so a replaced key stops working on links
@@ -565,32 +566,19 @@ bounded by every pin of it, not by the server it was stolen from). So:
 
 ## Signing
 
-trust has two Ed25519 signing keys, and they are different keys
-(`NewAuthority` refuses one public key in both roles, `ErrInvalid`):
+The keys, their scopes and who checks them are "Keys and their scopes"
+above. What every signature has in common:
 
-- `Keys.Signer()` signs permits (`"trust permit v1\n"`) and profile grants
-  (`"trust profile v1\n"`, an approved GrantAsk: see isolation below). It
-  is server-held: a standing approval signs with it, with no person.
-  `Hooks.SigningPub` pins it; `Authority.SigningKey`, `KeysInfo.Ed25519`.
-- `Keys.ProposalSigner()` signs admissions (`"trust proposal v1\n"`, an
-  approved proposal: Proposals below). Optional: nil, `Signer()` signs them
-  (the local agent's choice). Non-nil, it is neither of the other two keys
-  (`NewAuthority` refuses it), and it may be EXTERNAL
-  (`ExternalProposalSigner`, `Authority.Admit`). `Authority.ProposalKey`,
-  `KeysInfo.Proposal`; a consumer pins it as `TrustKeys.Proposal`.
-- `Keys.GrantSigner()` signs run grants (`"trust grant v1\n"`): what
-  `trust exec` runs as root. Targets pin ONLY this key, as trust.pub.
-  `Hooks.GrantPub` pins it; `Authority.GrantKey`, `KeysInfo.Grant`, and
-  `trust pubkey` prints it (`trust identity` prints both, `grant` its
-  line). It may be EXTERNAL (below), so that whoever holds the server
-  cannot sign a root grant.
-
-Wrap each in `DomainSigner(k, DomainPermit, DomainProfile)` (add
-`DomainProposal` when it also signs admissions), `DomainSigner(k,
-DomainProposal)` and `DomainSigner(k, DomainGrant)`: a key so wrapped refuses any other
-message, and the authority checks each key is still the pinned one before
-every signature, naming both key IDs when it is not. A grant is canonical JSON; a parser re-encodes
-it and refuses one that does not reproduce byte for byte.
+- Each kind is signed under its own domain (`"trust grant v1\n"`,
+  `"trust permit v1\n"`, `"trust profile v1\n"`, `"trust proposal v1\n"`),
+  whatever the key's scope. Wrap a key in `DomainSigner(k, domains...)` for
+  the kinds its scope names (the vault does: `DomainSigner(run key,
+  DomainGrant)`, `DomainSigner(signing key, DomainPermit, DomainProfile,
+  DomainProposal)`): a key so wrapped refuses any other message.
+- The Authority fixes its key list at `NewAuthority`, and refuses a key
+  whose public half changed since, before it signs, naming both key IDs.
+- Every body is canonical JSON naming its key (`key`, v2); a parser
+  re-encodes it and refuses one that does not reproduce byte for byte.
 
 A permit's path is checked at issue and at the service (`NormalizePath`),
 and refused rather than cleaned: no dot or empty segment, no encoded `/`,
@@ -601,23 +589,27 @@ does not decode other escapes (the service compares the raw path) and
 says nothing about case: a router that matches paths case-insensitively
 must not grant by prefix.
 
-### The external run-grant signer
+### The external signer (runs and proposals)
 
 Carl's requirement (2026-12-13): **trust's server must not be able to
-grant root.** iodesystems/trust splits the run-grant key with FROST, as it
-does product keys: the server holds share 1, Carl's device share 2 behind
-a passkey tap, share 3 is a backup; the public key is an ordinary Ed25519
-key, so targets and `ParseRunGrant` do not change. agentkit's side
-(trust/grantsign.go), shaped like `Signed` for products:
+grant root.** iodesystems/trust splits a key with FROST, as it does product
+keys: the server holds share 1, Carl's device share 2 behind a passkey
+tap, share 3 is a backup; the public key is an ordinary Ed25519 key, pinned
+like any other. With scopes, that is the key a target pins for what the
+server's own keys may not sign (a root run, say). agentkit's side
+(trust/grantsign.go, trust/keys.go), shaped like `Signed` for products:
 
-- **The key.** `Keys.GrantSigner()` returns `trust.ExternalGrantSigner(pub)`:
-  only the public key; its `Sign` answers `ErrGrantExternal`, and it says
-  so (`GrantExternal() bool`, which `DomainSigner` passes through; a signer
-  of the embedder's own that answers `ErrGrantExternal` should have it too).
-- **The bytes exist before the approval.** `Authority.GrantBytes(ctx, id,
-  d Decision) ([]byte, error)` is the canonical `RunGrant` approving run
-  `id` with `d` would sign: id, script_sha256, host, run_as, args, secrets,
-  not_before, not_after, nonce. The window start and the nonce are fixed
+- **The key.** A `SigningKey` whose `Signer` is `trust.ExternalSigner(pub)`:
+  only the public key; its `Sign` answers `ErrExternal`, and it says so
+  (`External() bool`, which `DomainSigner` passes through; a signer of the
+  embedder's own that answers `ErrExternal` must have it too). trust uses
+  it only when no server-held key covers the object.
+- **The bytes exist before the approval.** `Authority.Draft(ctx, id, d
+  Decision) (Draft, error)` is, for a run, the canonical `RunGrant`
+  approving `id` with `d` would sign (`Draft{Kind, Key, Domain, Canon}`:
+  v, kind, key, id, script_sha256, host, run_as, args, secrets,
+  not_before, not_after, nonce; `Key` the covering key's id, which the
+  canon names too). For a proposal it is the canon fixed at the ask. The window start and the nonce are fixed
   on the request at the FIRST call (`Request.GrantFrom`, `GrantNonce`), not
   at filing: a request waits up to `PendingTTL` (30m) for a person and a
   grant's window is `GrantTTL` (10m), so a window fixed at filing would have
@@ -634,57 +626,60 @@ key, so targets and `ParseRunGrant` do not change. agentkit's side
   its ask `GrantTTL` at filing; `View.Asked`): the approver may shorten
   the grant's window. The canon is a pure function of the request, the
   stored window start and nonce, and the Decision's narrowing, so a
-  narrowed Decision has its own bytes: the page calls `GrantBytes` with
-  the narrowed Decision, the device signs those, and `Granted` with the
+  narrowed Decision has its own bytes: the page calls `Draft` with the
+  narrowed Decision, the device signs those, and `ApproveSigned` with the
   same narrowed Decision accepts them (another Decision's bytes are
-  `ErrGrantStale`). Every draft of one request carries the same grant id,
-  so however many a device signs, exec's used record runs one at most.
-- **The approval.** `Authority.Granted(ctx, id, d Decision, canon, sig
-  []byte) error`: d must be an Approve. Before anything is recorded,
-  `canon` must be exactly this request's grant for `d` with its window
-  still open (else `ErrGrantStale`: fetch `GrantBytes` again), and `sig`
-  must verify, stdlib Ed25519 over `DomainGrant‖canon` (what
-  `SignRunGrant` signs), with the GrantSigner's public key and
-  `Hooks.GrantPub` when set (else `ErrBadSignature`; a 64-byte signature
-  only). Then it is `Decide`'s approval exactly: By and Reason checks,
-  `Fresh` when the policy needs it, decide-once (a second is
-  `ErrConflict`), the deadline, expiry settled inside, and the approval
-  and the grant (`GrantCanon`, `GrantSig`, `GrantExpires` = not_after)
-  stored in ONE CAS `Store.Update`. Any refusal leaves the request
-  pending. `Granted` works for any grant key, external or not.
-- **Decide.** `Decide(Approve)` on a run under an external grant key is
-  refused with `ErrGrantExternal` (its message names `Granted`), and the
-  request stays pending. Deny and Resubmit still go through `Decide`. A
-  standing approval of a run is not taken under an external key (the run
-  waits for a person, as no standing policy signs a product); a standing
-  Deny still applies. With a whole grant key, `Decide` signs the drafted
-  bytes (`GrantBytes`'s, if one was shown, so the person approves what
-  they saw), or drafts them at the approval.
-- **On the wire.** The local agent's socket serves `run.grant_bytes`
-  (`GrantBytesParams{ID, Narrowed}` -> `GrantBytesResult{Grant}`) and
-  `run.granted` (`GrantedParams{ID, Reason, Narrowed, Grant, Signature,
-  Code}`), owner only, beside `sign.signed`; error kinds `grant_external`
-  and `grant_stale` (409), `bad_signature` (400).
+  `ErrDraftStale`). A narrowed ttl is part of what a key's `max_ttl`
+  covers, so a narrowing can also bring a run under a narrower key. Every
+  draft of one request carries the same grant id, so however many a
+  device signs, exec's used record runs one at most.
+- **The approval.** `Authority.ApproveSigned(ctx, id, d Decision, canon,
+  sig []byte) error`, for a run or a proposal: d must be an Approve.
+  Before anything is recorded, `canon` must be exactly this request's
+  draft for `d` (a run's with its window still open) (else
+  `ErrDraftStale`: fetch `Draft` again), and `sig` must verify through
+  `Authority.Pins`: stdlib Ed25519 over `Domain‖canon` by the key the canon
+  names, that key one of trust's, and the object within its scope (the
+  check a target runs; else `ErrBadSignature`; a 64-byte signature only).
+  Then it is `Decide`'s approval exactly: By and Reason checks, `Fresh`
+  when the policy needs it, decide-once (a second is `ErrConflict`), the
+  deadline, expiry settled inside, and the approval and the signature
+  (a run's `GrantCanon`, `GrantSig`, `GrantExpires` = not_after; a
+  proposal's admission) stored in ONE CAS `Store.Update`. Any refusal
+  leaves the request pending. It works for any key, external or not.
+- **Decide.** `Decide(Approve)` on a run or proposal whose covering key is
+  external is refused with `ErrExternal` (its message names
+  `ApproveSigned`), and the request stays pending. Deny and Resubmit still
+  go through `Decide`. A standing approval is not taken when only an
+  external key covers (the run waits for a person, as no standing policy
+  signs a product); a standing Deny still applies. With a server-held
+  covering key, `Decide` signs the drafted bytes (`Draft`'s, if one was
+  shown, so the person approves what they saw), or drafts them at the
+  approval.
+- **On the wire.** The local agent's socket serves `request.draft`
+  (`DraftParams{ID, Narrowed}` -> `Draft`) and `request.approve_signed`
+  (`ApproveSignedParams{ID, Reason, Narrowed, Canon, Signature, Code}` ->
+  the View), owner only, beside `sign.signed`; error kinds `external`,
+  `draft_stale` and `no_key` (409), `bad_signature` (400).
 
-What iodesystems/trust implements: `Keys.GrantSigner()` =
-`ExternalGrantSigner(the FROST group key)`, `Keys.Signer()` a different,
-server-held key (permits and profile grants; standing approvals need it);
-on the approval page, `GrantBytes(ctx, id, decision)` (base64 to the
-device, which should parse and show the grant, not only sign it), two
-FROST rounds over `"trust grant v1\n" ‖ canon` (Ed25519 pure, no
-prehash), then `Granted(ctx, id, decision, canon, sig)` with the SAME
-decision; `Decide` for Deny and Resubmit. Its hosts re-pin trust.pub to
-the group key (`trust pubkey`).
+What iodesystems/trust implements: `Keys.Signing()` = its server keys,
+scoped (trust.key, permit.key, proposal.key: "iodesystems/trust's keys,
+mapped" above), and the FROST group key as `ExternalSigner(group key)`
+with scope `{"allow":[{"kind":"*"}]}`; on the approval page, when
+`Decide` answers `ErrExternal`, `Draft(ctx, id, decision)` (base64 to the
+device, which should parse and show the object, not only sign it), two
+FROST rounds over `Domain ‖ canon` (Ed25519 pure, no prehash), then
+`ApproveSigned(ctx, id, decision, canon, sig)` with the SAME decision;
+`Decide` for everything else. Its hosts pin each key they honour with its
+scope (`trust pubkey`'s pin file into exec.json's `keys`).
 
-The local agent's vault holds both keys (`VaultData.GrantSeed`): a vault
-from before the split gets a grant key on its next open, derived from its
-signing seed (so two processes migrating one vault agree), and saved.
-**Every host that pinned the old trust.pub must be re-pinned**: `trust
-pubkey > /etc/trust/trust.pub` on each (its exec refuses runs until then,
-"trust signs run grants with another key than the pinned one"). Within the
-vault tier both keys are in one file under one passphrase, so the split
-buys separation of roles there, not protection from the vault's holder;
-the external key is what takes root away from a server.
+The local agent's vault holds both its keys (`VaultData.GrantSeed`): a
+vault from before the split gets a run key on its next open, derived from
+its signing seed (so two processes migrating one vault agree), and saved.
+Every host that pinned the old key must be re-pinned (its exec refuses runs
+until then: "not pinned"). Within the vault tier both keys are in one file
+under one passphrase, so their scopes separate what each signs there, not
+who holds them; an external key is what takes a kind away from a server.
 
 ## Proposals: a run whose action is the consumer's own code
 
@@ -702,7 +697,7 @@ The lifecycle is a run's, with the requester in the target's place:
 
 ```
 Client.RequestProposal(ProposalAsk{Name, Args, Summary})  pending: a person reads them
-Decide(Approve) / Admit                                    approved: the admission is signed
+Decide(Approve) / ApproveSigned                            approved: the admission is signed
 trust.ClaimProposal(ctx, link, id)                         running: claimed once, verified
   ... the consumer runs the action its own way ...
 trust.ReportProposal(ctx, link, token, ProposalResult)     ok | failed: recorded, once
@@ -721,8 +716,10 @@ reported", so a consumer that crashed mid-action is visible.
   (it is hashed).
 - **The admission** is fixed AT THE ASK and never re-encoded, so what the
   person was shown is what is signed is what the consumer checks:
-  `ProposalBody{v, kind:"proposal", id, requester, name, args_sha256,
-  summary_sha256, issued_at, nonce}`, canonical as a permit's (struct order,
+  `ProposalBody{v: 2, kind:"proposal", key, id, requester, name,
+  args_sha256, summary_sha256, issued_at, nonce}` (`key`: the covering key,
+  chosen at the ask; an ask no key of trust's covers is refused there,
+  `ErrNoKey`), canonical as a permit's (struct order,
   no spaces, no HTML escaping), signed over `"trust proposal v1\n"‖canon`.
   `args_sha256` is the hex SHA-256 of the canonical args, `summary_sha256` of
   the summary's bytes, `requester` the filer's `Requester.ID`. It has no
@@ -737,26 +734,28 @@ reported", so a consumer that crashed mid-action is visible.
   reaches the requester verbatim: `View.DecisionReason`, and the claim's
   `*Denied.Reason` (`CheckReason` refused any hidden character at the
   decision).
-- **External key.** With `ExternalProposalSigner(pub)`, `Decide(Approve)`
-  answers `ErrProposalExternal`, naming `Admit(ctx, id, Decision, canon,
-  sig)`: `canon` must be `View.Proposal.Canon` byte for byte and `sig` the
-  Ed25519 signature over `DomainProposal‖canon` by `ProposalKey`, else
-  `ErrBadSignature` and the request stays pending; the approval and the
-  admission are recorded in one CAS. Over the agent's socket:
-  `proposal.admit` (owner only, as `sign.signed`). Whoever holds the server
-  then cannot admit an action the person did not.
+- **External key.** When the key the admission names is external,
+  `Decide(Approve)` answers `ErrExternal`; the approval is
+  `ApproveSigned(ctx, id, Decision, canon, sig)` over `Draft`'s canon
+  (`View.Proposal.Canon` byte for byte, else `ErrDraftStale`), `sig` the
+  Ed25519 signature over `DomainProposal‖canon` by that key (else
+  `ErrBadSignature`), and the request stays pending on either refusal; the
+  approval and the admission are recorded in one CAS. Over the agent's
+  socket: `request.approve_signed`. Whoever holds the server then cannot
+  admit an action outside its own keys' scopes that the person did not.
 
 **The consumer's side is two calls, and all the checking is trust's.**
 `trust.ClaimProposal(ctx, link, id)` claims once and verifies the admission
-by the proposal key the LINK pins (`Dial(..., TrustKeys{..., Proposal:
-key}, ...)`, configured once, as exec.json pins trust.pub; in process,
-`Authority.ProposalLink(who)` uses the Authority's own key): its signature
-over its canonical bytes, its id, and that the claimed name, args and
+by the keys the LINK pins (`Dial(..., TrustKeys{..., Keys: pins}, ...)`,
+configured once, as exec.json pins its keys; in process,
+`Authority.ProposalLink(who)` uses `Authority.Pins`): its signature by the
+pinned key it names, within that pin's scope (a consumer pins its
+proposal key with the names it accepts), over its canonical bytes, its id, and that the claimed name, args and
 summary are the signed ones. It returns only the verified action
 (`Admitted{ID, Name, Args, Summary, Proposal}`, `Args` canonical: a
 consumer that checks its own body canonicalizes it and compares bytes) and
 a `ReportToken`; the consumer never handles a signature. A Client with no
-`Proposal` pin claims nothing (`ErrNoProposalPin`). A claim that does not
+`Keys` pinned claims nothing (`ErrNoProposalPin`). A claim that does not
 verify was made all the same, so it is reported refused at once (on a ctx
 of its own, even if the caller's was canceled) and returns an error
 wrapping `ErrNotAdmitted`: the action never runs and the trail is closed.
@@ -848,7 +847,7 @@ exec ID` (one sudoers line), which is iodesystems/trust's exec.go, line by
 line:
 
 - root reads only `/etc/trust/exec.json`; `--config` is for unprivileged
-  use; every file it names (config and its directory, trust.pub, the host
+  use; every file it names (config and its directory, a legacy trust.pub, the host
   key, the used file and its directory, secret files) must be the effective
   user's, not group- or world-writable, not a symlink;
 - every directory ABOVE those files is checked too: the file's own
@@ -856,7 +855,8 @@ line:
   root's, not writable by others unless sticky. A root 0600 key in a
   directory another user can write is theirs to swap;
 - the claim and the report go over a securelink link (`url`, pinned by
-  `trust_link` and `trust_pub`, the run-grant key), as the host's own key (`host_key`, made by
+  `trust_link` and `keys`, the signing keys this target honours with their
+  scopes), as the host's own key (`host_key`, made by
   `trust exec --init` with O_EXCL);
 - the grant's signature, ID, script sha256, host, time window and run_as
   are checked; the claim's secret NAMES must be the grant's exactly (a
@@ -964,13 +964,15 @@ file.
 - A host: claims only runs for names it answers to, once, with its own key,
   and only it reports their results (a token per claim).
 - trust itself (or whoever holds its link): can refuse, delay or lie about a
-  request's state; cannot make exec run a script that the run-grant key
-  did not sign for this host, run a grant twice, or add an environment
-  variable. With an EXTERNAL grant key (a FROST split whose second share
-  is the person's device), whoever holds the server, its Store and its
-  permit key cannot grant root at all: exec pins only the grant key, the
-  permit key never signs a grant (`DomainSigner`, and exec refuses one it
-  did), and the server's share alone signs nothing. What it can still do
+  request's state; cannot make exec run a script that a key exec pins did
+  not sign for this host, within that pin's scope, run a grant twice, or
+  add an environment variable. When exec pins its server key with root
+  denied and an EXTERNAL key (a FROST split whose second share is the
+  person's device) for the rest, whoever holds the server, its Store and
+  its keys cannot grant root at all: the server key's root grant is out of
+  its pinned scope, a key pinned for no runs signs no grant exec honours
+  (`DomainSigner`, and exec refuses one it did), and the server's share
+  alone signs nothing. What it can still do
   is show the device other bytes than the request's: the device must
   parse the canon it signs and show the person its host, run_as, script
   hash and window.
@@ -990,32 +992,29 @@ file.
 What v0.50 leaves open on purpose, each with why and what closes it. The
 ledger of every review finding is `plan/v0.50-findings.md`.
 
-- **The server-held key signs permits and profile grants.** `Keys.Signer()`
-  stays with the server, because a standing approval signs with no person.
-  So whoever holds the server (or an unlocked local agent's owner key) can
-  sign a permit for any audience and path, and a profile grant that loosens
-  any box of any host pinning `TrustKey`: syscalls, limits, secrets, for up
-  to `Hooks.MaxGrantTTL`. The external run-grant key took root away from the
-  server (Carl, 2026-12-13); nothing in v0.50 takes these away. What bounds
-  them is on the other side: a broker route's methods and paths bound a
-  permit, and a profile grant never loosens a host-owner lock (a locked
-  item), the never-negotiable rules, or `HostPolicy.MaxLimits`. A host that
-  must not take a server's word for a loosening gives trustisolation no
-  grants (its Authorizer denies the loosen ops instead of asking trust).
-- **A nil `ProposalSigner` falls back to `Signer()`** (the local agent's
-  choice): the server-held key then signs admissions too, so the server's
-  holder can admit an action no person saw, and the "a proposal always
-  reaches a person" rule is the server's to keep. `ExternalProposalSigner`
-  (a key the server does not hold, pinned by the consumer as
-  `TrustKeys.Proposal`) removes it.
+- **A server-held key signs whatever its scope allows, with no person.**
+  A standing approval signs with no person, so permits and profile grants
+  are signed by server-held keys only. Whoever holds the server (or an
+  unlocked local agent's owner) can sign anything a server-held key's
+  scope covers: with the vault's defaults, a permit for any audience and
+  path, a profile grant that loosens any box of any host pinning that key
+  for profiles (syscalls, limits, secrets, up to `Hooks.MaxGrantTTL`), and
+  an admission of any proposal. What bounds it is the PIN: a host that pins
+  the key with a narrower scope (no secrets dimensions, one audience, a
+  short `max_ttl`, the proposal names it accepts) refuses the rest at
+  verification, whatever trust says. And as before, a broker route's
+  methods and paths bound a permit, and a profile grant never loosens a
+  host-owner lock, the never-negotiable rules, or `HostPolicy.MaxLimits`.
+  What only a person may sign belongs to an external key (Keys and their
+  scopes).
 - **Claim-once for a proposal is the server's.** The consumer keeps no used
   record of its own, so a lying server can hand the same admission out
   twice (above): a consumer whose action must not run twice records the
   admission's id itself.
-- **The vault tier holds the grant key and the signing key in one file**
-  under one passphrase: the split is one of roles there, not of holders.
-  Whoever has the vault and its passphrase signs root grants. Only an
-  external `GrantSigner` (iodesystems/trust's FROST split) takes root from
+- **The vault tier holds its run key and its signing key in one file**
+  under one passphrase: their scopes separate what each signs, not who
+  holds them. Whoever has the vault and its passphrase signs root grants.
+  Only an external key (iodesystems/trust's FROST split) takes a kind from
   the server; the local agent is a single-person tier.
 - **Masking of a run's output is an accident guard.** exec masks every
   secret value in the output it reports (`secretmask`), so a token a tool
@@ -1048,14 +1047,14 @@ ledger of every review finding is `plan/v0.50-findings.md`.
 
 What an embedder (iodesystems/trust is the first) can rely on and set:
 
-- **Signing keys**, `Keys.Signer()` (permits, profile grants),
-  `Keys.GrantSigner()` (run grants, trust.pub) and the optional
-  `Keys.ProposalSigner()` (admissions; nil: Signer's), different keys; the
-  proposal key may be external (`ExternalProposalSigner`, `Admit`), the grant
-  key may be external (`ExternalGrantSigner`, `GrantBytes`, `Granted`: "The
-  external run-grant signer" above).
+- **Signing keys**, `Keys.Signing()`: a list of `SigningKey{Signer,
+  Scope}`, fixed at `NewAuthority` (distinct Ed25519 keys, each scope
+  valid). A server-held key signs what its scope covers; an external one
+  (`ExternalSigner`) goes through `Draft`/`ApproveSigned` ("Keys and their
+  scopes", "The external signer" above). `Authority.Pins` and `KeysInfo`
+  are what consumers pin.
 - **No hook runs under the Store's lock.** Decide reads the request,
-  runs every hook it needs (Policy.NeedsFresh, the Signer, Hosts for an
+  runs every hook it needs (Policy.NeedsFresh, a signing key, Hosts for an
   enrollment) outside `Store.Update`, then applies the result in an
   Update that checks the request is still that `Version` (else it reads
   and checks again, a few times, then ErrConflict). So a Hosts or Policy
@@ -1178,7 +1177,7 @@ each other): one constructor wires trust onto a LocalHost's config.
 
 ```go
 in, err := trustisolation.New(t, trustisolation.Options{
-    TrustKey: trustPub,                        // trust's Ed25519 key, pinned (required)
+    Pins:     pins,                            // trust's keys this host honours, scoped (required)
     Ctx:      trust.Context{Name: "agentkit host agent on hz"},
     Lift:     &trustisolation.LiftOptions{Host: "hz"}, // nil: no lifts (the default)
 })
@@ -1262,21 +1261,21 @@ trust unlock | lock
 trust totp enroll               an otpauth:// URI, then a code to confirm
 trust secret set|get|list|rm NAME
 trust pending | decide ID approve|deny|resubmit [--reason] [--fresh] [--narrow D=V]
-trust identity | pubkey         trust's keys; trust.pub (the run-grant key) for targets
+trust identity | pubkey [--kind K]  trust's keys and scopes; the pin file for targets (default: run)
 trust enroll --name H           ask to enroll this client's key as host H
 trust request run ... [--wait [--keep]] | status ID | wait ID [--approved]
 trust withdraw ID               take back your own request (pending, or approved and unclaimed)
 trust revoke ID                 the owner: take back an approval before its claim
 trust exec ID | exec --init     on the target, as root
-trust verify --permit H --aud A --method M --path P | --grant B64 --signature B64
+trust verify --keys F --permit H --aud A --method M --path P | --grant B64 --signature B64
                                 (offline: single use is the service's to check)
 trust sign ...                  not here: trust-sign request (trust/minisign)
 ```
 
 Where the link comes from. Every command takes the link and its pins from
-FLAGS (`--socket`, `--url`, `--trust-link`, `--pub`, `--client-key`) or
+FLAGS (`--socket`, `--url`, `--trust-link`, `--keys`, `--client-key`) or
 from `~/.config/trust/env` (`TRUST_SOCKET`, `TRUST_URL`, `TRUST_LINK`,
-`TRUST_PUB`, `TRUST_KEY`; the file and its directory the user's own, not
+`TRUST_KEYS` (a pin file's path), `TRUST_KEY`; the file and its directory the user's own, not
 writable by others), and from nothing else: never from `.env.local` or
 any file in the current directory, and never from a `TRUST_*`
 environment variable. A workspace a box can write is a directory you cd

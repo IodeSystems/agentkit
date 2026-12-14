@@ -3,10 +3,10 @@ package main
 // link.go: how a CLI command reaches trust, and who it is when it does.
 //
 // WHERE THE LINK COMES FROM. Every command that reaches trust takes the
-// link (socket, URL, trust's pinned link key, trust.pub), and the CLI's
+// link (socket, URL, trust's pinned link key, a pin file), and the CLI's
 // own key, from its FLAGS or from ~/.config/trust, and from nothing else:
 // never from a file in the current directory (.env.local) and never from
-// an environment variable (TRUST_SOCKET, TRUST_URL, TRUST_LINK, TRUST_PUB,
+// an environment variable (TRUST_SOCKET, TRUST_URL, TRUST_LINK, TRUST_KEYS,
 // TRUST_KEY). secreview-3 H1: a workspace a box can write is a directory
 // the user cd's into, and its .env.local naming a socket of the
 // attacker's made `trust unlock` send the passphrase and TOTP code there;
@@ -15,7 +15,7 @@ package main
 // removed (direnv loads a repo's .envrc; a box's tooling sets variables in
 // the shells it spawns), so the safe default is that none is honoured for
 // any of these. What a person sets once, they set in ~/.config/trust/env
-// (KEY=VALUE lines, TRUST_SOCKET, TRUST_URL, TRUST_LINK, TRUST_PUB,
+// (KEY=VALUE lines, TRUST_SOCKET, TRUST_URL, TRUST_LINK, TRUST_KEYS,
 // TRUST_KEY; the file and its directory the user's own, not writable by
 // others) or pass as flags.
 //
@@ -63,7 +63,7 @@ import (
 var requestEnvKeys = map[string]bool{"TRUST_REQUEST_NAME": true, "TRUST_REQUEST_HOSTS": true, "TRUST_REQUEST_LINKS": true}
 
 // linkConfigKeys are what ~/.config/trust/env may set.
-var linkConfigKeys = map[string]bool{"TRUST_SOCKET": true, "TRUST_URL": true, "TRUST_LINK": true, "TRUST_PUB": true, "TRUST_KEY": true}
+var linkConfigKeys = map[string]bool{"TRUST_SOCKET": true, "TRUST_URL": true, "TRUST_LINK": true, "TRUST_KEYS": true, "TRUST_KEY": true}
 
 // env is a requester's claims: the environment, then the env file, for
 // requestEnvKeys only.
@@ -175,7 +175,7 @@ func (o *linkOpts) flags(fs *flag.FlagSet) {
 	fs.StringVar(&o.socket, "socket", "", "the local agent's socket (default ~/.config/trust/env's TRUST_SOCKET, else "+defaultSocket()+")")
 	fs.StringVar(&o.url, "url", "", "a delegated trust's link, wss://... (default ~/.config/trust/env's TRUST_URL; else the local agent)")
 	fs.StringVar(&o.trustLink, "trust-link", "", "with --url: trust's X25519 link key, hex (trust identity prints it; default TRUST_LINK in ~/.config/trust/env)")
-	fs.StringVar(&o.pub, "pub", "", "with --url: trust.pub, checked against what trust signs with (default TRUST_PUB in ~/.config/trust/env)")
+	fs.StringVar(&o.pub, "keys", "", "with --url: a pin file (trust pubkey --kind all), whose keys trust must hold; permits it sends are verified by it (default TRUST_KEYS in ~/.config/trust/env)")
 	fs.StringVar(&o.key, "client-key", "", "this client's key file (default TRUST_KEY in ~/.config/trust/env, else ~/.config/trust/client.key)")
 }
 
@@ -223,13 +223,13 @@ func dialLink(a *app, o linkOpts) (*trust.Client, error) {
 			return nil, errors.New("a --url needs --trust-link: trust's X25519 link key, hex (trust identity prints it), or TRUST_LINK in ~/.config/trust/env")
 		}
 		copy(pin.X25519[:], b)
-		if p := pick(o.pub, cfg, "TRUST_PUB"); p != "" {
+		if p := pick(o.pub, cfg, "TRUST_KEYS"); p != "" {
 			txt, err := os.ReadFile(p)
 			if err != nil {
 				return nil, err
 			}
-			if pin.Ed25519, err = trust.ParsePub(string(txt)); err != nil {
-				return nil, fmt.Errorf("trust.pub %s: %w", p, err)
+			if pin.Keys, err = trust.ParsePins(txt); err != nil {
+				return nil, fmt.Errorf("pin file %s: %w", p, err)
 			}
 		}
 		return trust.Dial(a.ctx, u, me, pin, opts)

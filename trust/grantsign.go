@@ -1,19 +1,20 @@
 package trust
 
-// External run-grant signing: a run grant is what `trust exec` runs as
-// root, and the server that files and shows requests must not be able to
-// make one alone (Carl, 2026-12-13). So the grant key is its own key
-// (Keys.GrantSigner, never Signer's: NewAuthority refuses one key in both
-// roles), and it may be EXTERNAL: split with FROST, one share on the
-// server, one on the person's device behind a passkey tap, one a backup.
-// The public key is an ordinary Ed25519 key, so targets and ParseRunGrant
-// do not change. The shape mirrors product signing's Authority.Signed:
+// External signing (runs and proposals): a run grant is what `trust exec`
+// runs as root, and the server that files and shows requests must not be
+// able to make one alone (Carl, 2026-12-13). With scoped keys (keys.go) a
+// covering key may be EXTERNAL: a FROST split, one share on the server,
+// one on the person's device behind a passkey tap, one a backup. Its
+// public key is an ordinary Ed25519 key, pinned like any other. When no
+// server-held key covers a run (or a proposal), the approval is Draft and
+// ApproveSigned. For a run the shape mirrors product signing's
+// Authority.Signed:
 //
-//   - The bytes exist before the approval. GrantBytes is the canonical
-//     RunGrant a given Decision would produce: the device signs exactly
+//   - The bytes exist before the approval. Draft is the canonical
+//     RunGrant a given Decision would produce (and the key it names): the device signs exactly
 //     those bytes, and they are the bytes stored and the bytes exec
 //     receives (RunClaim.Grant). Nothing is re-encoded after signing.
-//   - When they are fixed: at the first GrantBytes call (the approver's
+//   - When they are fixed: at the first Draft call (the approver's
 //     first look), not at filing. A grant's window (not_before..
 //     not_after, GrantTTL) is short, and a request waits up to PendingTTL
 //     for a person: fixed at filing, a run approved 20 minutes later
@@ -24,90 +25,51 @@ package trust
 //     moves to now only once the stored window has closed for the
 //     Decision asked about (a signature over a closed window is worth
 //     nothing), and the nonce never moves. GrantCanon holds the bytes
-//     the last GrantBytes call returned (View.GrantDraft shows them).
+//     the last Draft call returned (View.GrantDraft shows them).
 //   - Narrowing: a run asks one narrowable dimension, "ttl" (Duration,
 //     its ask GrantTTL at filing): the approver may shorten the grant's
 //     window. The canon is a pure function of the request, the stored
 //     window start and nonce, and the Decision's narrowing, so a narrowed
-//     Decision has its own bytes: GrantBytes(ctx, id, narrowed) is what
-//     the device signs, and Granted with that same narrowed Decision
-//     accepts it. Granted with another Decision refuses (ErrGrantStale).
+//     Decision has its own bytes: Draft(ctx, id, narrowed) is what
+//     the device signs, and ApproveSigned with that same narrowed Decision
+//     accepts it. ApproveSigned with another Decision refuses (ErrDraftStale).
 //     Every draft of one request carries the same grant id, so however
 //     many a device signs, exec's used record runs one of them at most.
-//   - Granted verifies the signature (stdlib Ed25519 over DomainGrant‖
-//     canon, the message SignRunGrant signs) with the GrantSigner's
-//     public key, checks canon is this request's for this Decision, and
+//   - ApproveSigned verifies the signature (stdlib Ed25519 over
+//     DomainGrant‖canon, the message SignRunGrant signs) through the
+//     Authority's own Pins, checks canon is this request's for this
+//     Decision, and
 //     records the approval with the grant in ONE Store.Update: decide-
 //     once, Fresh, the deadline, expiry settled inside, as Decide. A bad
-//     signature is ErrBadSignature, stale bytes ErrGrantStale; either way
+//     signature is ErrBadSignature, stale bytes ErrDraftStale; either way
 //     the request stays pending.
-//   - An external GrantSigner answers Sign with ErrGrantExternal, so
-//     Decide(Approve) on a run refuses, naming Granted. Deny and Resubmit
-//     still go through Decide (refusing needs no key). A standing
-//     approval of a run cannot sign either: with an external grant key a
-//     Standing Approve of a run is not taken, and the run waits for a
-//     person (a standing Deny still applies), as no standing policy signs
-//     a product.
+//   - An external key answers Sign with ErrExternal, so Decide(Approve)
+//     on a run only it covers refuses, naming ApproveSigned. Deny and
+//     Resubmit still go through Decide (refusing needs no key). A standing
+//     approval cannot sign either: a Standing Approve of a run that only
+//     an external key covers is not taken, and the run waits for a person
+//     (a standing Deny still applies), as no standing policy signs a
+//     product.
 
 import (
 	"bytes"
 	"context"
-	"crypto"
 	"crypto/ed25519"
 	"errors"
 	"fmt"
-	"io"
-	"slices"
 	"time"
 )
 
-// ErrGrantExternal is an external GrantSigner's answer to Sign, and
-// Decide's refusal of an approval of a run under one: approve it with
-// Authority.Granted, over Authority.GrantBytes.
-var ErrGrantExternal = errors.New("trust: run grants are signed by the embedder's ceremony: approve the run with Authority.Granted over Authority.GrantBytes")
-
-// ErrGrantStale is Granted's refusal of bytes that are not this request's
-// grant now: another Decision's, none drafted yet, or a drafted window
-// that has closed. Fetch GrantBytes again and sign that. The request
+// ErrDraftStale is ApproveSigned's refusal of bytes that are not this
+// request's draft now: another Decision's, none drafted yet, or a drafted
+// window that has closed. Fetch Draft again and sign that. The request
 // stays pending.
-var ErrGrantStale = errors.New("trust: these grant bytes are not this request's now: fetch Authority.GrantBytes again")
+var ErrDraftStale = errors.New("trust: these bytes are not this request's draft now: fetch Authority.Draft again")
 
-// ExternalGrantSigner is a Keys.GrantSigner with only the public key: the
-// private key is the embedder's (a FROST split, a device), and Sign
-// answers ErrGrantExternal. Every run is then approved by Granted.
-func ExternalGrantSigner(pub ed25519.PublicKey) crypto.Signer {
-	return externalGrant{pub: slices.Clone(pub)}
-}
-
-type externalGrant struct{ pub ed25519.PublicKey }
-
-func (e externalGrant) Public() crypto.PublicKey { return e.pub }
-func (e externalGrant) Sign(io.Reader, []byte, crypto.SignerOpts) ([]byte, error) {
-	return nil, ErrGrantExternal
-}
-
-// GrantExternal marks the signer external. A GrantSigner of the
-// embedder's own that answers ErrGrantExternal should have this method
-// too (answering true): it is how a standing approval of a run knows to
-// leave the run to a person rather than fail.
-func (externalGrant) GrantExternal() bool { return true }
-
-func isGrantExternal(s crypto.Signer) bool {
-	e, ok := s.(interface{ GrantExternal() bool })
-	return ok && e.GrantExternal()
-}
-
-// grantExternal reports whether the run-grant key is external.
-func (a *Authority) grantExternal() bool { return isGrantExternal(a.h.Keys.GrantSigner()) }
-
-// GrantKey is the public key run grants verify with: what targets pin as
-// trust.pub (Keys.GrantSigner's).
-func (a *Authority) GrantKey() ed25519.PublicKey {
-	return a.h.Keys.GrantSigner().Public().(ed25519.PublicKey)
-}
-
-// grantDraft is the grant an approval would sign: its bytes and window.
+// grantDraft is the grant an approval would sign: its bytes, window and
+// the key it names.
 type grantDraft struct {
+	key     heldKey
 	canon   []byte
 	from    time.Time // not_before, as stored (GrantFrom)
 	nonce   string
@@ -130,12 +92,19 @@ func (a *Authority) runTTL(pre Request, d Decision) (time.Duration, error) {
 	return a.grantTTL(), nil
 }
 
-// grantAt is run pre's grant for window start from and nonce, lasting ttl.
-func grantAt(pre Request, from time.Time, nonce string, ttl time.Duration) grantDraft {
-	g := RunGrant{V: 1, Kind: "run", ID: pre.ID, ScriptSHA256: pre.Run.ScriptSHA256, Host: pre.Run.Host, RunAs: pre.Run.RunAs,
+// grantAt is run pre's grant for window start from and nonce, lasting
+// ttl, signed by the narrowest key that covers it (keys.go: server-held
+// first). No key covers it: ErrNoKey.
+func (a *Authority) grantAt(pre Request, from time.Time, nonce string, ttl time.Duration) (grantDraft, error) {
+	g := RunGrant{V: 2, Kind: "run", ID: pre.ID, ScriptSHA256: pre.Run.ScriptSHA256, Host: pre.Run.Host, RunAs: pre.Run.RunAs,
 		Args: pre.Run.Args, Secrets: pre.Run.Secrets, NotBefore: from.UTC().Format(time.RFC3339),
 		NotAfter: from.Add(ttl).UTC().Format(time.RFC3339), Nonce: nonce}
-	return grantDraft{canon: g.Canonical(), from: from, nonce: nonce, expires: from.Add(ttl)}
+	k, err := a.pick(g.subject(), false)
+	if err != nil {
+		return grantDraft{}, err
+	}
+	g.Key = k.id
+	return grantDraft{key: k, canon: g.Canonical(), from: from, nonce: nonce, expires: from.Add(ttl)}, nil
 }
 
 // draft is the grant approving pre with d would sign at now: the stored
@@ -153,9 +122,9 @@ func (a *Authority) draft(pre Request, d Decision, now time.Time) (grantDraft, e
 	if from.IsZero() || now.Before(from) || !now.Before(from.Add(ttl)) {
 		from, fresh = now, true
 	}
-	dr := grantAt(pre, from, nonce, ttl)
+	dr, err := a.grantAt(pre, from, nonce, ttl)
 	dr.fresh = fresh
-	return dr, nil
+	return dr, err
 }
 
 // checkRun is the shape every grant call needs of request pre.
@@ -166,46 +135,38 @@ func checkRun(pre Request, id string) error {
 	return nil
 }
 
-// GrantBytes is the canonical run grant that approving run request id
-// with d would sign and hand to the target: the bytes an external grant
-// signer (the person's device) signs, then hands to Granted with the
-// same d. It is the APPROVER's call, as Get is (it checks no requester).
-//
-// It is deterministic per Decision: the window start and nonce are fixed
-// on the request at the first call (GrantFrom, GrantNonce) and only the
-// window moves, once it has closed for d (grantsign.go). The bytes
-// returned are also stored as GrantCanon, which View shows as GrantDraft.
-// d must be an Approve, its narrowing within the ask (ErrWidening); a
-// request decided already is ErrConflict, one expired ErrExpired.
-func (a *Authority) GrantBytes(ctx context.Context, id string, d Decision) ([]byte, error) {
-	if d.Verdict != Approve {
-		return nil, fmt.Errorf("%w: only an approval has grant bytes, not a %q", ErrInvalid, d.Verdict)
-	}
+// runDraft is Draft for run request pre (pending, read by Draft): the
+// canonical run grant that approving it with d would sign and hand to the
+// target. It is deterministic per Decision: the window start and nonce
+// are fixed on the request at the first call (GrantFrom, GrantNonce) and
+// only the window moves, once it has closed for d. The bytes are also
+// stored as GrantCanon, which View shows as GrantDraft.
+func (a *Authority) runDraft(ctx context.Context, id string, d Decision) (grantDraft, error) {
 	for attempt := 0; ; attempt++ {
 		pre, err := a.get(ctx, id)
 		if err != nil {
-			return nil, err
+			return grantDraft{}, err
 		}
 		if err := checkRun(pre, id); err != nil {
-			return nil, err
+			return grantDraft{}, err
 		}
 		switch pre.State {
 		case StatePending:
 		case StateExpired:
-			return nil, fmt.Errorf("%w: %s", ErrExpired, id)
+			return grantDraft{}, fmt.Errorf("%w: %s", ErrExpired, id)
 		default:
-			return nil, fmt.Errorf("%w: %s is %s: a request is decided once", ErrConflict, id, pre.State)
+			return grantDraft{}, fmt.Errorf("%w: %s is %s: a request is decided once", ErrConflict, id, pre.State)
 		}
 		if err := checkNarrowing(pre.asked(), d.Narrowed); err != nil {
-			return nil, err
+			return grantDraft{}, err
 		}
 		now := a.now()
 		dr, err := a.draft(pre, d, now)
 		if err != nil {
-			return nil, err
+			return grantDraft{}, err
 		}
 		if !dr.fresh && bytes.Equal(dr.canon, pre.GrantCanon) {
-			return dr.canon, nil
+			return dr, nil
 		}
 		err = a.h.Store.Update(ctx, id, func(r *Request) error {
 			if r.Version != pre.Version {
@@ -221,69 +182,140 @@ func (a *Authority) GrantBytes(ctx context.Context, id string, d Decision) ([]by
 			continue
 		}
 		if errors.Is(err, errStale) {
-			return nil, fmt.Errorf("%w: %s kept changing", ErrConflict, id)
+			return grantDraft{}, fmt.Errorf("%w: %s kept changing", ErrConflict, id)
 		}
 		if err != nil {
-			return nil, err
+			return grantDraft{}, err
 		}
-		return dr.canon, nil
+		return dr, nil
 	}
 }
 
-// grantedSig is Granted's canon and signature, carried through decide.
+// grantedSig is ApproveSigned's canon and signature for a run, carried
+// through decide.
 type grantedSig struct{ canon, sig []byte }
 
-// Granted records an approval of run request id whose grant the
-// embedder's ceremony signed (an external GrantSigner: ErrGrantExternal),
-// and hands in canon, the bytes GrantBytes(ctx, id, d) returned, and sig,
-// the Ed25519 signature over DomainGrant‖canon by the grant key. d is the
-// approval: its Verdict must be Approve (a Deny or Resubmit is Decide's),
-// its narrowing the one canon was drafted for, and everything else is
-// Decide's: By and Reason checked the same way, Fresh if the policy needs
-// it, decide-once, within the deadline, in one compare-and-swap
-// Store.Update that stores the approval and the grant together.
-//
-// Before anything is recorded: canon must be exactly this request's
-// grant for d (the stored window and nonce, d's ttl) with its window
-// still open, else ErrGrantStale; sig must verify with the GrantSigner's
-// public key (and Hooks.GrantPub, when set), else ErrBadSignature. Either
-// way the request stays pending, so the ceremony can run again.
-//
-// Granted works for any grant key with a public half, external or not.
-func (a *Authority) Granted(ctx context.Context, id string, d Decision, canon, sig []byte) error {
-	if d.Verdict != Approve {
-		return fmt.Errorf("%w: Granted records an approval: a %q is Decide's", ErrInvalid, d.Verdict)
-	}
-	if len(canon) == 0 {
-		return fmt.Errorf("%w: no grant bytes", ErrGrantStale)
-	}
-	if len(sig) != ed25519.SignatureSize {
-		return fmt.Errorf("%w: a grant signature is %d bytes, not %d", ErrBadSignature, ed25519.SignatureSize, len(sig))
-	}
-	return a.decideWith(ctx, id, d, "decided", nil, &grantedSig{canon: bytes.Clone(canon), sig: bytes.Clone(sig)})
+// Draft is what an approval would sign, for an external key's ceremony:
+// the ceremony signs Domain‖Canon with key Key, then hands the signature
+// to ApproveSigned with the same Decision.
+type Draft struct {
+	Kind   Kind   `json:"kind"`   // KindRun or KindProposal
+	Key    string `json:"key"`    // the KeyID that must sign (the canon names it too)
+	Domain string `json:"domain"` // DomainGrant or DomainProposal
+	Canon  []byte `json:"canon"`
 }
 
-// checkGranted is Granted's check of gs against run pre approved with d
-// at now, run in decide before the Store's Update (outside its lock).
+// Draft is the bytes approving request id with d would sign, and the key
+// that must sign them: for a run, its drafted grant (deterministic per
+// Decision: grantsign.go's window rules; stored as GrantCanon, shown as
+// View.GrantDraft); for a proposal, its admission's canon, fixed at the
+// ask (no narrowing). It is the APPROVER's call, as Get is (it checks no
+// requester). d must be an Approve, its narrowing within the ask
+// (ErrWidening); a request decided already is ErrConflict, one expired
+// ErrExpired; another kind is ErrInvalid (a permit or profile grant is
+// signed at its claim by a server-held key; a product by its own
+// ceremony, Signed).
+func (a *Authority) Draft(ctx context.Context, id string, d Decision) (Draft, error) {
+	if d.Verdict != Approve {
+		return Draft{}, fmt.Errorf("%w: only an approval has a draft, not a %q", ErrInvalid, d.Verdict)
+	}
+	pre, err := a.get(ctx, id)
+	if err != nil {
+		return Draft{}, err
+	}
+	switch pre.Kind {
+	case KindRun:
+		dr, err := a.runDraft(ctx, id, d)
+		if err != nil {
+			return Draft{}, err
+		}
+		return Draft{Kind: KindRun, Key: dr.key.id, Domain: DomainGrant, Canon: dr.canon}, nil
+	case KindProposal:
+		if pre.Proposal == nil {
+			return Draft{}, fmt.Errorf("%w: %s holds no proposal", ErrInvalid, id)
+		}
+		if len(d.Narrowed) > 0 {
+			return Draft{}, fmt.Errorf("%w: %s is a proposal: it is admitted exactly as proposed or not at all", ErrInvalid, id)
+		}
+		switch pre.State {
+		case StatePending:
+		case StateExpired:
+			return Draft{}, fmt.Errorf("%w: %s", ErrExpired, id)
+		default:
+			return Draft{}, fmt.Errorf("%w: %s is %s: a request is decided once", ErrConflict, id, pre.State)
+		}
+		return Draft{Kind: KindProposal, Key: keyOf(pre.Proposal.Canon), Domain: DomainProposal, Canon: bytes.Clone(pre.Proposal.Canon)}, nil
+	}
+	return Draft{}, fmt.Errorf("%w: %s is a %s request: only a run or a proposal is signed by an external key", ErrInvalid, id, pre.Kind)
+}
+
+// ApproveSigned records an approval of run or proposal request id whose
+// signature the embedder's ceremony made (an external key: ErrExternal),
+// and hands in canon, the bytes Draft(ctx, id, d) returned, and sig, the
+// Ed25519 signature over Domain‖canon by the key the draft named. d is
+// the approval: its Verdict must be Approve (a Deny or Resubmit is
+// Decide's), its narrowing the one canon was drafted for, and everything
+// else is Decide's: By and Reason checked the same way, Fresh if the
+// policy needs it, decide-once, within the deadline, in one
+// compare-and-swap Store.Update that stores the approval and the
+// signature together.
+//
+// Before anything is recorded: canon must be exactly this request's
+// draft for d (a run's: the stored window and nonce, d's ttl, the window
+// still open), else ErrDraftStale; sig must verify through Authority.Pins
+// (the key the canon names is one of trust's, and the object is within
+// its scope: the check every target runs), else ErrBadSignature. Either
+// way the request stays pending, so the ceremony can run again.
+//
+// It works for any key with a public half, external or not.
+func (a *Authority) ApproveSigned(ctx context.Context, id string, d Decision, canon, sig []byte) error {
+	if d.Verdict != Approve {
+		return fmt.Errorf("%w: ApproveSigned records an approval: a %q is Decide's", ErrInvalid, d.Verdict)
+	}
+	if len(canon) == 0 {
+		return fmt.Errorf("%w: no bytes", ErrDraftStale)
+	}
+	if len(sig) != ed25519.SignatureSize {
+		return fmt.Errorf("%w: a signature is %d bytes, not %d", ErrBadSignature, ed25519.SignatureSize, len(sig))
+	}
+	pre, err := a.get(ctx, id)
+	if err != nil {
+		return err
+	}
+	switch pre.Kind {
+	case KindRun:
+		return a.decideWith(ctx, id, d, "decided", nil, &grantedSig{canon: bytes.Clone(canon), sig: bytes.Clone(sig)})
+	case KindProposal:
+		if pre.Proposal == nil || !bytes.Equal(canon, pre.Proposal.Canon) {
+			return fmt.Errorf("%w: the bytes signed are not %s's proposal", ErrDraftStale, id)
+		}
+		return a.decideWith(ctx, id, d, "decided", bytes.Clone(sig), nil)
+	}
+	return fmt.Errorf("%w: %s is a %s request: ApproveSigned approves a run or a proposal", ErrInvalid, id, pre.Kind)
+}
+
+// checkGranted is ApproveSigned's check of gs against run pre approved
+// with d at now, run in decide before the Store's Update (outside its
+// lock).
 func (a *Authority) checkGranted(pre Request, d Decision, gs *grantedSig, now time.Time) (grantDraft, error) {
 	if pre.GrantFrom.IsZero() || pre.GrantNonce == "" {
-		return grantDraft{}, fmt.Errorf("%w: no grant was drafted for %s (GrantBytes first)", ErrGrantStale, pre.ID)
+		return grantDraft{}, fmt.Errorf("%w: no grant was drafted for %s (Draft first)", ErrDraftStale, pre.ID)
 	}
 	ttl, err := a.runTTL(pre, d)
 	if err != nil {
 		return grantDraft{}, err
 	}
-	want := grantAt(pre, pre.GrantFrom, pre.GrantNonce, ttl)
-	if !bytes.Equal(gs.canon, want.canon) {
-		return grantDraft{}, fmt.Errorf("%w: the bytes signed are not %s's grant for this decision", ErrGrantStale, pre.ID)
-	}
-	if !now.Before(want.expires) {
-		return grantDraft{}, fmt.Errorf("%w: %s's drafted grant closed at %s", ErrGrantStale, pre.ID, rfc(want.expires))
-	}
-	if err := checkKey("a run grant", a.h.GrantPub, a.h.Keys.GrantSigner()); err != nil {
+	want, err := a.grantAt(pre, pre.GrantFrom, pre.GrantNonce, ttl)
+	if err != nil {
 		return grantDraft{}, err
 	}
-	if _, err := ParseRunGrant(a.GrantKey(), gs.canon, gs.sig); err != nil {
+	if !bytes.Equal(gs.canon, want.canon) {
+		return grantDraft{}, fmt.Errorf("%w: the bytes signed are not %s's grant for this decision", ErrDraftStale, pre.ID)
+	}
+	if !now.Before(want.expires) {
+		return grantDraft{}, fmt.Errorf("%w: %s's drafted grant closed at %s", ErrDraftStale, pre.ID, rfc(want.expires))
+	}
+	if _, err := ParseRunGrant(a.Pins(), gs.canon, gs.sig); err != nil {
 		return grantDraft{}, fmt.Errorf("%w: %v", ErrBadSignature, err)
 	}
 	return want, nil

@@ -28,7 +28,7 @@ type View struct {
 	Created      string   `json:"created"`
 	Expires      string   `json:"expires"`
 	GrantExpires string   `json:"grant_expires,omitempty"`
-	// GrantDraft is a PENDING run's drafted grant (Authority.GrantBytes),
+	// GrantDraft is a PENDING run's drafted grant (Authority.Draft),
 	// the canonical bytes an external signer signs: unsigned, so not a
 	// grant anyone can run. Empty until drafted, and once decided.
 	GrantDraft   []byte `json:"grant_draft,omitempty"`

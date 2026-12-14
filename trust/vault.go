@@ -70,12 +70,12 @@ type TOTPState struct {
 
 // VaultData is the vault's plaintext.
 type VaultData struct {
-	SigningSeed []byte `json:"signing_seed"` // Ed25519: permits and profile grants
-	// GrantSeed is the run-grant key's (Ed25519): what targets pin as
-	// trust.pub. A vault from before the split had none; OpenVault adds
-	// it (grantSeedFor) and saves, and its hosts must be re-pinned
-	// (`trust pubkey > /etc/trust/trust.pub` on each), since the key
-	// their trust.pub names no longer signs runs.
+	SigningSeed []byte `json:"signing_seed"` // Ed25519: permits, profile grants, admissions (VaultSigningScope)
+	// GrantSeed is the run key's (Ed25519, scoped to runs:
+	// VaultRunScope): what targets pin (`trust pubkey`). A vault from
+	// before the split had none; OpenVault adds it (grantSeedFor) and
+	// saves, and its hosts must be re-pinned (`trust pubkey`'s keys in
+	// exec.json), since the key they pinned no longer signs runs.
 	GrantSeed []byte                 `json:"grant_seed"`
 	LinkKey   []byte                 `json:"link_key"` // X25519 private
 	TOTP      *TOTPState             `json:"totp,omitempty"`
@@ -322,20 +322,37 @@ func (v *Vault) Update(f func(*VaultData) error) error {
 	return nil
 }
 
-// Signer is trust's permit and profile-grant key. Callers wrap it in
-// DomainSigner(k, DomainPermit, DomainProfile), so it never signs a run.
-func (v *Vault) Signer() ed25519.PrivateKey {
+// The local agent's default scopes: the vault's two keys sign exactly
+// what they signed before keys had scopes (docs/trust.md "The local
+// agent's defaults"). Both are held by the agent (its server is the
+// person's own machine).
+var (
+	// VaultRunScope is the vault's run key's (VaultData.GrantSeed).
+	VaultRunScope = KindScope(ScopeRun)
+	// VaultSigningScope is the vault's signing key's (VaultData.SigningSeed).
+	VaultSigningScope = KindScope(ScopePermit, ScopeProfile, ScopeProposal)
+)
+
+// SigningKeys is the vault's signing keys with the default scopes, each
+// wrapped in DomainSigner for its kinds' domains: the run key first, then
+// the signing key.
+func (v *Vault) SigningKeys() []SigningKey {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return ed25519.NewKeyFromSeed(v.data.SigningSeed)
+	return []SigningKey{
+		{Signer: DomainSigner(ed25519.NewKeyFromSeed(v.data.GrantSeed), DomainGrant), Scope: VaultRunScope},
+		{Signer: DomainSigner(ed25519.NewKeyFromSeed(v.data.SigningSeed), DomainPermit, DomainProfile, DomainProposal), Scope: VaultSigningScope},
+	}
 }
 
-// GrantSigner is trust's run-grant key (trust.pub on targets). Callers
-// wrap it in DomainSigner(k, DomainGrant).
-func (v *Vault) GrantSigner() ed25519.PrivateKey {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return ed25519.NewKeyFromSeed(v.data.GrantSeed)
+// KeysInfo is the vault's public keys as trust.keys would state them.
+func (v *Vault) KeysInfo() KeysInfo {
+	k := KeysInfo{X25519: v.LinkKey().PublicKey()}
+	for _, s := range v.SigningKeys() {
+		pub := s.Signer.Public().(ed25519.PublicKey)
+		k.Keys = append(k.Keys, KeyInfo{ID: KeyID(pub), Pub: pub, Scope: s.Scope})
+	}
+	return k
 }
 
 // grantSeedFor is the run-grant seed a pre-split vault is given: derived

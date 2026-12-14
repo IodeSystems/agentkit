@@ -13,7 +13,7 @@ package trust
 // requester in the target's place:
 //
 //	RequestProposal      pending       (a person sees name, args, summary)
-//	Decide / Admit       approved      (the admission is signed)
+//	Decide / ApproveSigned approved    (the admission is signed)
 //	ClaimProposal        running       (once, by the requester that filed it)
 //	ReportProposal       ok | failed   (once, with the claim's token)
 //
@@ -39,14 +39,15 @@ package trust
 //     hashed).
 //   - The admission (ProposalBody, canonical as a permit's: struct order,
 //     no spaces, no HTML escaping) is fixed AT THE ASK and never
-//     re-encoded: v, kind, id (the request's), requester (Requester.ID),
-//     name, args_sha256 (of the canonical args), summary_sha256 (of the
+//     re-encoded: v (2), kind, key (the signing key's id, chosen at the
+//     ask: the narrowest covering key, server-held first; none is
+//     ErrNoKey), id (the request's), requester (Requester.ID), name,
+//     args_sha256 (of the canonical args), summary_sha256 (of the
 //     summary's bytes), issued_at, nonce. It has no window: the server's
 //     claim window and claim-once bound its use. Signed over
-//     DomainProposal‖canon by Keys.ProposalSigner, which may be EXTERNAL
-//     (ExternalProposalSigner: Decide(Approve) answers
-//     ErrProposalExternal; the embedder's ceremony signs and hands the
-//     signature to Admit). Nil, Keys.Signer signs it.
+//     DomainProposal‖canon by that key, which may be EXTERNAL (Decide
+//     answers ErrExternal; the embedder's ceremony signs Draft's bytes
+//     and hands the signature to ApproveSigned).
 //   - No narrowing: admitted as proposed or not at all (ErrInvalid).
 //     Approve, Deny, Resubmit. A Deny's reason reaches the requester
 //     verbatim (View.DecisionReason, and the claim's *Denied).
@@ -59,9 +60,9 @@ package trust
 // The consumer's side is two calls, and all the checking is trust's:
 //
 //   - ClaimProposal(ctx, link, id): claims once and verifies the admission
-//     by the proposal key the LINK pins (TrustKeys.Proposal, configured
-//     once at Dial, as exec.json pins trust.pub; in process, the
-//     Authority's own key), and that the claimed name, args and summary
+//     by the keys the LINK pins (TrustKeys.Keys, configured once at Dial,
+//     as exec.json pins its keys; in process, Authority.Pins), within the
+//     pin's scope, and that the claimed name, args and summary
 //     are the signed ones. It returns only the verified action (Admitted,
 //     args canonical) and a ReportToken; the consumer never sees a
 //     signature, and nothing runs. A claim that does not verify is
@@ -82,9 +83,6 @@ package trust
 import (
 	"bytes"
 	"context"
-	"crypto"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -92,8 +90,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -142,6 +138,7 @@ type ProposalSpec struct {
 type ProposalBody struct {
 	V             int    `json:"v"`
 	Kind          string `json:"kind"` // "proposal"
+	Key           string `json:"key"`  // the signing key's KeyID (v2), chosen at the ask
 	ID            string `json:"id"`   // the request's
 	Requester     string `json:"requester"`
 	Name          string `json:"name"`
@@ -169,51 +166,9 @@ func SHA256Hex(b []byte) string {
 	return hex.EncodeToString(h[:])
 }
 
-// ErrProposalExternal is an external ProposalSigner's answer to Sign, and
-// Decide's refusal of an approval of a proposal under one: admit it with
-// Authority.Admit over View.Proposal.Canon.
-var ErrProposalExternal = errors.New("trust: proposals are signed by the embedder's ceremony: admit it with Authority.Admit over the proposal's canon")
-
 // ErrNotAdmitted wraps ClaimProposal's refusal of a claim whose admission
 // does not verify: nothing may run.
 var ErrNotAdmitted = errors.New("trust: the admission does not verify: nothing runs")
-
-// ExternalProposalSigner is a Keys.ProposalSigner with only the public
-// key: Sign answers ErrProposalExternal, and every admission is Admit.
-func ExternalProposalSigner(pub ed25519.PublicKey) crypto.Signer {
-	return externalProposal{pub: slices.Clone(pub)}
-}
-
-type externalProposal struct{ pub ed25519.PublicKey }
-
-func (e externalProposal) Public() crypto.PublicKey { return e.pub }
-func (e externalProposal) Sign(io.Reader, []byte, crypto.SignerOpts) ([]byte, error) {
-	return nil, ErrProposalExternal
-}
-
-// ProposalExternal marks the signer external (as GrantExternal does).
-func (externalProposal) ProposalExternal() bool { return true }
-
-func isProposalExternal(s crypto.Signer) bool {
-	e, ok := s.(interface{ ProposalExternal() bool })
-	return ok && e.ProposalExternal()
-}
-
-// proposalSigner is the key that signs admissions: Keys.ProposalSigner,
-// else Keys.Signer.
-func (a *Authority) proposalSigner() crypto.Signer {
-	if s := a.h.Keys.ProposalSigner(); s != nil {
-		return s
-	}
-	return a.h.Keys.Signer()
-}
-
-// ProposalKey is the public key admissions verify with: what a consumer
-// pins for ClaimProposal (KeysInfo.Proposal). It is Keys.ProposalSigner's,
-// or Keys.Signer's (SigningKey) when there is none.
-func (a *Authority) ProposalKey() ed25519.PublicKey {
-	return a.proposalSigner().Public().(ed25519.PublicKey)
-}
 
 // checkProposalAsk is q's content, checked for shape, args canonical.
 func checkProposalAsk(q ProposalAsk) (Request, error) {
@@ -248,14 +203,22 @@ func checkProposalAsk(q ProposalAsk) (Request, error) {
 }
 
 // fixProposal sets r's admission canon, at the ask (open: r's id,
-// requester and Created are set by then).
-func fixProposal(r *Request) {
+// requester and Created are set by then), naming the key that will sign
+// it: the narrowest covering key (keys.go), server-held first. No key
+// covers it: ErrNoKey, and the ask is refused unasked.
+func (a *Authority) fixProposal(r *Request) error {
 	s := *r.Proposal
-	b := ProposalBody{V: 1, Kind: "proposal", ID: r.ID, Requester: r.Requester.ID, Name: s.Name,
+	b := ProposalBody{V: 2, Kind: "proposal", ID: r.ID, Requester: r.Requester.ID, Name: s.Name,
 		ArgsSHA256: SHA256Hex(s.Args), SummarySHA256: SHA256Hex([]byte(s.Summary)),
 		IssuedAt: r.Created.UTC().Format(time.RFC3339), Nonce: randomHex(16)}
+	k, err := a.pick(b.subject(), false)
+	if err != nil {
+		return err
+	}
+	b.Key = k.id
 	s.Canon, s.Signature = b.Canonical(), nil
 	r.Proposal = &s
+	return nil
 }
 
 // resultWait is how long r's claim may go unreported.
@@ -277,57 +240,29 @@ func (a *Authority) RequestProposal(ctx context.Context, who Requester, q Propos
 	return a.open(ctx, who, r)
 }
 
-// signProposal is the approval's admission over pre's canon by the
-// proposal key; an external one answers ErrProposalExternal.
+// signProposal is the approval's admission over pre's canon by the key
+// the canon names; an external one answers ErrExternal.
 func (a *Authority) signProposal(pre Request) ([]byte, error) {
-	s := a.proposalSigner()
-	if err := checkKey("a proposal", nil, s); err != nil {
-		return nil, err
+	k, ok := a.key(keyOf(pre.Proposal.Canon))
+	if !ok {
+		return nil, fmt.Errorf("%w: %s's admission names key %s, which trust does not hold", ErrNoKey, pre.ID, keyOf(pre.Proposal.Canon))
 	}
-	sig, err := s.Sign(rand.Reader, append([]byte(DomainProposal), pre.Proposal.Canon...), crypto.Hash(0))
-	if errors.Is(err, ErrProposalExternal) {
+	sig, err := k.sign(DomainProposal, pre.Proposal.Canon)
+	if err != nil {
 		return nil, fmt.Errorf("trust: admitting %s: %w", pre.ID, err)
 	}
-	return sig, err
+	return sig, nil
 }
 
-// verifyAdmitted is Admit's check of sig over pre's canon, in decide
-// before the Store's Update.
+// verifyAdmitted is ApproveSigned's check of sig over pre's canon, in
+// decide before the Store's Update: through the Authority's own Pins, as
+// a consumer would.
 func (a *Authority) verifyAdmitted(pre Request, sig []byte) error {
-	if len(sig) != ed25519.SignatureSize || !ed25519.Verify(a.ProposalKey(), append([]byte(DomainProposal), pre.Proposal.Canon...), sig) {
-		return fmt.Errorf("%w: not the proposal key's (%s) signature over %s's canon", ErrBadSignature, KeyID(a.ProposalKey()), pre.ID)
+	adm := base64.RawURLEncoding.EncodeToString(pre.Proposal.Canon) + "." + base64.RawURLEncoding.EncodeToString(sig)
+	if _, _, err := ParseAdmission(a.Pins(), adm); err != nil {
+		return fmt.Errorf("%w: %s's admission: %v", ErrBadSignature, pre.ID, err)
 	}
 	return nil
-}
-
-// Admit records an approval of proposal request id whose admission the
-// embedder's ceremony signed (an external ProposalSigner:
-// ErrProposalExternal): canon must be the request's canon byte for byte
-// (View.Proposal.Canon, fixed at the ask), and sig the Ed25519
-// signature over DomainProposal‖canon by ProposalKey. d is the approval:
-// its Verdict Approve, no narrowing, and the rest Decide's (By, Reason,
-// Fresh, decide-once, the deadline), in one compare-and-swap
-// Store.Update that records the approval and the admission together. A
-// bad signature or other bytes is ErrBadSignature, and the request stays
-// pending. Admit works for an internal key too.
-func (a *Authority) Admit(ctx context.Context, id string, d Decision, canon, sig []byte) error {
-	if d.Verdict != Approve {
-		return fmt.Errorf("%w: Admit records an approval: a %q is Decide's", ErrInvalid, d.Verdict)
-	}
-	pre, err := a.get(ctx, id)
-	if err != nil {
-		return err
-	}
-	if pre.Kind != KindProposal || pre.Proposal == nil {
-		return fmt.Errorf("%w: %s is a %s request: Admit approves a proposal", ErrInvalid, id, pre.Kind)
-	}
-	if !bytes.Equal(canon, pre.Proposal.Canon) {
-		return fmt.Errorf("%w: the bytes signed are not %s's proposal", ErrBadSignature, id)
-	}
-	if len(sig) == 0 {
-		return fmt.Errorf("%w: no signature", ErrBadSignature)
-	}
-	return a.decideWith(ctx, id, d, "decided", bytes.Clone(sig), nil)
 }
 
 // ProposalClaim is a claimed proposal as the wire carries it: the
@@ -462,19 +397,19 @@ func checkProposalResult(res LiftResult) error {
 type ProposalLink interface {
 	claimProposal(ctx context.Context, id string) (ProposalClaim, error)
 	reportProposal(ctx context.Context, id, token string, res LiftResult) error
-	// proposalPin is the admission key claims are verified by.
-	proposalPin() (ed25519.PublicKey, error)
+	// proposalPins is the keys and scopes claims are verified by.
+	proposalPins() (Pins, error)
 }
 
 // ErrNoProposalPin is ClaimProposal's refusal over a Client dialed with
-// no TrustKeys.Proposal: there is no key to verify an admission by.
-var ErrNoProposalPin = errors.New("trust: no proposal key is pinned: Dial with TrustKeys.Proposal (trust's KeysInfo.Proposal, pinned once)")
+// no TrustKeys.Keys: there is no key to verify an admission by.
+var ErrNoProposalPin = errors.New("trust: no key is pinned: Dial with TrustKeys.Keys (the keys and scopes this consumer honours, from trust's KeysInfo, pinned once)")
 
-func (c *Client) proposalPin() (ed25519.PublicKey, error) {
-	if len(c.pin.Proposal) != ed25519.PublicKeySize {
+func (c *Client) proposalPins() (Pins, error) {
+	if len(c.pin.Keys) == 0 {
 		return nil, ErrNoProposalPin
 	}
-	return c.pin.Proposal, nil
+	return c.pin.Keys, nil
 }
 
 func (c *Client) claimProposal(ctx context.Context, id string) (ProposalClaim, error) {
@@ -495,7 +430,7 @@ func (l localProposals) claimProposal(ctx context.Context, id string) (ProposalC
 	return l.a.ClaimProposal(ctx, l.who, id)
 }
 
-func (l localProposals) proposalPin() (ed25519.PublicKey, error) { return l.a.ProposalKey(), nil }
+func (l localProposals) proposalPins() (Pins, error) { return l.a.Pins(), nil }
 
 func (l localProposals) reportProposal(ctx context.Context, id, token string, res LiftResult) error {
 	return l.a.ReportProposal(ctx, l.who, id, token, res)
@@ -524,10 +459,11 @@ type ReportToken struct {
 // ID is the proposal the token reports for.
 func (t ReportToken) ID() string { return t.id }
 
-// ParseAdmission checks an admission's signature by pub (the pinned
-// proposal key) and that its body is canonical and well formed; it
-// returns the body and its canonical bytes.
-func ParseAdmission(pub ed25519.PublicKey, admission string) (ProposalBody, []byte, error) {
+// ParseAdmission checks an admission's signature by the pin its key
+// names (ErrNotPinned), that its body is canonical and well formed, and
+// that it is within that pin's scope (ErrOutOfScope); it returns the body
+// and its canonical bytes.
+func ParseAdmission(pins Pins, admission string) (ProposalBody, []byte, error) {
 	var b ProposalBody
 	c64, s64, ok := strings.Cut(admission, ".")
 	if !ok {
@@ -538,8 +474,9 @@ func ParseAdmission(pub ed25519.PublicKey, admission string) (ProposalBody, []by
 	if err1 != nil || err2 != nil {
 		return b, nil, errors.New("the admission is not base64url")
 	}
-	if len(pub) != ed25519.PublicKeySize || !ed25519.Verify(pub, append([]byte(DomainProposal), canon...), sig) {
-		return b, nil, errors.New("the admission's signature is not the pinned proposal key's")
+	pin, err := pins.verify(ScopeProposal, canon, sig)
+	if err != nil {
+		return b, nil, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(canon))
 	dec.DisallowUnknownFields()
@@ -549,8 +486,8 @@ func ParseAdmission(pub ed25519.PublicKey, admission string) (ProposalBody, []by
 	if dec.More() || !bytes.Equal(b.Canonical(), canon) {
 		return b, nil, errors.New("the admission is not in its canonical encoding")
 	}
-	if b.V != 1 || b.Kind != "proposal" {
-		return b, nil, fmt.Errorf("the admission is v%d %q, not a v1 proposal", b.V, b.Kind)
+	if b.V != 2 || b.Kind != "proposal" {
+		return b, nil, fmt.Errorf("the admission is v%d %q, not a v2 proposal", b.V, b.Kind)
 	}
 	if !GrantIDRE.MatchString(b.ID) || len(b.Nonce) < 32 || !lowerHex(b.ArgsSHA256, 64) || !lowerHex(b.SummarySHA256, 64) {
 		return b, nil, errors.New("the admission's id, nonce or hashes are malformed")
@@ -558,12 +495,15 @@ func ParseAdmission(pub ed25519.PublicKey, admission string) (ProposalBody, []by
 	if _, err := time.Parse(time.RFC3339, b.IssuedAt); err != nil {
 		return b, nil, errors.New("the admission's issued_at is malformed")
 	}
+	if err := pin.Scope.covers(b.subject()); err != nil {
+		return b, nil, fmt.Errorf("key %s: %w", b.Key, err)
+	}
 	return b, canon, nil
 }
 
 // verifyClaim is ClaimProposal's check of c for proposal id by pin.
-func verifyClaim(pin ed25519.PublicKey, id string, c ProposalClaim) (Admitted, error) {
-	b, _, err := ParseAdmission(pin, c.Admission)
+func verifyClaim(pins Pins, id string, c ProposalClaim) (Admitted, error) {
+	b, _, err := ParseAdmission(pins, c.Admission)
 	if err != nil {
 		return Admitted{}, err
 	}
@@ -593,9 +533,10 @@ func detached(ctx context.Context) (context.Context, context.CancelFunc) {
 }
 
 // ClaimProposal claims proposal id over link, once, and verifies it by
-// the proposal key the link pins (a Client's TrustKeys.Proposal, else
+// the keys the link pins (a Client's TrustKeys.Keys, else
 // ErrNoProposalPin before anything is claimed): the admission's
-// signature over its canonical bytes, its id, and that the claimed name,
+// signature by a pinned key over its canonical bytes, within that pin's
+// scope, its id, and that the claimed name,
 // args (canonical) and summary are the signed ones. It
 // returns the verified action and the token to report with; nothing
 // runs. A claim that does not verify was claimed all the same, so it is
@@ -605,7 +546,7 @@ func ClaimProposal(ctx context.Context, link ProposalLink, id string) (Admitted,
 	if !GrantIDRE.MatchString(id) {
 		return Admitted{}, ReportToken{}, fmt.Errorf("%w: %q is not a request id", ErrInvalid, id)
 	}
-	pin, err := link.proposalPin()
+	pin, err := link.proposalPins()
 	if err != nil {
 		return Admitted{}, ReportToken{}, err
 	}

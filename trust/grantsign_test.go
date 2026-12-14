@@ -2,6 +2,7 @@ package trust
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -18,7 +19,7 @@ func extWorld(t *testing.T) (*world, ed25519.PrivateKey) {
 	t.Helper()
 	w := newWorld(t)
 	_, dev, _ := ed25519.GenerateKey(rand.Reader)
-	w.keys.g = ExternalGrantSigner(dev.Public().(ed25519.PublicKey))
+	w.keys.g = ExternalSigner(dev.Public().(ed25519.PublicKey))
 	h := w.a.Hooks()
 	h.Keys = w.keys
 	a, err := NewAuthority(h)
@@ -39,6 +40,12 @@ func (w *world) askRun(t *testing.T) Request {
 	return r
 }
 
+// grantBytes is Draft's canon for a run.
+func (w *world) grantBytes(ctx context.Context, id string, d Decision) ([]byte, error) {
+	dr, err := w.a.Draft(ctx, id, d)
+	return dr.Canon, err
+}
+
 func devSign(dev ed25519.PrivateKey, domain string, canon []byte) []byte {
 	return ed25519.Sign(dev, append([]byte(domain), canon...))
 }
@@ -47,7 +54,7 @@ func TestGrantedWithAGoodSignatureOverTheStoredCanonApprovesExactlyOnce(t *testi
 	w, dev := extWorld(t)
 	r := w.askRun(t)
 	approve := Decision{Verdict: Approve, By: "carl", Fresh: true}
-	canon, err := w.a.GrantBytes(t.Context(), r.ID, approve)
+	canon, err := w.grantBytes(t.Context(), r.ID, approve)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,19 +62,19 @@ func TestGrantedWithAGoodSignatureOverTheStoredCanonApprovesExactlyOnce(t *testi
 	if !bytes.Equal(got.GrantCanon, canon) || !bytes.Equal(w.a.View(got).GrantDraft, canon) || got.State != StatePending {
 		t.Fatalf("the drafted bytes are not stored and shown: %q", got.GrantCanon)
 	}
-	again, _ := w.a.GrantBytes(t.Context(), r.ID, approve)
+	again, _ := w.grantBytes(t.Context(), r.ID, approve)
 	if !bytes.Equal(again, canon) {
 		t.Fatal("GrantBytes is not deterministic for one decision")
 	}
 	sig := devSign(dev, DomainGrant, canon)
-	if err := w.a.Granted(t.Context(), r.ID, approve, canon, sig); err != nil {
+	if err := w.a.ApproveSigned(t.Context(), r.ID, approve, canon, sig); err != nil {
 		t.Fatal(err)
 	}
 	got, _ = w.a.Get(t.Context(), r.ID)
 	if got.State != StateApproved || !bytes.Equal(got.GrantCanon, canon) || !bytes.Equal(got.GrantSig, sig) || w.a.View(got).GrantDraft != nil {
 		t.Fatalf("%s %q", got.State, got.GrantCanon)
 	}
-	if err := w.a.Granted(t.Context(), r.ID, approve, canon, sig); !errors.Is(err, ErrConflict) {
+	if err := w.a.ApproveSigned(t.Context(), r.ID, approve, canon, sig); !errors.Is(err, ErrConflict) {
 		t.Fatalf("a second Granted: %v", err)
 	}
 	if n := strings.Count(strings.Join(w.audit.actions(), " "), "run:decided"); n != 1 {
@@ -84,7 +91,7 @@ func TestGrantedWithAGoodSignatureOverTheStoredCanonApprovesExactlyOnce(t *testi
 	if !bytes.Equal(gc, canon) || !bytes.Equal(gs, sig) {
 		t.Fatal("the claim's grant is not the bytes signed")
 	}
-	g, err := ParseRunGrant(w.a.GrantKey(), gc, gs)
+	g, err := ParseRunGrant(pinAll(w.keys.gPub()), gc, gs)
 	if err != nil || g.ID != r.ID || g.Host != "hz" || g.RunAs != "root" {
 		t.Fatalf("%+v %v", g, err)
 	}
@@ -99,7 +106,7 @@ func TestGrantedRefusesOtherBytesTheWrongKeyOrDomainAndTheRunStaysPending(t *tes
 	w, dev := extWorld(t)
 	r := w.askRun(t)
 	d := Decision{Verdict: Approve, By: "carl"}
-	canon, err := w.a.GrantBytes(t.Context(), r.ID, d)
+	canon, err := w.grantBytes(t.Context(), r.ID, d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +118,7 @@ func TestGrantedRefusesOtherBytesTheWrongKeyOrDomainAndTheRunStaysPending(t *tes
 		want       error
 	}{
 		{"a signature over different bytes", canon, devSign(dev, DomainGrant, other), ErrBadSignature},
-		{"different bytes, signed", other, devSign(dev, DomainGrant, other), ErrGrantStale},
+		{"different bytes, signed", other, devSign(dev, DomainGrant, other), ErrDraftStale},
 		{"the wrong key", canon, devSign(wrong, DomainGrant, canon), ErrBadSignature},
 		{"the permit key", canon, devSign(w.keys.s, DomainGrant, canon), ErrBadSignature},
 		{"another domain", canon, devSign(dev, DomainPermit, canon), ErrBadSignature},
@@ -119,14 +126,14 @@ func TestGrantedRefusesOtherBytesTheWrongKeyOrDomainAndTheRunStaysPending(t *tes
 		{"a short signature", canon, devSign(dev, DomainGrant, canon)[:63], ErrBadSignature},
 	}
 	for _, c := range cases {
-		if err := w.a.Granted(t.Context(), r.ID, d, c.canon, c.sig); !errors.Is(err, c.want) {
+		if err := w.a.ApproveSigned(t.Context(), r.ID, d, c.canon, c.sig); !errors.Is(err, c.want) {
 			t.Fatalf("%s: %v, want %v", c.name, err, c.want)
 		}
 		if got, _ := w.a.Get(t.Context(), r.ID); got.State != StatePending || got.GrantSig != nil {
 			t.Fatalf("%s: the run is %s", c.name, got.State)
 		}
 	}
-	if err := w.a.Granted(t.Context(), r.ID, d, canon, devSign(dev, DomainGrant, canon)); err != nil {
+	if err := w.a.ApproveSigned(t.Context(), r.ID, d, canon, devSign(dev, DomainGrant, canon)); err != nil {
 		t.Fatalf("the good signature after the bad ones: %v", err)
 	}
 }
@@ -134,17 +141,20 @@ func TestGrantedRefusesOtherBytesTheWrongKeyOrDomainAndTheRunStaysPending(t *tes
 func TestGrantedBeforeAnyDraftIsStale(t *testing.T) {
 	w, dev := extWorld(t)
 	r := w.askRun(t)
-	g := grantAt(r, w.clk.now(), randomHex(16), GrantTTL)
-	if err := w.a.Granted(t.Context(), r.ID, Decision{Verdict: Approve}, g.canon, devSign(dev, DomainGrant, g.canon)); !errors.Is(err, ErrGrantStale) {
+	g, err := w.a.grantAt(r, w.clk.now(), randomHex(16), GrantTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.a.ApproveSigned(t.Context(), r.ID, Decision{Verdict: Approve}, g.canon, devSign(dev, DomainGrant, g.canon)); !errors.Is(err, ErrDraftStale) {
 		t.Fatalf("bytes nobody drafted: %v", err)
 	}
 }
 
-func TestDecideApproveUnderAnExternalGrantKeyIsErrGrantExternalButDenyWorks(t *testing.T) {
+func TestDecideApproveUnderAnExternalGrantKeyIsErrExternalButDenyWorks(t *testing.T) {
 	w, _ := extWorld(t)
 	r := w.askRun(t)
 	err := w.a.Decide(t.Context(), r.ID, Decision{Verdict: Approve, By: "carl"})
-	if !errors.Is(err, ErrGrantExternal) || !strings.Contains(err.Error(), "Granted") {
+	if !errors.Is(err, ErrExternal) || !strings.Contains(err.Error(), "ApproveSigned") {
 		t.Fatalf("%v", err)
 	}
 	if got, _ := w.a.Get(t.Context(), r.ID); got.State != StatePending {
@@ -167,34 +177,34 @@ func TestANarrowedDecisionsGrantBytesAreWhatGrantedAccepts(t *testing.T) {
 	r := w.askRun(t)
 	asked := Decision{Verdict: Approve, By: "carl"}
 	narrow := Decision{Verdict: Approve, By: "carl", Narrowed: []Change{{Dimension: "ttl", Kind: Duration, Ask: GrantTTL.String(), Approved: "2m0s"}}}
-	full, err := w.a.GrantBytes(t.Context(), r.ID, asked)
+	full, err := w.grantBytes(t.Context(), r.ID, asked)
 	if err != nil {
 		t.Fatal(err)
 	}
-	short, err := w.a.GrantBytes(t.Context(), r.ID, narrow)
+	short, err := w.grantBytes(t.Context(), r.ID, narrow)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if bytes.Equal(full, short) {
 		t.Fatal("a narrowed decision drafted the same grant")
 	}
-	if again, _ := w.a.GrantBytes(t.Context(), r.ID, asked); !bytes.Equal(again, full) {
+	if again, _ := w.grantBytes(t.Context(), r.ID, asked); !bytes.Equal(again, full) {
 		t.Fatal("drafting another decision moved this one's bytes")
 	}
 	wide := narrow
 	wide.Narrowed = []Change{{Dimension: "ttl", Kind: Duration, Ask: GrantTTL.String(), Approved: "1h"}}
-	if _, err := w.a.GrantBytes(t.Context(), r.ID, wide); !errors.Is(err, ErrWidening) {
+	if _, err := w.grantBytes(t.Context(), r.ID, wide); !errors.Is(err, ErrWidening) {
 		t.Fatalf("a widening: %v", err)
 	}
 	sig := devSign(dev, DomainGrant, short)
-	if err := w.a.Granted(t.Context(), r.ID, asked, short, sig); !errors.Is(err, ErrGrantStale) {
+	if err := w.a.ApproveSigned(t.Context(), r.ID, asked, short, sig); !errors.Is(err, ErrDraftStale) {
 		t.Fatalf("the narrowed bytes under the as-asked decision: %v", err)
 	}
-	if err := w.a.Granted(t.Context(), r.ID, narrow, short, sig); err != nil {
+	if err := w.a.ApproveSigned(t.Context(), r.ID, narrow, short, sig); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := w.a.Get(t.Context(), r.ID)
-	g, err := ParseRunGrant(w.a.GrantKey(), got.GrantCanon, got.GrantSig)
+	g, err := ParseRunGrant(pinAll(w.keys.gPub()), got.GrantCanon, got.GrantSig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,12 +222,12 @@ func TestAClosedDraftWindowMovesAndItsOldBytesAreStale(t *testing.T) {
 	w, dev := extWorld(t)
 	r := w.askRun(t)
 	d := Decision{Verdict: Approve}
-	old, _ := w.a.GrantBytes(t.Context(), r.ID, d)
+	old, _ := w.grantBytes(t.Context(), r.ID, d)
 	w.clk.add(GrantTTL)
-	if err := w.a.Granted(t.Context(), r.ID, d, old, devSign(dev, DomainGrant, old)); !errors.Is(err, ErrGrantStale) {
+	if err := w.a.ApproveSigned(t.Context(), r.ID, d, old, devSign(dev, DomainGrant, old)); !errors.Is(err, ErrDraftStale) {
 		t.Fatalf("a closed window: %v", err)
 	}
-	fresh, _ := w.a.GrantBytes(t.Context(), r.ID, d)
+	fresh, _ := w.grantBytes(t.Context(), r.ID, d)
 	if bytes.Equal(fresh, old) {
 		t.Fatal("the window did not move")
 	}
@@ -225,7 +235,7 @@ func TestAClosedDraftWindowMovesAndItsOldBytesAreStale(t *testing.T) {
 	if !pre.GrantFrom.Equal(w.clk.now()) {
 		t.Fatalf("from %v", pre.GrantFrom)
 	}
-	if err := w.a.Granted(t.Context(), r.ID, d, fresh, devSign(dev, DomainGrant, fresh)); err != nil {
+	if err := w.a.ApproveSigned(t.Context(), r.ID, d, fresh, devSign(dev, DomainGrant, fresh)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -234,14 +244,14 @@ func TestConcurrentGrantedCallsAreDecideOnce(t *testing.T) {
 	w, dev := extWorld(t)
 	r := w.askRun(t)
 	d := Decision{Verdict: Approve, By: "carl"}
-	canon, _ := w.a.GrantBytes(t.Context(), r.ID, d)
+	canon, _ := w.grantBytes(t.Context(), r.ID, d)
 	sig := devSign(dev, DomainGrant, canon)
 	const n = 16
 	errs := make(chan error, n)
 	var wg sync.WaitGroup
 	for range n {
 		wg.Add(1)
-		go func() { defer wg.Done(); errs <- w.a.Granted(t.Context(), r.ID, d, canon, sig) }()
+		go func() { defer wg.Done(); errs <- w.a.ApproveSigned(t.Context(), r.ID, d, canon, sig) }()
 	}
 	wg.Wait()
 	close(errs)
@@ -259,30 +269,24 @@ func TestConcurrentGrantedCallsAreDecideOnce(t *testing.T) {
 	}
 }
 
-func TestOneKeyAsBothSignerAndGrantSignerIsRefused(t *testing.T) {
+func TestOneKeyListedTwiceIsRefusedEvenBehindAnExternalSigner(t *testing.T) {
 	w := newWorld(t)
 	h := w.a.Hooks()
 	k := w.keys
 	k.g = k.s
 	h.Keys = k
-	if _, err := NewAuthority(h); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "GrantSigner") {
+	if _, err := NewAuthority(h); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "listed twice") {
 		t.Fatalf("%v", err)
 	}
 	// The same public key behind an external signer is the same key.
-	k.g = ExternalGrantSigner(k.s.Public().(ed25519.PublicKey))
+	k.g = ExternalSigner(k.s.Public().(ed25519.PublicKey))
 	h.Keys = k
 	if _, err := NewAuthority(h); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("%v", err)
 	}
-}
-
-func TestAGrantPubPinRefusesAnotherGrantKey(t *testing.T) {
-	w := newWorld(t)
-	h := w.a.Hooks()
-	_, other, _ := ed25519.GenerateKey(rand.Reader)
-	h.GrantPub = other.Public().(ed25519.PublicKey)
-	if _, err := NewAuthority(h); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "key ID") {
-		t.Fatalf("%v", err)
+	h.Keys = StaticKeys(w.keys.x)
+	if _, err := NewAuthority(h); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("no signing key: %v", err)
 	}
 }
 
@@ -308,7 +312,7 @@ func TestAWholeGrantKeySignsTheBytesTheApproverWasShown(t *testing.T) {
 	w := newWorld(t)
 	r := w.askRun(t)
 	d := Decision{Verdict: Approve, By: "carl"}
-	shown, err := w.a.GrantBytes(t.Context(), r.ID, d)
+	shown, err := w.grantBytes(t.Context(), r.ID, d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,10 +324,10 @@ func TestAWholeGrantKeySignsTheBytesTheApproverWasShown(t *testing.T) {
 	if !bytes.Equal(got.GrantCanon, shown) {
 		t.Fatalf("signed %q, shown %q", got.GrantCanon, shown)
 	}
-	if _, err := ParseRunGrant(w.keys.grantPriv().Public().(ed25519.PublicKey), got.GrantCanon, got.GrantSig); err != nil {
+	if _, err := ParseRunGrant(pinAll(w.keys.grantPriv().Public().(ed25519.PublicKey)), got.GrantCanon, got.GrantSig); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ParseRunGrant(w.a.SigningKey(), got.GrantCanon, got.GrantSig); err == nil {
+	if _, err := ParseRunGrant(pinAll(w.keys.sPub()), got.GrantCanon, got.GrantSig); err == nil {
 		t.Fatal("a run grant verifies under the permit key")
 	}
 }

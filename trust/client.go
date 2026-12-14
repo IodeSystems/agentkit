@@ -16,21 +16,22 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/iodesystems/agentkit/securelink"
 )
 
-// TrustKeys is what a client pins: trust's link key, its permit and
-// profile-grant key (Ed25519), and its run-grant key (Grant: trust.pub,
-// which trust exec pins), and its admission key (Proposal: what a
-// proposal's consumer pins). A nil key is not checked.
+// TrustKeys is what a client pins: trust's link key, and the signing keys
+// it honours with the scope it honours each for (Keys: exec.json's keys,
+// a proposal consumer's pin). Every object the client verifies (a permit
+// trust sends, an admission, a run grant in exec) must be signed by one
+// of Keys and within that key's scope here. Dial refuses a trust that no
+// longer holds a pinned key.
 type TrustKeys struct {
-	X25519   [32]byte
-	Ed25519  ed25519.PublicKey
-	Grant    ed25519.PublicKey
-	Proposal ed25519.PublicKey
+	X25519 [32]byte
+	Keys   Pins
 }
 
 // DialOptions configures Dial.
@@ -151,23 +152,19 @@ func (c *Client) connect(ctx context.Context) (*clientLink, error) {
 		return nil, fmt.Errorf("trust: the handshake with %s failed (not the pinned trust key, or this key is not enrolled): %w", c.url, err)
 	}
 	l := newClientLink(t)
-	if c.pin.Ed25519 != nil || c.pin.Grant != nil || c.pin.Proposal != nil {
+	if len(c.pin.Keys) > 0 {
 		var k KeysInfo
 		if err := l.call(cctx, mTrustKeys, struct{}{}, &k); err != nil {
 			l.close()
 			return nil, err
 		}
-		if c.pin.Ed25519 != nil && !ed25519.PublicKey(k.Ed25519).Equal(c.pin.Ed25519) {
-			l.close()
-			return nil, fmt.Errorf("%w: trust signs permits with another key than the pinned one", ErrForbidden)
-		}
-		if c.pin.Proposal != nil && !ed25519.PublicKey(k.Proposal).Equal(c.pin.Proposal) {
-			l.close()
-			return nil, fmt.Errorf("%w: trust signs admissions with another key than the pinned one", ErrForbidden)
-		}
-		if c.pin.Grant != nil && !ed25519.PublicKey(k.Grant).Equal(c.pin.Grant) {
-			l.close()
-			return nil, fmt.Errorf("%w: trust signs run grants with another key than the pinned one (trust.pub: re-pin it with `trust pubkey`)", ErrForbidden)
+		// An early, clear failure only: what enforces a pin is the
+		// verifier's own check of each object (scope.go).
+		for _, p := range c.pin.Keys {
+			if !slices.ContainsFunc(k.Keys, func(i KeyInfo) bool { return ed25519.PublicKey(i.Pub).Equal(p.Pub) }) {
+				l.close()
+				return nil, fmt.Errorf("%w: trust no longer holds pinned key %s (re-pin with `trust pubkey`)", ErrForbidden, KeyID(p.Pub))
+			}
 		}
 	}
 	c.link = l
@@ -210,8 +207,8 @@ func (c *Client) askPermit(ctx context.Context, q PermitAsk, id string) (Permit,
 		return Permit{}, Pending{}, err
 	}
 	p, pd, err := unwrap(r)
-	if err == nil && pd.ID == "" && c.pin.Ed25519 != nil {
-		if _, err := ParsePermit(c.pin.Ed25519, p.Header); err != nil {
+	if err == nil && pd.ID == "" && len(c.pin.Keys) > 0 {
+		if _, err := ParsePermit(c.pin.Keys, p.Header); err != nil {
 			return Permit{}, Pending{}, fmt.Errorf("trust: the permit trust sent does not verify: %w", err)
 		}
 	}

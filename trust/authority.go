@@ -14,9 +14,6 @@ package trust
 import (
 	"bytes"
 	"context"
-	"crypto"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -73,8 +70,9 @@ const (
 
 // Authority runs the flows over its Hooks.
 type Authority struct {
-	h   Hooks
-	now func() time.Time
+	h    Hooks
+	now  func() time.Time
+	keys []heldKey
 
 	mu      sync.Mutex
 	changed map[string]*watchEntry
@@ -91,33 +89,15 @@ func NewAuthority(h Hooks) (*Authority, error) {
 			return nil, fmt.Errorf("trust: NewAuthority: Hooks.%s is nil: every hook is required", name)
 		}
 	}
-	if h.Keys.X25519() == nil || h.Keys.Signer() == nil || h.Keys.GrantSigner() == nil {
-		return nil, errors.New("trust: NewAuthority: Keys has no X25519 key, no Signer or no GrantSigner")
+	if h.Keys.X25519() == nil {
+		return nil, errors.New("trust: NewAuthority: Keys has no X25519 key")
 	}
-	if err := checkKey("NewAuthority", h.SigningPub, h.Keys.Signer()); err != nil {
+	// The signing keys: fixed here for the Authority's life (keys.go).
+	// No two-roles rule: what keeps a server-held key from signing a root
+	// run is its scope, and every verifier's pin of it.
+	keys, err := checkKeys(h.Keys.Signing())
+	if err != nil {
 		return nil, err
-	}
-	if err := checkKey("NewAuthority's run-grant key", h.GrantPub, h.Keys.GrantSigner()); err != nil {
-		return nil, err
-	}
-	// One key in both roles would let whoever holds the permit key (the
-	// server: standing approvals sign with it) sign a root grant too.
-	if h.Keys.Signer().Public().(ed25519.PublicKey).Equal(h.Keys.GrantSigner().Public()) {
-		return nil, fmt.Errorf("%w: NewAuthority: Keys.GrantSigner is Keys.Signer's key (%s): run grants need a key of their own (hooks.go Keys)",
-			ErrInvalid, KeyID(h.Keys.Signer().Public().(ed25519.PublicKey)))
-	}
-	// The admission key exists to be out of the server's reach (hooks.go
-	// Keys.ProposalSigner): one of the other two keys in its role would
-	// undo that.
-	if ps := h.Keys.ProposalSigner(); ps != nil {
-		if err := checkKey("NewAuthority's proposal key", nil, ps); err != nil {
-			return nil, err
-		}
-		pp := ps.Public().(ed25519.PublicKey)
-		if pp.Equal(h.Keys.Signer().Public()) || pp.Equal(h.Keys.GrantSigner().Public()) {
-			return nil, fmt.Errorf("%w: NewAuthority: Keys.ProposalSigner is Keys.Signer's or Keys.GrantSigner's key (%s): admissions need a key of their own, or nil (Signer signs them)",
-				ErrInvalid, KeyID(pp))
-		}
 	}
 	// 0 is the default; a negative lifetime has no meaning a person would
 	// want (a request that never expires holds its slot for good, a Wait
@@ -128,27 +108,11 @@ func NewAuthority(h Hooks) (*Authority, error) {
 			return nil, fmt.Errorf("%w: NewAuthority: Hooks.%s is %v: 0 is the default, a negative is no lifetime", ErrInvalid, name, d)
 		}
 	}
-	a := &Authority{h: h, now: h.Clock, changed: map[string]*watchEntry{}}
+	a := &Authority{h: h, now: h.Clock, changed: map[string]*watchEntry{}, keys: keys}
 	if a.now == nil {
 		a.now = time.Now
 	}
 	return a, nil
-}
-
-// signGrant signs canon (a RunGrant's) with the GrantSigner, after
-// checking it is still the pinned grant key. An external one answers
-// ErrGrantExternal.
-func (a *Authority) signGrant(canon []byte) ([]byte, error) {
-	if err := checkKey("a run grant", a.h.GrantPub, a.h.Keys.GrantSigner()); err != nil {
-		return nil, err
-	}
-	return a.h.Keys.GrantSigner().Sign(rand.Reader, append([]byte(DomainGrant), canon...), crypto.Hash(0))
-}
-
-// SigningKey is the public key permits and profile grants verify with
-// (Keys.Signer's). Run grants verify with GrantKey.
-func (a *Authority) SigningKey() ed25519.PublicKey {
-	return a.h.Keys.Signer().Public().(ed25519.PublicKey)
 }
 
 // LinkKey is trust's securelink static key, which clients pin.
@@ -594,7 +558,11 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 	now := a.now()
 	r.ID, r.State, r.Requester, r.Created, r.Expires = randomHex(16), StatePending, who, now, now.Add(a.pendingTTL())
 	if r.Kind == KindProposal {
-		fixProposal(&r) // the admission's bytes, fixed before any person sees it
+		// the admission's bytes, and the key that signs them, fixed
+		// before any person sees it: an ask no key covers is refused here
+		if err := a.fixProposal(&r); err != nil {
+			return r, false, err
+		}
 	}
 	var err error
 	if r.Ctx, err = checkContext(r.Ctx); err != nil {
@@ -623,12 +591,14 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 	// reach a person, whatever the embedder's Policy says. Nor does it
 	// sign a product: a signature outlives every request and cannot be
 	// narrowed (productsign.go).
-	// Nor does it approve a run whose grant key is external: only the
-	// person's ceremony can sign it (grantsign.go); a standing Deny holds.
+	// Nor does it approve what no SERVER-HELD key covers (a run whose
+	// covering key is external, a permit or profile grant no server key's
+	// scope covers): only the person's ceremony can sign it (keys.go); a
+	// standing Deny holds.
 	// Nor does it ever admit a proposal (proposal.go): each one reaches a
 	// person, whatever the embedder's Policy says; a standing Deny holds.
 	if r.Kind != KindEnroll && r.Kind != KindReplace && r.Kind != KindSign {
-		if d, ok := a.h.Policy.Standing(ctx, r); ok && !(d.Verdict == Approve && (r.Kind == KindProposal || r.Kind == KindRun && a.grantExternal())) {
+		if d, ok := a.h.Policy.Standing(ctx, r); ok && !(d.Verdict == Approve && (r.Kind == KindProposal || a.standingCannotSign(r, d))) {
 			if d.By == "" {
 				d.By = "policy"
 			}
@@ -885,7 +855,7 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 		return fmt.Errorf("%w: only an approval narrows", ErrInvalid)
 	}
 	var proposalSig []byte
-	// Every hook a decision needs (Policy.NeedsFresh, the Signer, Hosts
+	// Every hook a decision needs (Policy.NeedsFresh, a signing key, Hosts
 	// for an enrollment) runs HERE, outside Store.Update, on a read of
 	// the request; the Update then applies the result only if the request
 	// is still that version (else read and check again). A hook called
@@ -922,10 +892,11 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 			if d.Verdict == Approve {
 				switch pre.Kind {
 				case KindRun:
-					// The grant is the drafted one (GrantBytes), signed
-					// here outside the Store's lock; or the embedder's
-					// ceremony signed it already (Granted), and its bytes
-					// and signature are checked here instead.
+					// The grant is the drafted one (Draft), signed here,
+					// outside the Store's lock, by the key it names (an
+					// external one answers ErrExternal); or the embedder's
+					// ceremony signed it already (ApproveSigned), and its
+					// bytes and signature are checked here instead.
 					if granted != nil {
 						if dr, err = a.checkGranted(pre, d, granted, now); err != nil {
 							return fmt.Errorf("trust: %s's grant: %w", id, err)
@@ -935,9 +906,15 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 						if dr, err = a.draft(pre, d, now); err != nil {
 							return err
 						}
-						if sig, err = a.signGrant(dr.canon); err != nil {
+						if sig, err = dr.key.sign(DomainGrant, dr.canon); err != nil {
 							return fmt.Errorf("trust: signing the grant of %s: %w", id, err)
 						}
+					}
+				case KindPermit, KindGrant:
+					// Signed at the claim, by a server-held key only: an
+					// approval no such key covers would never be claimable.
+					if _, err := a.claimKey(pre, d); err != nil {
+						return fmt.Errorf("trust: approving %s: %w", id, err)
 					}
 				case KindSign:
 					// The approval signs: the signer runs here, outside the
@@ -1215,12 +1192,14 @@ func (a *Authority) AskPermit(ctx context.Context, who Requester, q PermitAsk, r
 	if err != nil {
 		return Permit{}, Pending{}, err
 	}
-	b := PermitBody{V: 1, Kind: "permit", ID: randomHex(16), Aud: r.Aud, Method: r.Method, Path: path, Box: r.Ctx.Box,
+	b := PermitBody{V: 2, Kind: "permit", ID: randomHex(16), Aud: r.Aud, Method: r.Method, Path: path, Box: r.Ctx.Box,
 		For: r.Ctx.For, NotBefore: now.UTC().Format(time.RFC3339), NotAfter: now.Add(ttl).UTC().Format(time.RFC3339), Nonce: randomHex(16)}
-	if err := checkKey("a permit", a.h.SigningPub, a.h.Keys.Signer()); err != nil {
+	k, err := a.pick(b.subject(), true)
+	if err != nil {
 		return Permit{}, Pending{}, err
 	}
-	hdr, err := SignPermit(a.h.Keys.Signer(), b)
+	b.Key = k.id
+	hdr, err := signPermitWith(k, b)
 	if err != nil {
 		return Permit{}, Pending{}, err
 	}
@@ -1269,12 +1248,13 @@ func (a *Authority) AskGrant(ctx context.Context, who Requester, q GrantAsk, req
 	}
 	// Signed at the claim, as a permit is: the host that asked, the box,
 	// who it is for, what was approved and the window, under DomainProfile.
-	b := ProfileGrantBody{V: 1, Kind: "profile", ID: r.ID, Host: r.Requester.ID, Box: r.Ctx.Box, For: r.Ctx.For, Changes: changes,
-		NotBefore: r.Decided.UTC().Format(time.RFC3339), NotAfter: r.Decided.Add(exp).UTC().Format(time.RFC3339)}
-	if err := checkKey("a profile grant", a.h.SigningPub, a.h.Keys.Signer()); err != nil {
+	b := profileBody(r, changes, exp)
+	k, err := a.pick(b.subject(), true)
+	if err != nil {
 		return Grant{}, Pending{}, err
 	}
-	signed, err := SignProfileGrant(a.h.Keys.Signer(), b)
+	b.Key = k.id
+	signed, err := signProfileWith(k, b)
 	if err != nil {
 		return Grant{}, Pending{}, fmt.Errorf("trust: signing the profile grant: %w", err)
 	}

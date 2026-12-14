@@ -225,14 +225,21 @@ func TestTheCLIUnlocksEnrollsAsksDecidesAndExecRunsTheGrantOnce(t *testing.T) {
 	if code, _, e := w.as(t, "owner.key", "", "decide", id, "approve"); code != 0 {
 		t.Fatal(code, e)
 	}
-	// The target's exec, configured as root's would be (owned by us here).
+	// The target's exec, configured as root's would be (owned by us here),
+	// with the keys `trust pubkey` prints: the vault's run key, scoped to
+	// runs (the default scopes, end to end).
 	_, pub, _ := w.as(t, "owner.key", "", "pubkey")
-	pubPath := filepath.Join(w.dir, "trust.pub")
-	os.WriteFile(pubPath, []byte(pub), 0o644)
+	pins, err := trust.ParsePins([]byte(pub))
+	if err != nil || len(pins) != 1 || pins[0].Scope.String() != `{"allow":[{"kind":"run"}]}` {
+		t.Fatalf("pubkey printed %q: %v", pub, err)
+	}
+	if _, all, _ := w.as(t, "owner.key", "", "pubkey", "--kind", "all"); strings.Count(all, `"pub"`) != 2 {
+		t.Fatalf("pubkey --kind all: %s", all)
+	}
 	sockPub, _ := os.ReadFile(w.sock + ".pub")
 	hk, _ := os.ReadFile(hostKey)
 	os.WriteFile(filepath.Join(w.dir, "host.key"), []byte(hostKeyHeader+string(hk)), 0o600)
-	cfg := ExecConfig{URL: "unix://" + w.sock, TrustLink: strings.TrimSpace(string(sockPub)), TrustPub: pubPath, Used: filepath.Join(w.dir, "lib", "used"),
+	cfg := ExecConfig{URL: "unix://" + w.sock, TrustLink: strings.TrimSpace(string(sockPub)), Keys: &pins, Used: filepath.Join(w.dir, "lib", "used"),
 		Names: []string{"target"}, HostKey: filepath.Join(w.dir, "host.key"), Timeout: "1m"}
 	cb, _ := json.Marshal(cfg)
 	cfgPath := filepath.Join(w.dir, "exec.json")
@@ -250,9 +257,11 @@ func TestTheCLIUnlocksEnrollsAsksDecidesAndExecRunsTheGrantOnce(t *testing.T) {
 	if code, _, e := w.as(t, "x.key", "", "exec", "--config", cfgPath, id); code != exitError {
 		t.Fatalf("a second exec of one grant: %d %s", code, e)
 	}
-	// identity prints both keys; the fingerprint is the link key's.
+	// identity prints each key with its scope; the fingerprint is the
+	// link key's.
 	_, out, _ = w.as(t, "owner.key", "", "identity")
-	if !strings.Contains(out, "ed25519 ed25519:") || !strings.Contains(out, "\ngrant ed25519:") || !strings.Contains(out, "fingerprint ") {
+	if !strings.Contains(out, `key ed25519:`) || !strings.Contains(out, ` {"allow":[{"kind":"run"}]}`+"\n") ||
+		!strings.Contains(out, ` {"allow":[{"kind":"permit"},{"kind":"profile"},{"kind":"proposal"}]}`+"\n") || !strings.Contains(out, "fingerprint ") {
 		t.Fatal(out)
 	}
 }
@@ -333,16 +342,16 @@ func TestDecideNarrowSendsAWellFormedChangeAndThePermitIsNarrowed(t *testing.T) 
 func TestVerifyPermitWorksOfflineAndSaysItCannotCheckSingleUse(t *testing.T) {
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	dir := t.TempDir()
-	pubPath := filepath.Join(dir, "trust.pub")
-	os.WriteFile(pubPath, []byte(trust.PubText(priv.Public().(ed25519.PublicKey))), 0o644)
+	pubPath := filepath.Join(dir, "keys.json")
+	os.WriteFile(pubPath, trust.Pins{{Pub: priv.Public().(ed25519.PublicKey), Scope: trust.KindScope(trust.ScopePermit)}}.JSON(), 0o644)
 	now := time.Now()
-	hdr, err := trust.SignPermit(priv, trust.PermitBody{V: 1, Kind: "permit", ID: "0123456789abcdef", Aud: "https://api.example:443", Method: "GET",
+	hdr, err := trust.SignPermit(priv, trust.PermitBody{V: 2, Kind: "permit", ID: "0123456789abcdef", Aud: "https://api.example:443", Method: "GET",
 		Path: "/v1/", NotBefore: now.UTC().Format(time.RFC3339), NotAfter: now.Add(time.Minute).UTC().Format(time.RFC3339), Nonce: strings.Repeat("ab", 16)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var out, errb bytes.Buffer
-	code := runCLI([]string{"trust", "verify", "--pub", pubPath, "--permit", hdr, "--aud", "https://api.example", "--path", "/v1/x"}, strings.NewReader(""), &out, &errb)
+	code := runCLI([]string{"trust", "verify", "--keys", pubPath, "--permit", hdr, "--aud", "https://api.example", "--path", "/v1/x"}, strings.NewReader(""), &out, &errb)
 	if code != 0 || !strings.Contains(out.String(), `"nonce"`) || !strings.Contains(errb.String(), "single use cannot be checked offline") {
 		t.Fatalf("%d %s %s", code, out.String(), errb.String())
 	}

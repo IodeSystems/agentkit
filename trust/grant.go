@@ -37,8 +37,11 @@ import (
 // RunGrant is a signed permission to run one script, once, on one host, as
 // one user, with these arguments. Field order is the canonical order.
 type RunGrant struct {
-	V            int      `json:"v"`
-	Kind         string   `json:"kind"`
+	V    int    `json:"v"`
+	Kind string `json:"kind"`
+	// Key is the signing key's KeyID: which pin the verifier checks the
+	// signature and the scope by. Covered by the signature (v2).
+	Key          string   `json:"key"`
 	ID           string   `json:"id"`
 	ScriptSHA256 string   `json:"script_sha256"`
 	Host         string   `json:"host"`
@@ -315,20 +318,27 @@ func randomHex(n int) string {
 }
 
 // SignRunGrant is the canonical bytes and their signature by s (an Ed25519
-// signer: Sign(rand, DomainGrant‖canon, crypto.Hash(0))).
+// signer: Sign(rand, DomainGrant‖canon, crypto.Hash(0))). g.Key is set to
+// s's KeyID: a body always names the key that signed it.
 func SignRunGrant(s crypto.Signer, g RunGrant) (canon, sig []byte, err error) {
+	if pub, ok := s.Public().(ed25519.PublicKey); ok {
+		g.Key = KeyID(pub)
+	}
 	canon = g.Canonical()
 	sig, err = s.Sign(rand.Reader, append([]byte(DomainGrant), canon...), crypto.Hash(0))
 	return canon, sig, err
 }
 
-// ParseRunGrant checks the signature over canon, then that canon is the
-// canonical encoding of a well-formed run grant. It checks nothing about
-// the machine it runs on (trust exec does).
-func ParseRunGrant(pub ed25519.PublicKey, canon, sig []byte) (RunGrant, error) {
+// ParseRunGrant checks the signature over canon by the pin its key field
+// names (ErrNotPinned when none), that canon is the canonical encoding of
+// a well-formed v2 run grant, and that the grant is within that pin's
+// scope (ErrOutOfScope). It checks nothing about the machine it runs on
+// (trust exec does).
+func ParseRunGrant(pins Pins, canon, sig []byte) (RunGrant, error) {
 	var g RunGrant
-	if len(pub) != ed25519.PublicKeySize || !ed25519.Verify(pub, append([]byte(DomainGrant), canon...), sig) {
-		return g, errors.New("the grant's signature is not the trust key's")
+	pin, err := pins.verify(ScopeRun, canon, sig)
+	if err != nil {
+		return g, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(canon))
 	dec.DisallowUnknownFields()
@@ -338,8 +348,8 @@ func ParseRunGrant(pub ed25519.PublicKey, canon, sig []byte) (RunGrant, error) {
 	if dec.More() || !bytes.Equal(g.Canonical(), canon) {
 		return g, errors.New("the grant is not in its canonical encoding")
 	}
-	if g.V != 1 || g.Kind != "run" {
-		return g, fmt.Errorf("the grant is v%d %q, not a v1 run grant", g.V, g.Kind)
+	if g.V != 2 || g.Kind != "run" {
+		return g, fmt.Errorf("the grant is v%d %q, not a v2 run grant", g.V, g.Kind)
 	}
 	if !GrantIDRE.MatchString(g.ID) || !sha256HexRE.MatchString(g.ScriptSHA256) || len(g.Nonce) < 32 {
 		return g, errors.New("the grant's id, script_sha256 or nonce is malformed")
@@ -353,13 +363,20 @@ func ParseRunGrant(pub ed25519.PublicKey, canon, sig []byte) (RunGrant, error) {
 	if err := CheckRunFields("x", g.Host, g.RunAs, g.Args, g.Secrets); err != nil {
 		return g, fmt.Errorf("the grant: %w", err)
 	}
+	if err := pin.Scope.covers(g.subject()); err != nil {
+		return g, fmt.Errorf("key %s: %w", g.Key, err)
+	}
 	return g, nil
 }
 
-// ── the trust public key file (trust.pub), trust's format ──
+// ── the legacy trust public key file (trust.pub) ──
+//
+// exec.json pins keys with scopes ("keys"); a deployed exec.json with no
+// "keys" still loads its trust_pub file as ONE run-only pin (the power
+// it had): cmd/trust/exec.go. These read and write that file.
 
 // TrustPubHeader is the first line of a trust.pub file.
-const TrustPubHeader = "# trust public key (Ed25519, base64): pin it on targets as /etc/trust/trust.pub\n"
+const TrustPubHeader = "# trust public key (Ed25519, base64): the legacy pin, loaded by trust exec as runs only\n"
 
 // LastLine is the last line of s that is not empty or a # comment.
 func LastLine(s string) string {

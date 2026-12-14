@@ -23,16 +23,13 @@ const (
 	// only, beside agent.decide: an approver UI in another process that
 	// ran a product's signing ceremony hands the finished file in.
 	MSignSigned = "sign.signed"
-	// MRunGrantBytes and MRunGranted are Authority.GrantBytes and
-	// Authority.Granted over the socket, owner only, as sign.signed: an
-	// approver UI that runs a run grant's signing ceremony fetches the
+	// MRequestDraft and MRequestApproveSigned are Authority.Draft and
+	// Authority.ApproveSigned over the socket, owner only, as
+	// sign.signed: an approver UI that runs an external key's ceremony
+	// (a run or a proposal only an external key covers) fetches the
 	// bytes, has them signed, and hands the signature in.
-	MRunGrantBytes = "run.grant_bytes"
-	MRunGranted    = "run.granted"
-	// MProposalAdmit is Authority.Admit over the socket, owner only, as
-	// sign.signed: an approver UI that ran the admission ceremony (an
-	// external proposal key) hands the canon and its signature in.
-	MProposalAdmit = "proposal.admit"
+	MRequestDraft         = "request.draft"
+	MRequestApproveSigned = "request.approve_signed"
 	// MRequestRevoke is Authority.Revoke, owner only: an approval taken
 	// back before its claim (wire name run.revoke: runs are its use; it
 	// takes an unclaimed secret, permit or profile grant too).
@@ -78,42 +75,24 @@ type SignedParams struct {
 	Code      string `json:"code,omitempty"`
 }
 
-// GrantBytesParams is run.grant_bytes's: the approval (as asked, or
-// narrowed) whose grant bytes to draft for run request ID.
-type GrantBytesParams struct {
+// DraftParams is request.draft's: the approval (as asked, or narrowed)
+// whose bytes to draft for request ID (a run or a proposal).
+type DraftParams struct {
 	ID       string   `json:"id"`
 	Narrowed []Change `json:"narrowed,omitempty"`
 }
 
-// GrantBytesResult is run.grant_bytes's answer: the canonical grant
-// (JSON: base64), exactly what run.granted's signature must be over
-// (after DomainGrant).
-type GrantBytesResult struct {
-	Grant []byte `json:"grant"`
-}
-
-// GrantedParams is run.granted's: an approval of run request ID (with
-// the narrowing its bytes were drafted for), the grant bytes and their
-// signature (JSON: base64), and a TOTP code that makes it Fresh.
-type GrantedParams struct {
+// ApproveSignedParams is request.approve_signed's: an approval of request
+// ID (with the narrowing its bytes were drafted for), the Draft's canon
+// and the signature over Domain‖canon (JSON: base64), and a TOTP code
+// that makes it Fresh.
+type ApproveSignedParams struct {
 	ID        string   `json:"id"`
 	Reason    string   `json:"reason,omitempty"`
 	Narrowed  []Change `json:"narrowed,omitempty"`
-	Grant     []byte   `json:"grant"`
+	Canon     []byte   `json:"canon"`
 	Signature []byte   `json:"signature"`
 	Code      string   `json:"code,omitempty"`
-}
-
-// AdmitParams is proposal.admit's: an approval of proposal request ID,
-// its canon (View.Proposal.Canon) and the signature over
-// DomainProposal‖canon (JSON: base64), and a TOTP code that makes it
-// Fresh.
-type AdmitParams struct {
-	ID        string `json:"id"`
-	Reason    string `json:"reason,omitempty"`
-	Canon     []byte `json:"canon"`
-	Signature []byte `json:"signature"`
-	Code      string `json:"code,omitempty"`
 }
 
 // RevokeParams is run.revoke's: the request whose approval is taken back.
@@ -231,8 +210,8 @@ func (ag *Agent) methods() map[string]Method {
 			}
 			return a.View(r), nil
 		}),
-		MRunGrantBytes: owner(func(ctx context.Context, _ Peer, raw json.RawMessage) (any, error) {
-			q, err := decode[GrantBytesParams](raw)
+		MRequestDraft: owner(func(ctx context.Context, _ Peer, raw json.RawMessage) (any, error) {
+			q, err := decode[DraftParams](raw)
 			if err != nil {
 				return nil, err
 			}
@@ -240,14 +219,10 @@ func (ag *Agent) methods() map[string]Method {
 			if err != nil {
 				return nil, err
 			}
-			b, err := a.GrantBytes(ctx, q.ID, Decision{Verdict: Approve, Narrowed: q.Narrowed})
-			if err != nil {
-				return nil, err
-			}
-			return GrantBytesResult{Grant: b}, nil
+			return a.Draft(ctx, q.ID, Decision{Verdict: Approve, Narrowed: q.Narrowed})
 		}),
-		MRunGranted: owner(func(ctx context.Context, _ Peer, raw json.RawMessage) (any, error) {
-			q, err := decode[GrantedParams](raw)
+		MRequestApproveSigned: owner(func(ctx context.Context, _ Peer, raw json.RawMessage) (any, error) {
+			q, err := decode[ApproveSignedParams](raw)
 			if err != nil {
 				return nil, err
 			}
@@ -260,29 +235,7 @@ func (ag *Agent) methods() map[string]Method {
 				return nil, err
 			}
 			d := Decision{Verdict: Approve, Reason: q.Reason, Narrowed: q.Narrowed, By: "owner (local agent)", Fresh: fresh}
-			if err := a.Granted(ctx, q.ID, d, q.Grant, q.Signature); err != nil {
-				return nil, err
-			}
-			r, err := a.get(ctx, q.ID)
-			if err != nil {
-				return nil, err
-			}
-			return a.View(r), nil
-		}),
-		MProposalAdmit: owner(func(ctx context.Context, _ Peer, raw json.RawMessage) (any, error) {
-			q, err := decode[AdmitParams](raw)
-			if err != nil {
-				return nil, err
-			}
-			a, err := ag.authority()
-			if err != nil {
-				return nil, err
-			}
-			fresh, err := ag.fresh(q.Code)
-			if err != nil {
-				return nil, err
-			}
-			if err := a.Admit(ctx, q.ID, Decision{Verdict: Approve, Reason: q.Reason, By: "owner (local agent)", Fresh: fresh}, q.Canon, q.Signature); err != nil {
+			if err := a.ApproveSigned(ctx, q.ID, d, q.Canon, q.Signature); err != nil {
 				return nil, err
 			}
 			r, err := a.get(ctx, q.ID)

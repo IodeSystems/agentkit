@@ -33,21 +33,47 @@ func (c *clock) add(d time.Duration) {
 type testKeys struct {
 	x securelink.Keypair
 	s ed25519.PrivateKey
-	// g is the run-grant key: its own, never s (NewAuthority refuses one
-	// key in both roles); a test may set an external one.
+	// g is the run key (scoped to runs); a test may set an external one.
 	g crypto.Signer
-	// p is the admission key (Keys.ProposalSigner): nil, Signer signs
-	// admissions; a test may set one of its own, or an external one.
+	// p is an admission key of its own (scoped to proposals): nil, s
+	// signs admissions too; a test may set an external one.
 	p crypto.Signer
 }
 
-func (k testKeys) X25519() securelink.Identity   { return k.x }
-func (k testKeys) Signer() crypto.Signer         { return k.s }
-func (k testKeys) GrantSigner() crypto.Signer    { return k.g }
-func (k testKeys) ProposalSigner() crypto.Signer { return k.p }
+func (k testKeys) X25519() securelink.Identity { return k.x }
+
+// Signing is the vault's shape: the run key, then s for permits, profile
+// grants and (with no p) proposals, then p for proposals.
+func (k testKeys) Signing() []SigningKey {
+	if k.p == nil {
+		return []SigningKey{{Signer: k.g, Scope: KindScope(ScopeRun)}, {Signer: k.s, Scope: KindScope(ScopePermit, ScopeProfile, ScopeProposal)}}
+	}
+	return []SigningKey{{Signer: k.g, Scope: KindScope(ScopeRun)}, {Signer: k.s, Scope: KindScope(ScopePermit, ScopeProfile)},
+		{Signer: k.p, Scope: KindScope(ScopeProposal)}}
+}
 
 // grantPriv is k's run-grant key as a private key (it must be one).
 func (k testKeys) grantPriv() ed25519.PrivateKey { return k.g.(ed25519.PrivateKey) }
+
+func (k testKeys) sPub() ed25519.PublicKey { return k.s.Public().(ed25519.PublicKey) }
+func (k testKeys) gPub() ed25519.PublicKey { return k.g.Public().(ed25519.PublicKey) }
+
+// propPub is the key admissions are signed by: p, else s.
+func (k testKeys) propPub() ed25519.PublicKey {
+	if k.p != nil {
+		return k.p.Public().(ed25519.PublicKey)
+	}
+	return k.sPub()
+}
+
+// pinAll pins each key with every kind (the scope tests narrow).
+func pinAll(pubs ...ed25519.PublicKey) Pins {
+	var p Pins
+	for _, k := range pubs {
+		p = append(p, Pin{Pub: k, Scope: AllScope()})
+	}
+	return p
+}
 
 func newTestKeys(t testing.TB) testKeys {
 	x, err := securelink.GenerateKeypair()
@@ -429,10 +455,10 @@ func TestAWideningNarrowingIsRefused(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	fresh := func(n string, _ time.Time) bool { ok := !seen[n]; seen[n] = true; return ok }
-	if _, err := VerifyPermit(w.a.SigningKey(), pm.Header, "https://api.example.com", "GET", "/v1/thing/42", w.clk.now(), fresh); err != nil {
+	if _, err := VerifyPermit(pinAll(w.keys.sPub()), pm.Header, "https://api.example.com", "GET", "/v1/thing/42", w.clk.now(), fresh); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := VerifyPermit(w.a.SigningKey(), pm.Header, "https://api.example.com", "GET", "/v1/thing/42", w.clk.now(), fresh); err == nil {
+	if _, err := VerifyPermit(pinAll(w.keys.sPub()), pm.Header, "https://api.example.com", "GET", "/v1/thing/42", w.clk.now(), fresh); err == nil {
 		t.Fatal("a permit used twice")
 	}
 }
@@ -634,7 +660,7 @@ func TestARunIsClaimedByItsHostOnceAndFinishedOnce(t *testing.T) {
 	}
 	canon, _ := base64.StdEncoding.DecodeString(c.Grant)
 	sig, _ := base64.StdEncoding.DecodeString(c.Signature)
-	g, err := ParseRunGrant(w.a.GrantKey(), canon, sig)
+	g, err := ParseRunGrant(pinAll(w.keys.gPub()), canon, sig)
 	if err != nil || g.ID != r.ID || g.Host != "hz" || g.Args[0] != "a b" || ScriptSHA256(c.Script) != g.ScriptSHA256 {
 		t.Fatalf("%+v %v", g, err)
 	}

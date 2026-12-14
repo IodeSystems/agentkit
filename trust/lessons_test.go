@@ -24,42 +24,36 @@ func TestADomainSignerRefusesAMessageThatIsNotItsDomain(t *testing.T) {
 	if _, err := s.Sign(rand.Reader, []byte(DomainGrant+"{}"), crypto.Hash(0)); err != nil {
 		t.Fatal(err)
 	}
-	g := RunGrant{V: 1, Kind: "run", ID: randomHex(16), ScriptSHA256: ScriptSHA256("x"), Host: "hz", RunAs: "root",
+	g := RunGrant{V: 2, Kind: "run", Key: KeyID(k.Public().(ed25519.PublicKey)), ID: randomHex(16), ScriptSHA256: ScriptSHA256("x"), Host: "hz", RunAs: "root",
 		NotBefore: "2026-12-13T18:00:00Z", NotAfter: "2026-12-13T18:10:00Z", Nonce: randomHex(16)}
 	c, sig, err := SignRunGrant(s, g)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ParseRunGrant(k.Public().(ed25519.PublicKey), c, sig); err != nil {
+	if _, err := ParseRunGrant(pinAll(k.Public().(ed25519.PublicKey)), c, sig); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestTheWrongSigningKeyIsRefusedBeforeSigningNamingBothKeyIDs(t *testing.T) {
+func TestAKeyWhosePublicHalfChangesIsRefusedBeforeSigningNamingBothKeyIDs(t *testing.T) {
 	w := newWorld(t)
-	_, pinned, _ := ed25519.GenerateKey(rand.Reader)
+	_, other, _ := ed25519.GenerateKey(rand.Reader)
+	sw := &swapSigner{Signer: w.keys.g}
+	k := w.keys
+	k.g = sw
 	h := w.a.Hooks()
-	h.SigningPub = pinned.Public().(ed25519.PublicKey)
-	_, err := NewAuthority(h)
-	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), KeyID(h.SigningPub)) ||
-		!strings.Contains(err.Error(), KeyID(w.keys.s.Public().(ed25519.PublicKey))) {
-		t.Fatalf("%v", err)
-	}
-	// A key swapped after NewAuthority (a split key reconfigured) is
-	// caught at the signature.
-	// The run-grant key's pin (GrantPub) is checked the same way.
-	h.SigningPub = w.keys.s.Public().(ed25519.PublicKey)
-	h.GrantPub = w.keys.grantPriv().Public().(ed25519.PublicKey)
-	sw := &swapKeys{testKeys: w.keys}
-	h.Keys = sw
+	h.Keys = k
 	a, err := NewAuthority(h)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r, _ := a.RequestRun(t.Context(), HostRequester(w.h), LiftAsk{Host: "hz", RunAs: "root", Script: "true", Ctx: ctxBox})
 	w.note(t)
-	sw.other = pinned
-	if err := a.Decide(t.Context(), r.ID, Decision{Verdict: Approve}); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "key ID") {
+	// A key swapped after NewAuthority (a split key reconfigured) is
+	// caught at the signature.
+	sw.other = other
+	err = a.Decide(t.Context(), r.ID, Decision{Verdict: Approve})
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), KeyID(w.keys.gPub())) || !strings.Contains(err.Error(), KeyID(other.Public().(ed25519.PublicKey))) {
 		t.Fatalf("%v", err)
 	}
 	if got, _ := a.Status(t.Context(), HostRequester(w.h), r.ID); got.State != StatePending || got.GrantSig != nil {
@@ -67,16 +61,17 @@ func TestTheWrongSigningKeyIsRefusedBeforeSigningNamingBothKeyIDs(t *testing.T) 
 	}
 }
 
-type swapKeys struct {
-	testKeys
+// swapSigner answers as other once it is set.
+type swapSigner struct {
+	crypto.Signer
 	other ed25519.PrivateKey
 }
 
-func (s *swapKeys) GrantSigner() crypto.Signer {
+func (s *swapSigner) Public() crypto.PublicKey {
 	if s.other != nil {
-		return s.other
+		return s.other.Public()
 	}
-	return s.g
+	return s.Signer.Public()
 }
 
 func TestAnApproveNeedsFreshProofWhenPolicySaysButADenyNever(t *testing.T) {

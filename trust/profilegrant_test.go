@@ -20,7 +20,7 @@ func TestAnApprovedGrantIsSignedForItsBoxUnderItsOwnDomain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, exp, err := ParseProfileGrant(w.a.SigningKey(), g.Signed)
+	b, exp, err := ParseProfileGrant(pinAll(w.keys.sPub()), g.Signed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,19 +29,19 @@ func TestAnApprovedGrantIsSignedForItsBoxUnderItsOwnDomain(t *testing.T) {
 	}
 	// Its signature is not a permit's or a run grant's, nor theirs its.
 	c64, s64, _ := strings.Cut(g.Signed, ".")
-	if _, err := ParsePermit(w.a.SigningKey(), g.Signed); err == nil || !strings.Contains(err.Error(), "signature") {
+	if _, err := ParsePermit(pinAll(w.keys.sPub()), g.Signed); err == nil || !strings.Contains(err.Error(), "signature") {
 		t.Fatalf("a profile grant read as a permit: %v", err)
 	}
 	_, k, _ := ed25519.GenerateKey(rand.Reader)
-	perm, _ := SignPermit(k, PermitBody{V: 1, Kind: "permit"})
-	if _, _, err := ParseProfileGrant(k.Public().(ed25519.PublicKey), perm); err == nil || !strings.Contains(err.Error(), "signature") {
+	perm, _ := SignPermit(k, PermitBody{V: 2, Kind: "permit"})
+	if _, _, err := ParseProfileGrant(pinAll(k.Public().(ed25519.PublicKey)), perm); err == nil || !strings.Contains(err.Error(), "signature") {
 		t.Fatalf("a permit read as a profile grant: %v", err)
 	}
 	// Another key, or a changed byte, does not verify.
-	if _, _, err := ParseProfileGrant(k.Public().(ed25519.PublicKey), g.Signed); err == nil {
+	if _, _, err := ParseProfileGrant(pinAll(k.Public().(ed25519.PublicKey)), g.Signed); err == nil {
 		t.Fatal("verified by another key")
 	}
-	if _, _, err := ParseProfileGrant(w.a.SigningKey(), c64+"x."+s64); err == nil {
+	if _, _, err := ParseProfileGrant(pinAll(w.keys.sPub()), c64+"x."+s64); err == nil {
 		t.Fatal("a changed body verified")
 	}
 	// The local agent's signer signs it.
@@ -58,20 +58,20 @@ func TestAnApprovedGrantIsSignedForItsBoxUnderItsOwnDomain(t *testing.T) {
 // a profile grant.
 func TestAProfileGrantWithNoHostIsRefused(t *testing.T) {
 	pub, k, _ := ed25519.GenerateKey(rand.Reader)
-	b := ProfileGrantBody{V: 1, Kind: "profile", ID: "g", Box: "inst/box-1", Changes: []Change{{Dimension: "d", Kind: Exact, Ask: "x", Approved: "x"}},
+	b := ProfileGrantBody{V: 2, Kind: "profile", ID: "g", Box: "inst/box-1", Changes: []Change{{Dimension: "d", Kind: Exact, Ask: "x", Approved: "x"}},
 		NotBefore: "2026-12-13T00:00:00Z", NotAfter: "2026-12-13T01:00:00Z"}
 	signed, err := SignProfileGrant(DomainSigner(k), b)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := ParseProfileGrant(pub, signed); err == nil || !strings.Contains(err.Error(), "no host") {
+	if _, _, err := ParseProfileGrant(pinAll(pub), signed); err == nil || !strings.Contains(err.Error(), "no host") {
 		t.Fatalf("a grant naming no host: %v", err)
 	}
 	b.Host = "key:abc"
 	if signed, err = SignProfileGrant(DomainSigner(k), b); err != nil {
 		t.Fatal(err)
 	}
-	if got, _, err := ParseProfileGrant(pub, signed); err != nil || got.Host != "key:abc" {
+	if got, _, err := ParseProfileGrant(pinAll(pub), signed); err != nil || got.Host != "key:abc" {
 		t.Fatalf("%+v %v", got, err)
 	}
 }

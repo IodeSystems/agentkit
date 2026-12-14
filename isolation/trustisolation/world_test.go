@@ -29,11 +29,21 @@ type keys struct {
 }
 
 func (k keys) X25519() securelink.Identity { return k.x }
-func (k keys) Signer() crypto.Signer       { return trust.DomainSigner(k.s) }
-func (k keys) GrantSigner() crypto.Signer {
-	// a run-grant key of its own, never the permit key (NewAuthority refuses one key in both roles)
+
+// run is a run key of its own, derived from s (the vault's shape).
+func (k keys) run() crypto.Signer {
 	seed := sha256.Sum256(append([]byte("test grant key\n"), k.s.Seed()...))
 	return ed25519.NewKeyFromSeed(seed[:])
+}
+
+// pins is what this host pins for profile grants: the signing key, scoped
+// as trust scopes it.
+func (w *world) pins() trust.Pins {
+	return trust.Pins{{Pub: w.key, Scope: trust.VaultSigningScope}}
+}
+
+func (k keys) Signing() []trust.SigningKey {
+	return []trust.SigningKey{{Signer: k.run(), Scope: trust.VaultRunScope}, {Signer: trust.DomainSigner(k.s), Scope: trust.VaultSigningScope}}
 }
 
 // policy asks a person about everything.
@@ -83,8 +93,8 @@ func newWorld(t *testing.T) *world {
 	pub, s, _ := ed25519.GenerateKey(rand.Reader)
 	hk, _ := securelink.GenerateKeypair()
 	w := &world{host: trust.HostRecord{Name: "hz", Pub: hk.PublicKey()}, notes: make(chan trust.Request, 64), key: pub}
-	w.a, err = trust.NewAuthority(trust.Hooks{Keys: keys{x, s}, Hosts: trust.NewMemHosts(w.host), Store: trust.NewMemStore(), Policy: policy{},
-		Approver: approver{w.notes}, Secrets: secrets{"GITHUB/token": {"token": "ghp-0123456789"}}, Runner: runner{}, Audit: audit{}, SigningPub: pub})
+	w.a, err = trust.NewAuthority(trust.Hooks{Keys: keys{x: x, s: s}, Hosts: trust.NewMemHosts(w.host), Store: trust.NewMemStore(), Policy: policy{},
+		Approver: approver{w.notes}, Secrets: secrets{"GITHUB/token": {"token": "ghp-0123456789"}}, Runner: runner{}, Audit: audit{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,5 +181,3 @@ func (c *clock) add(d time.Duration) {
 	c.t = c.t.Add(d)
 	c.mu.Unlock()
 }
-
-func (k keys) ProposalSigner() crypto.Signer { return nil }

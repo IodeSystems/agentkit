@@ -4,7 +4,6 @@ package trust
 
 import (
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"strings"
@@ -43,13 +42,13 @@ func TestARunScriptOrArgWithAHiddenCharacterIsRefused(t *testing.T) {
 // refused by ParseRunGrant (the script is checked by exec, which has it).
 func TestParseRunGrantRefusesAnArgWithAHiddenCharacter(t *testing.T) {
 	k := newTestKeys(t)
-	g := RunGrant{V: 1, Kind: "run", ID: randomHex(16), ScriptSHA256: ScriptSHA256("echo"), Host: "hz", RunAs: "root",
+	g := RunGrant{V: 2, Kind: "run", ID: randomHex(16), ScriptSHA256: ScriptSHA256("echo"), Host: "hz", RunAs: "root",
 		Args: []string{"x\x1b[2K"}, Secrets: []string{}, NotBefore: "2026-12-13T00:00:00Z", NotAfter: "2026-12-13T01:00:00Z", Nonce: randomHex(16)}
-	canon, sig, err := SignRunGrant(k.Signer(), g)
+	canon, sig, err := SignRunGrant(k.g, g)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ParseRunGrant(k.Signer().Public().(ed25519.PublicKey), canon, sig); err == nil {
+	if _, err := ParseRunGrant(pinAll(k.gPub()), canon, sig); err == nil {
 		t.Fatal("a grant with an ESC in an arg parsed")
 	}
 }

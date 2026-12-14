@@ -9,8 +9,9 @@ package trust
 //     file's BLAKE2b-512 (minisign's prehashed "ED" form signs exactly
 //     those 64 bytes), so a box never hands trust a gigabyte and trust
 //     never needs the file.
-//   - The key is a product's, never trust's. Trust's Ed25519 key signs
-//     run grants and permits only (DomainSigner); a product key signs
+//   - The key is a product's, never trust's. Trust's Ed25519 keys sign
+//     run grants, permits, profile grants and admissions only (their
+//     domains and scopes); a product key signs
 //     releases. It is held behind Hooks.Signers (ProductSigners): a key
 //     file, a vault entry, a split key whose second half is the person's
 //     device. The box that asks never holds it.
