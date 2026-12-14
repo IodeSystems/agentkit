@@ -9,6 +9,7 @@ package trust
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -28,6 +29,7 @@ func (p kindLimit) MaxWaitingOverall(context.Context) int     { return p.overall
 func (p kindLimit) MaxWaitingForKind(_ context.Context, k Kind) int {
 	return p.kinds[k]
 }
+func (p kindLimit) MaxWaitingFor(context.Context, Requester, Kind) int { return -1 }
 
 // signHooked is a sign world whose Policy is pol(the world's policy).
 func signHooked(t *testing.T, pol func(*policy) Policy) (*world, *fakeSigners) {
@@ -339,14 +341,25 @@ func TestClaimSignOverTheLinkWaitsThenReturnsTheSameSignature(t *testing.T) {
 	}
 }
 
-func TestErrKeyRotatedHasItsOwnWireKindApartFromConflict(t *testing.T) {
-	e := toRPCError(rotated(SignSpec{Product: "dun", KeyID: "A"}, "B"))
-	if e.Kind != "key_rotated" || e.Code != 409 {
-		t.Fatalf("on the wire: %+v", e)
+func TestErrKeyRotatedHasItsOwnWireKindApartFromConflictAndCarriesItsFields(t *testing.T) {
+	err := fmt.Errorf("trust: signing dun: %w", rotated(SignSpec{Product: "dun", KeyID: "A"}, "B"))
+	var kr *KeyRotatedError
+	if !errors.As(err, &kr) || *kr != (KeyRotatedError{Product: "dun", Was: "A", Now: "B"}) || !errors.Is(err, ErrKeyRotated) {
+		t.Fatalf("locally: %v", err)
 	}
-	back := fromRPCError(e)
-	if !errors.Is(back, ErrKeyRotated) || errors.Is(back, ErrConflict) {
-		t.Fatalf("back from the wire: %v", back)
+	if kr.Error() != "product dun's key changed (was A, now B): ask again" {
+		t.Fatalf("its text: %q", kr.Error())
+	}
+	// Through JSON, as the link carries it.
+	b, _ := json.Marshal(toRPCError(err))
+	var e rpcError
+	if json.Unmarshal(b, &e) != nil || e.Kind != "key_rotated" || e.Code != 409 {
+		t.Fatalf("on the wire: %s", b)
+	}
+	back := fromRPCError(&e)
+	var got *KeyRotatedError
+	if !errors.Is(back, ErrKeyRotated) || errors.Is(back, ErrConflict) || !errors.As(back, &got) || *got != *kr || back.Error() != err.Error() {
+		t.Fatalf("back from the wire: %v (%+v)", back, got)
 	}
 }
 
@@ -369,7 +382,7 @@ func TestChecksSentinelsPassThroughToTheLinksStatusWithOnlyTheHooksWords(t *test
 			t.Fatalf("%v: became %v", c.err, err)
 		}
 		e := toRPCError(err)
-		if e.Code != c.code || e.Message != "product dun: "+c.err.Error() {
+		if e.Code != c.code || e.Message != c.err.Error() {
 			t.Fatalf("%v: on the wire %+v", c.err, e)
 		}
 	}
@@ -385,5 +398,136 @@ func TestChecksSentinelsPassThroughToTheLinksStatusWithOnlyTheHooksWords(t *test
 	case r := <-w.notes:
 		t.Fatalf("a person was shown a refused ask: %+v", r)
 	default:
+	}
+}
+
+type requesterKinds struct {
+	*policy
+	total int
+	kinds map[Kind]int
+}
+
+func (p requesterKinds) MaxWaiting(context.Context, Requester) int { return p.total }
+func (p requesterKinds) MaxWaitingFor(_ context.Context, _ Requester, k Kind) int {
+	return p.kinds[k]
+}
+
+// One socket requester holding 16 runs and 16 signs needed a total of
+// 32 (which let it hold 32 runs): signs counted in the per-requester total.
+func TestARequestersSignsAreAPoolOfTheirOwnOutsideItsTotal(t *testing.T) {
+	who := tokenReq(t, ViaSocket, "uid-1000", "carl")
+	signs := func(w *world, n int) error {
+		for i := range n {
+			if _, _, err := w.a.AskSign(t.Context(), who, signAskN(i), ""); err != nil {
+				return fmt.Errorf("sign %d: %w", i+1, err)
+			}
+		}
+		return nil
+	}
+	runs := func(w *world, n int) error {
+		for i := range n {
+			if _, err := w.a.RequestRun(t.Context(), who, LiftAsk{Host: "hz", RunAs: "deploy", Script: strings.Repeat("r", i+1)}); err != nil {
+				return fmt.Errorf("run %d: %w", i+1, err)
+			}
+		}
+		return nil
+	}
+	// The default: MaxWaitingPerHost signs, beside a full total of runs.
+	w, _ := signHooked(t, func(p *policy) Policy { return requesterKinds{policy: p, total: 2} })
+	drain(w)
+	if err := runs(w, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := runs(w, 3); !errors.Is(err, ErrTooMany) {
+		t.Fatalf("a total of 2: %v", err)
+	}
+	if err := signs(w, MaxWaitingPerHost); err != nil {
+		t.Fatalf("signs with the total full of runs: %v", err)
+	}
+	if _, _, err := w.a.AskSign(t.Context(), who, signAskN(MaxWaitingPerHost), ""); !errors.Is(err, ErrTooMany) {
+		t.Fatalf("sign %d of one requester's: %v", MaxWaitingPerHost+1, err)
+	}
+	// Signs first: they take no run's slot.
+	w, _ = signHooked(t, func(p *policy) Policy { return requesterKinds{policy: p, total: 2} })
+	drain(w)
+	if err := signs(w, 4); err != nil {
+		t.Fatal(err)
+	}
+	if err := runs(w, 2); err != nil {
+		t.Fatalf("waiting signs took the requester's run slots: %v", err)
+	}
+	// 16 and 16, as trust's socket requester needs.
+	w, _ = signHooked(t, func(p *policy) Policy {
+		return requesterKinds{policy: p, total: 16, kinds: map[Kind]int{KindSign: 16}}
+	})
+	drain(w)
+	if err := runs(w, 16); err != nil {
+		t.Fatal(err)
+	}
+	if err := signs(w, 16); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := w.a.AskSign(t.Context(), who, signAskN(16), ""); !errors.Is(err, ErrTooMany) {
+		t.Fatalf("sign 17 under a KindSign limit of 16: %v", err)
+	}
+	// Another kind's limit is a cap within the total, for that requester only.
+	w, _ = signHooked(t, func(p *policy) Policy {
+		return requesterKinds{policy: p, total: 8, kinds: map[Kind]int{KindSecret: 1, KindSign: -1}}
+	})
+	drain(w)
+	if _, _, err := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "TOKEN", Ctx: ctxBox}, ""); !errors.Is(err, ErrTooMany) {
+		t.Fatalf("a second secret under a per-requester secret limit of 1: %v", err)
+	}
+	if _, _, err := w.a.AskSecret(t.Context(), HostRequester(w.h2), SecretAsk{Ref: "TOKEN", Ctx: ctxBox}, ""); err != nil {
+		t.Fatalf("another requester's secret: %v", err)
+	}
+	if err := signs(w, MaxWaitingPerHost+2); err != nil {
+		t.Fatalf("a negative KindSign limit is none: %v", err)
+	}
+}
+
+// A pending request filed before FileSHA256/FileSize existed did not
+// merge with the identical new ask: zero is "unknown", and matches.
+func TestUnknownFileFieldsMatchAndAMergeKeepsTheKnownValue(t *testing.T) {
+	w, _ := signWorld(t)
+	who := HostRequester(w.h)
+	sha := strings.Repeat("ab", 32)
+	old := signAsk() // no file fields: from before the upgrade
+	_, p, err := w.a.AskSign(t.Context(), who, old, "")
+	if err != nil || p.ID == "" {
+		t.Fatal(p, err)
+	}
+	w.note(t)
+	known := signAsk()
+	known.FileSHA256, known.FileSize = sha, 10
+	if _, p2, err := w.a.AskSign(t.Context(), who, known, ""); err != nil || p2.ID != p.ID {
+		t.Fatalf("the new ask did not merge into the old request: %v %v", p2, err)
+	}
+	if r, _ := w.a.Get(t.Context(), p.ID); r.Sign.FileSHA256 != sha || r.Sign.FileSize != 10 {
+		t.Fatalf("the merge did not keep the known values: %+v", r.Sign)
+	}
+	// An unknown ask merges with the known one, and changes nothing.
+	if _, p3, err := w.a.AskSign(t.Context(), who, old, ""); err != nil || p3.ID != p.ID {
+		t.Fatalf("an unknown ask: %v %v", p3, err)
+	}
+	if r, _ := w.a.Get(t.Context(), p.ID); r.Sign.FileSHA256 != sha || r.Sign.FileSize != 10 {
+		t.Fatalf("an unknown ask erased a known value: %+v", r.Sign)
+	}
+	// Two known values that differ are two requests.
+	other := known
+	other.FileSize = 11
+	if _, p4, err := w.a.AskSign(t.Context(), who, other, ""); err != nil || p4.ID == p.ID {
+		t.Fatalf("a different known size merged: %v %v", p4, err)
+	}
+	w.note(t)
+	// A follow-up that does not restate them claims.
+	if err := w.a.Decide(t.Context(), p.ID, Decision{Verdict: Approve}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := w.a.AskSign(t.Context(), who, old, p.ID); err != nil || got.FileSHA256 != sha {
+		t.Fatalf("the unknown follow-up's claim: %+v %v", got, err)
 	}
 }

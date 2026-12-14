@@ -206,6 +206,20 @@ func (a *Authority) maxWaitingForKind(ctx context.Context, k Kind) int {
 	return def
 }
 
+// maxWaitingFor is who's limit on waiting requests of kind k: the
+// Policy's, when it is a RequesterKindWaitingLimiter, else the default
+// for k (MaxWaitingPerHost for a sign, none for the rest); noCap for none.
+func (a *Authority) maxWaitingFor(ctx context.Context, who Requester, k Kind) int {
+	def := noCap
+	if k == KindSign {
+		def = MaxWaitingPerHost
+	}
+	if wl, ok := a.h.Policy.(RequesterKindWaitingLimiter); ok {
+		return limitOr(wl.MaxWaitingFor(ctx, who, k), def)
+	}
+	return def
+}
+
 // ── waking waiters ──
 
 // MaxWatched bounds the requests with a waiter at once. Each Wait holds
@@ -554,9 +568,10 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 		}
 	}
 	limit, overall, perKind := a.maxWaiting(ctx, who), a.maxWaitingOverall(ctx), a.maxWaitingForKind(ctx, r.Kind)
+	mineKindLimit := a.maxWaitingFor(ctx, who, r.Kind)
 	for attempt := 0; ; attempt++ {
 		err := a.h.Store.CreateIf(ctx, r, func(pending []Request) error {
-			mine, enrolls, all, kind := 0, 0, 0, 0
+			mine, mineKind, enrolls, all, kind := 0, 0, 0, 0, 0
 			for _, w := range pending {
 				if settle(&w, now) {
 					continue // expired: the next read persists it
@@ -584,12 +599,22 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 				if isEnroll && r.Enroll != nil && w.Enroll.Name == r.Enroll.Name {
 					return fmt.Errorf("%w: an enrollment of %s is waiting already", ErrConflict, r.Enroll.Name)
 				}
+				// A requester's signs are its own pool too: out of its
+				// total, under its KindSign limit.
 				if w.Requester.ID == who.ID {
-					mine++
+					if w.Kind != KindSign {
+						mine++
+					}
+					if w.Kind == r.Kind {
+						mineKind++
+					}
 				}
 			}
-			if limit != noCap && mine >= limit {
+			if r.Kind != KindSign && limit != noCap && mine >= limit {
 				return fmt.Errorf("%w: %d waiting from %s", ErrTooMany, mine, who.Label())
+			}
+			if mineKindLimit != noCap && mineKind >= mineKindLimit {
+				return fmt.Errorf("%w: %d %s requests waiting from %s", ErrTooMany, mineKind, r.Kind, who.Label())
 			}
 			// Counted to the end of the loop, so a merge found later in
 			// pending still wins over this limit.
@@ -606,7 +631,7 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 		})
 		var m errMerge
 		if errors.As(err, &m) {
-			merged, err := a.merge(ctx, m.id, who, r.Ctx)
+			merged, err := a.merge(ctx, m.id, who, r)
 			if errors.Is(err, ErrConflict) && attempt < 3 {
 				continue // decided meanwhile: ask afresh
 			}
@@ -635,15 +660,25 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 	return got, false, err
 }
 
-// merge adds who to waiting request id's askers.
-func (a *Authority) merge(ctx context.Context, id string, who Requester, c Context) (Request, error) {
+// merge adds who to waiting request id's askers. A sign ask that states
+// the file's SHA-256 or size the waiting one left unknown fills it in
+// (fillFile); one that no longer matches (a racing merge filled another
+// value) is ErrConflict, and the caller asks afresh.
+func (a *Authority) merge(ctx context.Context, id string, who Requester, r Request) (Request, error) {
 	var merged Request
 	err := a.h.Store.Update(ctx, id, func(cur *Request) error {
 		if cur.State != StatePending {
 			return ErrConflict
 		}
+		if cur.Kind == KindSign && cur.Sign != nil && r.Sign != nil {
+			if !cur.Sign.same(*r.Sign) {
+				return ErrConflict
+			}
+			s := cur.Sign.fillFile(*r.Sign)
+			cur.Sign = &s
+		}
 		if !cur.visibleTo(who) {
-			cur.Askers = append(cur.Askers, Asker{Requester: who, Ctx: c})
+			cur.Askers = append(cur.Askers, Asker{Requester: who, Ctx: r.Ctx})
 		}
 		merged = *cur
 		return nil

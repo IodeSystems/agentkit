@@ -186,6 +186,23 @@ var ErrBadSignature = errors.New("trust: the signature does not verify")
 // "decided already": a caller that retries on one must not on the other.
 var ErrKeyRotated = errors.New("trust: the product's key was rotated since the ask")
 
+// KeyRotatedError is ErrKeyRotated with its fields: the product, the key
+// ID the person was shown at the ask (Was) and the one it has now (Now).
+// errors.Is(err, ErrKeyRotated) matches it; errors.As reads the fields,
+// over the link too (the reply carries them).
+type KeyRotatedError struct {
+	Product string `json:"product"`
+	Was     string `json:"was"`
+	Now     string `json:"now"`
+}
+
+func (e *KeyRotatedError) Error() string {
+	return fmt.Sprintf("product %s's key changed (was %s, now %s): ask again", e.Product, e.Was, e.Now)
+}
+
+// Is makes errors.Is(e, ErrKeyRotated) true.
+func (e *KeyRotatedError) Is(target error) bool { return target == ErrKeyRotated }
+
 // Limits on a sign ask.
 const (
 	// MaxSignComment bounds the trusted comment (minisign's own buffer is
@@ -264,9 +281,28 @@ func checkSignComment(c string) error {
 	return nil
 }
 
+// same reports whether s and o ask for one signature. FileSHA256 and
+// FileSize are the requester's word, and zero is "unknown" (an ask from
+// before they existed, or a requester that does not say): an unknown one
+// matches any value, two known ones must be equal. So a pending request
+// filed before the upgrade still merges with the identical new ask, and
+// a follow-up claim need not restate them.
 func (s SignSpec) same(o SignSpec) bool {
-	return s.Product == o.Product && s.Version == o.Version && s.File == o.File && s.FileSHA256 == o.FileSHA256 &&
-		s.FileSize == o.FileSize && s.Prehash == o.Prehash && s.Comment == o.Comment
+	return s.Product == o.Product && s.Version == o.Version && s.File == o.File && s.Prehash == o.Prehash && s.Comment == o.Comment &&
+		(s.FileSHA256 == "" || o.FileSHA256 == "" || s.FileSHA256 == o.FileSHA256) &&
+		(s.FileSize == 0 || o.FileSize == 0 || s.FileSize == o.FileSize)
+}
+
+// fillFile is s with o's file fields where s's are unknown: a merge keeps
+// every known value (same has checked that known values agree).
+func (s SignSpec) fillFile(o SignSpec) SignSpec {
+	if s.FileSHA256 == "" {
+		s.FileSHA256 = o.FileSHA256
+	}
+	if s.FileSize == 0 {
+		s.FileSize = o.FileSize
+	}
+	return s
 }
 
 // versionShown is s's version as a person reads it: "-" for none.
@@ -301,14 +337,15 @@ func (a *Authority) AskSign(ctx context.Context, who Requester, q SignAsk, reque
 }
 
 // checkRefusal is the requester's answer to a Check that refused an
-// ask: the hook's own sentinel when it chose one of the three a requester
-// can act on (malformed, refused, conflicting), so the link says 400, 403
-// or 409; else a *Denied, as before. The message is the hook's, after the
-// product's name, either way: nothing is added that it did not say.
+// ask: the hook's own error, UNPREFIXED, when it chose one of the three
+// sentinels a requester can act on (malformed, refused, conflicting), so
+// the link says 400, 403 or 409 and the requester reads exactly the
+// hook's words; else a *Denied, as before, "product P: " and the hook's
+// message.
 func checkRefusal(product string, err error) error {
 	for _, s := range []error{ErrInvalid, ErrForbidden, ErrConflict} {
 		if errors.Is(err, s) {
-			return fmt.Errorf("product %s: %w", product, err)
+			return err
 		}
 	}
 	return &Denied{Reason: "product " + product + ": " + err.Error()}
@@ -500,5 +537,5 @@ func (a *Authority) checkKey(ctx context.Context, s SignSpec) error {
 }
 
 func rotated(s SignSpec, kid string) error {
-	return fmt.Errorf("%w: product %s's key is %s now, but the request was shown with key %s: ask again", ErrKeyRotated, s.Product, kid, s.KeyID)
+	return &KeyRotatedError{Product: s.Product, Was: s.KeyID, Now: kid}
 }

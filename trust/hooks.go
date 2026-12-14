@@ -75,9 +75,27 @@ type Hooks struct {
 // at once from who (0: MaxWaitingPerHost; negative: no per-requester
 // cap). One unix socket can serve every local user, each a requester of
 // its own; an embedder gives each the slots it should have, rather than
-// one number for all.
+// one number for all. The total counts every kind but KindSign, whose
+// requests are a pool of their own per requester too
+// (RequesterKindWaitingLimiter), as they are for everyone together.
 type WaitingLimiter interface {
 	MaxWaiting(ctx context.Context, who Requester) int
+}
+
+// RequesterKindWaitingLimiter is an optional Policy method: how many
+// requests of kind k may wait at once from who. 0 (or a Policy without
+// it) is the default for k: MaxWaitingPerHost for KindSign, no
+// per-requester-per-kind cap for every other kind (the per-requester
+// total, WaitingLimiter, bounds those); a negative is no cap; a positive
+// is the cap. Checked in the same CreateIf check as the rest.
+//
+// KindSign is outside the per-requester total, as it is outside the
+// overall count: one socket requester holding 16 waiting runs and 16
+// waiting signs needs only MaxWaiting 16 and MaxWaitingFor(KindSign) 16,
+// not a total of 32 that would also let it hold 32 runs. For every other
+// kind this is a further cap within the total.
+type RequesterKindWaitingLimiter interface {
+	MaxWaitingFor(ctx context.Context, who Requester, k Kind) int
 }
 
 // OverallWaitingLimiter is an optional Policy method: how many requests
