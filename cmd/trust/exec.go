@@ -6,11 +6,13 @@ package main
 // securelink link to trust, pinned both ways, instead of HTTPS) and where
 // the secrets come from (with the claim, see below). It trusts nothing the
 // caller says but the grant's ID: everything else comes from root-owned
-// files (/etc/trust/exec.json, the pinned /etc/trust/trust.pub, the host
-// key) and from trust, and is checked here:
+// files (/etc/trust/exec.json and the keys it pins, the host key) and from
+// trust, and is checked here:
 //
-//   - the grant's signature, by the pinned trust key, over its canonical
-//     bytes (a strict re-encode), and that it is the grant asked for (ID);
+//   - the grant's signature, by the pinned key it names, over its
+//     canonical bytes (a strict re-encode), the grant within that key's
+//     pinned scope (run_as, host, secrets, window), and that it is the
+//     grant asked for (ID);
 //   - sha256(script) is the grant's script_sha256;
 //   - its host is one of this machine's names;
 //   - now is within not_before..not_after;
@@ -46,7 +48,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -72,6 +73,67 @@ import (
 
 const defaultExecConfig = "/etc/trust/exec.json"
 
+// defaultTrustPub is the legacy pin's default path.
+const defaultTrustPub = "/etc/trust/trust.pub"
+
+// execStderr is where exec's notices go (tests capture it).
+var execStderr io.Writer = os.Stderr
+
+// pinsShape refuses a config with both pin forms, or an empty key list,
+// and says which form it uses.
+func (c ExecConfig) pinsShape() (keys, legacy bool, err error) {
+	switch {
+	case c.Keys != nil && c.TrustPub != "":
+		return false, false, errors.New(`exec.json has both "keys" and the legacy "trust_pub": keep "keys" only`)
+	case c.Keys != nil && len(*c.Keys) == 0:
+		return false, false, errors.New(`"keys" is empty: exec would honour no grant (trust pubkey prints trust's run keys)`)
+	case c.Keys != nil:
+		return true, false, nil
+	}
+	return false, true, nil
+}
+
+// legacyScope is what a legacy trust_pub pin may sign: runs, with no
+// other limit (what it could sign before keys had scopes).
+var legacyScope = trust.KindScope(trust.ScopeRun)
+
+// pins is the keys exec honours: Keys, or the legacy trust_pub file as
+// one run-only pin (with legacy true: the caller says so on stderr).
+func (c ExecConfig) pins() (trust.Pins, bool, error) {
+	_, legacy, err := c.pinsShape()
+	if err != nil {
+		return nil, false, err
+	}
+	if !legacy {
+		return *c.Keys, false, nil
+	}
+	path := c.TrustPub
+	if path == "" {
+		path = defaultTrustPub
+	}
+	if err := ownedPath(path, false); err != nil {
+		return nil, true, fmt.Errorf("the pinned trust key: %v", err)
+	}
+	pb, err := os.ReadFile(path)
+	if err != nil {
+		return nil, true, err
+	}
+	pub, err := trust.ParsePub(string(pb))
+	if err != nil {
+		return nil, true, fmt.Errorf("%s: %v", path, err)
+	}
+	return trust.Pins{{Pub: pub, Scope: legacyScope}}, true, nil
+}
+
+// legacyNotice is exec's one stderr line for a legacy pin.
+func legacyNotice(path string) string {
+	if path == "" {
+		path = defaultTrustPub
+	}
+	return fmt.Sprintf("trust exec: exec.json pins trust's key the legacy way (trust_pub %s: one key, runs only, no other limit); "+
+		"replace \"trust_pub\" with \"keys\": `trust pubkey` prints them, with their scopes\n", path)
+}
+
 // geteuid and expectedOwner are os.Geteuid; tests replace them (the
 // ownership checks expect root's files, and tests run as a user).
 var (
@@ -86,10 +148,17 @@ type ExecConfig struct {
 	URL string `json:"url"`
 	// TrustLink is trust's pinned X25519 link key (hex, `trust identity`).
 	TrustLink string `json:"trust_link"`
-	// TrustPub is the pinned run-grant key (`trust pubkey`): trust's
-	// Keys.GrantSigner, NOT its permit key (`trust identity` prints
-	// both). exec checks every grant against it and nothing else, so a
-	// grant the permit key signed is refused.
+	// Keys is the signing keys exec honours, each with the scope it
+	// honours it for (`trust pubkey` prints trust's run keys in this
+	// form; narrow each scope to what this host should run). A grant is
+	// run only if the key it names is here, its signature is that key's,
+	// and it is within that key's scope HERE (docs/trust.md "Keys and
+	// their scopes"): what trust says a key may do is not consulted.
+	Keys *trust.Pins `json:"keys,omitempty"`
+	// TrustPub is the LEGACY pin, a trust.pub file (default
+	// /etc/trust/trust.pub), read only when Keys is absent: ONE key,
+	// scoped to runs with no other limit, the power it had before scopes.
+	// exec says so on stderr. A file with both is refused.
 	TrustPub string `json:"trust_pub,omitempty"`
 	// Used records the grants run here, one line each.
 	Used string `json:"used,omitempty"`
@@ -115,8 +184,11 @@ func (c *ExecConfig) defaults() error {
 	if c.TrustLink == "" {
 		return errors.New("trust_link: trust's pinned link key (trust identity)")
 	}
-	if c.TrustPub == "" {
-		c.TrustPub = "/etc/trust/trust.pub"
+	if _, _, err := c.pinsShape(); err != nil {
+		return err
+	}
+	if c.Keys == nil && c.TrustPub == "" {
+		c.TrustPub = defaultTrustPub
 	}
 	if c.Used == "" {
 		c.Used = "/var/lib/trust/used"
@@ -245,7 +317,7 @@ func loadExecConfig(path string) (ExecConfig, error) {
 // ── checking a grant ──
 
 type verifier struct {
-	pub   ed25519.PublicKey
+	pins  trust.Pins
 	names []string
 	now   time.Time
 	// lookup finds run_as (user.Lookup).
@@ -262,7 +334,7 @@ func (v verifier) verify(id string, c trust.RunClaim) (trust.RunGrant, *user.Use
 	if err1 != nil || err2 != nil {
 		return trust.RunGrant{}, nil, errors.New("the grant or its signature is not base64")
 	}
-	g, err := trust.ParseRunGrant(v.pub, canon, sig)
+	g, err := trust.ParseRunGrant(v.pins, canon, sig)
 	if err != nil {
 		return g, nil, err
 	}
@@ -631,16 +703,12 @@ func execGrant(cfg ExecConfig, id string, d execDeps) execOutcome {
 	if !trust.GrantIDRE.MatchString(id) {
 		return fail("%q is not a grant id", id)
 	}
-	if err := ownedPath(cfg.TrustPub, false); err != nil {
-		return fail("the pinned trust key: %v", err)
-	}
-	pb, err := os.ReadFile(cfg.TrustPub)
+	pins, legacy, err := cfg.pins()
 	if err != nil {
 		return fail("%v", err)
 	}
-	pub, err := trust.ParsePub(string(pb))
-	if err != nil {
-		return fail("%s: %v", cfg.TrustPub, err)
+	if legacy {
+		fmt.Fprint(execStderr, legacyNotice(cfg.TrustPub))
 	}
 	link, err := hex.DecodeString(cfg.TrustLink)
 	if err != nil || len(link) != 32 {
@@ -654,7 +722,7 @@ func execGrant(cfg ExecConfig, id string, d execDeps) execOutcome {
 	if err != nil {
 		return fail("the host key: %v (trust exec --init makes it)", err)
 	}
-	pin := trust.TrustKeys{Grant: pub}
+	pin := trust.TrustKeys{Keys: pins}
 	copy(pin.X25519[:], link)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+time.Minute)
 	defer cancel()
@@ -675,7 +743,7 @@ func execGrant(cfg ExecConfig, id string, d execDeps) execOutcome {
 		return o
 	}
 
-	v := verifier{pub: pub, names: cfg.Names, now: d.now(), lookup: d.lookup}
+	v := verifier{pins: pins, names: cfg.Names, now: d.now(), lookup: d.lookup}
 	g, u, err := v.verify(id, c)
 	if err != nil {
 		return report(fail("refused: %v", err))

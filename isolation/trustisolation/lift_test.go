@@ -206,7 +206,7 @@ func TestAnUnmetResolveIsLiftedReprobedAndRetriedOnce(t *testing.T) {
 	t.Cleanup(func() { have.Store(true) })
 	f := &fakeTrust{lift: func(trust.LiftAsk) (trust.LiftResult, error) { have.Store(true); return trust.LiftResult{}, nil }}
 	steps := []isolation.InstallStep{{Kind: isolation.KindLandlock, When: "linux", Missing: "kernel:landlock", Install: []string{"sudo modprobe landlock"}}}
-	in, err := New(f, Options{TrustKey: make([]byte, 32), Lift: &LiftOptions{Host: "hz", Steps: steps, Distro: debian}})
+	in, err := New(f, Options{Pins: trust.Pins{{Pub: make([]byte, 32), Scope: trust.AllScope()}}, Lift: &LiftOptions{Host: "hz", Steps: steps, Distro: debian}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +245,7 @@ func TestAnUnmetResolveIsLiftedReprobedAndRetriedOnce(t *testing.T) {
 		t.Fatalf("an unfixed host: %v, %d lifts", err, f.liftCount())
 	}
 	// Off by default: no Lift option, no Remedy.
-	in2, _ := New(f, Options{TrustKey: make([]byte, 32)})
+	in2, _ := New(f, Options{Pins: trust.Pins{{Pub: make([]byte, 32), Scope: trust.AllScope()}}})
 	cfg2 := isolation.LocalHostConfig{}
 	_ = in2.Apply(&cfg2)
 	if cfg2.Policy.Remedy != nil {
@@ -343,7 +343,7 @@ func TestADeniedCallerFilesNoHostLift(t *testing.T) {
 		}
 		return isolation.Decision{Verdict: isolation.Allow}, nil
 	}
-	in, err := New(f, Options{TrustKey: make([]byte, 32), Authorizer: allowAll, Lift: &LiftOptions{Host: "hz", Steps: steps, Distro: debian}})
+	in, err := New(f, Options{Pins: trust.Pins{{Pub: make([]byte, 32), Scope: trust.AllScope()}}, Authorizer: allowAll, Lift: &LiftOptions{Host: "hz", Steps: steps, Distro: debian}})
 	if err != nil {
 		t.Fatal(err)
 	}

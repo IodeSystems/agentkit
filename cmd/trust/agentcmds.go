@@ -6,7 +6,6 @@ package main
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -213,8 +212,8 @@ func signCmd() *command {
 		}}
 }
 
-// keysOf is trust's two public keys: from the local agent or a delegated
-// trust (--url), or, with --vault, from the vault itself.
+// keysOf is trust's public keys and their scopes: from the local agent or
+// a delegated trust (--url), or, with --vault, from the vault itself.
 func (a *app) keysOf(o linkOpts, vault string) (trust.KeysInfo, error) {
 	if vault != "" {
 		pass, err := a.readLine("passphrase: ", true)
@@ -226,7 +225,7 @@ func (a *app) keysOf(o linkOpts, vault string) (trust.KeysInfo, error) {
 			return trust.KeysInfo{}, err
 		}
 		defer v.Close()
-		return trust.KeysInfo{Ed25519: v.Signer().Public().(ed25519.PublicKey), Grant: v.GrantSigner().Public().(ed25519.PublicKey), X25519: v.LinkKey().PublicKey()}, nil
+		return v.KeysInfo(), nil
 	}
 	c, err := a.link(o)
 	if err != nil {
@@ -237,12 +236,13 @@ func (a *app) keysOf(o linkOpts, vault string) (trust.KeysInfo, error) {
 }
 
 func pubkeyCmd() *command {
-	return &command{name: "pubkey", short: "print trust's run-grant public key, to pin on targets as /etc/trust/trust.pub",
+	return &command{name: "pubkey", short: "print the pin file of trust's keys that can sign a kind (default run): exec.json's \"keys\"",
 		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
 			var o linkOpts
-			var vault string
+			var vault, kind string
 			var ignoredEnv string
-			fs.StringVar(&vault, "config", "", "the vault file: read its key (asks for the passphrase)")
+			fs.StringVar(&vault, "config", "", "the vault file: read its keys (asks for the passphrase)")
+			fs.StringVar(&kind, "kind", trust.ScopeRun, "the keys whose scope can sign this kind: run, permit, profile, proposal, or all")
 			o.flags(fs)
 			// iodesystems/trust read WEBSIGN_URL from it; a key printed
 			// here is pinned on targets, so where it comes from is never
@@ -252,27 +252,38 @@ func pubkeyCmd() *command {
 				if err := nArgs(pos, 0, "no arguments"); err != nil {
 					return err
 				}
+				switch kind {
+				case "all":
+					kind = trust.ScopeAny
+				case trust.ScopeRun, trust.ScopePermit, trust.ScopeProfile, trust.ScopeProposal:
+				default:
+					return usage("--kind run, permit, profile, proposal or all")
+				}
 				k, err := a.keysOf(o, vault)
 				if err != nil {
 					return err
 				}
-				// The RUN-GRANT key: what trust exec checks grants
-				// against. Never the permit key, which the server holds.
-				if len(k.Grant) == 0 {
-					return errors.New("trust names no run-grant key (an older trust): nothing to pin")
+				// The pin file, with TRUST'S scopes: a host narrows each
+				// to what it should honour (the pin is the verifier's).
+				p := k.Pins(kind)
+				if len(p) == 0 {
+					return fmt.Errorf("trust has no key whose scope can sign a %s: nothing to pin", kind)
 				}
-				fmt.Fprint(a.stdout, trust.PubText(k.Grant))
+				a.stdout.Write(p.JSON())
 				return nil
 			}
 		}}
 }
 
-// printIdentity prints trust's keys: "ed25519" is the permit and
-// profile-grant key, "grant" the run-grant key (trust.pub on targets).
+// printIdentity prints trust's keys: a "key" line per signing key (its ID,
+// public key and scope), then the link key and its fingerprint.
 func (a *app) printIdentity(k trust.KeysInfo) {
-	fmt.Fprintf(a.stdout, "ed25519 %s %s\n", trust.KeyID(k.Ed25519), base64.StdEncoding.EncodeToString(k.Ed25519))
-	if len(k.Grant) > 0 {
-		fmt.Fprintf(a.stdout, "grant %s %s\n", trust.KeyID(k.Grant), base64.StdEncoding.EncodeToString(k.Grant))
+	for _, s := range k.Keys {
+		ext := ""
+		if s.External {
+			ext = " external"
+		}
+		fmt.Fprintf(a.stdout, "key %s %s %s%s\n", s.ID, base64.StdEncoding.EncodeToString(s.Pub), s.Scope, ext)
 	}
 	fmt.Fprintf(a.stdout, "x25519 %s\nfingerprint %s\n", hex.EncodeToString(k.X25519[:]), securelink.Fingerprint(k.X25519[:]))
 }
@@ -305,7 +316,7 @@ func initCmd() *command {
 				}
 				defer v.Close()
 				fmt.Fprintf(a.stderr, "vault %s\n", vault)
-				a.printIdentity(trust.KeysInfo{Ed25519: v.Signer().Public().(ed25519.PublicKey), Grant: v.GrantSigner().Public().(ed25519.PublicKey), X25519: v.LinkKey().PublicKey()})
+				a.printIdentity(v.KeysInfo())
 				fmt.Fprintln(a.stderr, "next: trust serve, trust unlock, trust totp enroll")
 				return nil
 			}
@@ -313,7 +324,7 @@ func initCmd() *command {
 }
 
 func identityCmd() *command {
-	return &command{name: "identity", short: "print trust's keys: the signing key's ID and the link key's fingerprint",
+	return &command{name: "identity", short: "print trust's keys: each signing key's ID and scope, and the link key's fingerprint",
 		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
 			var o linkOpts
 			var vault string
@@ -518,10 +529,10 @@ func totpEnrollCmd() *command {
 }
 
 func verifyCmd() *command {
-	return &command{name: "verify", short: "check a permit (Trust-Permit header) or a run grant against trust.pub",
+	return &command{name: "verify", short: "check a permit (Trust-Permit header) or a run grant against a pin file",
 		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
-			var pubPath, permit, aud, method, path, grant, sig string
-			fs.StringVar(&pubPath, "pub", "/etc/trust/trust.pub", "the pinned trust key")
+			var keysPath, permit, aud, method, path, grant, sig string
+			fs.StringVar(&keysPath, "keys", "", "the pin file: the keys and scopes honoured (trust pubkey prints one)")
 			fs.StringVar(&permit, "permit", "", "the Trust-Permit header value")
 			fs.StringVar(&aud, "aud", "", "the permit's service (scheme://host:port)")
 			fs.StringVar(&method, "method", "GET", "the request's method")
@@ -529,11 +540,14 @@ func verifyCmd() *command {
 			fs.StringVar(&grant, "grant", "", "a run grant's canonical bytes, base64")
 			fs.StringVar(&sig, "signature", "", "the grant's signature, base64")
 			return func(pos []string) error {
-				b, err := os.ReadFile(pubPath)
+				if keysPath == "" {
+					return usage("--keys FILE (a pin file)")
+				}
+				b, err := os.ReadFile(keysPath)
 				if err != nil {
 					return err
 				}
-				pub, err := trust.ParsePub(string(b))
+				pub, err := trust.ParsePins(b)
 				if err != nil {
 					return err
 				}
@@ -553,7 +567,7 @@ func verifyCmd() *command {
 						return true
 					})
 					if err == nil {
-						fmt.Fprintln(a.stderr, "trust verify: signature, aud, method, path and time check out; single use cannot be checked offline (only the service's nonce record can)")
+						fmt.Fprintln(a.stderr, "trust verify: the pinned key, its scope, signature, aud, method, path and time check out; single use cannot be checked offline (only the service's nonce record can)")
 					}
 				case grant != "":
 					canon, e1 := base64.StdEncoding.DecodeString(grant)

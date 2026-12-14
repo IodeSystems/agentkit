@@ -2513,7 +2513,17 @@ an approver, a proof, a remedy, never trust). Files: isolation/trustisolation/{t
 trust/profilegrant.go, isolation/remedy.go; small hunks in access.go, profilehost.go, seccomphost.go, policy.go,
 profilelayer.go, host.go, trust/{types,sign,agent,authority}.go. Consumer doc: docs/trust.md, "isolation".
 
-- **One constructor.** `trustisolation.New(t trust.Trust, Options{TrustKey, Ctx, GrantExpiry, OnPending,
+- **Scoped keys (Carl, 2026-12-13: "this key can do this and that, but not this"; docs/trust.md "Keys and their
+  scopes").** trust's signing keys have scopes, enforced by the VERIFIER's pin: `Options.Pins trust.Pins`
+  (`{pub, scope}` entries, required, non-empty) replaces `Options.TrustKey`. A profile grant names its key
+  (`key`, v2), and both the new grant's check and `VerifyGrant` (every resolution) parse it with
+  `trust.ParseProfileGrant(pins, ...)`: an unpinned key, or a grant outside its pin's scope (a dimension the
+  pin does not let that key loosen, a window over its `max_ttl`), is not honoured. A host that must not take a
+  server's word for a secrets or syscalls loosening pins the server key with
+  `"deny":[{"kind":"profile","dimensions":["*.*.secrets.*","*.*.syscalls.*","mode"]}]` and those reach only a
+  key the server does not hold. The dimension names are diff.go's (`L<i>.<override|add>.<dim>.<list>`,
+  `S<i>.…`, `L<i>.reason`, `mode`; a `#<n>` chunk suffix is ignored by the matcher).
+- **One constructor.** `trustisolation.New(t trust.Trust, Options{Pins, Ctx, GrantExpiry, OnPending,
   Authorizer, Lift, Now}) (*Integration, error)`, then `(*Integration).Apply(*isolation.LocalHostConfig)` before
   NewLocalHost: Secrets = a `trust.Resolver` (BoxOf isolation.BoxIDFrom; the config's resolver as its Fallback),
   Authorizer = `Integration.Authorize` (the owner-loosen ops to trust, the rest to Options.Authorizer or the

@@ -70,7 +70,7 @@ func boxHost(t *testing.T, w *world, o Options) (*isolation.LocalHost, *events) 
 	t.Helper()
 	needBoxes(t)
 	evs := &events{ch: make(chan struct{}, 1)}
-	o.TrustKey = w.key
+	o.Pins = w.pins()
 	in, err := New(w.t, o)
 	if err != nil {
 		t.Fatal(err)

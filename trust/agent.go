@@ -31,8 +31,6 @@ package trust
 
 import (
 	"context"
-	"crypto"
-	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -265,20 +263,17 @@ func (ag *Agent) hooks(v *Vault) Hooks {
 	if ag.Policy != nil {
 		pol = ag.Policy
 	}
-	sk, gk := v.Signer(), v.GrantSigner()
 	return Hooks{
-		Keys:       vaultKeys{x: v.LinkKey(), s: DomainSigner(sk, DomainPermit, DomainProfile, DomainProposal), g: DomainSigner(gk, DomainGrant)},
-		Hosts:      &vaultHosts{v: v, ag: ag},
-		Store:      NewMemStore(),
-		Policy:     pol,
-		Approver:   agentApprover{ag},
-		Secrets:    vaultSecrets{v},
-		Runner:     noRunner{},
-		Audit:      &fileAudit{path: ag.AuditPath},
-		Clock:      ag.Clock,
-		SigningPub: sk.Public().(ed25519.PublicKey),
-		GrantPub:   gk.Public().(ed25519.PublicKey),
-		Signers:    ag.Signers,
+		Keys:     StaticKeys(v.LinkKey(), v.SigningKeys()...),
+		Hosts:    &vaultHosts{v: v, ag: ag},
+		Store:    NewMemStore(),
+		Policy:   pol,
+		Approver: agentApprover{ag},
+		Secrets:  vaultSecrets{v},
+		Runner:   noRunner{},
+		Audit:    &fileAudit{path: ag.AuditPath},
+		Clock:    ag.Clock,
+		Signers:  ag.Signers,
 	}
 }
 
@@ -287,20 +282,6 @@ type noPolicy struct{}
 func (noPolicy) Standing(context.Context, Request) (Decision, bool) { return Decision{}, false }
 func (noPolicy) Askable(context.Context, Request) error             { return nil }
 func (noPolicy) NeedsFresh(context.Context, Request) bool           { return false }
-
-type vaultKeys struct {
-	x securelink.Keypair
-	s crypto.Signer
-	g crypto.Signer
-}
-
-func (k vaultKeys) X25519() securelink.Identity { return k.x }
-func (k vaultKeys) Signer() crypto.Signer       { return k.s }
-func (k vaultKeys) GrantSigner() crypto.Signer  { return k.g }
-
-// ProposalSigner is nil: the vault's Signer signs admissions too (the
-// local agent's server is the person's own machine).
-func (k vaultKeys) ProposalSigner() crypto.Signer { return nil }
 
 // noRunner: the local agent submits nothing; the target's `trust exec`
 // claims an approved run over its own link.

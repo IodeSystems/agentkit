@@ -44,5 +44,7 @@
 // The transport is securelink (Noise IK, both ends pinned): wire.md's §6
 // request MACs and §7 per-message seal are dropped (Carl, 2026-12-13);
 // grants and permits stay signed with Ed25519 through crypto.Signer, so a
-// key can stay in whatever holds it.
+// key can stay in whatever holds it. Each signing key has a scope, and
+// every verifier checks a signature by its OWN pin of that key and scope
+// (scope.go, keys.go).
 package trust

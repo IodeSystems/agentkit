@@ -54,13 +54,13 @@ func TestASecretNamedLikeAnInterpreterButNotItsLoaderIsAllowed(t *testing.T) {
 // before it checked) is refused where every target parses it.
 func TestAGrantSignedWithBashEnvIsRefusedByTheParser(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	g := RunGrant{V: 1, Kind: "run", ID: "0123456789abcdef", ScriptSHA256: ScriptSHA256("echo"), Host: "h", RunAs: "u",
+	g := RunGrant{V: 2, Kind: "run", ID: "0123456789abcdef", ScriptSHA256: ScriptSHA256("echo"), Host: "h", RunAs: "u",
 		Secrets: []string{"BASH_ENV"}, NotBefore: "2026-01-01T00:00:00Z", NotAfter: "2026-01-01T00:10:00Z", Nonce: randomHex(16)}
 	canon, sig, err := SignRunGrant(priv, g)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ParseRunGrant(pub, canon, sig); err == nil || !strings.Contains(err.Error(), "reserved") {
+	if _, err := ParseRunGrant(pinAll(pub), canon, sig); err == nil || !strings.Contains(err.Error(), "reserved") {
 		t.Fatalf("a signed grant with secret BASH_ENV parsed: %v", err)
 	}
 }

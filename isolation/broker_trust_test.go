@@ -33,11 +33,15 @@ type trustKeys struct {
 }
 
 func (k trustKeys) X25519() securelink.Identity { return k.x }
-func (k trustKeys) Signer() crypto.Signer       { return k.s }
-func (k trustKeys) GrantSigner() crypto.Signer {
-	// a run-grant key of its own, never the permit key (NewAuthority refuses one key in both roles)
+
+// run is a run key of its own, derived from s (the vault's shape).
+func (k trustKeys) run() crypto.Signer {
 	seed := sha256.Sum256(append([]byte("test grant key\n"), k.s.Seed()...))
 	return ed25519.NewKeyFromSeed(seed[:])
+}
+
+func (k trustKeys) Signing() []trust.SigningKey {
+	return []trust.SigningKey{{Signer: k.run(), Scope: trust.VaultRunScope}, {Signer: k.s, Scope: trust.VaultSigningScope}}
 }
 
 // standing approves every permit whose box is box-1 and path under /v1/:
@@ -103,7 +107,7 @@ func TestATrustPermitIsMintedPerCallAndTheBoxNeverSeesIt(t *testing.T) {
 	hostKey, _ := securelink.GenerateKeypair()
 	host := trust.HostRecord{Name: "hz", Pub: hostKey.PublicKey()}
 	audit := &memAudit{}
-	a, err := trust.NewAuthority(trust.Hooks{Keys: trustKeys{x, sk}, Hosts: trust.NewMemHosts(host), Store: trust.NewMemStore(),
+	a, err := trust.NewAuthority(trust.Hooks{Keys: trustKeys{x: x, s: sk}, Hosts: trust.NewMemHosts(host), Store: trust.NewMemStore(),
 		Policy: standing{}, Approver: nopApprover{}, Secrets: noSecrets{}, Runner: nopRunner{}, Audit: audit})
 	if err != nil {
 		t.Fatal(err)
@@ -118,7 +122,7 @@ func TestATrustPermitIsMintedPerCallAndTheBoxNeverSeesIt(t *testing.T) {
 		mu.Lock()
 		permits = append(permits, h)
 		mu.Unlock()
-		_, err := trust.VerifyPermit(a.SigningKey(), h, "https://"+r.Host, r.Method, r.URL.EscapedPath(), time.Now(),
+		_, err := trust.VerifyPermit(a.Pins(), h, "https://"+r.Host, r.Method, r.URL.EscapedPath(), time.Now(),
 			func(n string, _ time.Time) bool {
 				mu.Lock()
 				defer mu.Unlock()
@@ -177,5 +181,3 @@ func TestATrustPermitIsMintedPerCallAndTheBoxNeverSeesIt(t *testing.T) {
 	}
 	mu.Unlock()
 }
-
-func (k trustKeys) ProposalSigner() crypto.Signer { return nil }

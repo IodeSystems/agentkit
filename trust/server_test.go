@@ -53,7 +53,7 @@ func newLinked(t *testing.T, allowEnroll bool) *linked {
 }
 
 func (l *linked) pin() TrustKeys {
-	return TrustKeys{X25519: l.keys.x.PublicKey(), Ed25519: l.keys.s.Public().(ed25519.PublicKey)}
+	return TrustKeys{X25519: l.keys.x.PublicKey(), Keys: pinAll(l.keys.sPub())}
 }
 
 func (l *linked) dialUnix(t *testing.T, me securelink.Identity) *Client {
@@ -166,7 +166,7 @@ func TestTheClientTalksOnlyToThePinnedTrustKey(t *testing.T) {
 	}
 	_, otherSign, _ := ed25519.GenerateKey(rand.Reader)
 	pin = l.pin()
-	pin.Ed25519 = otherSign.Public().(ed25519.PublicKey)
+	pin.Keys = pinAll(otherSign.Public().(ed25519.PublicKey))
 	if _, err := Dial(t.Context(), "unix://"+l.sock, l.hk, pin, DialOptions{}); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("a server signing with another key than the pinned one: %v", err)
 	}

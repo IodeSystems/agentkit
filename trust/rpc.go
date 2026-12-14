@@ -55,7 +55,7 @@ var errKinds = []struct {
 	{ErrNeedFresh, "need_fresh", 401}, {ErrBadCode, "bad_code", 401}, {ErrCodeReplayed, "code_replayed", 401},
 	{ErrLockedOut, "locked_out", 429}, {ErrBadPassphrase, "bad_passphrase", 401},
 	{ErrBadSignature, "bad_signature", 400}, {ErrSignExternal, "sign_external", 409}, {ErrKeyRotated, "key_rotated", 409},
-	{ErrGrantExternal, "grant_external", 409}, {ErrGrantStale, "grant_stale", 409}, {ErrTooLate, "too_late", 409},
+	{ErrExternal, "external", 409}, {ErrDraftStale, "draft_stale", 409}, {ErrNoKey, "no_key", 409}, {ErrTooLate, "too_late", 409},
 }
 
 func toRPCError(err error) *rpcError {
@@ -227,16 +227,12 @@ type enrollParams struct {
 	Replace bool     `json:"replace,omitempty"`
 }
 
-// KeysInfo is trust's public keys, as trust.keys answers: the permit and
-// profile-grant key (Ed25519), the run-grant key targets pin as
-// trust.pub (Grant), and the link key.
+// KeysInfo is trust's public keys, as trust.keys answers: the link key,
+// and every signing key with the scope trust gives it (information for
+// whoever writes a pin: a verifier's own pin is what counts).
 type KeysInfo struct {
-	Ed25519 []byte `json:"ed25519"`
-	Grant   []byte `json:"grant"`
-	// Proposal is the admission key (Authority.ProposalKey): what a
-	// consumer pins as TrustKeys.Proposal, which ClaimProposal verifies by.
-	Proposal []byte   `json:"proposal"`
-	X25519   [32]byte `json:"x25519"`
+	X25519 [32]byte  `json:"x25519"`
+	Keys   []KeyInfo `json:"keys"`
 }
 
 type listParams struct {

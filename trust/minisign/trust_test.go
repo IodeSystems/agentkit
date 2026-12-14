@@ -9,7 +9,6 @@ package minisign_test
 import (
 	"bytes"
 	"context"
-	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -34,11 +33,11 @@ type keys struct {
 }
 
 func (k keys) X25519() securelink.Identity { return k.x }
-func (k keys) Signer() crypto.Signer       { return k.s }
-func (k keys) GrantSigner() crypto.Signer {
-	// a run-grant key of its own, never the permit key (NewAuthority refuses one key in both roles)
+
+func (k keys) Signing() []trust.SigningKey {
+	// a run key of its own, derived from s (the vault's shape)
 	seed := sha256.Sum256(append([]byte("test grant key\n"), k.s.Seed()...))
-	return ed25519.NewKeyFromSeed(seed[:])
+	return []trust.SigningKey{{Signer: ed25519.NewKeyFromSeed(seed[:]), Scope: trust.VaultRunScope}, {Signer: k.s, Scope: trust.VaultSigningScope}}
 }
 
 type standing struct{ approve bool }
@@ -93,7 +92,7 @@ func newWorld(t *testing.T, mut func(*trust.Hooks)) *world {
 		t.Fatal(err)
 	}
 	_, s, _ := ed25519.GenerateKey(rand.Reader)
-	w := &world{notes: make(approver, 16), audit: &audit{}, keys: keys{x, s}}
+	w := &world{notes: make(approver, 16), audit: &audit{}, keys: keys{x: x, s: s}}
 	if w.dun, err = minisign.GenerateKey(nil); err != nil {
 		t.Fatal(err)
 	}
@@ -615,5 +614,3 @@ func TestProductAskersLimitWhoMayAsk(t *testing.T) {
 		t.Fatalf("another host: %v, want ErrForbidden naming it", err)
 	}
 }
-
-func (k keys) ProposalSigner() crypto.Signer { return nil }

@@ -329,7 +329,7 @@ func TestRevokeBeforeTheClaimStopsAProposal(t *testing.T) {
 func TestAProposalOverTheLinkVerifiesByTheClientsPin(t *testing.T) {
 	l := newLinked(t, false)
 	pin := l.pin()
-	pin.Proposal = l.a.ProposalKey()
+	pin.Keys = pinAll(l.keys.propPub())
 	c, err := Dial(t.Context(), "unix://"+l.sock, l.hk, pin, DialOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -343,7 +343,11 @@ func TestAProposalOverTheLinkVerifiesByTheClientsPin(t *testing.T) {
 	if err := l.a.Decide(t.Context(), v.ID, Decision{Verdict: Approve}); err != nil {
 		t.Fatal(err)
 	}
-	bare := l.dialUnix(t, l.hk) // no Proposal pin
+	bare, err := Dial(t.Context(), "unix://"+l.sock, l.hk, TrustKeys{X25519: l.keys.x.PublicKey()}, DialOptions{}) // no key pinned
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bare.Close()
 	if _, _, err := ClaimProposal(t.Context(), bare, v.ID); !errors.Is(err, ErrNoProposalPin) {
 		t.Fatalf("a claim with no pin: %v", err)
 	}
@@ -361,15 +365,17 @@ func TestAProposalOverTheLinkVerifiesByTheClientsPin(t *testing.T) {
 	if err != nil || s.State != StateOK || s.Proposal.Result == nil || s.Proposal.Result.Output != "done" {
 		t.Fatalf("%+v %v", s, err)
 	}
-	// A pin that is not trust's proposal key is refused at Dial.
+	// A pin of a key trust does not hold is refused at Dial.
+	_, notTrusts, _ := ed25519.GenerateKey(rand.Reader)
 	wrong := l.pin()
-	wrong.Proposal = l.a.GrantKey()
+	wrong.Keys = pinAll(notTrusts.Public().(ed25519.PublicKey))
 	if _, err := Dial(t.Context(), "unix://"+l.sock, l.hk, wrong, DialOptions{}); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("a wrong proposal pin: %v", err)
 	}
 }
 
-// withProposalKey rebuilds w's authority with s as its ProposalSigner.
+// withProposalKey rebuilds w's authority with s as a key of its own for
+// proposals (testKeys.p).
 func (w *world) withProposalKey(t *testing.T, s crypto.Signer) {
 	t.Helper()
 	h := w.a.Hooks()
@@ -382,9 +388,9 @@ func (w *world) withProposalKey(t *testing.T, s crypto.Signer) {
 	w.a = a
 }
 
-func TestNewAuthorityRefusesAProposalKeyThatIsAnotherRolesKey(t *testing.T) {
+func TestNewAuthorityRefusesAProposalKeyThatIsAlreadyListed(t *testing.T) {
 	w := newWorld(t)
-	for name, k := range map[string]crypto.Signer{"signer": w.keys.s, "grant": w.keys.g, "external signer": ExternalProposalSigner(w.keys.s.Public().(ed25519.PublicKey))} {
+	for name, k := range map[string]crypto.Signer{"signer": w.keys.s, "grant": w.keys.g, "external signer": ExternalSigner(w.keys.s.Public().(ed25519.PublicKey))} {
 		h := w.a.Hooks()
 		keys := w.keys
 		keys.p = k
@@ -396,16 +402,16 @@ func TestNewAuthorityRefusesAProposalKeyThatIsAnotherRolesKey(t *testing.T) {
 }
 
 // With an external admission key, Decide cannot admit: it answers
-// ErrProposalExternal, and the ceremony's signature comes in through
+// ErrExternal, and the ceremony's signature comes in through
 // Admit, checked against the canon fixed at the ask and the key. The
 // server-held key (Signer) cannot stand in for it.
 func TestAnExternalProposalKeyAdmitsOnlyThroughAdmit(t *testing.T) {
 	w := newWorld(t)
 	_, dev, _ := ed25519.GenerateKey(rand.Reader)
-	w.withProposalKey(t, ExternalProposalSigner(dev.Public().(ed25519.PublicKey)))
+	w.withProposalKey(t, ExternalSigner(dev.Public().(ed25519.PublicKey)))
 	r := w.propose(t, applyAsk())
 	err := w.a.Decide(t.Context(), r.ID, Decision{Verdict: Approve})
-	if !errors.Is(err, ErrProposalExternal) || !strings.Contains(err.Error(), "Admit") {
+	if !errors.Is(err, ErrExternal) || !strings.Contains(err.Error(), "ApproveSigned") {
 		t.Fatalf("Decide under an external key: %v", err)
 	}
 	canon := w.a.View(w.state(t, r.ID)).Proposal.Canon
@@ -413,31 +419,33 @@ func TestAnExternalProposalKeyAdmitsOnlyThroughAdmit(t *testing.T) {
 	other := append([]byte(nil), canon...)
 	other[len(other)-3] ^= 1
 	_, stranger, _ := ed25519.GenerateKey(rand.Reader)
+	if err := w.a.ApproveSigned(t.Context(), r.ID, Decision{Verdict: Approve}, other, ed25519.Sign(dev, append([]byte(DomainProposal), other...))); !errors.Is(err, ErrDraftStale) {
+		t.Errorf("other bytes: %v", err)
+	}
 	for name, c := range map[string]struct{ canon, sig []byte }{
-		"other bytes":      {other, ed25519.Sign(dev, append([]byte(DomainProposal), other...))},
 		"another key":      {canon, ed25519.Sign(stranger, append([]byte(DomainProposal), canon...))},
 		"another domain":   {canon, ed25519.Sign(dev, append([]byte(DomainPermit), canon...))},
 		"no signature":     {canon, nil},
 		"a truncated sig":  {canon, good[:40]},
 		"the permit key's": {canon, ed25519.Sign(w.keys.s, append([]byte(DomainProposal), canon...))},
 	} {
-		if err := w.a.Admit(t.Context(), r.ID, Decision{Verdict: Approve}, c.canon, c.sig); !errors.Is(err, ErrBadSignature) {
+		if err := w.a.ApproveSigned(t.Context(), r.ID, Decision{Verdict: Approve}, c.canon, c.sig); !errors.Is(err, ErrBadSignature) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
 	if got := w.state(t, r.ID); got.State != StatePending {
 		t.Fatal(got.State)
 	}
-	if err := w.a.Admit(t.Context(), r.ID, Decision{Verdict: Deny}, canon, good); !errors.Is(err, ErrInvalid) {
+	if err := w.a.ApproveSigned(t.Context(), r.ID, Decision{Verdict: Deny}, canon, good); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("Admit with a deny: %v", err)
 	}
-	if err := w.a.Admit(t.Context(), r.ID, Decision{Verdict: Approve, By: "carl+device"}, canon, good); err != nil {
+	if err := w.a.ApproveSigned(t.Context(), r.ID, Decision{Verdict: Approve, By: "carl+device"}, canon, good); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.a.Admit(t.Context(), r.ID, Decision{Verdict: Approve}, canon, good); !errors.Is(err, ErrConflict) {
+	if err := w.a.ApproveSigned(t.Context(), r.ID, Decision{Verdict: Approve}, canon, good); !errors.Is(err, ErrConflict) {
 		t.Fatalf("admitted twice: %v", err)
 	}
-	if !w.a.ProposalKey().Equal(dev.Public()) {
+	if !w.keys.propPub().Equal(dev.Public()) {
 		t.Fatal("the proposal key")
 	}
 	if _, _, err := ClaimProposal(t.Context(), w.link(), r.ID); err != nil {
@@ -557,23 +565,23 @@ func TestACrossDomainReplayIsRefused(t *testing.T) {
 	}
 	canon64, sig64, _ := strings.Cut(c.Admission, ".")
 	canon, sig := must(base64.RawURLEncoding.DecodeString(canon64)), must(base64.RawURLEncoding.DecodeString(sig64))
-	pub := w.a.ProposalKey() // the Signer's here: the replay must fail on the domain alone
-	if _, err := ParsePermit(pub, c.Admission); err == nil {
+	pub := w.keys.propPub() // the Signer's here: the replay must fail on the domain alone
+	if _, err := ParsePermit(pinAll(pub), c.Admission); err == nil {
 		t.Error("an admission read as a permit")
 	}
-	if _, err := ParseRunGrant(pub, canon, sig); err == nil {
+	if _, err := ParseRunGrant(pinAll(pub), canon, sig); err == nil {
 		t.Error("an admission read as a run grant")
 	}
-	if _, _, err := ParseProfileGrant(pub, c.Admission); err == nil {
+	if _, _, err := ParseProfileGrant(pinAll(pub), c.Admission); err == nil {
 		t.Error("an admission read as a profile grant")
 	}
 	for _, d := range []string{DomainGrant, DomainPermit, DomainProfile} {
 		s := must(w.keys.s.Sign(rand.Reader, append([]byte(d), canon...), crypto.Hash(0)))
-		if _, _, err := ParseAdmission(pub, canon64+"."+base64.RawURLEncoding.EncodeToString(s)); err == nil {
+		if _, _, err := ParseAdmission(pinAll(pub), canon64+"."+base64.RawURLEncoding.EncodeToString(s)); err == nil {
 			t.Errorf("a %q signature read as an admission", d)
 		}
 	}
-	if _, _, err := ParseAdmission(pub, c.Admission); err != nil {
+	if _, _, err := ParseAdmission(pinAll(pub), c.Admission); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := DomainSigner(w.keys.s, DomainPermit).Sign(rand.Reader, append([]byte(DomainProposal), canon...), crypto.Hash(0)); err == nil {

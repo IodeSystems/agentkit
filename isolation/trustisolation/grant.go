@@ -15,7 +15,7 @@ package trustisolation
 //     widens, and so does checkApproved here: two checks, so a delegated
 //     trust that widened is refused too), denies, or asks to refine.
 //  3. The approval's signed form (trust.ParseProfileGrant: DomainProfile,
-//     trust's pinned key) is checked: its id, its box (the call's), its
+//     a key of Options.Pins, within that pin's scope) is checked: its id, its box (the call's), its
 //     changes. Each asked layer becomes, as approved, a layer of Source
 //     grant whose ProfileGrant has the request id, scope
 //     box:<instance>/<id> (Access.Instance: box ids restart per host
@@ -28,7 +28,8 @@ package trustisolation
 //     request id to name with Resubmitting).
 //
 // VerifyGrant, at every resolution of the box's profile (each exec, each
-// BoxInfo, Explain): the signature by TrustKey; the grant's id, scope and
+// BoxInfo, Explain): the signature by a key of Options.Pins, the grant
+// within that pin's scope; the grant's id, scope and
 // expiry are the signed ones; the layer, rebuilt from the signed changes
 // (its index named in the layer's Name), has the layer's DiffHash. So a
 // grant layer copied to another box, edited, extended, or carrying another
@@ -127,7 +128,7 @@ func (in *Integration) grant(ctx context.Context, a isolation.Access, asked []tr
 		}
 		return deny(fmt.Errorf("trustisolation: %s on box %s: %w", a.Op, a.Box, err))
 	}
-	body, exp, err := trust.ParseProfileGrant(in.o.TrustKey, g.Signed)
+	body, exp, err := trust.ParseProfileGrant(in.o.Pins, g.Signed)
 	if err != nil {
 		return deny(fmt.Errorf("trustisolation: grant %s: %w", g.Request, err))
 	}
@@ -260,12 +261,13 @@ func grantLayers(body trust.ProfileGrantBody, exp time.Time, signed string) ([]i
 }
 
 // VerifyGrant is HostPolicy.VerifyGrant: a grant layer is honoured only
-// when its Proof is trust's signature (TrustKey) over the same id, scope
+// when its Proof is signed by a pinned key (Options.Pins), within that
+// pin's scope, over the same id, scope
 // and expiry, and over changes that make exactly this layer. (isolation
 // checks the rest itself: the expiry against its clock, the scope against
 // the box, Diff against the layer.)
 func (in *Integration) VerifyGrant(g isolation.ProfileGrant, l isolation.ProfileLayer) error {
-	body, exp, err := trust.ParseProfileGrant(in.o.TrustKey, g.Proof)
+	body, exp, err := trust.ParseProfileGrant(in.o.Pins, g.Proof)
 	if err != nil {
 		return err
 	}

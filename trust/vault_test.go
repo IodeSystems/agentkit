@@ -37,7 +37,7 @@ func TestAVaultRoundTripsItsKeysSecretsTOTPAndHosts(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	pub, lk := v.Signer().Public(), v.LinkKey().PublicKey()
+	pub, lk := vSigning(v).Public(), v.LinkKey().PublicKey()
 	v.Close()
 	w, err := OpenVault(p, []byte("correct horse"))
 	if err != nil {
@@ -47,7 +47,7 @@ func TestAVaultRoundTripsItsKeysSecretsTOTPAndHosts(t *testing.T) {
 	if d.Secrets["GITHUB"].Values["token"] != "ghp-x" || !bytes.Equal(d.TOTP.Seed, seed) || d.TOTP.LastStep != 7 || d.Hosts[0].Name != "hz" {
 		t.Fatalf("%+v", d)
 	}
-	if !w.Signer().Public().(ed25519.PublicKey).Equal(pub) || w.LinkKey().PublicKey() != lk {
+	if !vSigning(w).Public().(ed25519.PublicKey).Equal(pub) || w.LinkKey().PublicKey() != lk {
 		t.Fatal("the keys changed across a reopen")
 	}
 	if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o600 {
@@ -349,7 +349,7 @@ func TestAPolicyFileNeverStandsForEnrollmentAndRefusesFirst(t *testing.T) {
 
 func TestAVaultHasADistinctGrantKeyAndAPreSplitVaultGainsOneOnOpen(t *testing.T) {
 	v, p := newVault(t)
-	sk, gk := v.Signer(), v.GrantSigner()
+	sk, gk := vSigning(v), vGrant(v)
 	if sk.Public().(ed25519.PublicKey).Equal(gk.Public()) {
 		t.Fatal("a new vault's grant key is its permit key")
 	}
@@ -362,7 +362,7 @@ func TestAVaultHasADistinctGrantKeyAndAPreSplitVaultGainsOneOnOpen(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	g1 := w.GrantSigner().Public().(ed25519.PublicKey)
+	g1 := vGrant(w).Public().(ed25519.PublicKey)
 	if g1.Equal(sk.Public()) || !bytes.Equal(w.Data().GrantSeed, grantSeedFor(sk.Seed())) {
 		t.Fatal("the migration's grant key is not the derived one, or is the permit key")
 	}
@@ -371,7 +371,27 @@ func TestAVaultHasADistinctGrantKeyAndAPreSplitVaultGainsOneOnOpen(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !x.GrantSigner().Public().(ed25519.PublicKey).Equal(g1) {
+	if !vGrant(x).Public().(ed25519.PublicKey).Equal(g1) {
 		t.Fatal("the migrated grant key moved across a reopen")
+	}
+}
+
+func vSigning(v *Vault) ed25519.PrivateKey { return ed25519.NewKeyFromSeed(v.Data().SigningSeed) }
+func vGrant(v *Vault) ed25519.PrivateKey   { return ed25519.NewKeyFromSeed(v.Data().GrantSeed) }
+
+func TestTheVaultsDefaultKeysSignWhatTheyDidBeforeScopes(t *testing.T) {
+	v, _ := newVault(t)
+	ks := v.SigningKeys()
+	if len(ks) != 2 || !ks[0].Signer.Public().(ed25519.PublicKey).Equal(vGrant(v).Public()) ||
+		!ks[1].Signer.Public().(ed25519.PublicKey).Equal(vSigning(v).Public()) {
+		t.Fatal("the vault's keys")
+	}
+	if ks[0].Scope.String() != `{"allow":[{"kind":"run"}]}` ||
+		ks[1].Scope.String() != `{"allow":[{"kind":"permit"},{"kind":"profile"},{"kind":"proposal"}]}` {
+		t.Fatalf("%s %s", ks[0].Scope, ks[1].Scope)
+	}
+	// The domains match the scopes: the run key signs no permit body.
+	if _, err := ks[0].Signer.Sign(nil, []byte(DomainPermit+"{}"), nil); err == nil {
+		t.Fatal("the run key signed a permit's domain")
 	}
 }

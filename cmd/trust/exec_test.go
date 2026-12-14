@@ -24,18 +24,31 @@ import (
 
 // ── an in-process trust for exec ──
 
+// keys is the vault's shape: a run key, and s for permits, profile
+// grants and proposals. g, when set, replaces the run key (an external
+// one, say).
 type keys struct {
 	x securelink.Keypair
 	s ed25519.PrivateKey
+	g crypto.Signer
 }
 
 func (k keys) X25519() securelink.Identity { return k.x }
-func (k keys) Signer() crypto.Signer       { return k.s }
-func (k keys) GrantSigner() crypto.Signer {
-	// a run-grant key of its own, never the permit key (NewAuthority refuses one key in both roles)
+
+// run is the run key: g, else one derived from s.
+func (k keys) run() crypto.Signer {
+	if k.g != nil {
+		return k.g
+	}
 	seed := sha256.Sum256(append([]byte("test grant key\n"), k.s.Seed()...))
 	return ed25519.NewKeyFromSeed(seed[:])
 }
+
+func (k keys) Signing() []trust.SigningKey {
+	return []trust.SigningKey{{Signer: k.run(), Scope: trust.VaultRunScope}, {Signer: k.s, Scope: trust.VaultSigningScope}}
+}
+
+func (k keys) runPub() ed25519.PublicKey { return k.run().Public().(ed25519.PublicKey) }
 
 type standing struct{}
 
@@ -94,8 +107,8 @@ func newTarget(t *testing.T, hooks ...func(*trust.Hooks)) *target {
 		t.Fatal(err)
 	}
 	tg := &target{me: me, h: trust.HostRecord{Name: "target", Pub: hk.PublicKey()}}
-	h := trust.Hooks{Keys: keys{x, s}, Hosts: trust.NewMemHosts(tg.h), Store: trust.NewMemStore(), Policy: standing{},
-		Approver: standing{}, Secrets: secretMap{"TOKEN": "tok-s3cr3t-value-42"}, Runner: standing{}, Audit: standing{}, SigningPub: s.Public().(ed25519.PublicKey)}
+	h := trust.Hooks{Keys: keys{x: x, s: s}, Hosts: trust.NewMemHosts(tg.h), Store: trust.NewMemStore(), Policy: standing{},
+		Approver: standing{}, Secrets: secretMap{"TOKEN": "tok-s3cr3t-value-42"}, Runner: standing{}, Audit: standing{}}
 	for _, f := range hooks {
 		f(&h)
 	}
@@ -104,12 +117,25 @@ func newTarget(t *testing.T, hooks ...func(*trust.Hooks)) *target {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tg.cfg = ExecConfig{URL: "unix:///unused", TrustLink: hex.EncodeToString(x.Public), TrustPub: filepath.Join(dir, "trust.pub"),
+	// The pin is trust's run keys with their scopes (trust pubkey's):
+	// never the permit key s, which may sign no run.
+	pins := trust.Pins{{Pub: h.Keys.(keys).runPub(), Scope: trust.VaultRunScope}}
+	tg.cfg = ExecConfig{URL: "unix:///unused", TrustLink: hex.EncodeToString(x.Public), Keys: &pins,
 		Used: filepath.Join(dir, "lib", "used"), Names: []string{"target"}, HostKey: filepath.Join(dir, "host.key"), Timeout: "1m", MaxOutput: 4096}
-	// trust.pub is the RUN-GRANT key, never the permit key s.
-	os.WriteFile(tg.cfg.TrustPub, []byte(trust.PubText(tg.a.GrantKey())), 0o644)
 	os.WriteFile(tg.cfg.HostKey, []byte(hostKeyHeader+hex.EncodeToString(hk.Private)+"\n"), 0o600)
 	return tg
+}
+
+// useLegacy switches tg's exec.json to the legacy pin: no "keys", a
+// trust_pub file holding the run key.
+func (tg *target) useLegacy(t *testing.T) {
+	t.Helper()
+	pub := (*tg.cfg.Keys)[0].Pub
+	tg.cfg.Keys = nil
+	tg.cfg.TrustPub = filepath.Join(filepath.Dir(tg.cfg.HostKey), "trust.pub")
+	if err := os.WriteFile(tg.cfg.TrustPub, []byte(trust.PubText(pub)), 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (tg *target) deps() execDeps {
@@ -306,6 +332,7 @@ func TestConfigIsReadUnprivilegedAndMustBeOwnedAndNotWritableByOthers(t *testing
 
 func TestTheOwnershipChecksCoverTheKeysTheUsedFileAndSecrets(t *testing.T) {
 	tg := newTarget(t)
+	tg.useLegacy(t)
 	id := tg.approved(t)
 	os.Chmod(tg.cfg.TrustPub, 0o666)
 	if o := execGrant(tg.cfg, id, tg.deps()); !strings.Contains(o.Error, "writable by others") {
@@ -580,7 +607,7 @@ func TestExecRefusesARevokedRunWhoseGrantIsStillValid(t *testing.T) {
 	tg := newTarget(t)
 	id := tg.approved(t)
 	r, _ := tg.a.Get(t.Context(), id)
-	if _, err := trust.ParseRunGrant(tg.a.GrantKey(), r.GrantCanon, r.GrantSig); err != nil {
+	if _, err := trust.ParseRunGrant(tg.a.Pins(), r.GrantCanon, r.GrantSig); err != nil {
 		t.Fatal("the grant should still verify:", err)
 	}
 	if err := tg.a.Revoke(t.Context(), id, "carl"); err != nil {
@@ -591,5 +618,3 @@ func TestExecRefusesARevokedRunWhoseGrantIsStillValid(t *testing.T) {
 		t.Fatalf("ran %d: %+v", tg.ran, o)
 	}
 }
-
-func (k keys) ProposalSigner() crypto.Signer { return nil }

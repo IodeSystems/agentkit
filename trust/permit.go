@@ -55,6 +55,7 @@ const MaxPermitTTL = 15 * time.Minute
 type PermitBody struct {
 	V         int    `json:"v"`
 	Kind      string `json:"kind"`
+	Key       string `json:"key"` // the signing key's KeyID (v2)
 	ID        string `json:"id"`
 	Aud       string `json:"aud"`
 	Method    string `json:"method"`
@@ -146,8 +147,11 @@ func pathAllows(p, req string) bool {
 }
 
 // SignPermit signs b with s (Ed25519 via crypto.Signer) and returns the
-// header value.
+// header value. b.Key is set to s's KeyID.
 func SignPermit(s crypto.Signer, b PermitBody) (string, error) {
+	if pub, ok := s.Public().(ed25519.PublicKey); ok {
+		b.Key = KeyID(pub)
+	}
 	canon := b.Canonical()
 	sig, err := s.Sign(rand.Reader, append([]byte(DomainPermit), canon...), crypto.Hash(0))
 	if err != nil {
@@ -156,10 +160,11 @@ func SignPermit(s crypto.Signer, b PermitBody) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(canon) + "." + base64.RawURLEncoding.EncodeToString(sig), nil
 }
 
-// ParsePermit checks a Trust-Permit header's signature by pub and that its
-// body is canonical and well formed. It checks nothing about the request
-// (VerifyPermit does).
-func ParsePermit(pub ed25519.PublicKey, header string) (PermitBody, error) {
+// ParsePermit checks a Trust-Permit header's signature by the pin its key
+// names (ErrNotPinned), that its body is canonical and well formed, and
+// that it is within that pin's scope (ErrOutOfScope). It checks nothing
+// about the request (VerifyPermit does).
+func ParsePermit(pins Pins, header string) (PermitBody, error) {
 	var b PermitBody
 	c64, s64, ok := strings.Cut(header, ".")
 	if !ok {
@@ -170,8 +175,9 @@ func ParsePermit(pub ed25519.PublicKey, header string) (PermitBody, error) {
 	if err1 != nil || err2 != nil {
 		return b, errors.New("the permit is not base64url")
 	}
-	if len(pub) != ed25519.PublicKeySize || !ed25519.Verify(pub, append([]byte(DomainPermit), canon...), sig) {
-		return b, errors.New("the permit's signature is not the trust key's")
+	pin, err := pins.verify(ScopePermit, canon, sig)
+	if err != nil {
+		return b, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(canon))
 	dec.DisallowUnknownFields()
@@ -181,8 +187,8 @@ func ParsePermit(pub ed25519.PublicKey, header string) (PermitBody, error) {
 	if dec.More() || !bytes.Equal(b.Canonical(), canon) {
 		return b, errors.New("the permit is not in its canonical encoding")
 	}
-	if b.V != 1 || b.Kind != "permit" {
-		return b, fmt.Errorf("the permit is v%d %q, not a v1 permit", b.V, b.Kind)
+	if b.V != 2 || b.Kind != "permit" {
+		return b, fmt.Errorf("the permit is v%d %q, not a v2 permit", b.V, b.Kind)
 	}
 	if !GrantIDRE.MatchString(b.ID) || len(b.Nonce) < 32 {
 		return b, errors.New("the permit's id or nonce is malformed")
@@ -202,19 +208,22 @@ func ParsePermit(pub ed25519.PublicKey, header string) (PermitBody, error) {
 	if _, err := time.Parse(time.RFC3339, b.NotAfter); err != nil {
 		return b, errors.New("the permit's not_after is malformed")
 	}
+	if err := pin.Scope.covers(b.subject()); err != nil {
+		return b, fmt.Errorf("key %s: %w", b.Key, err)
+	}
 	return b, nil
 }
 
 // permitSkew is how early a permit may be used (clock difference).
 const permitSkew = time.Minute
 
-// VerifyPermit is the service's whole check of one request: the pinned
-// trust key, aud is the service itself, the method, the normalised path,
+// VerifyPermit is the service's whole check of one request: a pinned
+// trust key, the permit within that pin's scope, aud is the service itself, the method, the normalised path,
 // the time, and the nonce once. seen records the nonce until its time and
 // reports whether it was fresh: a service that answers false for a nonce
 // it saw makes the permit single use, as it must be.
-func VerifyPermit(pub ed25519.PublicKey, header, aud, method, path string, now time.Time, seen func(nonce string, until time.Time) (fresh bool)) (PermitBody, error) {
-	b, err := ParsePermit(pub, header)
+func VerifyPermit(pins Pins, header, aud, method, path string, now time.Time, seen func(nonce string, until time.Time) (fresh bool)) (PermitBody, error) {
+	b, err := ParsePermit(pins, header)
 	if err != nil {
 		return b, err
 	}

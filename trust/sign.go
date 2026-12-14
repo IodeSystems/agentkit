@@ -10,11 +10,11 @@ package trust
 //     refuses any message that does not begin with one of its domains, so
 //     a bug (or a hostile caller) that hands it other bytes gets an error,
 //     not a signature some other verifier would accept.
-//   - The wrong key is refused BEFORE signing, naming both key IDs:
-//     Hooks.SigningPub pins what trust.pub on the targets says, and an
-//     Authority whose Signer is another key never signs a grant that every
-//     target would refuse (or, worse, that targets pinned to the wrong key
-//     would accept).
+//   - Every signed object names its key (the "key" field, KeyID), and a
+//     verifier checks the signature by THAT key's pin and the object
+//     against that pin's scope (scope.go). A key whose public half
+//     changed under the Authority is refused before it signs, naming
+//     both key IDs (keys.go).
 
 import (
 	"crypto"
@@ -50,13 +50,9 @@ type domainSigner struct {
 
 func (d domainSigner) Public() crypto.PublicKey { return d.s.Public() }
 
-// GrantExternal passes the wrapped signer's answer through
-// (ExternalGrantSigner), so wrapping an external key keeps it external.
-func (d domainSigner) GrantExternal() bool { return isGrantExternal(d.s) }
-
-// ProposalExternal passes the wrapped signer's answer through
-// (ExternalProposalSigner), as GrantExternal does.
-func (d domainSigner) ProposalExternal() bool { return isProposalExternal(d.s) }
+// External passes the wrapped signer's answer through (ExternalSigner),
+// so wrapping an external key keeps it external.
+func (d domainSigner) External() bool { return IsExternal(d.s) }
 
 func (d domainSigner) Sign(r io.Reader, msg []byte, opts crypto.SignerOpts) ([]byte, error) {
 	for _, dom := range d.domains {
@@ -65,16 +61,4 @@ func (d domainSigner) Sign(r io.Reader, msg []byte, opts crypto.SignerOpts) ([]b
 		}
 	}
 	return nil, fmt.Errorf("%w: this key signs only messages that begin with its domains (%q)", ErrForbidden, d.domains)
-}
-
-// checkKey refuses s unless it is want's key, naming both.
-func checkKey(what string, want ed25519.PublicKey, s crypto.Signer) error {
-	got, ok := s.Public().(ed25519.PublicKey)
-	if !ok {
-		return fmt.Errorf("%w: %s needs an Ed25519 key, but the key given is %T", ErrForbidden, what, s.Public())
-	}
-	if want != nil && !got.Equal(want) {
-		return fmt.Errorf("%w: %s needs trust's key, key ID %s, but the key given is %s", ErrForbidden, what, KeyID(want), KeyID(got))
-	}
-	return nil
 }

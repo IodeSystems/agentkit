@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -99,11 +98,11 @@ type keys struct {
 }
 
 func (k keys) X25519() securelink.Identity { return k.x }
-func (k keys) Signer() crypto.Signer       { return k.s }
-func (k keys) GrantSigner() crypto.Signer {
-	// a run-grant key of its own, never the permit key (NewAuthority refuses one key in both roles)
+
+func (k keys) Signing() []trust.SigningKey {
+	// a run key of its own, derived from s (the vault's shape)
 	seed := sha256.Sum256(append([]byte("test grant key\n"), k.s.Seed()...))
-	return ed25519.NewKeyFromSeed(seed[:])
+	return []trust.SigningKey{{Signer: ed25519.NewKeyFromSeed(seed[:]), Scope: trust.VaultRunScope}, {Signer: k.s, Scope: trust.VaultSigningScope}}
 }
 
 // spyStore says when a request is updated (a claim is an Update).
@@ -160,7 +159,7 @@ func TestRequestHashesHereAsksTrustAndWritesTheApprovedSignature(t *testing.T) {
 	_, s, _ := ed25519.GenerateKey(rand.Reader)
 	notes := make(approver, 4)
 	spy := &spyStore{Store: trust.NewMemStore(), updates: make(chan string, 64)}
-	a, err := trust.NewAuthority(trust.Hooks{Keys: keys{x, s}, Hosts: trust.NewMemHosts(trust.HostRecord{Name: "ci", Pub: me.PublicKey()}),
+	a, err := trust.NewAuthority(trust.Hooks{Keys: keys{x: x, s: s}, Hosts: trust.NewMemHosts(trust.HostRecord{Name: "ci", Pub: me.PublicKey()}),
 		Store: spy, Policy: noPolicy{}, Approver: notes, Secrets: nothing{}, Runner: nothing{}, Audit: nothing{}, Signers: ps})
 	if err != nil {
 		t.Fatal(err)
@@ -301,5 +300,3 @@ func TestVerifyNeverReadsTheKeyFromTheCurrentDirectory(t *testing.T) {
 		t.Fatalf("with -p: %d %s", code, e)
 	}
 }
-
-func (k keys) ProposalSigner() crypto.Signer { return nil }

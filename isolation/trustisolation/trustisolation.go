@@ -26,7 +26,6 @@ package trustisolation
 
 import (
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"time"
@@ -41,10 +40,15 @@ const DefaultGrantExpiry = time.Hour
 
 // Options configures an Integration.
 type Options struct {
-	// TrustKey is trust's Ed25519 signing key, pinned (trust.pub: what
-	// targets pin; Authority.SigningKey in process). Required: every grant
-	// layer is honoured only on a signature by it.
-	TrustKey ed25519.PublicKey
+	// Pins is trust's signing keys this host honours for profile grants,
+	// each with the scope it honours it for (trust.Pins: `trust pubkey
+	// --kind profile`, narrowed to what this host should accept; in
+	// process, Authority.Pins). Required, non-empty: a grant is honoured
+	// only when the key it names is pinned here and the grant is within
+	// that pin's scope (a dimension the pin does not let the key loosen,
+	// or a window over its max_ttl, is not), at the ask and at every
+	// resolution (VerifyGrant).
+	Pins trust.Pins
 	// Ctx is what every ask carries (Name, Hosts, Links). Box and For are
 	// set per ask: Box from the call, For from the authenticated
 	// Access.Who (never a claim the caller makes).
@@ -76,8 +80,11 @@ func New(t trust.Trust, o Options) (*Integration, error) {
 	if t == nil {
 		return nil, errors.New("trustisolation: no Trust")
 	}
-	if len(o.TrustKey) != ed25519.PublicKeySize {
-		return nil, errors.New("trustisolation: Options.TrustKey is trust's Ed25519 signing key, and is required")
+	if len(o.Pins) == 0 {
+		return nil, errors.New("trustisolation: Options.Pins is trust's keys this host honours, with their scopes, and is required")
+	}
+	if err := o.Pins.Validate(); err != nil {
+		return nil, fmt.Errorf("trustisolation: Options.Pins: %w", err)
 	}
 	if o.GrantExpiry < 0 {
 		return nil, errors.New("trustisolation: Options.GrantExpiry is 0 (the default) or positive")
@@ -106,7 +113,7 @@ func New(t trust.Trust, o Options) (*Integration, error) {
 //   - cfg.Authorizer becomes this package's (the owner-loosen ops to
 //     trust, every other call to Options.Authorizer, else the default
 //     rule), and cfg.Decisions is set if it was nil (the Pending path);
-//   - cfg.Policy.VerifyGrant checks grant layers by TrustKey;
+//   - cfg.Policy.VerifyGrant checks grant layers by Pins;
 //   - with Options.Lift, cfg.Policy.Remedy asks trust for a lift.
 //
 // It refuses a cfg that already has a VerifyGrant or a Remedy: two

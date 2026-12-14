@@ -202,7 +202,7 @@ const (
 	// GrantAsk, carried by a host as a profile layer.
 	DomainProfile = "trust profile v1\n"
 	// DomainProposal is an admission's (proposal.go): an approved
-	// ProposalAsk's exact action, signed by Keys.ProposalSigner.
+	// ProposalAsk's exact action, signed by the key its canon names (keys.go).
 	DomainProposal = "trust proposal v1\n"
 	DomainHost     = "trust host v1"
 )
@@ -236,7 +236,7 @@ const (
 	KindSign Kind = "sign"
 	// KindProposal is one exact action a person admits (proposal.go): a
 	// run whose action is the requester's own code. Its approval signs an
-	// admission of the action and its args (Keys.ProposalSigner); the
+	// admission of the action and its args (the key its canon names); the
 	// requester claims it once, runs it, and reports the result.
 	KindProposal Kind = "proposal"
 )
@@ -351,7 +351,7 @@ type Request struct {
 	Granted []Change `json:"granted,omitempty"`
 
 	// run lifecycle. GrantCanon is the canonical RunGrant: while pending,
-	// the bytes the last GrantBytes call drafted (unsigned; an external
+	// the bytes the last Draft call drafted (unsigned; an external
 	// signer signs them); once approved, the grant signed (GrantSig), the
 	// bytes the target receives. GrantFrom and GrantNonce are the drafted
 	// window start and nonce, fixed at the first draft (grantsign.go).

@@ -34,6 +34,9 @@ import (
 type ProfileGrantBody struct {
 	V    int    `json:"v"`
 	Kind string `json:"kind"` // "profile"
+	// Key is the signing key's KeyID (v2): the pin the verifier checks
+	// the signature and the scope by.
+	Key string `json:"key"`
 	// ID is the grant request's id: the grant's name in a layer.
 	ID string `json:"id"`
 	// Host is the requester the grant was asked by and signed for
@@ -70,8 +73,12 @@ func (b ProfileGrantBody) Canonical() []byte {
 }
 
 // SignProfileGrant signs b with s (Ed25519 via crypto.Signer, over
-// DomainProfile‖canon) and returns the signed form.
+// DomainProfile‖canon) and returns the signed form. b.Key is set to s's
+// KeyID.
 func SignProfileGrant(s crypto.Signer, b ProfileGrantBody) (string, error) {
+	if pub, ok := s.Public().(ed25519.PublicKey); ok {
+		b.Key = KeyID(pub)
+	}
 	canon := b.Canonical()
 	sig, err := s.Sign(rand.Reader, append([]byte(DomainProfile), canon...), crypto.Hash(0))
 	if err != nil {
@@ -80,10 +87,12 @@ func SignProfileGrant(s crypto.Signer, b ProfileGrantBody) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(canon) + "." + base64.RawURLEncoding.EncodeToString(sig), nil
 }
 
-// ParseProfileGrant checks a signed profile grant's signature by pub, that
-// its body is canonical and well formed, and returns it with its expiry.
-// It checks nothing about the box or the time (the verifier does).
-func ParseProfileGrant(pub ed25519.PublicKey, signed string) (ProfileGrantBody, time.Time, error) {
+// ParseProfileGrant checks a signed profile grant's signature by the pin
+// its key names (ErrNotPinned), that its body is canonical and well formed
+// and within that pin's scope (ErrOutOfScope: a dimension the pin does not
+// let the key loosen, a window over max_ttl), and returns it with its
+// expiry. It checks nothing about the box or the time (the verifier does).
+func ParseProfileGrant(pins Pins, signed string) (ProfileGrantBody, time.Time, error) {
 	var b ProfileGrantBody
 	c64, s64, ok := strings.Cut(signed, ".")
 	if !ok {
@@ -94,8 +103,9 @@ func ParseProfileGrant(pub ed25519.PublicKey, signed string) (ProfileGrantBody, 
 	if err1 != nil || err2 != nil {
 		return b, time.Time{}, errors.New("the profile grant is not base64url")
 	}
-	if len(pub) != ed25519.PublicKeySize || !ed25519.Verify(pub, append([]byte(DomainProfile), canon...), sig) {
-		return b, time.Time{}, errors.New("the profile grant's signature is not the trust key's")
+	pin, err := pins.verify(ScopeProfile, canon, sig)
+	if err != nil {
+		return b, time.Time{}, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(canon))
 	dec.DisallowUnknownFields()
@@ -105,8 +115,8 @@ func ParseProfileGrant(pub ed25519.PublicKey, signed string) (ProfileGrantBody, 
 	if dec.More() || !bytes.Equal(b.Canonical(), canon) {
 		return b, time.Time{}, errors.New("the profile grant is not in its canonical encoding")
 	}
-	if b.V != 1 || b.Kind != "profile" {
-		return b, time.Time{}, fmt.Errorf("the profile grant is v%d %q, not a v1 profile grant", b.V, b.Kind)
+	if b.V != 2 || b.Kind != "profile" {
+		return b, time.Time{}, fmt.Errorf("the profile grant is v%d %q, not a v2 profile grant", b.V, b.Kind)
 	}
 	if b.ID == "" || b.Host == "" || b.Box == "" || len(b.Changes) == 0 {
 		return b, time.Time{}, errors.New("the profile grant names no id, no host, no box or no changes")
@@ -122,6 +132,9 @@ func ParseProfileGrant(pub ed25519.PublicKey, signed string) (ProfileGrantBody, 
 		if err := c.Within(); err != nil {
 			return b, time.Time{}, fmt.Errorf("the profile grant: %w", err)
 		}
+	}
+	if err := pin.Scope.covers(b.subject()); err != nil {
+		return b, time.Time{}, fmt.Errorf("key %s: %w", b.Key, err)
 	}
 	return b, na, nil
 }

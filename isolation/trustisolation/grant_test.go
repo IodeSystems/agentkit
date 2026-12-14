@@ -24,8 +24,8 @@ func loosen() isolation.ProfileLayer {
 
 func applied(t *testing.T, w *world, o Options) (*Integration, *isolation.LocalHostConfig) {
 	t.Helper()
-	if o.TrustKey == nil {
-		o.TrustKey = w.key
+	if o.Pins == nil {
+		o.Pins = w.pins()
 	}
 	in, err := New(w.t, o)
 	if err != nil {
@@ -303,7 +303,7 @@ func TestAGrantIsScopedToItsBox(t *testing.T) {
 		q.Ctx.Box = testInstance + "/box-1"
 		return grantVia(t, w, q, nil)
 	}}
-	in3, err := New(f, Options{TrustKey: w.key})
+	in3, err := New(f, Options{Pins: w.pins()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -384,7 +384,7 @@ func TestAGrantForBox1IsNotHonouredOnAnotherInstancesBox1(t *testing.T) {
 		t.Fatal("a grant is honoured where no instance is named")
 	}
 	// The signed body names the instance's box and the host that asked.
-	body, _, err := trust.ParseProfileGrant(w.key, l.Grant.Proof)
+	body, _, err := trust.ParseProfileGrant(w.pins(), l.Grant.Proof)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +403,7 @@ func TestAGrantForBox1IsNotHonouredOnAnotherInstancesBox1(t *testing.T) {
 // the same ask waiting is two requests, never one merged approval.
 func TestANewInstancesAskDoesNotMergeWithAnOldSameNamedBoxs(t *testing.T) {
 	w := newWorld(t)
-	in, err := New(w.t, Options{TrustKey: w.key})
+	in, err := New(w.t, Options{Pins: w.pins()})
 	if err != nil {
 		t.Fatal(err)
 	}

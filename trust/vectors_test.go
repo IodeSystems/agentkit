@@ -81,7 +81,7 @@ func TestGrantsSignedByTrustsOwnCodeVerifyAndReproduce(t *testing.T) {
 	pub := k.Public().(ed25519.PublicKey)
 	for _, g := range v.Grants.OK {
 		sig, _ := base64.StdEncoding.DecodeString(g.Signature)
-		got, err := ParseRunGrant(pub, []byte(g.Canonical), sig)
+		got, err := ParseRunGrant(pinAll(pub), []byte(g.Canonical), sig)
 		if err != nil {
 			t.Fatalf("%s: %v", g.Name, err)
 		}
@@ -100,22 +100,22 @@ func TestGrantsNotInTheCanonicalEncodingAreRefusedEvenWithAGoodSignature(t *test
 	}
 	for _, g := range v.Grants.NotCanonical {
 		sig, _ := base64.StdEncoding.DecodeString(g.Signature)
-		if _, err := ParseRunGrant(pub, []byte(g.Canonical), sig); err == nil {
+		if _, err := ParseRunGrant(pinAll(pub), []byte(g.Canonical), sig); err == nil {
 			t.Errorf("%s: accepted %s", g.Name, g.Canonical)
 		}
 	}
 	sig, _ := base64.StdEncoding.DecodeString(v.Grants.NoDomain)
-	if _, err := ParseRunGrant(pub, []byte(v.Grants.OK[0].Canonical), sig); err == nil {
+	if _, err := ParseRunGrant(pinAll(pub), []byte(v.Grants.OK[0].Canonical), sig); err == nil {
 		t.Error("a signature without the domain was read as a grant's")
 	}
 }
 
-// trust's TestGrantCanonical, verbatim in its expectations.
+// trust's TestGrantCanonical, in its expectations, at v2 (the key field).
 func TestGrantCanonicalIsStructOrderNoSpacesNoHTMLEscapingListsNeverNull(t *testing.T) {
-	g := RunGrant{V: 1, Kind: "run", ID: "00112233445566778899aabbccddeeff", ScriptSHA256: strings.Repeat("ab", 32),
+	g := RunGrant{V: 2, Kind: "run", Key: "ed25519:0011223344556677", ID: "00112233445566778899aabbccddeeff", ScriptSHA256: strings.Repeat("ab", 32),
 		Host: "hz", RunAs: "root", Args: []string{"<a&b>", "x\ny"}, NotBefore: "2026-12-13T18:00:00Z",
 		NotAfter: "2026-12-13T18:10:00Z", Nonce: strings.Repeat("0f", 16)}
-	want := `{"v":1,"kind":"run","id":"00112233445566778899aabbccddeeff","script_sha256":"` + strings.Repeat("ab", 32) +
+	want := `{"v":2,"kind":"run","key":"ed25519:0011223344556677","id":"00112233445566778899aabbccddeeff","script_sha256":"` + strings.Repeat("ab", 32) +
 		`","host":"hz","run_as":"root","args":["<a&b>","x\ny"],"secrets":[],"not_before":"2026-12-13T18:00:00Z","not_after":"2026-12-13T18:10:00Z","nonce":"` +
 		strings.Repeat("0f", 16) + `"}`
 	if got := string(g.Canonical()); got != want {
@@ -126,17 +126,17 @@ func TestGrantCanonicalIsStructOrderNoSpacesNoHTMLEscapingListsNeverNull(t *test
 func TestAGrantOfAnotherKindVersionOrNonceIsRefused(t *testing.T) {
 	_, k, _ := ed25519.GenerateKey(rand.Reader)
 	pub := k.Public().(ed25519.PublicKey)
-	base := RunGrant{V: 1, Kind: "run", ID: randomHex(16), ScriptSHA256: ScriptSHA256("x"), Host: "box", RunAs: "root",
+	base := RunGrant{V: 2, Kind: "run", ID: randomHex(16), ScriptSHA256: ScriptSHA256("x"), Host: "box", RunAs: "root",
 		NotBefore: "2026-12-13T18:00:00Z", NotAfter: "2026-12-13T18:10:00Z", Nonce: randomHex(16)}
 	for name, mod := range map[string]func(*RunGrant){
-		"kind": func(g *RunGrant) { g.Kind = "policy" }, "v2": func(g *RunGrant) { g.V = 2 }, "short nonce": func(g *RunGrant) { g.Nonce = "x" },
+		"kind": func(g *RunGrant) { g.Kind = "policy" }, "v1": func(g *RunGrant) { g.V = 1 }, "short nonce": func(g *RunGrant) { g.Nonce = "x" },
 		"bad host": func(g *RunGrant) { g.Host = "a b" }, "bad user": func(g *RunGrant) { g.RunAs = "Root" },
 		"bad time": func(g *RunGrant) { g.NotAfter = "soon" }, "bad secret": func(g *RunGrant) { g.Secrets = []string{"lower"} },
 	} {
 		g := base
 		mod(&g)
 		c, s, _ := SignRunGrant(k, g)
-		if _, err := ParseRunGrant(pub, c, s); err == nil {
+		if _, err := ParseRunGrant(pinAll(pub), c, s); err == nil {
 			t.Errorf("%s: accepted %s", name, c)
 		}
 	}
@@ -147,7 +147,7 @@ func TestPermitVectorsVerifyAndEveryRefusedPathIsRefused(t *testing.T) {
 	k := vecKey(t, v)
 	pub := k.Public().(ed25519.PublicKey)
 	for _, p := range v.Permits.OK {
-		b, err := ParsePermit(pub, p.Header)
+		b, err := ParsePermit(pinAll(pub), p.Header)
 		if err != nil || string(b.Canonical()) != p.Canonical {
 			t.Fatalf("%v %s", err, b.Canonical())
 		}
@@ -158,21 +158,21 @@ func TestPermitVectorsVerifyAndEveryRefusedPathIsRefused(t *testing.T) {
 		now, _ := time.Parse(time.RFC3339, p.Check.Now)
 		for _, path := range p.Check.Allowed {
 			seen := func(string, time.Time) bool { return true }
-			if _, err := VerifyPermit(pub, p.Header, p.Check.Aud, p.Check.Method, path, now, seen); err != nil {
+			if _, err := VerifyPermit(pinAll(pub), p.Header, p.Check.Aud, p.Check.Method, path, now, seen); err != nil {
 				t.Errorf("%s: %v", path, err)
 			}
 		}
 		for _, path := range p.Check.Refused {
-			if _, err := VerifyPermit(pub, p.Header, p.Check.Aud, p.Check.Method, path, now, func(string, time.Time) bool { return true }); err == nil {
+			if _, err := VerifyPermit(pinAll(pub), p.Header, p.Check.Aud, p.Check.Method, path, now, func(string, time.Time) bool { return true }); err == nil {
 				t.Errorf("%s: allowed", path)
 			}
 		}
 		once := map[string]bool{}
 		seen := func(n string, _ time.Time) bool { f := !once[n]; once[n] = true; return f }
-		if _, err := VerifyPermit(pub, p.Header, p.Check.Aud, "GET", "/v1/thing/", now, seen); err != nil {
+		if _, err := VerifyPermit(pinAll(pub), p.Header, p.Check.Aud, "GET", "/v1/thing/", now, seen); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := VerifyPermit(pub, p.Header, p.Check.Aud, "GET", "/v1/thing/", now, seen); err == nil {
+		if _, err := VerifyPermit(pinAll(pub), p.Header, p.Check.Aud, "GET", "/v1/thing/", now, seen); err == nil {
 			t.Error("a replayed nonce")
 		}
 		for name, c := range map[string]struct {
@@ -184,12 +184,12 @@ func TestPermitVectorsVerifyAndEveryRefusedPathIsRefused(t *testing.T) {
 			"expired":        {p.Check.Aud, "GET", now.Add(time.Hour)},
 			"too early":      {p.Check.Aud, "GET", now.Add(-time.Hour)},
 		} {
-			if _, err := VerifyPermit(pub, p.Header, c.aud, c.method, "/v1/thing/", c.now, func(string, time.Time) bool { return true }); err == nil {
+			if _, err := VerifyPermit(pinAll(pub), p.Header, c.aud, c.method, "/v1/thing/", c.now, func(string, time.Time) bool { return true }); err == nil {
 				t.Errorf("%s: allowed", name)
 			}
 		}
 		_, other, _ := ed25519.GenerateKey(rand.Reader)
-		if _, err := ParsePermit(other.Public().(ed25519.PublicKey), p.Header); err == nil {
+		if _, err := ParsePermit(pinAll(other.Public().(ed25519.PublicKey)), p.Header); err == nil {
 			t.Error("another key's permit")
 		}
 	}
@@ -197,10 +197,10 @@ func TestPermitVectorsVerifyAndEveryRefusedPathIsRefused(t *testing.T) {
 
 func TestAPermitWhosePathWasNotNormalisedAtIssueIsRefusedAtTheService(t *testing.T) {
 	_, k, _ := ed25519.GenerateKey(rand.Reader)
-	b := PermitBody{V: 1, Kind: "permit", ID: randomHex(16), Aud: "https://a.b:443", Method: "GET", Path: "/a/../admin/",
+	b := PermitBody{V: 2, Kind: "permit", ID: randomHex(16), Aud: "https://a.b:443", Method: "GET", Path: "/a/../admin/",
 		NotBefore: "2026-12-13T18:00:00Z", NotAfter: "2026-12-13T18:05:00Z", Nonce: randomHex(16)}
 	h, _ := SignPermit(k, b)
-	if _, err := ParsePermit(k.Public().(ed25519.PublicKey), h); err == nil {
+	if _, err := ParsePermit(pinAll(k.Public().(ed25519.PublicKey)), h); err == nil {
 		t.Fatal("a signed permit with a .. path")
 	}
 }
@@ -272,7 +272,7 @@ func FuzzParseRunGrant(f *testing.F) {
 		// what is fuzzed: whatever it accepts must be canonical and
 		// re-sign to the same bytes.
 		sig := ed25519.Sign(k, append([]byte(DomainGrant), canon...))
-		g, err := ParseRunGrant(pub, canon, sig)
+		g, err := ParseRunGrant(pinAll(pub), canon, sig)
 		if err != nil {
 			return
 		}
@@ -297,7 +297,7 @@ func FuzzParsePermit(f *testing.F) {
 	f.Fuzz(func(t *testing.T, canon []byte) {
 		sig := ed25519.Sign(k, append([]byte(DomainPermit), canon...))
 		h := base64.RawURLEncoding.EncodeToString(canon) + "." + base64.RawURLEncoding.EncodeToString(sig)
-		b, err := ParsePermit(pub, h)
+		b, err := ParsePermit(pinAll(pub), h)
 		if err != nil {
 			return
 		}
