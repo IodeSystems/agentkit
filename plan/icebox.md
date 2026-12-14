@@ -282,6 +282,16 @@ device key re-shares with its public key unchanged, so no host changes. The firs
 list is still placed by hand. Today rotation is a hand edit of every host's
 exec.json `keys` (and every consumer's TrustKeys).
 
+**Two phases, never one (iodesystems/trust's lockout, 2026-12-14).** trust
+started a new external root key and, at the same restart, denied root to the old
+key; hz still pinned only the old key, so the first device-signed grant (the
+re-pin itself) was "not pinned" and no root run could reach hz without
+break-glass. So: (a) hosts pin old + new first, while the old key can still
+grant (the re-pin is the old key's last signature); (b) only then narrow or drop
+the old key. Tooling: claims report the host's pins hash, and the Authority
+refuses (or warns at start) to narrow a key whose replacement no host has yet
+claimed under; the signed key list above is phase (a) by construction.
+
 **Resume:** scheduled by Carl for Tuesday night, 2026-12-15, after v0.50.
 
 ## isolation-provider-aws (design §10c)
