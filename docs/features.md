@@ -697,6 +697,22 @@ refused: a rendered secret file is for a process this machine spawns. The seam
 is engine→host only, so a host-routed server pushes nothing and its 401 must be
 reported by the host. See `mcpmgr/host.go`.
 
+**Authenticating a host-routed server: `MCPAuth`.** The engine holds no token
+for one and never sees one: it does not dial the server, so it has no request to
+put a header on. Register the credential functions under the owner's name with
+`mgr.RegisterMCPAuth("laptop", mcpmgr.MCPAuth{Headers, Reauth})` and the owning
+host applies `Headers` to the requests **it** sends — what crosses the seam is
+the server's JSON-RPC answer and nothing else. When the server refuses, the
+host reports the 401 as a `*mcpmgr.UnauthorizedError` carrying the response's
+`WWW-Authenticate`, exactly as the local HTTP path does; the engine then
+publishes one `mcp.auth-needed` notification (`MethodMCPAuthNeeded`, params
+`server` and `host`, and nothing else — no token, no challenge, no body) for a
+desk to render as "log in on your laptop", runs the owner's `Reauth` with that
+challenge, and retries the request once when `Reauth` returns nil. The notice
+goes out before `Reauth`, because `Reauth` is the interactive one. A second 401
+reaches the caller as an error rather than a second notice. See
+`mcpmgr/hostauth.go`.
+
 ## 10. Reliable typed extraction — `structured`
 
 The features compose. To get *guaranteed* typed data out of a model, the

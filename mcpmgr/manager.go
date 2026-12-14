@@ -78,10 +78,12 @@ type MCPConfig struct {
 	// server, so a host-routed server pushes nothing: its notifications and
 	// its server→client requests are dropped, and neither
 	// Manager.SetNotificationHandler nor Manager.SetRequestHandler reaches
-	// it. A 401 from such a server therefore has to be reported BY the host
-	// (Reach's error, or a notice the host publishes itself) — the engine
-	// cannot surface one off the wire, and OnUnauthorized above does not run
-	// for a host-routed server.
+	// it. A 401 from such a server is reported by the host too, as an
+	// *UnauthorizedError coming out of HostConn.Call: the engine holds no
+	// wire to read one off, and OnUnauthorized above does not run for it.
+	// What the engine does with that report is publish mcp.auth-needed
+	// naming the server and the host, and run the MCPAuth the owning host
+	// registered (RegisterMCPAuth). See hostauth.go.
 	Host string `json:"host,omitempty"`
 
 	// Authorization, when set, is called before every HTTP request and its
@@ -201,6 +203,11 @@ type Manager struct {
 	// MCPConfig.Host name; see host.go. Nil is the common case: no server is
 	// host-routed unless its config says Host.
 	hosts map[string]Host
+	// hostAuth is the authentication each owning host registered for its own
+	// host-routed servers, by MCPConfig.Host name; see hostauth.go. The
+	// engine never holds a credential — it publishes mcp.auth-needed and runs
+	// the host's Reauth.
+	hostAuth map[string]MCPAuth
 }
 
 // Notification is one server→client message, flattened to what a consumer
@@ -452,7 +459,7 @@ func (m *Manager) spawn(ctx context.Context, cfg MCPConfig) (*MCPServer, error) 
 		if err != nil {
 			return nil, err
 		}
-		t = &hostTransport{conn: conn}
+		t = &hostTransport{conn: conn, mgr: m, cfg: cfg}
 	} else {
 		if cfg.SecretRef != "" {
 			var err error

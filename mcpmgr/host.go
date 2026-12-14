@@ -107,12 +107,30 @@ func (m *Manager) reachHost(ctx context.Context, cfg MCPConfig) (HostConn, error
 // The two server→client hooks are no-ops: this side of the seam holds no
 // connection to read from, so a host-routed server pushes nothing to the
 // engine today.
-type hostTransport struct{ conn HostConn }
+type hostTransport struct {
+	conn HostConn
+	mgr  *Manager
+	cfg  MCPConfig
+}
 
 func (t *hostTransport) call(ctx context.Context, method string, params, out any) error {
 	raw, err := t.conn.Call(ctx, method, params)
 	if err != nil {
-		return err
+		// A 401 from this server is the host's report of one, not a wire the
+		// engine saw: the host ran into it, and says so with the challenge.
+		// The engine publishes the notice and retries once when the host
+		// re-authenticated; a second 401 goes back as it came. See
+		// hostauth.go.
+		var uerr *UnauthorizedError
+		if !errors.As(err, &uerr) {
+			return err
+		}
+		if !t.mgr.hostAuthNeeded(ctx, t.cfg, uerr.WWWAuthenticate) {
+			return err
+		}
+		if raw, err = t.conn.Call(ctx, method, params); err != nil {
+			return err
+		}
 	}
 	if out == nil {
 		return nil
