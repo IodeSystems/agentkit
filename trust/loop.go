@@ -3,7 +3,7 @@ package trust
 // The asker's loop, written once: ask; if a person is needed, say so
 // (OnPending, once), wait, and ask again with the same ask and the
 // request id. The in-process Trust (Authority.Host) and the delegated one
-// (Dial) both run it, over the five calls below, so the two cannot drift.
+// (Dial) both run it, over the six calls below, so the two cannot drift.
 
 import (
 	"context"
@@ -16,6 +16,7 @@ type requester interface {
 	askSecret(ctx context.Context, q SecretAsk, request string) (Secret, Pending, error)
 	askPermit(ctx context.Context, q PermitAsk, request string) (Permit, Pending, error)
 	askGrant(ctx context.Context, q GrantAsk, request string) (Grant, Pending, error)
+	askSign(ctx context.Context, q SignAsk, request string) (ProductSignature, Pending, error)
 	requestRun(ctx context.Context, q LiftAsk) (View, error)
 	wait(ctx context.Context, id string, from State, within time.Duration) (View, error)
 }
@@ -75,6 +76,10 @@ func (l loop) Grant(ctx context.Context, q GrantAsk) (Grant, error) {
 	return askLoop(ctx, l.r, q.OnPending, func(id string) (Grant, Pending, error) { return l.r.askGrant(ctx, q, id) })
 }
 
+func (l loop) Sign(ctx context.Context, q SignAsk) (ProductSignature, error) {
+	return askLoop(ctx, l.r, q.OnPending, func(id string) (ProductSignature, Pending, error) { return l.r.askSign(ctx, q, id) })
+}
+
 // Lift files the run and follows it to its end: approved, claimed by the
 // target, reported.
 func (l loop) Lift(ctx context.Context, q LiftAsk) (LiftResult, error) {
@@ -123,6 +128,9 @@ func (r hostReq) askPermit(ctx context.Context, q PermitAsk, id string) (Permit,
 }
 func (r hostReq) askGrant(ctx context.Context, q GrantAsk, id string) (Grant, Pending, error) {
 	return r.a.AskGrant(ctx, r.h, q, id)
+}
+func (r hostReq) askSign(ctx context.Context, q SignAsk, id string) (ProductSignature, Pending, error) {
+	return r.a.AskSign(ctx, r.h, q, id)
 }
 func (r hostReq) requestRun(ctx context.Context, q LiftAsk) (View, error) {
 	req, err := r.a.RequestRun(ctx, r.h, q)

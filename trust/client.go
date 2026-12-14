@@ -214,6 +214,14 @@ func (c *Client) askGrant(ctx context.Context, q GrantAsk, id string) (Grant, Pe
 	return unwrap(r)
 }
 
+func (c *Client) askSign(ctx context.Context, q SignAsk, id string) (ProductSignature, Pending, error) {
+	var r askResult[ProductSignature]
+	if err := c.Call(ctx, mSignAsk, askParams[SignAsk]{q, id}, &r); err != nil {
+		return ProductSignature{}, Pending{}, err
+	}
+	return unwrap(r)
+}
+
 func unwrap[T any](r askResult[T]) (T, Pending, error) {
 	var zero T
 	switch {
@@ -243,6 +251,13 @@ func (c *Client) Lift(ctx context.Context, q LiftAsk) (LiftResult, error) {
 	return loop{c}.Lift(ctx, q)
 }
 func (c *Client) Grant(ctx context.Context, q GrantAsk) (Grant, error) { return loop{c}.Grant(ctx, q) }
+
+// Sign asks for a product signature (Trust.Sign). The signature file is
+// the signer's: check it with the product's public key (trust/minisign's
+// Verify) before publishing it.
+func (c *Client) Sign(ctx context.Context, q SignAsk) (ProductSignature, error) {
+	return loop{c}.Sign(ctx, q)
+}
 
 // RequestRun files a run request and returns at once (`trust request run`).
 func (c *Client) RequestRun(ctx context.Context, q LiftAsk) (View, error) {

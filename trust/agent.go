@@ -75,6 +75,11 @@ type Agent struct {
 	// Limiter counts failed unlocks and codes (zero value: 5 in 5m, then
 	// 15m locked out; its clock defaults to Clock).
 	Limiter Limiter
+	// Signers, when set, holds the product signing keys the agent signs
+	// with (Hooks.Signers): trust/minisign's Products. Nil: sign asks are
+	// refused. `trust serve` sets none (this module cannot import the
+	// minisign format); an embedder of Agent sets it.
+	Signers ProductSigners
 
 	mu      sync.Mutex
 	vault   *Vault
@@ -272,6 +277,7 @@ func (ag *Agent) hooks(v *Vault) Hooks {
 		Audit:      &fileAudit{path: ag.AuditPath},
 		Clock:      ag.Clock,
 		SigningPub: sk.Public().(ed25519.PublicKey),
+		Signers:    ag.Signers,
 	}
 }
 

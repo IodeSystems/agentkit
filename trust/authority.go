@@ -251,6 +251,9 @@ func (a *Authority) audit(ctx context.Context, r Request, action string, d *Deci
 	}
 	// An audit failure does not undo what happened; the embedder's Audit
 	// is where to make it fatal (an append-only log that must not fail).
+	if r.Sign != nil {
+		e.Product, e.Version, e.Prehash = r.Sign.Product, r.Sign.Version, r.Sign.Prehash
+	}
 	_ = a.h.Audit.Record(ctx, e)
 }
 
@@ -444,6 +447,8 @@ func sameAsk(a, b Request) bool {
 		return a.Aud == b.Aud && a.Method == b.Method && a.Path == b.Path && a.TTL == b.TTL
 	case KindGrant:
 		return slices.Equal(a.Diff, b.Diff) && a.Expiry == b.Expiry
+	case KindSign:
+		return a.Sign != nil && b.Sign != nil && a.Sign.same(*b.Sign)
 	}
 	return false
 }
@@ -473,8 +478,8 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 			return r, false, fmt.Errorf("%w: requester via %q: use TokenRequester", ErrInvalid, who.Via)
 		}
 	}
-	if r.Kind == KindSign {
-		return r, false, fmt.Errorf("%w: signing requests are reserved, not served by this package yet", ErrInvalid)
+	if r.Kind == KindSign && r.Sign == nil {
+		return r, false, fmt.Errorf("%w: a sign request needs its artifact (AskSign)", ErrInvalid)
 	}
 	now := a.now()
 	r.ID, r.State, r.Requester, r.Created, r.Expires = randomHex(16), StatePending, who, now, now.Add(a.pendingTTL())
@@ -502,8 +507,10 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 		return r, false, &Denied{Reason: err.Error()}
 	}
 	// A standing policy never enrolls: a new key, or new names, always
-	// reach a person, whatever the embedder's Policy says.
-	if r.Kind != KindEnroll && r.Kind != KindReplace {
+	// reach a person, whatever the embedder's Policy says. Nor does it
+	// sign a product: a signature outlives every request and cannot be
+	// narrowed (productsign.go).
+	if r.Kind != KindEnroll && r.Kind != KindReplace && r.Kind != KindSign {
 		if d, ok := a.h.Policy.Standing(ctx, r); ok {
 			if d.By == "" {
 				d.By = "policy"
@@ -700,7 +707,7 @@ func (a *Authority) decide(ctx context.Context, id string, d Decision, action st
 		}
 		now := a.now()
 		var g *RunGrant
-		var canon, sig []byte
+		var canon, sig, productSig []byte
 		if pre.State == StatePending {
 			if err := checkNarrowing(pre.asked(), d.Narrowed); err != nil {
 				return err
@@ -716,6 +723,12 @@ func (a *Authority) decide(ctx context.Context, id string, d Decision, action st
 						NotAfter: now.Add(a.grantTTL()).UTC().Format(time.RFC3339), Nonce: randomHex(16)}
 					if canon, sig, err = a.signGrant(*g); err != nil {
 						return fmt.Errorf("trust: signing the grant: %w", err)
+					}
+				case KindSign:
+					// The approval signs: the signer runs here, outside the
+					// Store's lock (it may wait on the person: a split key).
+					if productSig, err = a.signProduct(ctx, pre); err != nil {
+						return fmt.Errorf("trust: signing %s: %w", pre.Sign.Product, err)
 					}
 				case KindEnroll, KindReplace:
 					// Re-checked NOW: a stale request must not enroll a name or
@@ -758,6 +771,10 @@ func (a *Authority) decide(ctx context.Context, id string, d Decision, action st
 				switch r.Kind {
 				case KindRun:
 					r.GrantCanon, r.GrantSig, r.GrantExpires = canon, sig, now.Add(a.grantTTL())
+				case KindSign:
+					signed := *r.Sign
+					signed.Signature = productSig
+					r.Sign = &signed
 				case KindEnroll, KindReplace:
 					r.State, r.Ended = StateClaimed, now // the Put below is the whole effect
 				}
