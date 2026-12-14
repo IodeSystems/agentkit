@@ -840,6 +840,11 @@ func (h *LocalHost) acquireOnce(ctx context.Context, spec Spec) (_ Box, _ Resolu
 			h.disk.unhold(dhold)
 		}
 	}()
+	// The host's broker refusals before the pick's "cannot run here"
+	// (brokerhost.go): the reason is the policy's, on every OS.
+	if err := h.brokerAdmit(spec); err != nil {
+		return nil, Resolution{}, err
+	}
 	res, fresh, err := pick(bound, hr)
 	if err != nil {
 		return nil, Resolution{}, err

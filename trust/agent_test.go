@@ -30,7 +30,7 @@ func newAgentWorld(t *testing.T, mut func(*Agent)) *agentWorld {
 	t.Helper()
 	dir := t.TempDir()
 	aw := &agentWorld{clk: &clock{t: time.Unix(1_800_000_000, 0)}, seed: NewTOTPSeed(), vpath: filepath.Join(dir, "vault"),
-		sock: filepath.Join(dir, "run", "trust.sock"), notes: make(chan View, 16)}
+		sock: filepath.Join(sockDir(t), "run", "trust.sock"), notes: make(chan View, 16)}
 	v, err := CreateVault(aw.vpath, []byte(agentPass), testIter, true)
 	if err != nil {
 		t.Fatal(err)
@@ -349,7 +349,7 @@ func seedOf(t *testing.T, uri string) []byte {
 // /tmp/trust-UID fallback, pre-created 0777) is refused, not adopted
 // (secreview-3 M2): its .pub is the pin the CLI trusts.
 func TestListenRefusesASocketDirOthersCanWriteOrThatIsASymlink(t *testing.T) {
-	base := t.TempDir()
+	base := sockDir(t)
 	open := filepath.Join(base, "trust-open")
 	os.Mkdir(open, 0o777)
 	os.Chmod(open, 0o777)
@@ -402,4 +402,27 @@ func TestTheClientRefusesASocketServedByAnotherUID(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Close()
+}
+
+// A socket path past macOS's sun_path (104 bytes) is refused by Listen and
+// Dial with its length and the limit, not bind's bare EINVAL, and Listen
+// makes nothing on the way (no directory, no .pub).
+func TestASocketPathPastTheMacLimitIsRefusedByName(t *testing.T) {
+	base := sockDir(t)
+	dir := filepath.Join(base, strings.Repeat("d", maxSocketPath))
+	path := filepath.Join(dir, "agent.sock")
+	ag := &Agent{VaultPath: filepath.Join(base, "vault")}
+	if ln, err := ag.Listen(path); err == nil || !strings.Contains(err.Error(), "at most 103") {
+		if ln != nil {
+			ln.Close()
+		}
+		t.Fatalf("Listen: %v", err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Listen made the socket's directory: %v", err)
+	}
+	me, _ := securelink.GenerateKeypair()
+	if _, err := Dial(t.Context(), "unix://"+path, me, TrustKeys{X25519: [32]byte{1}}, DialOptions{}); err == nil || !strings.Contains(err.Error(), "at most 103") {
+		t.Fatalf("Dial: %v", err)
+	}
 }

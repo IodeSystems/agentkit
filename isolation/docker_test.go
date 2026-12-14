@@ -1175,6 +1175,42 @@ func TestAReaperSparesAHostWhoseRecordedProcessLives(t *testing.T) {
 	}
 }
 
+// A held lock whose recorded pid is alive but started at another time is a
+// reused pid: the host is dead. Judged by procInfo's start time on each OS
+// (/proc on Linux, kern.proc on macOS), so it must be had on both: the
+// lock records a non-zero start, and this process reads back as alive.
+func TestAReaperTakesAHeldLockWhosePidWasReused(t *testing.T) {
+	d := newDockerDriver(DockerConfig{}, "")
+	d.stateDir = t.TempDir()
+	in, err := d.instance()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.close()
+	me, ok := procInfo(os.Getpid())
+	if !ok || me.start == 0 {
+		t.Fatalf("this process's start time is not had here: %+v %v", me, ok)
+	}
+	if recordedGone(os.Getpid(), me.start) {
+		t.Fatal("this process, at its own start time, was judged gone")
+	}
+	if !recordedGone(os.Getpid(), me.start+1) {
+		t.Fatal("a pid alive at another start time was judged the recorded process")
+	}
+	if !recordedGone(4194305, 1) {
+		t.Fatal("a pid no process holds was judged alive")
+	}
+	if err := in.f.Truncate(0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := in.f.WriteAt([]byte(fmt.Sprintf("%d %d\n", os.Getpid(), me.start+1)), 0); err != nil {
+		t.Fatal(err)
+	}
+	if dead, _ := instanceDead(in.id, in.lock); !dead {
+		t.Fatal("a held lock whose pid was reused was judged alive")
+	}
+}
+
 func TestTheReaperSparesALiveHandoverPeer(t *testing.T) {
 	env := needDocker(t)
 	dir := t.TempDir()

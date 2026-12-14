@@ -1093,9 +1093,13 @@ func (d *dockerDriver) instance() (*dockerInstance, error) {
 		_ = os.Remove(path)
 		return nil, fmt.Errorf("isolation: docker instance lock: %w", err)
 	}
+	// The start time is procInfo's (sys_linux.go: /proc's clock ticks;
+	// sys_darwin.go: kern.proc's p_starttime in µs), the same reading
+	// instanceDead compares it with on this machine. 0: not had, and the
+	// check then trusts the pid alone.
 	start := uint64(0)
-	if st, ok := readStat(os.Getpid()); ok {
-		start = st.start
+	if e, ok := procInfo(os.Getpid()); ok {
+		start = e.start
 	}
 	fmt.Fprintf(f, "%d %d\n", os.Getpid(), start)
 	d.inst = &dockerInstance{id: id, lock: path, f: f}
@@ -1148,7 +1152,8 @@ func instanceDead(id, lock string) (bool, func()) {
 	// child, and a PEER'S REAPER, which holds the lock it won while it
 	// removes the containers (every Driver on a daemon reaps every dead
 	// instance on it, so two hosts starting together race for the same
-	// one). Held is therefore not alive: only the recorded process is.
+	// one). Held is therefore not alive: only the recorded process is,
+	// and only a recorded process PROVABLY gone makes a held lock dead.
 	b := make([]byte, 64)
 	n, _ := f.ReadAt(b, 0)
 	f.Close()
@@ -1157,15 +1162,37 @@ func instanceDead(id, lock string) (bool, func()) {
 	if _, err := fmt.Sscanf(string(b[:n]), "%d %d", &pid, &start); err != nil || pid <= 0 {
 		return false, nil
 	}
-	st, ok := readStat(pid)
-	if !ok || (start != 0 && st.start != start) {
-		// The name goes too: with an outliving fd no one else ever would
-		// (its holder is not a reaper), and every later reaper would judge
-		// the same dead instance again. A peer reaper removes it anyway; a
-		// second remove is a no-op. The holder's fd keeps its inode.
-		return true, func() { _ = os.Remove(lock) }
+	if !recordedGone(pid, start) {
+		return false, nil
 	}
-	return false, nil
+	// The name goes too: with an outliving fd no one else ever would (its
+	// holder is not a reaper), and every later reaper would judge the same
+	// dead instance again. A peer reaper removes it anyway; a second remove
+	// is a no-op. The holder's fd keeps its inode.
+	return true, func() { _ = os.Remove(lock) }
+}
+
+// recordedGone reports whether the process an instance lock recorded (pid,
+// and its start time when not 0) is PROVABLY gone. It fails safe: a
+// held lock is a live host's unless this says otherwise, because a wrong
+// "gone" kills a live peer's containers and a wrong "alive" only leaves a
+// dead one's for the next reaper.
+//
+// Gone is kill(pid, 0) answering ESRCH (no process at the pid, on every
+// OS), or a process at the pid that procInfo reads as a zombie (it exited:
+// its fds, the lock's among them, are closed) or with a start time other
+// than the recorded one (the pid was reused). A process procInfo cannot
+// read (a layout this build does not know, a /proc without stat) is
+// alive: the pid exists and nothing proves it is another process.
+func recordedGone(pid int, start uint64) bool {
+	if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+		return true
+	}
+	e, ok := procInfo(pid)
+	if !ok {
+		return false
+	}
+	return e.zombie || (start != 0 && e.start != start)
 }
 
 // reapDead removes every container of an instance that is dead (kill,

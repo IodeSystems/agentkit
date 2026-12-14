@@ -6,6 +6,7 @@
 package fmtcheck
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -80,14 +81,22 @@ func unformatted(t *testing.T, dir string) []string {
 
 // moduleRoot is the directory holding go.mod, derived from this file's own
 // location (<root>/fmtcheck/fmtcheck_test.go) so the test works regardless
-// of where the suite is run from.
+// of where the suite is run from. The path is the one compiled in, so a
+// test binary run on another machine (cross-compiled for a Mac) has no
+// tree there: the test skips, naming the path, rather than fail on a
+// missing source it was never meant to see. Only a missing go.mod skips;
+// a tree that is there but unreadable still fails the walk.
 func moduleRoot(t *testing.T) string {
 	t.Helper()
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("runtime.Caller failed")
 	}
-	return filepath.Dir(filepath.Dir(thisFile))
+	root := filepath.Dir(filepath.Dir(thisFile))
+	if _, err := os.Stat(filepath.Join(root, "go.mod")); errors.Is(err, os.ErrNotExist) {
+		t.Skipf("the module source this binary was built from (%s) is not on this machine: run the test from the tree", root)
+	}
+	return root
 }
 
 // TestTreeIsGofmtClean is the formatting guard. It asserts two things:
