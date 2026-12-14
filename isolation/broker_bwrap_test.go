@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // The broker end to end: a real bwrap box, its curl, the host's call.
@@ -186,4 +187,108 @@ func TestSpecBrokerIsRefusedWhereItCannotBeServed(t *testing.T) {
 	if _, err := Command(t.Context(), Spec{Kind: KindBwrap, Broker: []string{"gh"}}, ExecSpec{Argv: []string{"true"}}); err == nil {
 		t.Error("Command took a Spec.Broker")
 	}
+}
+
+// A box's broker after a keep-boxes handover, with no re-acquire: in the
+// successor (its own binding, made from the carried record, under the
+// exposure the box agent still listens with) and after a thaw (the
+// predecessor's binding on the thaw's new link). Either way the call is
+// the box's: recorded under its id, in OnEvent and the box's record.
+// Before the fix the client side of the new link had no exposure for the
+// box agent's net.accept, and the box's curl got nothing.
+func TestABwrapBoxsBrokerWorksAfterAHandover(t *testing.T) {
+	needBwrap(t, NetNone)
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("no curl")
+	}
+	for _, how := range []string{"successor", "thaw"} {
+		t.Run(how, func(t *testing.T) {
+			u := newUpstream(t, nil)
+			route := testRoute(u, "gh", "/x")
+			br, err := NewBroker(BrokerConfig{Transport: u.srv.Client().Transport.(*http.Transport), Routes: []BrokerRoute{route}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			evs := newHostEvents()
+			cfg := LocalHostConfig{AgentPath: agentPath(t), Broker: br, OnEvent: evs.add, Orphan: time.Hour, ScratchDir: t.TempDir()}
+			h, err := NewLocalHost(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			l := serveHostLink(t, h)
+			rh := remoteHost(t, l, RemoteHostOptions{As: "session-a", NoRedial: true})
+			b, _, err := rh.Acquire(t.Context(), Spec{Kind: KindBwrap, Network: NetNone, Env: []string{"PATH=/usr/bin:/bin"}, Broker: []string{"gh"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := b.ID()
+			call := `curl -s -m 10 -o /dev/null -w '%{http_code}' "$ISOLATION_BROKER/gh/x"`
+			if out := runIn(t, b, call); out != "200" {
+				t.Fatalf("before the handover: %q", out)
+			}
+			before := len(brokerCalls(evs, id))
+			ho := handOver(t, h, l)
+			h2 := h
+			if how == "successor" {
+				h2 = adoptHere(t, h, ho, cfg)
+			} else if err := h.Thaw(ho); err != nil {
+				t.Fatal(err)
+			}
+			l2 := serveHostLink(t, h2)
+			rh2 := remoteHost(t, l2, RemoteHostOptions{As: "session-a"})
+			b2, err := rh2.Open(t.Context(), id)
+			if err != nil {
+				t.Fatalf("the box after the handover: %v", err)
+			}
+			if out := runIn(t, b2, call); out != "200" {
+				t.Fatalf("the box's broker after the handover (%s): %q", how, out)
+			}
+			after := brokerCalls(evs, id)
+			if len(after) != before+1 || after[len(after)-1].Broker.Route != "gh" || after[len(after)-1].Broker.Status != 200 {
+				t.Fatalf("the call after the handover was not recorded as %s's: %d before, %+v", id, before, after)
+			}
+			if evs.has("box.broker-lost", id) {
+				t.Error("box.broker-lost")
+			}
+			// A new exposure on the link takes a number the box agent does
+			// not hold already (the broker's).
+			x, err := h2.box(id).scope.Expose(t.Context(), "tcp", "127.0.0.1:0", func(context.Context) (Conn, error) { return nil, errors.New("unused") })
+			if err != nil {
+				t.Fatalf("an exposure after the handover: %v", err)
+			}
+			_ = x.Close()
+			if out := runIn(t, b2, call); out != "200" {
+				t.Fatalf("the broker after another exposure came and went: %q", out)
+			}
+			found := false
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			n := 0
+			_ = b2.Events(ctx, 0, func(ev Event) {
+				if ev.Kind == "net.broker" && ev.Broker != nil && ev.Broker.Status == 200 {
+					if n++; n == 2 {
+						found = true
+						cancel()
+					}
+				}
+			})
+			if !found {
+				t.Errorf("the box's record holds %d broker calls, not both", n)
+			}
+			if _, err := rh2.Release(t.Context(), id, ReleaseOptions{Discard: true}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// brokerCalls is the net.broker events recorded for box.
+func brokerCalls(evs *hostEvents, box string) []Event {
+	var out []Event
+	for _, ev := range evs.all("net.broker") {
+		if ev.Access != nil && ev.Access.Box == box && ev.Broker != nil {
+			out = append(out, ev)
+		}
+	}
+	return out
 }

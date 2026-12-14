@@ -11,9 +11,9 @@ package isolation
 //
 //   - tree.export {dir, files, stream}: what differs from the last PushTree
 //     to dir (changed, deleted; pushed false when there was none) and, with
-//     files, a tar of every regular file and link under dir on the stream
-//     (empty directories are not carried; the agent's rendered files, a
-//     lease's .env.local, never are). The lists come back in the answer, so
+//     files, a tar of every regular file and link under dir on the stream,
+//     then every empty directory (a tree's structure matters to builds;
+//     the agent's rendered files, a lease's .env.local, never are). The lists come back in the answer, so
 //     a caller that must judge entries by them while it reads the tar asks
 //     once without files first.
 //   - tree.import {dir, pushed, changed, deleted, stream}: the tar unpacked
@@ -142,7 +142,49 @@ func (f *localFS) exportTree(ctx context.Context, dir string, files bool, w io.W
 			return treeState{}, err
 		}
 	}
+	// Empty directories, after the files: a tree's structure is part of
+	// it (a build's output dir, a package's placeholder), and a directory
+	// with anything in it is made by its entries' unpack anyway.
+	for _, rel := range emptyDirs(dir) {
+		if err := ctx.Err(); err != nil {
+			return treeState{}, err
+		}
+		fi, err := os.Lstat(filepath.Join(dir, rel))
+		if err != nil || !fi.IsDir() {
+			continue // gone or swapped meanwhile
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: filepath.ToSlash(rel) + "/", Typeflag: tar.TypeDir, Mode: int64(fi.Mode().Perm()), ModTime: fi.ModTime()}); err != nil {
+			return treeState{}, err
+		}
+	}
 	return st, tw.Close()
+}
+
+// emptyDirs is every directory under dir (not dir) with no entry at all,
+// sorted, read as stampTree reads (never through a link, never waiting:
+// readDirNoFollow). A directory that cannot be read is not listed.
+func emptyDirs(dir string) []string {
+	var out []string
+	var walk func(rel string)
+	walk = func(rel string) {
+		names, err := readDirNoFollow(filepath.Join(dir, rel))
+		if err != nil {
+			return
+		}
+		if len(names) == 0 && rel != "." {
+			out = append(out, rel)
+			return
+		}
+		for _, n := range names {
+			r := filepath.Join(rel, n)
+			if fi, err := os.Lstat(filepath.Join(dir, r)); err == nil && fi.IsDir() {
+				walk(r)
+			}
+		}
+	}
+	walk(".")
+	sort.Strings(out)
+	return out
 }
 
 // importTree is tree.import at the box agent.
@@ -154,7 +196,7 @@ func (f *localFS) importTree(ctx context.Context, in treeImportParams, r io.Read
 	var got []string
 	if r != nil {
 		err := unpack(ctx, dir, r, func(h *tar.Header, rel, why string) string {
-			if why == "" && (h.Typeflag == tar.TypeReg || h.Typeflag == tar.TypeSymlink) {
+			if why == "" && (h.Typeflag == tar.TypeReg || h.Typeflag == tar.TypeSymlink || h.Typeflag == tar.TypeDir) {
 				got = append(got, rel)
 			}
 			return why
@@ -195,9 +237,9 @@ func (f *localFS) importTree(ctx context.Context, in treeImportParams, r io.Read
 	return d.result(), nil
 }
 
-// treeDigest is a tree's files and links as one value: per entry (sorted
-// by path) its path, its type and the sha256 of its content (a link: its
-// target). The host sums what it sends, the new box what it unpacked, read
+// treeDigest is a tree's files, links and empty directories as one value:
+// per entry (sorted by path) its path, its type and the sha256 of its
+// content (a link: its target; a directory: nothing). The host sums what it sends, the new box what it unpacked, read
 // back from the disk; equal, the tree landed whole.
 type treeDigest struct {
 	lines []string
@@ -221,6 +263,8 @@ func (d *treeDigest) addEntry(h *tar.Header, body io.Reader) error {
 		d.add(h.Name, tar.TypeReg, hex.EncodeToString(s.Sum(nil)), n)
 	case tar.TypeSymlink:
 		d.add(h.Name, tar.TypeSymlink, h.Linkname, 0)
+	case tar.TypeDir:
+		d.add(h.Name, tar.TypeDir, "", 0)
 	}
 	return nil
 }
@@ -232,6 +276,10 @@ func (d *treeDigest) addFile(dir, rel string) error {
 	fi, err := os.Lstat(p)
 	if err != nil {
 		return err
+	}
+	if fi.IsDir() {
+		d.add(rel, tar.TypeDir, "", 0)
+		return nil
 	}
 	if fi.Mode()&fs.ModeSymlink != 0 {
 		t, err := os.Readlink(p)

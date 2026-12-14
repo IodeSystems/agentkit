@@ -85,3 +85,63 @@ func (b *localBox) closeBroker() {
 		_ = bb.bind.Close()
 	}
 }
+
+// brokerCarry is b's broker exposure for its BoxHandover (nil: none).
+func (b *localBox) brokerCarry() *brokerCarry {
+	if b.broker == nil {
+		return nil
+	}
+	x, ok := b.broker.x.(*remoteExposure)
+	if !ok {
+		return nil
+	}
+	return &brokerCarry{Expose: x.id, Addr: x.addr}
+}
+
+// rebindBroker registers b's broker exposure on rs, the scope a thaw put
+// on b's link: the box agent's listener (it never noticed the freeze)
+// names the same exposure, and its connections go to the same binding.
+func (b *localBox) rebindBroker(rs *RemoteScope) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.broker == nil {
+		return
+	}
+	x, ok := b.broker.x.(*remoteExposure)
+	if !ok {
+		return
+	}
+	rs.mux.mu.Lock()
+	rs.mux.exposes[x.id] = b.broker.bind.Dial
+	rs.mux.mu.Unlock()
+	b.broker.x = &remoteExposure{r: rs, id: x.id, addr: x.addr}
+}
+
+// adoptBroker is a successor's half of a box's broker: a binding of its
+// own (this host's Broker, from the box's record: its id, owner, labels
+// and routes), registered under the exposure the box agent still listens
+// with. A host with no broker, or one that no longer has the box's
+// routes, records box.broker-lost: the box's calls to it fail (no
+// exposure answers), the box runs on.
+func (h *LocalHost) adoptBroker(b *localBox, bc *brokerCarry) {
+	if bc == nil || bc.Expose == "" {
+		return
+	}
+	lost := func(why string) {
+		h.event(Event{Kind: "box.broker-lost", Access: &Access{Box: b.id, Target: why}})
+	}
+	if h.cfg.Broker == nil {
+		lost("this host has no egress broker (LocalHostConfig.Broker)")
+		return
+	}
+	bind, err := h.cfg.Broker.Attach(BrokerBox{ID: b.id, Owner: b.owner, Labels: b.spec.Labels,
+		Routes: slices.Clone(b.spec.Broker), Record: b.netEvent})
+	if err != nil {
+		lost(err.Error())
+		return
+	}
+	b.scope.mux.mu.Lock()
+	b.scope.mux.exposes[bc.Expose] = bind.Dial
+	b.scope.mux.mu.Unlock()
+	b.broker = &boxBroker{bind: bind, x: &remoteExposure{r: b.scope, id: bc.Expose, addr: bc.Addr}}
+}

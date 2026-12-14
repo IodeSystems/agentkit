@@ -2063,6 +2063,7 @@ boxagent.go, access.go, cmd/box-agent.
   box agent's and never notice; a manager re-reads a job by offset (`Job(id, from, w)`), as after a Reattach.
   Owners and pending ends carried, so each manager's session comes back as after a Detach (adopted at hello).
   The box's media (§16: its BoxMemory and disk scratch path) are carried in BoxHandover (`mem`, `disk_scratch`).
+  Its broker exposure too (§21c: `broker`, `expose_next`), re-registered in the successor and at a thaw.
   `box.record` calls are part of the link's quiesce. handoverVersion 2.
 - Keep-boxes for real boxes (Carl, v0.50.0; handover_bwrap.go, handover_docker.go, handover_lima.go,
   handover_host.go, nethandover.go). Per box, in order: refusal check, orphan timer + watch stopped, the driver's
@@ -2497,8 +2498,17 @@ docs/isolation-broker.md. Hunks elsewhere:
   and per-box concurrency and token-bucket rate (429).
 - Records: an Event per call, refusals included, into the box's record and OnEvent.
 
+**Across a handover** (as built). A keep-boxes handover keeps the broker:
+- The box agent's listener never noticed the handover.
+- `BoxHandover.Broker {expose, addr}` carries the exposure's id, and `ExposeNext` the link's last exposure number
+  (a later Expose never reuses an id the agent holds).
+- The successor attaches a binding of its own from the carried record, under the same id (`adoptBroker`). A thaw
+  re-registers the predecessor's binding on the new link (`rebindBroker`).
+- With no broker in the successor, or without the box's routes, it records `box.broker-lost`.
+- Test: TestABwrapBoxsBrokerWorksAfterAHandover (successor and thaw, the call recorded under the same box, then a
+  fresh Expose that must not collide).
+
 **Not in it.**
-- A handover's thaw does not re-register the box's expose, so the broker is lost until the box is re-acquired.
 - `net.broker` as a guarantee or profile item waits for the next profile revision, since v0.50's hashes are frozen.
 - Docker and lima are unmeasured, there are no per-route rate limits, and routes do not come from HostPolicy.
 
@@ -2522,18 +2532,42 @@ hunks in host.go (Acquire takes handed grants), hostwire.go (host.move, the Appl
   Tree is refused), a tree inside one of A's Mounts (B's Spec must mount the same Src at the same Dst, else refused),
   named mounts and caches (B is acquired as A's owner, so owner-keyed caches are the same), and the workspace's lease
   grants, HANDED to B's Acquire (their mounts B's binds), never released and re-acquired. Not implicitly: Env,
-  SecretRefs, resources, profile grants (box-scoped): B's Acquire asks again. Empty directories and the workspace's
-  tmp are not carried.
+  SecretRefs, resources, profile grants (box-scoped): B's Acquire asks again. Empty directories ARE carried, as
+  tar directory entries after the files, in the digest. A box-written one in a .git is refused like any .git
+  entry. The workspace's tmp ($TMPDIR, the agent's ws-tmp/<name>, outside the workspace's Dir) is NOT carried: B's
+  workspace gets a new empty one, as at any start.
 - **What does not.** Processes. MoveReport.Jobs is every job running in A (box and workspace), argv included; they
   end with A's release.
 - **Order and atomicity.** Refusals first (another workspace in A, a pushed tree with neither Apply nor Discard, a
-  changed workspace spec or leases, another Tree, a mount B lacks); B acquired; judged (below); A's other processes
+  changed workspace spec or leases, another Tree, a mount B lacks); B judged before it starts, then acquired and judged again on what it is (below); A's other processes
   stopped (quiesce) while each tree streams A → host filter → B; B sums what landed read back from its disk and the
   host what it sent (sha256 per entry, sorted), unequal fails. Only then: B marks the trees pushed, A's workspace
-  gives up its grants (refused if it ended meanwhile), A is released with MoveOptions.Release (its normal
-  semantics: Apply brings A's trees back too). Any failure before that: B's workspace gives the grants back to A
+  gives up its grants (refused if it ended meanwhile), A is released with MoveOptions.Release. Any failure before that: B's workspace gives the grants back to A
   unreleased, B is released (Discard), A is as it was. A failed release of A returns B and the error.
-- **Policy.** A move is the box's owner op (Host.owns, "box.move"). B is judged against A on what each IS after
+- **Each change reaches an Apply once** (decided 2026-12-13; before, A's changes came back at A's release AND
+  again in B's, since B carried A's manifest). The caller picks with MoveOptions.Release:
+  - Apply: A's release applies A's changes since the push, as any release does. Once it succeeded, B's manifests
+    are REBASED to what B holds (tree.import with no stream), so B's release reports only what changed since the
+    move.
+  - Discard: nothing is applied at the move. B keeps the original push's manifests, and B's release brings A's work
+    and B's back once, against the original push.
+  - Apply was kept as an option because the box's own .git writes are not carried. They are refused here and go to
+    the engine's Apply at A's release, under its ApplyOptions.
+  - A failed release of A does not rebase. B then reports since the original push, so changes can be seen twice
+    but are never lost.
+  - Test: TestAMoveAppliesEachChangeOnce (both modes; mutation: no rebase → a.txt, b.txt and gone.txt twice).
+- **Judged before B starts** (as built). B's Acquire calls the move's precheck (`movePrecheck`, in ctx) once the
+  pick, the record and the GPU holds are known, before B's secrets are asked for, its resources made, or the
+  driver started.
+  - Inputs: B's record, the pick's guarantees (less proc.syscalls and the dev.gpu ones, which the start measures;
+    on both sides), the GPUs held, Spec.Limits, the effective filter, and the profile as it would resolve for B's id.
+  - A refused loosening starts nothing: no cgroup, no process, no box.acquire.
+  - After the start the same judgment runs on what B IS (measured guarantees, the filter's canary), and asks only
+    the loosenings the precheck did not.
+  - Tests: TestALooserBwrapMoveRefusedByPolicyNeverStartsABox (inotify on the cgroup parent: nothing made; no
+    second box's events), and the proc driver's start count in TestALooserMove...
+  - Mutation: precheck off → both fail.
+- **Policy.** A move is the box's owner op (Host.owns, "box.move"). B is judged against A before it starts (above) and on what each IS after
   start: a guarantee A had that B lacks, a looser network preset, a new host port, rules that are not A's with
   denies put in front, a new tree/mount/overlay/named mount, a hidden dir no longer hidden, a new GPU or profiling,
   a limit above A's current one (unset = unlimited), a syscall filter dropped, in observe, or allowing a call A's
@@ -2554,7 +2588,15 @@ hunks in host.go (Acquire takes handed grants), hostwire.go (host.move, the Appl
   TestAMoveReportsTheJobsItStops, TestAMoveDoesNotCarryABoxWrittenGit, TestAMoveRefusesWhatItCannotCarry.
   Mutations (each failed a test, reverted): handed grants acquired again, the manifest not carried, no loosening
   check, unpushed and pushed entries never judged box-written, B kept on failure, A's workspace keeping its grants,
-  the profile diff skipped. Survived: the digest comparison removed (no test corrupts a landing).
+  the profile diff skipped. The digest comparison is now guarded:
+  TestAMoveWhoseCopyIsCorruptedOnTheWayFails (`moveImportHook`, a test hook between the host's filter and B's
+  import, flips one byte of a file, and the tar stays well formed). The move fails on the digests, B is released
+  and A runs on, its files and job intact, with nothing applied. Mutation: comparison removed → the move succeeds.
+  TestAMoveCarriesEmptyDirectoriesAndNotTheWorkspacesTmp (mutation: no directory entries → fails).
+  - copyTree reports the FIRST stage's failure (export, filter, import, each recorded before it stops the others).
+    Before, a refused import could surface as the export's "context canceled" (seen under load in
+    TestAFailedMoveLeavesTheOldBoxAsItWas). That test now copies a 32 MiB file after the refused entry, to widen
+    the window.
 - **Open.** The fleet's sessionHost does not forward host.move; a move between two hosts (fleet members) is not
   built (both boxes on one LocalHost); a named mount's path is not known to the plan, so a pushed tree inside one is
-  copied rather than referenced; a moved tree's empty directories are dropped.
+  copied rather than referenced.

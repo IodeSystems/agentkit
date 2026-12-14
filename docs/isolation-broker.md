@@ -153,12 +153,25 @@ is not the one the route allows.
 - **There is no WebSocket, `CONNECT` or HTTP/2 to the broker.** Upstream
   calls use HTTP/2 when the upstream offers it.
 
+## Across a handover
+
+A keep-boxes handover (§17) keeps a box's broker with no re-acquire. The box
+agent never notices the handover and goes on listening. Its connections
+arrive as `net.accept` naming the exposure's id. `BoxHandover.Broker` carries
+that id, and `ExposeNext` carries the link's last exposure number, so a later
+`Expose` never reuses an id the agent still holds.
+
+- **In the successor,** a binding of its own is made from the carried record
+  (the box's id, owner, labels and routes) on the successor's
+  `LocalHostConfig.Broker`. It is registered under the same id. The identity
+  is still the link's.
+- **After a thaw** (a failed exec), the predecessor's binding is registered
+  on the new link.
+- **When the successor has no broker,** or no longer has the box's routes,
+  it records `box.broker-lost` and the box runs on without one.
+
 ## Follow-ups (not in v0.50)
 
-- **A handover loses the broker.** A box handed to a new host process
-  (`Handover`, thaw) gets a new client mux, and the in-box listener's
-  connections find no binding until the box is re-acquired. Carrying the
-  expose id and re-registering it at thaw is the fix.
 - **`net.broker` as a guarantee or a profile item.** §20's v0.50 revision
   hashes are frozen, so a `network: broker` item belongs to the next
   revision. Under a profile, `Spec.Broker` is not gated beyond the host's

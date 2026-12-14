@@ -59,6 +59,13 @@ type clientMux struct {
 	nextX   int
 }
 
+// next is the last exposure number given out.
+func (m *clientMux) next() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.nextX
+}
+
 func newClientMux() *clientMux {
 	return &clientMux{exposes: map[string]func(context.Context) (Conn, error){}}
 }

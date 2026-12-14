@@ -13,9 +13,13 @@ package isolation
 //   - The tree, as files: the workspace's own Dir when it lives in A's
 //     private scratch (bwrap's, docker's and lima's /tmp; a test box's own
 //     scratch), and every tree pushed into A or the workspace (Box.PushTree,
-//     Workspace.PushTree). A pushed tree keeps its manifest: B's Changes
-//     reports what changed since the ORIGINAL push, so B's Release brings
-//     back A's work and B's together (movetree.go).
+//     Workspace.PushTree), empty directories included. A pushed tree keeps
+//     its manifest, and each change reaches an Apply ONCE: with
+//     MoveOptions.Release.Apply, A's release applies A's changes and B's
+//     manifests are then rebased to what B holds (B's Release reports what
+//     changed since the move); with Discard, nothing is applied at the
+//     move and B's Release brings back A's work and B's against the
+//     ORIGINAL push (movetree.go).
 //   - By reference, never copied: A's Tree (a host directory; B binds the
 //     same one, so a Spec naming another Tree is refused), A's Mounts (B's
 //     Spec must mount the same Src at the same place for a tree inside one),
@@ -32,7 +36,9 @@ package isolation
 // that were running, with their argv, so the host restarts them in B. The
 // workspace's tmp ($TMPDIR) and the rest of A's scratch are not carried.
 //
-// Atomicity: B is started, judged (the loosening rules below), the trees
+// Atomicity: B is judged before it starts (the loosening rules below, on
+// its Spec and the pick: a refused loosening starts nothing), started,
+// judged again on what it IS (only what the first could not see), the trees
 // copied with A's other processes stopped (quiesce.go) and VERIFIED (B's
 // agent sums what landed, read back from its disk; the host sums what it
 // sent), and only then is A released, with its normal Release semantics
@@ -79,6 +85,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	crand "crypto/rand"
@@ -109,9 +116,12 @@ type WorkspaceRef struct {
 // MoveOptions are a move's.
 type MoveOptions struct {
 	// Release is how the old box is released once the new one holds the
-	// tree: its normal semantics (Apply or Discard for its pushed trees, as
-	// Release requires: a box with a pushed tree and neither is refused
-	// before anything starts).
+	// tree (a box with a pushed tree and neither Apply nor Discard is
+	// refused before anything starts). Apply: A's changes are applied at
+	// A's release, and the new box's manifests are rebased, so its release
+	// reports only what changed since the move. Discard: nothing is applied
+	// at the move; the new box's release brings A's changes and its own,
+	// since the original push. Either way, each change once.
 	Release ReleaseOptions `json:"release"`
 }
 
@@ -126,7 +136,7 @@ type MovedTree struct {
 	// Copied: its files were copied; false is a tree moved by reference
 	// (the same host directory in both boxes), or one inside a copied tree.
 	Copied bool `json:"copied,omitempty"`
-	// Entries and Bytes are the files and links copied, Digest their sum
+	// Entries and Bytes are the files, links and empty directories copied, Digest their sum
 	// as the new box read them back (equal to what the host sent).
 	Entries int    `json:"entries,omitempty"`
 	Bytes   int64  `json:"bytes,omitempty"`
@@ -323,8 +333,41 @@ func (h *LocalHost) MoveWorkspace(ctx context.Context, from WorkspaceRef, spec S
 	if wa != nil {
 		actx = withMovedGrants(actx, wa.spec.Name, wa.held)
 	}
+	// B is judged twice. Before it starts (the precheck, in B's Acquire:
+	// its record, the pick's guarantees and GPUs, its Spec's limits, filter
+	// and profile), so that a refused loosening never starts a box; and
+	// after, on what B IS, for what only a running box reveals (a measured
+	// guarantee, the filter's canary). The second asks only what the first
+	// did not.
+	as, err := sideOf(ctx, a)
+	if err != nil {
+		return nil, rep, err
+	}
+	var pre []MoveLoosening
+	actx = withMovePrecheck(actx, func(id string, bspec Spec, res Resolution, fresh Probe, gpus []GPUHold) error {
+		bs, err := h.sideBefore(ctx, id, bspec, fresh, gpus)
+		if err != nil {
+			return err
+		}
+		asNow := as // the start measures some guarantees: judged after it, on both sides
+		asNow.guarantees = slices.DeleteFunc(slices.Clone(as.guarantees), func(g Guarantee) bool { return slices.Contains(startMeasured, g) })
+		ls, lc, err := moveLoosenings(asNow, bs)
+		if err != nil {
+			return err
+		}
+		rep.Loosened = ls
+		pv := provided(fresh)
+		if err := h.authorizeMove(ctx, a, id, pv.copy(), ls, lc); err != nil {
+			return err
+		}
+		pre = ls
+		return nil
+	})
 	bx, res, err := h.Acquire(actx, spec)
 	if err != nil {
+		if errors.Is(err, errMoveLoosening) {
+			return nil, rep, err
+		}
 		return nil, rep, fmt.Errorf("isolation: move %s: the new box: %w", a.id, err)
 	}
 	handle, ok := bx.(*boxHandle)
@@ -347,12 +390,22 @@ func (h *LocalHost) MoveWorkspace(ctx context.Context, from WorkspaceRef, spec S
 		_, _ = h.release(context.Background(), b, ReleaseOptions{Discard: true}, "move failed")
 	}()
 
-	ls, lc, err := h.moveLoosenings(ctx, a, b)
+	bs, err := sideOf(ctx, b)
+	if err != nil {
+		return nil, rep, err
+	}
+	ls, lc, err := moveLoosenings(as, bs)
 	if err != nil {
 		return nil, rep, err
 	}
 	rep.Loosened = ls
-	if err := h.authorizeMove(ctx, a, b, ls, lc); err != nil {
+	var late []MoveLoosening
+	for _, l := range ls {
+		if !slices.ContainsFunc(pre, func(p MoveLoosening) bool { return p == l }) {
+			late = append(late, l)
+		}
+	}
+	if err := h.authorizeMove(ctx, a, b.id, b.provided(), late, lc); err != nil {
 		return nil, rep, err
 	}
 	var wsB string
@@ -384,7 +437,31 @@ func (h *LocalHost) MoveWorkspace(ctx context.Context, from WorkspaceRef, spec S
 	if rerr != nil {
 		return bx, rep, fmt.Errorf("isolation: move %s: moved to %s; releasing %s: %w", a.id, b.id, a.id, rerr)
 	}
+	if opts.Release.Apply != nil && !opts.Release.Discard {
+		// A's changes reached the Apply at A's release: B's manifests start
+		// from what B holds now, so B's release reports only what changed
+		// since the move and no change is applied twice. (With Discard
+		// nothing was applied: B keeps the original push's manifests and its
+		// release brings A's work and B's back, once.) Only after A's release
+		// succeeded: a failed one leaves B reporting since the original
+		// push, the safe side (seen twice, never lost).
+		if err := rebaseMoved(ctx, b, moved); err != nil {
+			return bx, rep, fmt.Errorf("isolation: move %s: moved to %s and %s released; %w", a.id, b.id, a.id, err)
+		}
+	}
 	return bx, rep, nil
+}
+
+// rebaseMoved makes each moved pushed tree's manifest in b what is on b's
+// disk now (tree.import with no stream: the dir checked, the manifest
+// stamped from it).
+func rebaseMoved(ctx context.Context, b *localBox, moved []TreeRef) error {
+	for _, r := range moved {
+		if _, err := b.scope.treeImport(ctx, treeImportParams{Dir: r.Dir, Pushed: true}, nil); err != nil {
+			return fmt.Errorf("its changes were applied, but %s in %s could not be rebased (its release will report them again): %w", r.Dir, b.id, err)
+		}
+	}
+	return nil
 }
 
 // leaseEqual compares two leases by value.
@@ -620,23 +697,47 @@ func (h *LocalHost) moveTrees(ctx context.Context, a, b *localBox, plan []moveTr
 	return moved, nil
 }
 
+// moveImportHook, when set (tests only), sits between the host's filter
+// and the new box's import: what it returns is what B unpacks, while the
+// host's digest is of what the filter sent. A test corrupts a copy with
+// it to show the digest comparison is what refuses it.
+var moveImportHook func(io.Reader) io.Reader
+
 // copyTree streams from's files out of a, through the never-carried
 // filter, into b: what b read back, and what was sent.
 func (h *LocalHost) copyTree(ctx context.Context, a, b *localBox, from TreeRef, imp treeImportParams,
 	boxWritten func(string) bool, refuse func(TreeRef, string, string)) (got, sent treeImportResult, err error) {
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// first is the failure that came first, of the three stages: each
+	// stage records its own BEFORE it stops the others, so the teardown it
+	// starts (a cancel, a closed pipe) is never what is reported. B's
+	// import refused (a file where A has a directory) and then the export
+	// canceled for it is the import's error, not "context canceled".
+	var fmu sync.Mutex
+	var first error
+	fail := func(e error) {
+		fmu.Lock()
+		if first == nil {
+			first = e
+		}
+		fmu.Unlock()
+	}
 	er, ew := io.Pipe()
 	fr, fw := io.Pipe()
-	exported := make(chan error, 1)
+	exported := make(chan struct{})
 	go func() {
+		defer close(exported)
 		_, err := a.scope.treeExport(cctx, from.Dir, true, ew)
+		if err != nil {
+			fail(fmt.Errorf("isolation: move %s: read %s: %w", a.id, from.Dir, err))
+		}
 		ew.CloseWithError(err)
-		exported <- err
 	}()
 	var d treeDigest
-	filtered := make(chan error, 1)
+	filtered := make(chan struct{})
 	go func() {
+		defer close(filtered)
 		err := func() error {
 			tr, tw := tar.NewReader(er), tar.NewWriter(fw)
 			for {
@@ -649,7 +750,7 @@ func (h *LocalHost) copyTree(ctx context.Context, a, b *localBox, from TreeRef, 
 				}
 				if boxWritten(filepath.Join(from.Dir, filepath.Clean(hd.Name))) {
 					if why := moveNever(hd); why != "" {
-						refuse(from, hd.Name, why)
+						refuse(from, strings.TrimSuffix(hd.Name, "/"), why)
 						continue
 					}
 				}
@@ -661,27 +762,26 @@ func (h *LocalHost) copyTree(ctx context.Context, a, b *localBox, from TreeRef, 
 				}
 			}
 		}()
-		fw.CloseWithError(err)
 		if err != nil {
+			fail(fmt.Errorf("isolation: move %s: carry %s: %w", a.id, from.Dir, err))
 			er.CloseWithError(err) // stop the export
 		}
-		filtered <- err
+		fw.CloseWithError(err)
 	}()
-	got, err = b.scope.treeImport(cctx, imp, fr)
+	var into io.Reader = fr
+	if moveImportHook != nil {
+		into = moveImportHook(fr)
+	}
+	got, err = b.scope.treeImport(cctx, imp, into)
 	if err != nil {
+		fail(fmt.Errorf("isolation: move %s: write %s in %s: %w", a.id, imp.Dir, b.id, err))
 		cancel()
 		fr.CloseWithError(err)
 	}
-	ferr := <-filtered
-	eerr := <-exported
-	if eerr != nil {
-		return got, sent, fmt.Errorf("isolation: move %s: read %s: %w", a.id, from.Dir, eerr)
-	}
-	if ferr != nil {
-		return got, sent, fmt.Errorf("isolation: move %s: carry %s: %w", a.id, from.Dir, ferr)
-	}
-	if err != nil {
-		return got, sent, fmt.Errorf("isolation: move %s: write %s in %s: %w", a.id, imp.Dir, b.id, err)
+	<-filtered
+	<-exported
+	if first != nil {
+		return got, sent, first
 	}
 	return got, d.result(), nil
 }
@@ -699,27 +799,99 @@ func netRank(n Network) int {
 	return 1
 }
 
-// moveLoosenings is every way b is looser than a, judged on what each IS:
-// the records after the Filter and the profile, the measured guarantees,
-// the limits and filters now. Limits come back as limitChanges too, for
-// their labels.
-func (h *LocalHost) moveLoosenings(ctx context.Context, a, b *localBox) ([]MoveLoosening, []limitChange, error) {
-	a.mu.Lock()
-	as := a.spec
-	ag := slices.Clone(a.gpus)
-	a.mu.Unlock()
+// movePrecheckKey carries a move's judge of the new box into its
+// Acquire, called once the pick, the record and the GPUs are known and
+// before anything is asked for or started (host.go).
+type movePrecheckKey struct{}
+
+type movePrecheck func(id string, spec Spec, res Resolution, fresh Probe, gpus []GPUHold) error
+
+func withMovePrecheck(ctx context.Context, f movePrecheck) context.Context {
+	return context.WithValue(ctx, movePrecheckKey{}, f)
+}
+
+func movePrecheckFor(ctx context.Context) movePrecheck {
+	f, _ := ctx.Value(movePrecheckKey{}).(movePrecheck)
+	return f
+}
+
+// errMoveLoosening marks a move refused for loosening (its message says
+// how): the precheck's refusal comes back through Acquire unwrapped.
+var errMoveLoosening = errors.New("a loosening not granted")
+
+// startMeasured are the guarantees a box's start measures (the filter's
+// canary, the GPU check): before the start they are not judged, the
+// check after the start is.
+var startMeasured = []Guarantee{GProcSyscalls, GDevGPU, GDevGPUScoped}
+
+// sideBefore is the new box's side before it starts: its record, the
+// pick's guarantees (less those the start measures), the GPUs held, the
+// Spec's limits, its effective filter and its profile as it would resolve
+// for this box.
+func (h *LocalHost) sideBefore(ctx context.Context, id string, spec Spec, fresh Probe, gpus []GPUHold) (moveSide, error) {
+	sd := moveSide{spec: spec, gpus: slices.Clone(gpus), limits: spec.Limits}
+	sd.guarantees = slices.DeleteFunc(slices.Clone(provided(fresh).Guarantees), func(g Guarantee) bool { return slices.Contains(startMeasured, g) })
+	sp, err := effectiveSyscalls(spec.Syscalls, spec)
+	if err != nil {
+		return moveSide{}, err
+	}
+	sd.sys = sp
+	if spec.Profile != nil {
+		pa, err := applyProfile(spec, h.profileOptions(ctx, spec, id))
+		if err != nil {
+			return moveSide{}, err
+		}
+		sd.prof = pa
+	}
+	return sd, nil
+}
+
+// moveSide is what a loosening is judged on, of one box: the record
+// after the Filter and the profile, its guarantees, GPUs, limits, filter
+// and profile. Of a running box (sideOf) every field is what it IS; of the
+// new box before it starts (the move's precheck, from the Spec and the
+// pick) the guarantees are the pick's claim and the filter the Spec's.
+type moveSide struct {
+	spec       Spec
+	guarantees []Guarantee
+	gpus       []GPUHold
+	limits     Limits
+	sys        *SyscallPolicy // nil: no filter
+	prof       *profileApplied
+}
+
+// sideOf is a running box's side.
+func sideOf(ctx context.Context, b *localBox) (moveSide, error) {
 	b.mu.Lock()
-	bs := b.spec
-	bg := slices.Clone(b.gpus)
+	sd := moveSide{spec: b.spec, guarantees: slices.Clone(b.pv.Guarantees), gpus: slices.Clone(b.gpus)}
 	b.mu.Unlock()
+	sd.limits = b.curLimits()
+	if hs := b.sys.Load(); hs != nil {
+		hs.mu.Lock()
+		p := hs.policy
+		hs.mu.Unlock()
+		sd.sys = &p
+	}
+	pa, err := b.profileOf(ctx)
+	if err != nil {
+		return moveSide{}, err
+	}
+	sd.prof = pa
+	return sd, nil
+}
+
+// moveLoosenings is every way b is looser than a, judged on what each
+// side says (moveSide). Limits come back as limitChanges too, for their
+// labels.
+func moveLoosenings(as, bs moveSide) ([]MoveLoosening, []limitChange, error) {
 	var out []MoveLoosening
 	add := func(dim, item, from, to, op string) {
 		out = append(out, MoveLoosening{Dimension: dim, Item: item, From: from, To: to, Op: op})
 	}
 
 	// The kind and every wall: a guarantee A had that B lacks.
-	for _, g := range a.pv.Guarantees {
-		if !slices.Contains(b.pv.Guarantees, g) {
+	for _, g := range as.guarantees {
+		if !slices.Contains(bs.guarantees, g) {
 			add("guarantees", string(g), "met", "not met", OpMoveLoosen)
 		}
 	}
@@ -731,24 +903,24 @@ func (h *LocalHost) moveLoosenings(ctx context.Context, a, b *localBox) ([]MoveL
 		}
 		return string(n)
 	}
-	if netRank(bs.Network) > netRank(as.Network) {
-		add(DimNetwork, "preset", netName(as.Network), netName(bs.Network), OpMoveLoosen)
+	if netRank(bs.spec.Network) > netRank(as.spec.Network) {
+		add(DimNetwork, "preset", netName(as.spec.Network), netName(bs.spec.Network), OpMoveLoosen)
 	}
-	for _, p := range bs.HostPorts {
-		if !slices.Contains(as.HostPorts, p) {
+	for _, p := range bs.spec.HostPorts {
+		if !slices.Contains(as.spec.HostPorts, p) {
 			add(DimNetwork, "host-port:"+strconv.Itoa(p), "", "allowed", OpMoveLoosen)
 		}
 	}
-	if !rulesTighten(as.Rules, bs.Rules) {
-		add(DimNetwork, "rules", strconv.Itoa(len(as.Rules))+" rule(s)", strconv.Itoa(len(bs.Rules))+" rule(s)", OpMoveLoosen)
+	if !rulesTighten(as.spec.Rules, bs.spec.Rules) {
+		add(DimNetwork, "rules", strconv.Itoa(len(as.spec.Rules))+" rule(s)", strconv.Itoa(len(bs.spec.Rules))+" rule(s)", OpMoveLoosen)
 	}
 
 	// File system.
-	if as.Tree == "" && bs.Tree != "" {
-		add(DimFilesystem, "tree", "", bs.Tree, OpMoveLoosen)
+	if as.spec.Tree == "" && bs.spec.Tree != "" {
+		add(DimFilesystem, "tree", "", bs.spec.Tree, OpMoveLoosen)
 	}
-	for _, m := range bs.Mounts {
-		if !slices.ContainsFunc(as.Mounts, func(x Mount) bool { return x.Src == m.Src && mountDst(x) == mountDst(m) && (x.RW || !m.RW) }) {
+	for _, m := range bs.spec.Mounts {
+		if !slices.ContainsFunc(as.spec.Mounts, func(x Mount) bool { return x.Src == m.Src && mountDst(x) == mountDst(m) && (x.RW || !m.RW) }) {
 			mode := "ro"
 			if m.RW {
 				mode = "rw"
@@ -756,35 +928,35 @@ func (h *LocalHost) moveLoosenings(ctx context.Context, a, b *localBox) ([]MoveL
 			add(DimFilesystem, "mount:"+mountDst(m), "", mode, OpMoveLoosen)
 		}
 	}
-	for _, o := range bs.Overlays {
-		if !slices.Contains(as.Overlays, o) {
+	for _, o := range bs.spec.Overlays {
+		if !slices.Contains(as.spec.Overlays, o) {
 			add(DimFilesystem, "overlay:"+o.Dst, "", o.Lower, OpMoveLoosen)
 		}
 	}
-	for _, n := range bs.Named {
-		if !slices.Contains(as.Named, n) {
+	for _, n := range bs.spec.Named {
+		if !slices.Contains(as.spec.Named, n) {
 			add(DimFilesystem, "named:"+n, "", "mounted", OpMoveLoosen)
 		}
 	}
-	for _, p := range as.Hide {
-		if !slices.Contains(bs.Hide, p) {
+	for _, p := range as.spec.Hide {
+		if !slices.Contains(bs.spec.Hide, p) {
 			add(DimFilesystem, "hide:"+p, "hidden", "visible", OpMoveLoosen)
 		}
 	}
 
 	// GPUs.
-	for _, g := range bg {
-		if !slices.ContainsFunc(ag, func(x GPUHold) bool { return x.UUID == g.UUID }) {
+	for _, g := range bs.gpus {
+		if !slices.ContainsFunc(as.gpus, func(x GPUHold) bool { return x.UUID == g.UUID }) {
 			add(DimGPUs, "gpu:"+g.UUID, "", "held", OpMoveLoosen)
 		}
 	}
-	if bs.GPUProfiling && !as.GPUProfiling {
+	if bs.spec.GPUProfiling && !as.spec.GPUProfiling {
 		add(DimGPUs, itemGPUProfiling, "off", "on", OpMoveLoosen)
 	}
 
 	// Limits: a field above A's current value (an unset one is unlimited).
 	var lc []limitChange
-	af, bf := limitFields(a.curLimits()), limitFields(b.curLimits())
+	af, bf := limitFields(as.limits), limitFields(bs.limits)
 	for i := range af {
 		if limitOrder(bf[i].name, bf[i].v) > limitOrder(af[i].name, af[i].v) {
 			lc = append(lc, limitChange{field: af[i].name, from: af[i].v, to: bf[i].v, raise: true})
@@ -794,17 +966,11 @@ func (h *LocalHost) moveLoosenings(ctx context.Context, a, b *localBox) ([]MoveL
 
 	// System calls: the filter dropped, put in observe, or a call allowed
 	// that A's denied.
-	if ah := a.sys.Load(); ah != nil {
-		ah.mu.Lock()
-		ap := ah.policy
-		ah.mu.Unlock()
-		bh := b.sys.Load()
-		if bh == nil {
+	if ap := as.sys; ap != nil {
+		if bs.sys == nil {
 			add(DimSyscalls, "filter", ap.Label(), "none", OpSyscallsLoosen)
 		} else {
-			bh.mu.Lock()
-			bp := bh.policy
-			bh.mu.Unlock()
+			bp := *bs.sys
 			if ap.mode() == SysEnforce && bp.mode() != SysEnforce {
 				add(DimSyscalls, "mode", string(SysEnforce), string(bp.mode()), OpSyscallsLoosen)
 			}
@@ -812,7 +978,7 @@ func (h *LocalHost) moveLoosenings(ctx context.Context, a, b *localBox) ([]MoveL
 			if err != nil {
 				return nil, nil, err
 			}
-			delta, err := syscallDelta(ap, br, false)
+			delta, err := syscallDelta(*ap, br, false)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -834,15 +1000,7 @@ func (h *LocalHost) moveLoosenings(ctx context.Context, a, b *localBox) ([]MoveL
 	// The profile (§20's diff): an item A's profile denies that B's
 	// allows, or B has no profile to deny it. Syscalls are judged above,
 	// on the filters themselves.
-	pa, err := a.profileOf(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	if pa != nil {
-		pb, err := b.profileOf(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
+	if pa, pb := as.prof, bs.prof; pa != nil {
 		if pb == nil {
 			add("profile", pa.st.stamp.Name, pa.st.stamp.Name+"@"+pa.st.stamp.Revision, "none", OpMoveLoosen)
 		}
@@ -893,7 +1051,7 @@ const moveLabelPrefix = "move."
 
 // authorizeMove asks the Authorizer about each op ls loosens, once per op,
 // for anyone but the host's owner (Sideways: refused without a grant).
-func (h *LocalHost) authorizeMove(ctx context.Context, a, b *localBox, ls []MoveLoosening, lc []limitChange) error {
+func (h *LocalHost) authorizeMove(ctx context.Context, a *localBox, bID string, bProvided *Provided, ls []MoveLoosening, lc []limitChange) error {
 	who := IdentityFrom(ctx)
 	if who.Owner || len(ls) == 0 {
 		return nil
@@ -924,13 +1082,13 @@ func (h *LocalHost) authorizeMove(ctx context.Context, a, b *localBox, ls []Move
 				delete(labels, k) // the acquirer's words, never the move's
 			}
 		}
-		labels[moveLabelPrefix+"from"], labels[moveLabelPrefix+"to"] = a.id, b.id
+		labels[moveLabelPrefix+"from"], labels[moveLabelPrefix+"to"] = a.id, bID
 		for _, l := range byOp[op] {
 			labels[moveLabelPrefix+l.Dimension+"."+l.Item] = "loosen"
 		}
 		if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: op,
-			Box: a.id, Target: b.id, Owner: a.owner, Sideways: true, TargetLabels: labels, TargetProvided: b.provided()}); err != nil {
-			return fmt.Errorf("isolation: move %s to %s loosens it (%s): %w", a.id, b.id, describeLoosenings(byOp[op]), err)
+			Box: a.id, Target: bID, Owner: a.owner, Sideways: true, TargetLabels: labels, TargetProvided: bProvided}); err != nil {
+			return fmt.Errorf("isolation: move %s to %s loosens it (%s): %w: %w", a.id, bID, describeLoosenings(byOp[op]), errMoveLoosening, err)
 		}
 	}
 	return nil
