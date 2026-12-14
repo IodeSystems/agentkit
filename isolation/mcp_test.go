@@ -25,6 +25,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/iodesystems/agentkit/mcpmgr"
 )
 
 // corpMCP is the corporate MCP server: Bearer auth, a session, and tools
@@ -156,9 +158,12 @@ type corpAuth struct {
 	next    string // what Reauth installs
 	headers int
 	reauths int
-	last    Challenge
+	last    mcpmgr.Challenge
 	block   chan struct{} // non-nil: Reauth waits for it
 }
+
+// mcp is a as the host's MCPAuth.
+func (a *corpAuth) mcp() mcpmgr.MCPAuth { return mcpmgr.MCPAuth{Headers: a.Headers, Reauth: a.Reauth} }
 
 func (a *corpAuth) Headers(_ context.Context, server string) (http.Header, error) {
 	a.mu.Lock()
@@ -167,7 +172,7 @@ func (a *corpAuth) Headers(_ context.Context, server string) (http.Header, error
 	return http.Header{"Authorization": {"Bearer " + a.tok}}, nil
 }
 
-func (a *corpAuth) Reauth(ctx context.Context, server string, ch Challenge) error {
+func (a *corpAuth) Reauth(ctx context.Context, server string, ch mcpmgr.Challenge) error {
 	a.mu.Lock()
 	a.reauths++
 	a.last = ch
@@ -310,7 +315,7 @@ func newCorpHost(t *testing.T, serverTok string, auth *corpAuth, az Authorizer) 
 	f, ts := newCorpMCP(t, serverTok)
 	cfg := LocalHostConfig{Authorizer: az, Root: LocalConfig{MCP: []MCPServer{{Name: "corp", URL: ts.URL, Transport: MCPHTTP}}}}
 	if auth != nil {
-		cfg.MCPAuth = auth
+		cfg.MCPAuth = auth.mcp()
 	}
 	h, err := NewLocalHost(cfg)
 	if err != nil {
@@ -725,10 +730,10 @@ func TestAnUnreachableHostIsHostUnavailable(t *testing.T) {
 
 			c.l.unreachable.Store(true)
 			c.l.drop()
-			var hu *HostUnavailableError
+			var hu *mcpmgr.HostUnavailableError
 			select {
 			case err := <-m.err:
-				if !errors.As(err, &hu) || hu.Host != "laptop" || !errors.Is(err, ErrHostUnavailable) {
+				if !errors.As(err, &hu) || hu.Host != "laptop" || !errors.Is(err, mcpmgr.ErrHostUnavailable) {
 					t.Fatalf("the in-flight call's stream ended with %v", err)
 				}
 			case <-time.After(10 * time.Second):

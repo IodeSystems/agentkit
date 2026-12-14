@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/iodesystems/agentkit/isolation"
+	"github.com/iodesystems/agentkit/mcpmgr"
 )
 
 func (m *Manager) memberTimeout() time.Duration {
@@ -56,7 +57,7 @@ func (m *Manager) each(ctx context.Context, ms []*member, f func(ctx context.Con
 			defer cancel()
 			errs[i] = f(c, i, mb)
 			if errs[i] != nil && c.Err() != nil && ctx.Err() == nil {
-				errs[i] = fmt.Errorf("fleet: member %s did not answer within %s: %w", mb.id, m.memberTimeout(), isolation.ErrHostUnavailable)
+				errs[i] = fmt.Errorf("fleet: member %s did not answer within %s: %w", mb.id, m.memberTimeout(), mcpmgr.ErrHostUnavailable)
 			}
 		}()
 	}

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/iodesystems/agentkit/isolation"
+	"github.com/iodesystems/agentkit/mcpmgr"
 	"github.com/iodesystems/agentkit/securelink"
 )
 
@@ -207,7 +208,7 @@ func TestATransportDropResumesUnderTheLinkWithoutADrop(t *testing.T) {
 }
 
 // A session that drops while an exec runs fails the exec (it does not
-// hang) with a *isolation.HostUnavailableError (a caller tells a lost
+// hang) with a *mcpmgr.HostUnavailableError (a caller tells a lost
 // host from the command's own failure by type, not by text), and the
 // member's box lives on (its orphan timer is off): the member enrolls
 // again and the same box is opened and execs.
@@ -231,9 +232,9 @@ func TestADropMidExecFailsTheExecAndTheBoxComesBack(t *testing.T) {
 	}()
 	_, from := f.ev.last()
 	tm.dropSession()
-	var hu *isolation.HostUnavailableError
+	var hu *mcpmgr.HostUnavailableError
 	if err := recv(t, done, "end of the exec"); !errors.As(err, &hu) {
-		t.Errorf("an exec whose link dropped: %v (%T), want a *isolation.HostUnavailableError", err, err)
+		t.Errorf("an exec whose link dropped: %v (%T), want a *mcpmgr.HostUnavailableError", err, err)
 	} else if hu.Host == "" {
 		t.Error("the HostUnavailableError names no host")
 	}

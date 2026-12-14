@@ -51,6 +51,7 @@ import (
 	"time"
 
 	"github.com/iodesystems/agentkit/isolation"
+	"github.com/iodesystems/agentkit/mcpmgr"
 )
 
 // refusal is why one member cannot take a Spec. hard: no machine of that
@@ -880,7 +881,7 @@ func (m *Manager) Release(ctx context.Context, id string, opts isolation.Release
 		// The member keeps the box, per its orphan timer, and reports its
 		// end when it is back.
 		member, _, _ := splitID(id)
-		return isolation.CleanupReport{}, &isolation.HostUnavailableError{Host: member, Err: isolation.ErrClosed}
+		return isolation.CleanupReport{}, &mcpmgr.HostUnavailableError{Host: member, Err: isolation.ErrClosed}
 	}
 	m.mu.Lock()
 	pb.releasing++

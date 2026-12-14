@@ -40,6 +40,8 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+
+	"github.com/iodesystems/agentkit/mcpmgr"
 )
 
 type rpcErrorDetail struct {
@@ -79,7 +81,7 @@ var errKinds = []struct {
 	// The typed errors' own sentinels, for when they are wrapped in
 	// something untyped (a wrapper's %w of ErrUnavailable).
 	{"unavailable_any", ErrUnavailable}, {"at_capacity_any", ErrAtCapacity},
-	{"bootstrap_any", ErrBootstrap}, {"host_unavailable_any", ErrHostUnavailable},
+	{"bootstrap_any", ErrBootstrap}, {"host_unavailable_any", mcpmgr.ErrHostUnavailable},
 	{"frame_limit", ErrFrameLimit}, {"identity_namespace", ErrIdentityNamespace},
 }
 
@@ -138,7 +140,7 @@ var wireTypes = []wireType{
 	typedErr[RefusedChangesError]("refused_changes", ErrDenied, nil),
 	typedErr[HostPolicyError]("host_policy", ErrDenied, func(e *HostPolicyError) *error { return &e.Err }),
 	typedErr[GPUBusyError]("gpu_busy", ErrBusy, nil),
-	typedErr[HostUnavailableError]("host_unavailable", ErrHostUnavailable, func(e *HostUnavailableError) *error { return &e.Err }),
+	typedErr[mcpmgr.HostUnavailableError]("host_unavailable", mcpmgr.ErrHostUnavailable, func(e *mcpmgr.HostUnavailableError) *error { return &e.Err }),
 }
 
 // findTyped is the outermost error in err's tree that is a wireType, as

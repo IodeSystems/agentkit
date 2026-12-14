@@ -1589,27 +1589,25 @@ type MCPServer struct {
 // For "http", MCP(name) returns MCPConn{Stdio: …}: the SAME shape as a stdio server, newline-framed JSON-RPC,
 // server→client notifications and requests included. The engine side never sees HTTP, headers or tokens.
 
-type LocalHostConfig struct{ ...; MCPAuth MCPAuth } // NEW
-type MCPAuth interface {
-	// Headers is called before every HTTP request to server (cache, return fast).
-	Headers(ctx context.Context, server string) (http.Header, error)
-	// Reauth obtains new credentials after a challenge (may be interactive: a passkey). Bounded by ctx; the
-	// library never opens a browser.
-	Reauth(ctx context.Context, server string, ch Challenge) error
-}
-type Challenge struct {
-	Status           int    // 401 or 403
-	WWWAuthenticate  string // as sent
-	ResourceMetadata string // RFC 9728 URL from the challenge (mcpauth.BearerChallenge), "" if none
-}
+// One model with mcpmgr's host-routed servers (aw4's MCPConfig.Host), unified before the RC
+// (Carl, 2026-12-14): the auth, the challenge, the notice, the gate and the unavailable error are mcpmgr's.
+type LocalHostConfig struct{ ...; MCPAuth mcpmgr.MCPAuth } // NEW
+// mcpmgr.MCPAuth is a struct of two optional funcs (zero: no headers, a challenge is the server's error):
+//   Headers func(ctx, server string) (http.Header, error)          // before every HTTP request (cache, return fast)
+//   Reauth  func(ctx, server string, ch mcpmgr.Challenge) error   // after a challenge; may be interactive; bounded by ctx
+// mcpmgr.Challenge{Status int /* 401 or 403 */, WWWAuthenticate, ResourceMetadata string} (mcpmgr.NewChallenge)
 
-var ErrHostUnavailable = errors.New("isolation: host unavailable") // NEW
-type HostUnavailableError struct{ Host string; Err error }       // NEW; Is(ErrHostUnavailable)
+// mcpmgr.ErrHostUnavailable / *mcpmgr.HostUnavailableError{Server, Host string; Err error}: Server "" for a box,
+// an exec or the link; isolation's own sentinel and type are deleted.
 type RemoteHostOptions struct{ ...; Name string }                 // NEW: the Host in HostUnavailableError
 
 // Event gains the notice (written into the ROOT box's record, Scope.Events):
-type Event struct{ ...; MCPAuth *MCPAuthNotice `json:"mcp_auth,omitempty"` } // NEW
-type MCPAuthNotice struct{ Server, URL, Host string }                    // Kind "mcp.auth-needed" | "mcp.auth-done"
+type Event struct{ ...; MCPAuth *mcpmgr.AuthNotice `json:"mcp_auth,omitempty"` } // NEW
+// mcpmgr.AuthNotice{Server, Host, URL (no query/userinfo), Status, Outcome}: Kind mcpmgr.MethodMCPAuthNeeded |
+// MethodMCPAuthDone, published by mcpmgr.RunReauth, the same notice an engine's Manager publishes.
+
+// isolation.MCPRoute(h MCPOpener) mcpmgr.Host: a host's servers as host-routed servers of an engine's Manager
+// (MCP(cfg.Name) over mcpmgr.NewStreamConn).
 ```
 
 ```go
@@ -1619,7 +1617,8 @@ type HTTPRelayConfig struct {
 	Headers func(ctx context.Context) (http.Header, error) // per request; generalizes Authorization
 	// OnChallenge runs on a 401, or a 403 carrying a WWW-Authenticate challenge (MCP's insufficient_scope);
 	// nil = no refresh.
-	OnChallenge func(ctx context.Context, status int, wwwAuthenticate string) error
+	OnChallenge func(ctx context.Context, ch Challenge) error
+	Gate        *AuthGate // shared: one Reauth per server across relays
 }
 // HTTPRelay is a Streamable HTTP session as a message stream: Write one JSON-RPC message per line, Read
 // responses, notifications and server requests (from POST SSE streams and the GET stream), one per line.
@@ -1646,7 +1645,7 @@ Rules:
 - While Reauth waits, the host writes `mcp.auth-needed {server, url, host}` into the root box's record, so a
   remote client following `Events` sees it, then `mcp.auth-done` (with the outcome) when Reauth returns. Both
   go ONLY into the root box's record of the host that owns the server, never into the requesting box's.
-- Unreachable host: `MCP(name)` and every in-flight relayed call return `*HostUnavailableError{Host}`
+- Unreachable host: `MCP(name)` and every in-flight relayed call return `*mcpmgr.HostUnavailableError{Host}`
   (`RemoteHostOptions.Name`). There is no fallback, and never a direct connection from the engine side.
 - Default: no MCPAuth means no Headers and no Reauth; a challenge then returns mcpmgr's `*UnauthorizedError`.
 - Test, against a fake HTTP MCP server reachable only from the host side (it counts dials and Reauth calls):

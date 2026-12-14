@@ -12,6 +12,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"github.com/iodesystems/agentkit/mcpmgr"
 )
 
 // IdentityKind says which transport established an Identity: code branches
@@ -398,7 +400,7 @@ type Event struct {
 	// Deadline is a box.preempted's: when the member's machine goes away.
 	Deadline time.Time `json:"deadline,omitzero"`
 	// MCPAuth is an mcp.auth-needed or mcp.auth-done's subject.
-	MCPAuth *MCPAuthNotice `json:"mcp_auth,omitempty"`
+	MCPAuth *mcpmgr.AuthNotice `json:"mcp_auth,omitempty"`
 	// Resource is a resource.* event's subject (resource.go): which
 	// resource, its usage, its place in a queue, an expiry. Never a secret.
 	Resource *ResourceNotice `json:"resource,omitempty"`

@@ -15,7 +15,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync/atomic"
 )
 
 // ErrUnauthorized is what errors.Is matches for an *UnauthorizedError: the
@@ -24,8 +23,8 @@ import (
 var ErrUnauthorized = errors.New("mcp: unauthorized")
 
 // UnauthorizedError is a 401 that survived the refresh-and-retry, or, on the
-// HTTP relay only (relay.go), a 403 that carried a challenge (MCP's
-// insufficient_scope). WWWAuthenticate is the challenge as the server sent
+// HTTP relay (relay.go) and from a HostConn (host.go), a 403 that carried a
+// challenge (MCP's insufficient_scope: see isChallenge). WWWAuthenticate is the challenge as the server sent
 // it; an MCP server puts resource_metadata in it (RFC 9728), which is where
 // OAuth discovery starts — see mcpauth.ParseWWWAuthenticate.
 type UnauthorizedError struct {
@@ -53,6 +52,20 @@ func (e *UnauthorizedError) Error() string {
 		shown = serverOrigin(e.URL)
 	}
 	return fmt.Sprintf("mcp: HTTP %d from %s — the server refused the credentials: %s", e.status(), shown, e.Body)
+}
+
+// isChallenge is the one rule for "this refusal asks for credentials": a
+// 401, or a 403 that carries a WWW-Authenticate challenge. The second is
+// MCP's insufficient_scope (step-up): the credential is valid and too narrow,
+// and the cure is the same re-authorization, asked for a wider scope, so it
+// runs the same refresh (Challenge.Status says which) and publishes the same
+// mcp.auth-needed (AuthNotice.Status). A bare 403 is a refusal, not a
+// challenge: no refresh, no notice, the error as it came. The relay reads it
+// off the response, a host-routed server off the *UnauthorizedError its
+// HostConn reported; the local HTTP client (MCPConfig.OnUnauthorized)
+// refreshes on 401 only.
+func isChallenge(status int, wwwAuthenticate string) bool {
+	return status == 401 || (status == 403 && wwwAuthenticate != "")
 }
 
 func (e *UnauthorizedError) Is(target error) bool { return target == ErrUnauthorized }
@@ -111,49 +124,4 @@ func (a *authHooks) refresh(ctx context.Context, sent, wwwAuthenticate string) e
 		}
 	}
 	return a.OnUnauthorized(ctx, wwwAuthenticate)
-}
-
-// ChallengeGate makes the HTTP relay's concurrent challenges run ONE
-// refresh. The relay's headers are a whole http.Header from a host hook,
-// not one Authorization value, so "someone already refreshed" cannot be
-// read off the value the way authHooks.refresh does; a generation counter
-// says it instead. A request remembers the generation it was built in; when
-// it is challenged and the generation has moved, a refresh ran since it was
-// sent, and it shares that refresh's outcome instead of running another
-// (which may be a person's passkey prompt). Each relay has its own unless
-// HTTPRelayConfig.Gate shares one: several relays to one server with one
-// credential (several sessions on one host) then share their refreshes too.
-type ChallengeGate struct {
-	// gate is a one-slot semaphore, not a mutex, so a caller waiting
-	// behind an interactive refresh can give up on its own ctx.
-	gate    chan struct{}
-	gen     atomic.Uint64
-	lastErr error // the last refresh's outcome, under gate
-}
-
-// NewChallengeGate is a gate no refresh has run through.
-func NewChallengeGate() *ChallengeGate { return &ChallengeGate{gate: make(chan struct{}, 1)} }
-
-func (g *ChallengeGate) generation() uint64 { return g.gen.Load() }
-
-// refresh runs fn unless a refresh already ran since generation sent.
-func (g *ChallengeGate) refresh(ctx context.Context, sent uint64, fn func(context.Context) error) error {
-	select {
-	case g.gate <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	defer func() { <-g.gate }()
-	if g.gen.Load() != sent {
-		return g.lastErr
-	}
-	err := fn(ctx)
-	if err != nil && ctx.Err() != nil {
-		// This caller gave up: not an outcome to hand the others, who
-		// run the refresh themselves.
-		return err
-	}
-	g.lastErr = err
-	g.gen.Add(1)
-	return err
 }

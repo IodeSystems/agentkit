@@ -106,7 +106,7 @@ type laptopHost struct {
 
 func (h *laptopHost) Reach(_ context.Context, cfg mcpmgr.MCPConfig) (mcpmgr.HostConn, error) {
 	h.url = cfg.URL
-	return &laptopConn{host: h}, nil
+	return &laptopConn{host: h, server: cfg.Name}, nil
 }
 
 // auth is the hook registered for this host, resolved now.
@@ -115,7 +115,10 @@ func (h *laptopHost) auth() mcpmgr.MCPAuth {
 	return a
 }
 
-type laptopConn struct{ host *laptopHost }
+type laptopConn struct {
+	host   *laptopHost
+	server string
+}
 
 func (c *laptopConn) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	body, err := json.Marshal(map[string]any{
@@ -130,7 +133,7 @@ func (c *laptopConn) Call(ctx context.Context, method string, params any) (json.
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if hdr := c.host.auth().Headers; hdr != nil {
-		h, err := hdr(ctx)
+		h, err := hdr(ctx, c.server)
 		if err != nil {
 			return nil, err
 		}
@@ -218,13 +221,13 @@ func TestOwningHostProducesHeadersAndNoTokenCrossesToTheEngine(t *testing.T) {
 
 	var headersMade atomic.Int64
 	auth := mcpmgr.MCPAuth{
-		Headers: func(context.Context) (http.Header, error) {
+		Headers: func(context.Context, string) (http.Header, error) {
 			headersMade.Add(1)
 			h := http.Header{}
 			h.Set("Authorization", "Bearer "+freshToken)
 			return h, nil
 		},
-		Reauth: func(context.Context, string) error { return nil },
+		Reauth: func(context.Context, string, mcpmgr.Challenge) error { return nil },
 	}
 
 	var mu sync.Mutex
@@ -295,7 +298,7 @@ func Test401RunsReauthAndPublishesMCPAuthNeededNamingServerAndHost(t *testing.T)
 	var challenges []string
 	reauthed := false
 	auth := mcpmgr.MCPAuth{
-		Headers: func(context.Context) (http.Header, error) {
+		Headers: func(context.Context, string) (http.Header, error) {
 			mu.Lock()
 			tok := staleToken
 			if reauthed {
@@ -306,7 +309,8 @@ func Test401RunsReauthAndPublishesMCPAuthNeededNamingServerAndHost(t *testing.T)
 			h.Set("Authorization", "Bearer "+tok)
 			return h, nil
 		},
-		Reauth: func(_ context.Context, wwwAuthenticate string) error {
+		Reauth: func(_ context.Context, _ string, ch mcpmgr.Challenge) error {
+			wwwAuthenticate := ch.WWWAuthenticate
 			mu.Lock()
 			challenges = append(challenges, wwwAuthenticate)
 			reauthed = true
@@ -396,7 +400,7 @@ func TestConcurrent401sPublishOneNoticeAndRunReauthOnce(t *testing.T) {
 	// the test expires it before the N calls, and Reauth restores it.
 	var expired atomic.Bool
 	auth := mcpmgr.MCPAuth{
-		Headers: func(context.Context) (http.Header, error) {
+		Headers: func(context.Context, string) (http.Header, error) {
 			tok := freshToken
 			if expired.Load() {
 				tok = staleToken
@@ -405,7 +409,8 @@ func TestConcurrent401sPublishOneNoticeAndRunReauthOnce(t *testing.T) {
 			h.Set("Authorization", "Bearer "+tok)
 			return h, nil
 		},
-		Reauth: func(_ context.Context, www string) error {
+		Reauth: func(_ context.Context, _ string, ch mcpmgr.Challenge) error {
+			www := ch.WWWAuthenticate
 			mu.Lock()
 			challenges = append(challenges, www)
 			mu.Unlock()
@@ -488,7 +493,7 @@ func TestASecond401IsTheErrorNotASecondNotice(t *testing.T) {
 	// well. This is the case the one-retry rule exists for.
 	var expired atomic.Bool
 	auth := mcpmgr.MCPAuth{
-		Headers: func(context.Context) (http.Header, error) {
+		Headers: func(context.Context, string) (http.Header, error) {
 			tok := freshToken
 			if expired.Load() {
 				tok = staleToken
@@ -497,7 +502,8 @@ func TestASecond401IsTheErrorNotASecondNotice(t *testing.T) {
 			h.Set("Authorization", "Bearer "+tok)
 			return h, nil
 		},
-		Reauth: func(_ context.Context, www string) error {
+		Reauth: func(_ context.Context, _ string, ch mcpmgr.Challenge) error {
+			www := ch.WWWAuthenticate
 			mu.Lock()
 			challenges = append(challenges, www)
 			mu.Unlock()
@@ -618,15 +624,15 @@ func TestRegisterMCPAuthResolvesThroughTheRegistry(t *testing.T) {
 		t.Error("MCPAuthFor found a hook for a host that never registered one")
 	}
 
-	refuse := func(why string) func(context.Context, string) error {
-		return func(context.Context, string) error { return errors.New(why) }
+	refuse := func(why string) func(context.Context, string, mcpmgr.Challenge) error {
+		return func(context.Context, string, mcpmgr.Challenge) error { return errors.New(why) }
 	}
 	m.RegisterMCPAuth("laptop", mcpmgr.MCPAuth{Reauth: refuse("first pairing")})
 	a, ok := m.MCPAuthFor("laptop")
 	if !ok {
 		t.Fatal("MCPAuthFor found nothing for a host that registered a hook")
 	}
-	if err := a.Reauth(context.Background(), "challenge"); err == nil || err.Error() != "first pairing" {
+	if err := a.Reauth(context.Background(), "corp-wiki", mcpmgr.Challenge{Status: 401, WWWAuthenticate: "challenge"}); err == nil || err.Error() != "first pairing" {
 		t.Errorf("the resolved hook's Reauth returned %v, want the first registration's", err)
 	}
 
@@ -636,7 +642,7 @@ func TestRegisterMCPAuthResolvesThroughTheRegistry(t *testing.T) {
 	if !ok {
 		t.Fatal("MCPAuthFor found nothing after re-registering")
 	}
-	if err := a.Reauth(context.Background(), "challenge"); err == nil || err.Error() != "second pairing" {
+	if err := a.Reauth(context.Background(), "corp-wiki", mcpmgr.Challenge{Status: 401, WWWAuthenticate: "challenge"}); err == nil || err.Error() != "second pairing" {
 		t.Errorf("the resolved hook's Reauth returned %v, want the replacement's", err)
 	}
 
@@ -693,7 +699,7 @@ func TestReentrantReauthDoesNotWaitOnItsOwnGate(t *testing.T) {
 	// Registered before the servers start: discovery is a request too, and the
 	// host resolves its hook from the manager per request.
 	m.RegisterMCPAuth("laptop", mcpmgr.MCPAuth{
-		Headers: func(context.Context) (http.Header, error) {
+		Headers: func(context.Context, string) (http.Header, error) {
 			tok := freshToken
 			if expired.Load() {
 				tok = staleToken
@@ -702,7 +708,7 @@ func TestReentrantReauthDoesNotWaitOnItsOwnGate(t *testing.T) {
 			h.Set("Authorization", "Bearer "+tok)
 			return h, nil
 		},
-		Reauth: func(ctx context.Context, _ string) error {
+		Reauth: func(ctx context.Context, _ string, _ mcpmgr.Challenge) error {
 			reauths.Add(1)
 			// Call home for a server of the same host, on the ctx handed over,
 			// while the credential is still the stale one: the nested call must
@@ -807,7 +813,7 @@ func TestOneRefreshGateIsKeyedPerOwningHost(t *testing.T) {
 		laptopGated   atomic.Bool
 	)
 	m.RegisterMCPAuth("laptop", mcpmgr.MCPAuth{
-		Headers: func(context.Context) (http.Header, error) {
+		Headers: func(context.Context, string) (http.Header, error) {
 			tok := freshToken
 			if laptopExpired.Load() {
 				tok = staleToken
@@ -816,7 +822,7 @@ func TestOneRefreshGateIsKeyedPerOwningHost(t *testing.T) {
 			h.Set("Authorization", "Bearer "+tok)
 			return h, nil
 		},
-		Reauth: func(context.Context, string) error {
+		Reauth: func(context.Context, string, mcpmgr.Challenge) error {
 			laptopReauths.Add(1)
 			// Say that this host's slot is now held, so the other host's call is
 			// made while it is: the premise of the test is that ordering, not a
@@ -834,7 +840,7 @@ func TestOneRefreshGateIsKeyedPerOwningHost(t *testing.T) {
 		},
 	})
 	m.RegisterMCPAuth("desktop", mcpmgr.MCPAuth{
-		Headers: func(context.Context) (http.Header, error) {
+		Headers: func(context.Context, string) (http.Header, error) {
 			tok := freshToken
 			if deskExpired.Load() {
 				tok = staleToken
@@ -843,7 +849,7 @@ func TestOneRefreshGateIsKeyedPerOwningHost(t *testing.T) {
 			h.Set("Authorization", "Bearer "+tok)
 			return h, nil
 		},
-		Reauth: func(context.Context, string) error {
+		Reauth: func(context.Context, string, mcpmgr.Challenge) error {
 			deskReauths.Add(1)
 			deskOnce.Do(func() { close(deskServed) })
 			deskExpired.Store(false)
@@ -950,8 +956,8 @@ func TestReauthCallingHomeForAnotherHostIsNotTreatedAsAReEntry(t *testing.T) {
 		notesMu.Unlock()
 	})
 
-	headersFor := func(expired *atomic.Bool) func(context.Context) (http.Header, error) {
-		return func(context.Context) (http.Header, error) {
+	headersFor := func(expired *atomic.Bool) func(context.Context, string) (http.Header, error) {
+		return func(context.Context, string) (http.Header, error) {
 			tok := freshToken
 			if expired.Load() {
 				tok = staleToken
@@ -971,7 +977,7 @@ func TestReauthCallingHomeForAnotherHostIsNotTreatedAsAReEntry(t *testing.T) {
 	)
 	m.RegisterMCPAuth("laptop", mcpmgr.MCPAuth{
 		Headers: headersFor(&laptopExpired),
-		Reauth: func(ctx context.Context, _ string) error {
+		Reauth: func(ctx context.Context, _ string, _ mcpmgr.Challenge) error {
 			laptopReauths.Add(1)
 			// Home for a server of another host, on the ctx handed over: the
 			// credential it needs is fixed by THAT host, not by this episode.
@@ -990,7 +996,7 @@ func TestReauthCallingHomeForAnotherHostIsNotTreatedAsAReEntry(t *testing.T) {
 	})
 	m.RegisterMCPAuth("desktop", mcpmgr.MCPAuth{
 		Headers: headersFor(&deskExpired),
-		Reauth: func(context.Context, string) error {
+		Reauth: func(context.Context, string, mcpmgr.Challenge) error {
 			deskReauths.Add(1)
 			deskExpired.Store(false)
 			return nil

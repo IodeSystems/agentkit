@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/iodesystems/agentkit/mcpmgr"
 )
 
 // errHost is a Host whose Acquire and Resolve fail with err.
@@ -23,7 +25,7 @@ func (h errHost) Resolve(context.Context, Spec) (Resolution, error) { return Res
 
 // sentinels is every sentinel a test asks errors.Is about.
 var sentinels = []error{ErrDenied, ErrUnavailable, ErrAtCapacity, ErrBusy, ErrBootstrap, ErrNotFound,
-	ErrGone, ErrDraining, ErrHostUnavailable, ErrDirty}
+	ErrGone, ErrDraining, mcpmgr.ErrHostUnavailable, ErrDirty}
 
 // Each typed error a Host returns came over the link as its bare sentinel
 // (a *ProfileRefusedError as ErrDenied, its records lost), or not at all
@@ -51,7 +53,7 @@ func TestTypedHostErrorsKeepTheirTypeAndFieldsOverTheLink(t *testing.T) {
 		"bootstrap":              &BootstrapError{Kind: KindBwrap, Exit: 2, Reason: "r"},
 		"host_policy":            &HostPolicyError{Rule: "Filter", Reason: "no", Err: fmt.Errorf("f: %w", ErrBusy)},
 		"gpu_busy":               &GPUBusyError{UUID: "GPU-1", Holders: []GPUHolder{{Box: "b", Exclusive: true}}, Pids: []int{7}},
-		"host_unavailable":       &HostUnavailableError{Host: "h", Err: ErrClosed},
+		"host_unavailable":       &mcpmgr.HostUnavailableError{Host: "h", Err: ErrClosed},
 		"wrapped":                fmt.Errorf("acquire: %w", &ProfileRefusedError{Profile: stamp, Records: recs}),
 		"wrapped_plus":           fmt.Errorf("%w: %w", ErrDraining, &AtCapacityError{Name: "n"}),
 		"sentinels":              fmt.Errorf("%w and %w", ErrDirty, ErrBusy),
@@ -81,7 +83,7 @@ func TestTypedHostErrorsKeepTheirTypeAndFieldsOverTheLink(t *testing.T) {
 			sameAs[BootstrapError](t, want, got)
 			sameAs[HostPolicyError](t, want, got)
 			sameAs[GPUBusyError](t, want, got)
-			sameAs[HostUnavailableError](t, want, got)
+			sameAs[mcpmgr.HostUnavailableError](t, want, got)
 		})
 	}
 	// Resolve's path is the same codec; one check that it is used.

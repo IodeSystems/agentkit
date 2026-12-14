@@ -45,6 +45,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/iodesystems/agentkit/mcpmgr"
 )
 
 // LocalHostConfig is the host agent's configuration.
@@ -131,7 +133,7 @@ type LocalHostConfig struct {
 	// (design §13). It is called here only: no header, token or Reauth
 	// crosses a link. nil: no headers, and a challenge is the server's
 	// *mcpmgr.UnauthorizedError.
-	MCPAuth MCPAuth
+	MCPAuth mcpmgr.MCPAuth
 
 	// ScratchDir is the root of every bwrap and docker box's on-disk
 	// scratch (its /tmp, overlay uppers; scratch.go). "" = os.UserCacheDir()/

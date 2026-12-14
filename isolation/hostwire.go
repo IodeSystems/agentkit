@@ -36,6 +36,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/iodesystems/agentkit/mcpmgr"
 )
 
 // ErrGone is a box that ended without this caller: while its client could
@@ -678,7 +680,7 @@ type RemoteHostOptions struct {
 	// may unpack. An invalid value is an error at NewRemoteHost, before
 	// any dial.
 	Link LinkOptions
-	// Name is the host as errors name it (HostUnavailableError.Host).
+	// Name is the host as errors name it (mcpmgr.HostUnavailableError.Host).
 	Name string
 	// Forward sends each call's caller (IdentityFrom and LinkFrom of its
 	// ctx) in the call's via envelope, and a host.acquire's
@@ -878,7 +880,7 @@ func (rh *RemoteHost) Drain(ctx context.Context) error {
 }
 
 // call is one host.* call on the current link: a link that drops under
-// it is a *HostUnavailableError naming the host (RemoteHostOptions.Name),
+// it is a *mcpmgr.HostUnavailableError naming the host (RemoteHostOptions.Name),
 // on every call path, so a caller tells "the host is unreachable" from
 // "the box or call is closed" the same way an MCP call does.
 func (rh *RemoteHost) call(ctx context.Context, method string, in, out any) error {
@@ -1077,7 +1079,7 @@ func (b *remoteBox) ID() string { return b.id }
 
 // MCP is the box's server over this link, with the host's reach in its
 // errors: when the link to the host is down, opening the server and every
-// read or write on an open one is a *HostUnavailableError naming the host
+// read or write on an open one is a *mcpmgr.HostUnavailableError naming the host
 // (RemoteHostOptions.Name). There is no fallback: the client never
 // connects to the server itself, so a host it cannot reach is a server it
 // cannot use (design §13).
@@ -1103,7 +1105,7 @@ func (b *remoteBox) MCP(ctx context.Context, name string) (MCPConn, error) {
 	return conn, nil
 }
 
-// unavailable is err as a *HostUnavailableError when it is the link to the
+// unavailable is err as a *mcpmgr.HostUnavailableError when it is the link to the
 // host going down (p's own ErrClosed, or p is done), else err. A far end's
 // ErrClosed (a box that closed) arrives as a decoded remote error, not the
 // sentinel itself, so it stays what it is.
@@ -1119,7 +1121,7 @@ func (rh *RemoteHost) unavailable(p *Peer, err error) error {
 	if !down {
 		return err
 	}
-	return &HostUnavailableError{Host: rh.opts.Name, Err: err}
+	return &mcpmgr.HostUnavailableError{Host: rh.opts.Name, Err: err}
 }
 
 // hostStdio is a relayed server's stream whose errors say when the host
@@ -1156,7 +1158,7 @@ func (h *hostStdio) Close() error {
 
 // Exec is the box's exec with the host's reach in its errors: a link that
 // drops under the exec (before it starts, while it runs, or under a
-// Signal) is a *HostUnavailableError naming the host, as every host call
+// Signal) is a *mcpmgr.HostUnavailableError naming the host, as every host call
 // and MCP stream on the link already was, so a caller tells "the host is
 // unreachable" from the command's own end by type (aw4's review, item 4),
 // where it got the bare ErrClosed.
