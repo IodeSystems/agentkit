@@ -435,25 +435,14 @@ func TestAHandoverWaitsForAnUpdateInFlightAndHoldsOffTheNext(t *testing.T) {
 	}
 	lb := h.box(id)
 	l.drop()
-	lb.sysMu.Lock() // an update in flight
-	if err := h.BeginHandover(t.Context()); err != nil {
-		lb.sysMu.Unlock()
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	ho, err := h.Handover(ctx)
-	cancel()
-	lb.sysMu.Unlock()
-	if err == nil {
-		h.Thaw(ho)
-	}
-	if err == nil || !strings.Contains(err.Error(), "in flight") {
-		t.Fatalf("a handover with an update in flight: %v", err)
-	}
+	// First a handover that goes through: the lock is held while the box
+	// is frozen, and given back at the thaw. (This order: the refused one
+	// fails before it freezes anything, and a second handover right after
+	// a thaw may find the restarted watch still on the link.)
 	if err := h.BeginHandover(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	ho, err = h.Handover(t.Context())
+	ho, err := h.Handover(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -480,5 +469,22 @@ func TestAHandoverWaitsForAnUpdateInFlightAndHoldsOffTheNext(t *testing.T) {
 	lb.sysMu.Unlock()
 	if got := canaryIn(t, lb.scope, "uname"); got != strconv.Itoa(linuxEPERM) {
 		t.Fatalf("after the thaw uname returns errno %s", got)
+	}
+	// Then one with an update in flight (the lock held): it waits, and
+	// gives up at its ctx rather than write down a state mid-update.
+	lb.sysMu.Lock()
+	if err := h.BeginHandover(t.Context()); err != nil {
+		lb.sysMu.Unlock()
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	ho, err = h.Handover(ctx)
+	cancel()
+	lb.sysMu.Unlock()
+	if err == nil {
+		h.Thaw(ho)
+	}
+	if err == nil || !strings.Contains(err.Error(), "in flight") {
+		t.Fatalf("a handover with an update in flight: %v", err)
 	}
 }
