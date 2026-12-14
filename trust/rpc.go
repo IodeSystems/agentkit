@@ -71,7 +71,39 @@ func toRPCError(err error) *rpcError {
 			return &rpcError{Code: k.code, Kind: k.kind, Message: err.Error()}
 		}
 	}
-	return &rpcError{Code: 500, Kind: "internal", Message: err.Error()}
+	return &rpcError{Code: 500, Kind: "internal", Message: InternalErrorMessage}
+}
+
+// InternalErrorMessage is what a requester reads for an error that is
+// none of the sentinels (kind "internal"): an embedder's hook failing (its
+// Store, Hosts, Runner, a JSON encoding), whose text may name a database,
+// a path or a host the requester has no business reading. The details go
+// to the Audit (Event action "internal_error", Reason) instead; the
+// owner's own link (an enrolled owner, not NoOwners) still reads them.
+const InternalErrorMessage = "trust: internal error (the details are in trust's audit)"
+
+// internal reports whether err is none of the sentinels: toRPCError's
+// "internal" kind.
+func internal(err error) bool { return toRPCError(err).Kind == "internal" }
+
+// sentinelOf is the first of the link's sentinels err wraps (nil: none).
+func sentinelOf(err error) error {
+	for _, k := range errKinds {
+		if errors.Is(err, k.err) {
+			return k.err
+		}
+	}
+	return nil
+}
+
+// hookFailure is the requester's answer when an embedder's hook failed:
+// msg, wrapping the sentinel the hook's error wraps (so the link's status
+// and errors.Is are kept), and none of the hook's own text.
+func hookFailure(err error, msg string) error {
+	if s := sentinelOf(err); s != nil {
+		return fmt.Errorf("%w: %s (the details are in trust's audit)", s, msg)
+	}
+	return fmt.Errorf("trust: %s (the details are in trust's audit)", msg)
 }
 
 // remoteError is an error from the far end, matching its sentinel.

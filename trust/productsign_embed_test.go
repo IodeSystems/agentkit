@@ -386,13 +386,18 @@ func TestChecksSentinelsPassThroughToTheLinksStatusWithOnlyTheHooksWords(t *test
 			t.Fatalf("%v: on the wire %+v", c.err, e)
 		}
 	}
-	// Any other error is a *Denied as before, with the hook's words only.
+	// Any other error is a *Denied naming the product and nothing of the
+	// hook's words (secreview-4: a key path in a plain error reached the
+	// requester); the words are in the Audit.
 	w, f := signWorld(t)
-	f.checkErr = errors.New("no key for dun")
+	f.checkErr = errors.New("open /etc/trust/products/dun.key: permission denied")
 	_, _, err := w.a.AskSign(t.Context(), HostRequester(w.h), signAsk(), "")
 	var d *Denied
-	if !errors.As(err, &d) || d.Reason != "product dun: no key for dun" {
+	if !errors.As(err, &d) || !strings.HasPrefix(d.Reason, "product dun: ") || strings.Contains(err.Error(), "dun.key") {
 		t.Fatalf("a plain refusal: %v", err)
+	}
+	if !w.audit.has("internal_error", "/etc/trust/products/dun.key") {
+		t.Fatalf("the hook's words are not in the audit: %v", w.audit.actions())
 	}
 	select {
 	case r := <-w.notes:

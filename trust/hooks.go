@@ -59,6 +59,24 @@ type Hooks struct {
 	// (Secrets refuses everything) answers true and still serves claims
 	// over the link.
 	RunSecretsOutOfBand func(ctx context.Context, r Request, name string) bool
+	// MaxPendingEnrolls bounds the pending enroll and replace requests of
+	// every requester together (0: MaxPendingEnrolls, 3; negative: no
+	// cap). A key is free to make, so the cap is global, not per key, and
+	// one pending enrollment holds its name (a second of the same name is
+	// ErrConflict until the first is decided or expires): whoever can
+	// reach the link with AllowEnroll can fill the slots, or squat a name
+	// a real host is about to enroll under, for PendingTTL at a time. That
+	// is denial of service only: an approver sees each one's key
+	// fingerprint (View.Enroll, Explain's ENROLL line) beside the name,
+	// and a squatter's is not the host's. An embedder whose link is open
+	// to many raises it, or answers enrollments with a page that shows
+	// the fingerprint the host itself prints (`trust exec --init`).
+	MaxPendingEnrolls int
+	// MaxGrantTTL caps a profile grant ask's Expiry (AskGrant): the
+	// longest a loosening of a live box may last (0: DefaultMaxGrantTTL,
+	// 24h; negative: no cap). An ask over it is ErrInvalid, before any
+	// person is shown it.
+	MaxGrantTTL time.Duration
 	// Signers holds the product signing keys (productsign.go). Optional:
 	// nil, every sign ask is refused (ErrForbidden), never half-served.
 	// The nested module trust/minisign implements it.
@@ -252,6 +270,15 @@ type Store interface {
 	// pending request, returns nil (check nil: always). The per-requester
 	// and global limits and the merge decision are this check, so two
 	// asks racing cannot both slip under a limit.
+	//
+	// It must refuse with ErrNotFound, storing nothing, when r.ResubmitOf
+	// names a request it does not hold: the counterpart of DeleteMany's
+	// rule (an SQL store's foreign key does both). The Authority checks
+	// the original before CreateIf, but a Sweep between that check and
+	// this call deletes it, and only the store, under its lock, can keep
+	// the new request's resubmit_of from naming a hole. (A store that
+	// does not refuse is caught after the fact: the Authority reads the
+	// original back and re-points a dangling link as OriginalRemoved.)
 	CreateIf(ctx context.Context, r Request, check func(pending []Request) error) error
 	// Get is the request, or ErrNotFound.
 	Get(ctx context.Context, id string) (Request, error)

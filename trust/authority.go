@@ -52,6 +52,9 @@ const (
 	// ALL requesters: a key is free to make, so a per-key count would let
 	// N fresh keys file N requests.
 	MaxPendingEnrolls = 3
+	// DefaultMaxGrantTTL caps a profile grant ask's expiry when
+	// Hooks.MaxGrantTTL is 0.
+	DefaultMaxGrantTTL = 24 * time.Hour
 	// PendingTTL is how long a request waits for a person.
 	PendingTTL = 30 * time.Minute
 	// GrantTTL is how long an approved run's grant is valid (trust's 10m).
@@ -184,6 +187,32 @@ func (a *Authority) maxWaiting(ctx context.Context, who Requester) int {
 // maxWaitingOverall is the limit on waiting requests from everyone: the
 // Policy's, when it is an OverallWaitingLimiter, else
 // DefaultMaxWaitingOverall; noCap for none.
+// maxPendingEnrolls is Hooks.MaxPendingEnrolls: 0 the default, a
+// negative no cap.
+func (a *Authority) maxPendingEnrolls() int {
+	switch n := a.h.MaxPendingEnrolls; {
+	case n == 0:
+		return MaxPendingEnrolls
+	case n < 0:
+		return noCap
+	default:
+		return n
+	}
+}
+
+// maxGrantTTL is Hooks.MaxGrantTTL: 0 the default, a negative no cap (0
+// returned).
+func (a *Authority) maxGrantTTL() time.Duration {
+	switch d := a.h.MaxGrantTTL; {
+	case d == 0:
+		return DefaultMaxGrantTTL
+	case d < 0:
+		return 0
+	default:
+		return d
+	}
+}
+
 func (a *Authority) maxWaitingOverall(ctx context.Context) int {
 	if wl, ok := a.h.Policy.(OverallWaitingLimiter); ok {
 		return limitOr(wl.MaxWaitingOverall(ctx), DefaultMaxWaitingOverall)
@@ -290,6 +319,13 @@ func (a *Authority) audit(ctx context.Context, r Request, action string, d *Deci
 		e.Product, e.Version, e.Prehash = r.Sign.Product, r.Sign.Version, r.Sign.Prehash
 	}
 	_ = a.h.Audit.Record(ctx, e)
+}
+
+// recordInternal audits an error the requester reads only as
+// InternalErrorMessage (or hookFailure's message): what failed, in full,
+// for the person and the embedder.
+func (a *Authority) recordInternal(ctx context.Context, who Requester, what string, err error) {
+	_ = a.h.Audit.Record(ctx, Event{Action: "internal_error", Requester: who, Reason: what + ": " + err.Error(), Time: a.now()})
 }
 
 // ── expiry ──
@@ -509,15 +545,8 @@ func (a *Authority) open(ctx context.Context, who Requester, r Request) (Request
 
 // openMerged is open, and whether r was merged into a waiting request.
 func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (Request, bool, error) {
-	if who.ID == "" || (who.Kind != RequesterHost && who.Kind != RequesterToken) {
-		return r, false, fmt.Errorf("%w: no requester", ErrInvalid)
-	}
-	// A Requester built by hand, not by TokenRequester, is held to the
-	// same set of vias: the page labels the requester with it.
-	if who.Kind == RequesterToken {
-		if err := checkVia(who.Via); err != nil {
-			return r, false, fmt.Errorf("%w: requester via %q: use TokenRequester", ErrInvalid, who.Via)
-		}
+	if err := checkRequester(who); err != nil {
+		return r, false, err
 	}
 	if r.Kind == KindSign && r.Sign == nil {
 		return r, false, fmt.Errorf("%w: a sign request needs its artifact (AskSign)", ErrInvalid)
@@ -557,8 +586,9 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 				d.By = "policy"
 			}
 			if err := a.h.Store.CreateIf(ctx, r, nil); err != nil {
-				return r, false, err
+				return r, false, resubmitGone(r, err)
 			}
+			a.danglingResubmit(ctx, &r)
 			a.audit(ctx, r, "asked", nil)
 			if err := a.decide(ctx, r.ID, d, "standing"); err != nil {
 				return r, false, err
@@ -567,7 +597,7 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 			return got, false, err
 		}
 	}
-	limit, overall, perKind := a.maxWaiting(ctx, who), a.maxWaitingOverall(ctx), a.maxWaitingForKind(ctx, r.Kind)
+	limit, overall, perKind, enrollCap := a.maxWaiting(ctx, who), a.maxWaitingOverall(ctx), a.maxWaitingForKind(ctx, r.Kind), a.maxPendingEnrolls()
 	mineKindLimit := a.maxWaitingFor(ctx, who, r.Kind)
 	for attempt := 0; ; attempt++ {
 		err := a.h.Store.CreateIf(ctx, r, func(pending []Request) error {
@@ -624,7 +654,7 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 			if perKind != noCap && kind >= perKind {
 				return fmt.Errorf("%w: %d %s requests waiting", ErrTooMany, kind, r.Kind)
 			}
-			if r.Enroll != nil && enrolls >= MaxPendingEnrolls {
+			if r.Enroll != nil && enrollCap != noCap && enrolls >= enrollCap {
 				return fmt.Errorf("%w: %d enrollments waiting", ErrTooMany, enrolls)
 			}
 			return nil
@@ -638,10 +668,11 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 			return merged, err == nil, err
 		}
 		if err != nil {
-			return r, false, err
+			return r, false, resubmitGone(r, err)
 		}
 		break
 	}
+	a.danglingResubmit(ctx, &r)
 	a.audit(ctx, r, "asked", nil)
 	if err := a.h.Approver.Notify(ctx, r); err != nil {
 		// Nobody was told: the request must not hold a slot or wait for a
@@ -654,10 +685,46 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 		})
 		a.signal(r.ID)
 		a.audit(ctx, r, "unnotified", &Decision{Reason: err.Error()})
-		return r, false, fmt.Errorf("trust: the approver could not be told: %w", err)
+		// The hook's words are the embedder's (a push service's URL, a
+		// mail relay's answer): audited above, never sent to the requester.
+		return r, false, hookFailure(err, "the approver could not be told")
 	}
 	got, err := a.get(ctx, r.ID)
 	return got, false, err
+}
+
+// resubmitGone is CreateIf's refusal of a refinement whose original the
+// store no longer holds (a Sweep deleted it after open checked it): the
+// requester's ErrInvalid, as if the check had run after the sweep.
+func resubmitGone(r Request, err error) error {
+	if r.ResubmitOf != "" && errors.Is(err, ErrNotFound) {
+		return fmt.Errorf("%w: resubmit_of %s: the original was removed meanwhile: ask afresh", ErrInvalid, r.ResubmitOf)
+	}
+	return err
+}
+
+// danglingResubmit is the fallback for a Store whose CreateIf does not
+// refuse a missing original (Store.CreateIf): r is stored, so if its
+// original is gone now, its link is re-pointed as Sweep re-points one
+// (ResubmitOf "", OriginalRemoved), and the page says "original removed"
+// rather than linking into a hole.
+func (a *Authority) danglingResubmit(ctx context.Context, r *Request) {
+	if r.ResubmitOf == "" {
+		return
+	}
+	if _, err := a.h.Store.Get(ctx, r.ResubmitOf); !errors.Is(err, ErrNotFound) {
+		return
+	}
+	orig := r.ResubmitOf
+	if a.h.Store.Update(ctx, r.ID, func(cur *Request) error {
+		if cur.ResubmitOf != orig {
+			return ErrConflict
+		}
+		cur.ResubmitOf, cur.OriginalRemoved = "", true
+		return nil
+	}) == nil {
+		r.ResubmitOf, r.OriginalRemoved = "", true
+	}
 }
 
 // merge adds who to waiting request id's askers. A sign ask that states
@@ -924,6 +991,9 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 // approved and unclaimed; it becomes claimed, once. A sign request's
 // signature is handed out again (again reports it: audited "reclaimed").
 func (a *Authority) claim(ctx context.Context, who Requester, id string, want Request) (out Request, again bool, err error) {
+	if err := checkRequester(who); err != nil {
+		return out, false, err
+	}
 	err = a.h.Store.Update(ctx, id, func(r *Request) error {
 		if r.Requester.ID != who.ID {
 			return ErrNotFound // not yours: as if absent
@@ -1022,7 +1092,10 @@ func (a *Authority) AskSecret(ctx context.Context, who Requester, q SecretAsk, r
 	}
 	vals, exp, err := a.h.Secrets.Get(ctx, r.Ref, who, r.Ctx.Box)
 	if err != nil {
-		return Secret{}, Pending{}, fmt.Errorf("trust: secret %s: %w", r.Ref, err)
+		// The store's words (a vault path, a backend's error) go to the
+		// Audit; the requester reads which secret, and the sentinel.
+		a.recordInternal(ctx, who, "secret "+r.Ref, err)
+		return Secret{}, Pending{}, hookFailure(err, "secret "+r.Ref+": the secret store could not answer")
 	}
 	return Secret{Values: vals, Expires: exp, Request: r.ID}, Pending{}, nil
 }
@@ -1065,10 +1138,22 @@ func (a *Authority) AskPermit(ctx context.Context, who Requester, q PermitAsk, r
 }
 
 // AskGrant asks for a profile grant for host h (see AskSecret for
-// request).
+// request). Its Expiry is capped by Hooks.MaxGrantTTL (default
+// DefaultMaxGrantTTL, 24h).
+//
+// The signed grant's scope is the box alone (ProfileGrantBody.Box; a
+// layer's Scope "box:<id>"): it names no host. A box id is the scope's
+// whole identity, so a host that reuses another host's box id, or two
+// hosts that share one trust key and mint the same id, would each honour
+// the other's grant. Box ids must be unique across every host that pins
+// this trust key (isolation's are random), and a verifier that knows its
+// host should hold the grant to boxes it made.
 func (a *Authority) AskGrant(ctx context.Context, who Requester, q GrantAsk, request string) (Grant, Pending, error) {
 	if len(q.Diff) == 0 || len(q.Diff) > 64 || q.Expiry <= 0 {
 		return Grant{}, Pending{}, fmt.Errorf("%w: a grant ask needs a diff and an expiry", ErrInvalid)
+	}
+	if m := a.maxGrantTTL(); m > 0 && q.Expiry > m {
+		return Grant{}, Pending{}, fmt.Errorf("%w: a grant's expiry %v: at most %v (Hooks.MaxGrantTTL)", ErrInvalid, q.Expiry, m)
 	}
 	diff := make([]Change, len(q.Diff))
 	for i, c := range q.Diff {
@@ -1143,6 +1228,9 @@ func (a *Authority) Get(ctx context.Context, id string) (Request, error) { retur
 
 // Status is request id as who may see it.
 func (a *Authority) Status(ctx context.Context, who Requester, id string) (Request, error) {
+	if err := checkRequester(who); err != nil {
+		return Request{}, err
+	}
 	r, err := a.get(ctx, id)
 	if err != nil {
 		return r, err
@@ -1266,7 +1354,8 @@ func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string) (RunC
 			}
 			vals, _, err := a.h.Secrets.Get(ctx, name, who, "")
 			if err != nil {
-				return nil, fmt.Errorf("trust: run %s: secret %s: %w", id, name, err)
+				a.recordInternal(ctx, who, "run "+id+": secret "+name, err)
+				return nil, hookFailure(err, "run "+id+": secret "+name+": the secret store could not answer")
 			}
 			v, ok := vals[name]
 			if !ok && len(vals) == 1 {

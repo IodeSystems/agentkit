@@ -31,6 +31,11 @@ type Product struct {
 	// UntrustedComment is the signature file's first line (default
 	// "signature from trust, product NAME").
 	UntrustedComment string
+	// Askers, set, says who may ask for this product's signature (the
+	// requester trust authenticated: a host's key ID, a token's id); nil
+	// is anyone trust lets ask. A refused requester's ask is ErrForbidden
+	// before any person is shown it.
+	Askers func(who trust.Requester) bool
 }
 
 type product struct {
@@ -132,19 +137,36 @@ func (p *product) allows(c string) bool {
 }
 
 // Check is trust.ProductSigners.Check: the product's key ID, if it has a
-// key and its rules allow the comment.
-func (ps *Products) Check(_ context.Context, s trust.SignSpec) (string, error) {
-	p, err := ps.get(s.Product)
+// key, who may ask it (Product.Askers), and its rules allow the comment.
+// Every refusal wraps trust.ErrForbidden or trust.ErrInvalid: its words
+// are written for the requester (they name the product and its comment
+// rules, never a key file), so trust passes them through.
+func (ps *Products) Check(_ context.Context, who trust.Requester, s trust.SignSpec) (string, error) {
+	p, err := ps.check(s)
 	if err != nil {
 		return "", err
 	}
-	if err := checkComment(s.Comment, MaxTrustedComment); err != nil {
-		return "", err
-	}
-	if !p.allows(s.Comment) {
-		return "", fmt.Errorf("the trusted comment %q is not one product %s signs (%q)", s.Comment, s.Product, p.patterns())
+	if p.Askers != nil && !p.Askers(who) {
+		return "", fmt.Errorf("%w: product %s is not signed for %s", trust.ErrForbidden, s.Product, who.Label())
 	}
 	return p.Key.ID.String(), nil
+}
+
+// check is Check less the requester: the product has a key and its rules
+// allow the comment. SignProduct runs it again (trust ran Check, with the
+// requester, just before).
+func (ps *Products) check(s trust.SignSpec) (*product, error) {
+	p, err := ps.get(s.Product)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", trust.ErrForbidden, err)
+	}
+	if err := checkComment(s.Comment, MaxTrustedComment); err != nil {
+		return nil, fmt.Errorf("%w: %v", trust.ErrInvalid, err)
+	}
+	if !p.allows(s.Comment) {
+		return nil, fmt.Errorf("%w: the trusted comment %q is not one product %s signs (%q)", trust.ErrForbidden, s.Comment, s.Product, p.patterns())
+	}
+	return p, nil
 }
 
 func (p *product) patterns() []string {
@@ -158,10 +180,7 @@ func (p *product) patterns() []string {
 // of the artifact with s.Comment as its trusted comment, checked against
 // the product's public key before it is returned.
 func (ps *Products) SignProduct(ctx context.Context, s trust.SignSpec, prehash []byte) ([]byte, error) {
-	if _, err := ps.Check(ctx, s); err != nil {
-		return nil, err
-	}
-	p, err := ps.get(s.Product)
+	p, err := ps.check(s)
 	if err != nil {
 		return nil, err
 	}

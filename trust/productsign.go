@@ -142,11 +142,19 @@ type ProductSigners interface {
 	// product's comment rules). It returns the key's ID, shown to the
 	// person; an error refuses the ask unasked: one that wraps ErrInvalid,
 	// ErrForbidden or ErrConflict is returned as itself (wrapped, so the
-	// link's status is 400, 403 or 409), any other is a *Denied. Either
-	// way its message reaches the REQUESTER, prefixed with the product's
-	// name, and nothing else of it: say only what a requester may read
-	// (no key path, no vault entry, no secret).
-	Check(ctx context.Context, s SignSpec) (keyID string, err error)
+	// link's status is 400, 403 or 409) and its message reaches the
+	// REQUESTER as the hook wrote it: say only what a requester may read
+	// (no key path, no vault entry, no secret). Any other error is a
+	// *Denied whose reason names the product and nothing of the hook's
+	// text, which goes to the Audit (action "internal_error"): an error the
+	// hook did not choose to show (a key file it could not read) is never
+	// the requester's to read.
+	//
+	// who is the requester (at the ask; at approval, the request's first
+	// asker), so a product may limit who may ask for its signature: a
+	// release key that only the release host's requester may use answers
+	// the others ErrForbidden.
+	Check(ctx context.Context, who Requester, s SignSpec) (keyID string, err error)
 	// SignProduct signs prehash (s.Prehash decoded, 64 bytes) with s's
 	// product key and the trusted comment s.Comment, and returns the
 	// signature file. It runs when a person approves (Decide), after
@@ -325,7 +333,10 @@ func (a *Authority) AskSign(ctx context.Context, who Requester, q SignAsk, reque
 		return ProductSignature{}, Pending{}, err
 	}
 	if request == "" {
-		if spec.KeyID, err = a.h.Signers.Check(ctx, spec); err != nil {
+		if spec.KeyID, err = a.h.Signers.Check(ctx, who, spec); err != nil {
+			if sentinelCheck(err) == nil {
+				a.recordInternal(ctx, who, "product "+spec.Product+": Check", err)
+			}
 			return ProductSignature{}, Pending{}, checkRefusal(spec.Product, err)
 		}
 	}
@@ -340,15 +351,24 @@ func (a *Authority) AskSign(ctx context.Context, who Requester, q SignAsk, reque
 // ask: the hook's own error, UNPREFIXED, when it chose one of the three
 // sentinels a requester can act on (malformed, refused, conflicting), so
 // the link says 400, 403 or 409 and the requester reads exactly the
-// hook's words; else a *Denied, as before, "product P: " and the hook's
-// message.
+// hook's words; else a *Denied, "product P: " and a fixed reason (the
+// hook's message is the Audit's: AskSign records it).
 func checkRefusal(product string, err error) error {
+	if sentinelCheck(err) != nil {
+		return err
+	}
+	return &Denied{Reason: "product " + product + ": its signer refused this ask (the details are in trust's audit)"}
+}
+
+// sentinelCheck is the sentinel of the three a Check may choose to show
+// that err wraps (nil: none).
+func sentinelCheck(err error) error {
 	for _, s := range []error{ErrInvalid, ErrForbidden, ErrConflict} {
 		if errors.Is(err, s) {
-			return err
+			return s
 		}
 	}
-	return &Denied{Reason: "product " + product + ": " + err.Error()}
+	return nil
 }
 
 func productSignature(r Request) ProductSignature {
@@ -428,7 +448,7 @@ func (a *Authority) signProduct(ctx context.Context, pre Request) ([]byte, error
 		return nil, fmt.Errorf("%w: this trust signs no products", ErrForbidden)
 	}
 	s := *pre.Sign
-	if err := a.checkKey(ctx, s); err != nil {
+	if err := a.checkKey(ctx, pre.Requester, s); err != nil {
 		return nil, err
 	}
 	pre64, err := hex.DecodeString(s.Prehash)
@@ -483,7 +503,7 @@ func (a *Authority) verifySigned(ctx context.Context, pre Request, sig []byte) e
 		return fmt.Errorf("%w: this trust signs no products", ErrForbidden)
 	}
 	s := *pre.Sign
-	if err := a.checkKey(ctx, s); err != nil {
+	if err := a.checkKey(ctx, pre.Requester, s); err != nil {
 		return err
 	}
 	kid, pub, err := a.h.Signers.Public(ctx, s)
@@ -525,8 +545,8 @@ func (a *Authority) verifySigned(ctx context.Context, pre Request, sig []byte) e
 // checkKey is the approval's key check, on either path: the product's
 // rules still allow the ask (Check), and its key is the one the person
 // was shown.
-func (a *Authority) checkKey(ctx context.Context, s SignSpec) error {
-	kid, err := a.h.Signers.Check(ctx, s)
+func (a *Authority) checkKey(ctx context.Context, who Requester, s SignSpec) error {
+	kid, err := a.h.Signers.Check(ctx, who, s)
 	if err != nil {
 		return fmt.Errorf("product %s: %w", s.Product, err)
 	}

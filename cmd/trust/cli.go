@@ -331,21 +331,21 @@ func (a *app) report(v trust.View, asJSON, approvedIsOK bool) error {
 		if v.Decision != "" && (v.Decision != "approved" || v.DecisionReason != "") {
 			line += fmt.Sprintf(" (%s", v.Decision)
 			if v.DecisionReason != "" {
-				line += ": " + v.DecisionReason
+				line += ": " + esc(v.DecisionReason)
 			}
 			line += ")"
 		}
 		if v.Result != nil {
 			line += fmt.Sprintf(", exit code %d", v.Result.ExitCode)
 			if v.Result.Error != "" {
-				line += ": " + v.Result.Error
+				line += ": " + esc(v.Result.Error)
 			}
 			if v.Result.Truncated {
 				line += " (output cut to its last part)"
 			}
 		}
 		if v.Refusal != "" {
-			line += ": " + v.Refusal
+			line += ": " + esc(v.Refusal)
 		}
 		switch v.State {
 		case trust.StatePending:
@@ -420,7 +420,7 @@ func requestRunCmd() *command {
 					if v.Merged {
 						// A run is host-wide: every merged asker sees its status
 						// and its output (docs/trust.md).
-						fmt.Fprintf(a.stderr, "  merged into an identical waiting request; askers: %s\n", strings.Join(v.Askers, ", "))
+						fmt.Fprintf(a.stderr, "  merged into an identical waiting request; askers: %s\n", esc(strings.Join(v.Askers, ", ")))
 					}
 				}
 				if !wait {

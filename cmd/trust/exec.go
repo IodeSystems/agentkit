@@ -261,6 +261,13 @@ func (v verifier) verify(id string, c trust.RunClaim) (trust.RunGrant, *user.Use
 	if got := trust.ScriptSHA256(c.Script); got != g.ScriptSHA256 {
 		return g, nil, fmt.Errorf("the script's sha256 is %s, not the grant's %s", got, g.ScriptSHA256)
 	}
+	// The grant names the script by its hash only, so its characters are
+	// checked here, where the script is: one with a CR or an escape
+	// sequence could have shown the person another text than bash runs
+	// (a grant another trust signed, or one approved before the rule).
+	if err := trust.CheckText(c.Script); err != nil {
+		return g, nil, fmt.Errorf("the script: %w", err)
+	}
 	if !slices.ContainsFunc(v.names, func(n string) bool { return strings.EqualFold(n, g.Host) }) { // host names: RFC 4343
 		return g, nil, fmt.Errorf("the grant is for host %s; this is %s", g.Host, strings.Join(v.names, ", "))
 	}

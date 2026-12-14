@@ -55,8 +55,11 @@ func TestKeygenSignVerifyAndHashMatchTheReferenceToolsShape(t *testing.T) {
 	if code, _, e := cli(t, "", "sign", "-l", "-s", sec, "-m", file); code != 0 {
 		t.Fatal(e)
 	}
-	if code, _, _ := cli(t, "", "verify", "-p", pub, "-m", file); code != 0 {
-		t.Error("a legacy signature did not verify")
+	if code, _, _ := cli(t, "", "verify", "-allow-legacy", "-p", pub, "-m", file); code != 0 {
+		t.Error("a legacy signature did not verify with -allow-legacy")
+	}
+	if code, _, _ := cli(t, "", "verify", "-p", pub, "-m", file); code != exitError {
+		t.Error("verify took a legacy signature by default")
 	}
 	if code, _, _ := cli(t, "", "verify", "-H", "-p", pub, "-m", file); code != exitError {
 		t.Error("-H took a legacy signature")
@@ -268,5 +271,28 @@ func TestRequestHashesHereAsksTrustAndWritesTheApprovedSignature(t *testing.T) {
 	}
 	if code, e := takeUp("-t", "dun other"); code == 0 || !strings.Contains(e, "trusted comment") {
 		t.Fatalf("another comment than the request's: %d %s", code, e)
+	}
+}
+
+// verify with no -p or -P used ./minisign.pub (secreview-4 M2): a release
+// directory holding the attacker's file, its .minisig and a minisign.pub
+// verified. Now it refuses before reading anything, wherever it runs.
+func TestVerifyNeverReadsTheKeyFromTheCurrentDirectory(t *testing.T) {
+	d := t.TempDir()
+	pub, sec, file := filepath.Join(d, "minisign.pub"), filepath.Join(d, "k.key"), filepath.Join(d, "f.bin")
+	os.WriteFile(file, []byte("malicious build"), 0o644)
+	if code, _, e := cli(t, "", "keygen", "-W", "-p", pub, "-s", sec); code != 0 {
+		t.Fatal(e)
+	}
+	if code, _, e := cli(t, "", "sign", "-s", sec, "-m", file, "-t", "dun v0.50.0"); code != 0 {
+		t.Fatal(e)
+	}
+	t.Chdir(d)
+	code, out, e := cli(t, "", "verify", "-m", "f.bin")
+	if code != exitError || strings.Contains(out, "verified") || !strings.Contains(e, "-p KEY.pub or -P") {
+		t.Fatalf("verify with no key: code %d out %q err %q", code, out, e)
+	}
+	if code, _, e := cli(t, "", "verify", "-p", pub, "-m", "f.bin"); code != 0 {
+		t.Fatalf("with -p: %d %s", code, e)
 	}
 }

@@ -32,7 +32,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 // RunGrant is a signed permission to run one script, once, on one host, as
@@ -200,8 +199,6 @@ func CheckRunFields(script, host, runAs string, args, secrets []string) error {
 	switch {
 	case len(script) == 0 || len(script) > MaxScript:
 		return fmt.Errorf("script: 1..%d bytes", MaxScript)
-	case !utf8.ValidString(script) || strings.ContainsRune(script, 0):
-		return errors.New("script: UTF-8 text with no NUL bytes")
 	case !HostNameRE.MatchString(host):
 		return fmt.Errorf("host %q: a host name or address", host)
 	case !UserNameRE.MatchString(runAs):
@@ -211,9 +208,20 @@ func CheckRunFields(script, host, runAs string, args, secrets []string) error {
 	case len(secrets) > MaxSecrets:
 		return fmt.Errorf("at most %d secrets", MaxSecrets)
 	}
+	// The script and args are shown to the person who approves, byte for
+	// byte: no control character but newline and tab, no Unicode format
+	// character (text.go). A grant parsed here (ParseRunGrant) is held to
+	// the args rule too, and trust exec to the script rule, so a request
+	// signed by another trust, or stored before the rule, is refused as well.
+	if err := CheckText(script); err != nil {
+		return fmt.Errorf("script: %w", err)
+	}
 	for i, a := range args {
-		if len(a) > MaxArgLen || !utf8.ValidString(a) || strings.ContainsRune(a, 0) {
-			return fmt.Errorf("arg %d: UTF-8, no NUL, at most %d bytes", i+1, MaxArgLen)
+		if len(a) > MaxArgLen {
+			return fmt.Errorf("arg %d: at most %d bytes", i+1, MaxArgLen)
+		}
+		if err := CheckText(a); err != nil {
+			return fmt.Errorf("arg %d: %w", i+1, err)
 		}
 	}
 	seen := map[string]bool{}

@@ -44,6 +44,11 @@ func (m *MemStore) CreateIf(_ context.Context, r Request, check func([]Request) 
 	if _, ok := m.rs[r.ID]; ok {
 		return fmt.Errorf("%w: request %s exists", ErrConflict, r.ID)
 	}
+	if r.ResubmitOf != "" {
+		if _, ok := m.rs[r.ResubmitOf]; !ok {
+			return fmt.Errorf("%w: resubmit_of %s: no such request", ErrNotFound, r.ResubmitOf)
+		}
+	}
 	if check != nil {
 		var pending []Request
 		for _, w := range m.rs {

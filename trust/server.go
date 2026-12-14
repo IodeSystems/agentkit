@@ -168,14 +168,34 @@ func (s *Server) ServeConn(ctx context.Context, c securelink.Conn, nc net.Conn) 
 			defer func() { <-slots }()
 			res, err := s.call(ctx, pub, nc, m.Method, m.Params)
 			out := rpcMsg{ID: m.ID}
+			if err == nil {
+				out.Result, err = json.Marshal(res)
+			}
 			if err != nil {
-				out.Error = toRPCError(err)
-			} else if out.Result, err = json.Marshal(res); err != nil {
-				out.Error = toRPCError(err)
+				out.Error = s.rpcError(ctx, pub, m.Method, err)
 			}
 			write(out)
 		}()
 	}
+}
+
+// rpcError is err as the peer reads it. An internal error (none of the
+// sentinels) is recorded in the Audit with its text and reaches the peer
+// as InternalErrorMessage, unless the peer is the enrolled owner, who is
+// the person and reads it whole.
+func (s *Server) rpcError(ctx context.Context, pub [32]byte, method string, err error) *rpcError {
+	e := toRPCError(err)
+	if e.Kind != "internal" {
+		return e
+	}
+	if h, ok := s.lookup(ctx, pub); ok && h.Owner {
+		e.Message = err.Error()
+		return e
+	}
+	if a, aerr := s.authority(); aerr == nil {
+		a.recordInternal(ctx, Requester{Kind: RequesterHost, ID: securelink.KeyID(pub[:]), Name: securelink.Fingerprint(pub[:])}, method, err)
+	}
+	return e
 }
 
 func decode[T any](raw json.RawMessage) (T, error) {

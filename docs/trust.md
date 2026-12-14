@@ -67,7 +67,8 @@ running, and finished once (run). The rules (lessons from trust):
   dedupe and visibility key on its ID; only a host claims a run or enrolls.
 - **Limits.** At most 8 waiting per requester (a `WaitingLimiter` Policy
   sets its own); at most 3 pending enrollments in all (a key is free to
-  make), one per name; and at most 64 runs, secrets, permits and grants
+  make; `Hooks.MaxPendingEnrolls` sets another, 0 the default, negative
+  none), one per name; and at most 64 runs, secrets, permits and grants
   waiting from everyone (`DefaultMaxWaitingOverall`; an
   `OverallWaitingLimiter` Policy sets its own). Enrollments and sign
   requests are outside the overall count, each a pool of its own, so runs
@@ -88,6 +89,40 @@ running, and finished once (run). The rules (lessons from trust):
   would also let it hold 32 runs. For every limiter method 0 is the default
   and a negative is no cap. All checked atomically, in one
   `Store.CreateIf` check.
+- **What a person reads is what runs.** Every field a requester writes
+  and a person reads (a run's script and args, the reason, the context, a
+  token's name, a sign ask's file, version and comment) is refused at the
+  ask with a control character (CR and ESC included; newline and tab only
+  in a script, args and the reason), a Unicode format character (category
+  Cf: bidi controls, zero-width spaces and joiners, the BOM) or a line or
+  paragraph separator. A CR and an erase sequence once hid
+  `touch X` from `trust pending`. A script saved with CRLF endings is
+  refused with "convert CRLF line endings to LF" (bash cannot run one
+  anyway). `ParseRunGrant` holds a grant's args to the rule and `trust
+  exec` the script (the grant names it by hash only), so a grant another
+  trust signed is refused too. `Explain` names a script's unusual
+  characters (not printable ASCII, tab or newline: a look-alike letter
+  counts) by count, and the CLI prints every such field through one
+  escape (`trust.EscapeText`/`EscapeLine`: `‹U+000D›`), never raw.
+- **Token requesters.** `TokenRequester(via, id, name)` refuses an empty
+  id (every such requester was `token:`, one identity) and a name that is
+  not one printable line of 1..128 bytes; a Requester built by hand is
+  held to the same at every entry point (ask, follow-up claim, Status).
+- **Hook errors stay with the embedder.** A requester never reads a
+  hook's own words unless the hook chose a sentinel (`Check` above): a
+  failed `Approver.Notify` is "the approver could not be told", a failed
+  `SecretStore.Get` "the secret store could not answer" (wrapping the
+  hook's sentinel, if any), and any error of the link that is none of the
+  sentinels is `trust.InternalErrorMessage`. The text goes to the Audit
+  (`unnotified`, `internal_error`). The enrolled owner, who is the
+  person, reads internal errors whole.
+- **Enrollment squatting.** An unenrolled key (with `AllowEnroll`) can
+  fill the enrollment slots, or file an enrollment under a name a real
+  host is about to take: the second of a name is refused while the first
+  waits. That is denial of service for `PendingTTL` at a time, never an
+  enrollment: the person sees each one's key fingerprint beside its name
+  (`View.Enroll`, `trust pending`, the `ENROLL` line) and approves only
+  the fingerprint the host itself prints (`trust exec --init`).
 - **Context is a claim.** Name, hosts (outermost first), links, box, for:
   checked for shape (RFC 1123 names, <= 6 levels, <= 8 IPs and links, length
   caps; links http(s) with a host and no user part, no spaces, backslashes,
@@ -176,7 +211,9 @@ type SignAsk struct {
 - **The artifact is named by its hash.** The file never travels: a
   prehashed minisign signature signs exactly its BLAKE2b-512.
 - **The key is behind a hook.** `Hooks.Signers` (`ProductSigners`:
-  `Check` at the ask, `SignProduct(spec, prehash)` at approval,
+  `Check(ctx, who, spec)` at the ask and again at approval, with the
+  requester (the request's first asker at approval), so a product may limit
+  who may ask: `minisign.Product.Askers`; `SignProduct(spec, prehash)` at approval,
   `Public(spec) (keyID, pub, err)` for `Signed`) holds the
   product keys, in the process that holds the Authority: a key file, a
   vault, a split key. The box that asks never holds one. Nil: every sign
@@ -191,11 +228,14 @@ type SignAsk struct {
   the product's rules do not allow (`Check`'s error). A `Check` error
   that wraps `ErrInvalid`, `ErrForbidden` or `ErrConflict` is returned
   as it is, unprefixed (the link's status is 400, 403 or 409): the
-  requester reads exactly the hook's message. Any other is a `*Denied`,
-  as before, reading "product P: " and the hook's message. Either way
-  nothing is added that the hook did not say, so a hook says only what a
-  requester may read (no key path, no vault entry). A policy
-  refuse rule can match `product`.
+  requester reads exactly the hook's message, so a hook says only what a
+  requester may read (no key path, no vault entry). Any other is a
+  `*Denied` reading "product P: its signer refused this ask", with none of
+  the hook's text, which goes to the Audit (`internal_error`): an error
+  the hook did not choose to show is never the requester's.
+  `minisign.Products` wraps every refusal of its own (no key, a comment
+  off its rules, a requester `Askers` refuses) in `ErrForbidden` or
+  `ErrInvalid`. A policy refuse rule can match `product`.
 - **Never standing, never narrowed.** A signature outlives every request
   here, so each one reaches a person (a policy file's standing `sign` rule
   is refused at load); there is nothing to narrow.
@@ -260,7 +300,9 @@ type SignAsk struct {
   `VerifyProductSignature`, and the `trust-sign` command (keygen, sign,
   verify, hash, request; `request --request ID` takes up an earlier
   request with `ClaimSign`, and every ask sends the file's SHA-256 and
-  size). `cmd/trust`'s `sign` points there; `trust
+  size; `verify` needs `-p KEY.pub` or `-P BASE64`, never reads
+  ./minisign.pub, and accepts only a prehashed signature unless
+  `-allow-legacy`). `cmd/trust`'s `sign` points there; `trust
   serve` sets no Signers, so an agent that signs is an embedder's
   `trust.Agent{Signers: ...}`.
 
@@ -460,7 +502,12 @@ What an embedder (iodesystems/trust is the first) can rely on and set:
   Sweep first clears its resubmit_of with one CAS `Store.Update` and sets
   `OriginalRemoved` (`View.OriginalRemoved`: a page shows "original
   removed"). `DeleteMany` refuses (ErrConflict, deleting nothing) a batch
-  that would orphan a refinement, filed after the sweep listed or not. The local agent
+  that would orphan a refinement, filed after the sweep listed or not, and
+  `CreateIf` refuses (ErrNotFound) a refinement whose original it no
+  longer holds (a sweep between the ask's check and the create): the
+  requester reads ErrInvalid, "the original was removed meanwhile". For a
+  store that does not, the Authority reads the original back after the
+  create and re-points a dangling link as `OriginalRemoved`. The local agent
   keeps 24h (`DefaultRetention`). A result's `Error` is capped at 4 KiB
   (`MaxResultError`), as its streams are at 64 KiB.
 - **Labels.** `TokenRequester(via, id, name) (Requester, error)`: via
@@ -560,6 +607,11 @@ h, err := isolation.NewLocalHost(cfg)
   is a `*trustisolation.GrantDeniedError` (`Resubmit`, `Request`):
   refine and call again with `trustisolation.Resubmitting(ctx, Request)`.
   For is the call's authenticated identity (Access.Who), never a claim.
+  An ask's ttl is capped by `Hooks.MaxGrantTTL` (0: 24h,
+  `DefaultMaxGrantTTL`; negative: none), refused before a person sees it.
+  The scope is `box:<id>` with no host: a box id is the grant's whole
+  identity, so box ids must be unique across every host that pins this
+  trust key (isolation's are random).
 - **Host lifts (opt-in).** When Resolve or Acquire fails for want of an
   install token, the host asks `Trust.Lift` to run the matching ROOT rows
   of its static install table (`isolation.InstallSteps`, or
