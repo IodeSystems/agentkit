@@ -77,8 +77,15 @@ running, and finished once (run). The rules (lessons from trust):
   waiting requests of one kind from everyone: its `KindSign` answer is the
   sign pool's size, and for any other kind it is a further cap beside the
   overall one (default: none; enroll and replace keep
-  `MaxPendingEnrolls` whatever it says). The per-requester limit counts
-  every kind, signs included. For every limiter method 0 is the default
+  `MaxPendingEnrolls` whatever it says). Per requester the same split
+  holds: the per-requester total (`WaitingLimiter`) counts every kind but
+  signs, and a `RequesterKindWaitingLimiter` Policy
+  (`MaxWaitingFor(ctx, who, kind)`) caps one requester's waiting requests
+  of one kind: for `KindSign` that is the requester's sign pool (default
+  `MaxWaitingPerHost`, 8), for any other kind a further cap within the
+  total (default: none). So one socket requester holding 16 runs and 16
+  signs sets a total of 16 and a sign limit of 16, not a total of 32 that
+  would also let it hold 32 runs. For every limiter method 0 is the default
   and a negative is no cap. All checked atomically, in one
   `Store.CreateIf` check.
 - **Context is a claim.** Name, hosts (outermost first), links, box, for:
@@ -158,8 +165,13 @@ type SignAsk struct {
   they are checked for shape only (64 lowercase hex digits, a size of 0
   or more) and appear in `View.Sign` and an `Explain` line that says
   "NOT checked". The signature covers the BLAKE2b-512 prehash and nothing
-  else, and nothing checks that the three describe one file. Two asks
-  that state different hashes are two requests, never merged.
+  else, and nothing checks that the three describe one file. A zero
+  value (no hash, size 0) is "unknown" and matches any value, so a
+  request filed before these fields existed still merges with the
+  identical new ask, and a follow-up need not restate them; a merge keeps
+  every known value (the stored request gains the ask's hash or size if
+  it had none). Two asks whose KNOWN values differ are two requests,
+  never merged.
 
 - **The artifact is named by its hash.** The file never travels: a
   prehashed minisign signature signs exactly its BLAKE2b-512.
@@ -177,11 +189,12 @@ type SignAsk struct {
   a one-line version and file name with no slash, a comment of one line,
   tabs allowed, at most 1024 bytes), a product with no key, or a comment
   the product's rules do not allow (`Check`'s error). A `Check` error
-  that wraps `ErrInvalid`, `ErrForbidden` or `ErrConflict` is returned as
-  that sentinel (wrapped: the link's status is 400, 403 or 409); any
-  other is a `*Denied`, as before. Either way the requester reads
-  "product P: " and the hook's own message, nothing more: a hook says
-  only what a requester may read (no key path, no vault entry). A policy
+  that wraps `ErrInvalid`, `ErrForbidden` or `ErrConflict` is returned
+  as it is, unprefixed (the link's status is 400, 403 or 409): the
+  requester reads exactly the hook's message. Any other is a `*Denied`,
+  as before, reading "product P: " and the hook's message. Either way
+  nothing is added that the hook did not say, so a hook says only what a
+  requester may read (no key path, no vault entry). A policy
   refuse rule can match `product`.
 - **Never standing, never narrowed.** A signature outlives every request
   here, so each one reaches a person (a policy file's standing `sign` rule
@@ -189,8 +202,11 @@ type SignAsk struct {
 - **Approval signs, on one of two paths**, chosen per product by the
   signer. A whole key: `SignProduct` runs inside `Decide`, outside the
   Store's lock. `Check` runs again first: a key rotated since the ask is
-  `ErrKeyRotated` naming both IDs (wire kind `key_rotated`, 409), not
-  used; it is not `ErrConflict`, which is "decided already". A signer
+  `ErrKeyRotated`, not used: a `*KeyRotatedError{Product, Was, Now}`
+  ("product dun's key changed (was A, now B): ask again") that
+  `errors.Is` ErrKeyRotated, and whose fields cross the link (wire kind
+  `key_rotated`, 409, the fields in the reply; `errors.As` reads them on
+  the client). It is not `ErrConflict`, which is "decided already". A signer
   that fails leaves the request pending.
 - **The stored signature is the outcome.** It is kept on the request (it
   is public), and an approved sign request never turns "expired": past

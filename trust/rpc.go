@@ -39,6 +39,8 @@ type rpcError struct {
 	Kind    string  `json:"kind"` // which sentinel
 	Message string  `json:"message"`
 	Denied  *Denied `json:"denied,omitempty"`
+	// KeyRotated is a *KeyRotatedError's fields (kind key_rotated).
+	KeyRotated *KeyRotatedError `json:"key_rotated,omitempty"`
 }
 
 var errKinds = []struct {
@@ -60,6 +62,10 @@ func toRPCError(err error) *rpcError {
 	if errors.As(err, &d) {
 		return &rpcError{Code: 403, Kind: "denied", Message: d.Error(), Denied: d}
 	}
+	var kr *KeyRotatedError
+	if errors.As(err, &kr) {
+		return &rpcError{Code: 409, Kind: "key_rotated", Message: err.Error(), KeyRotated: kr}
+	}
 	for _, k := range errKinds {
 		if errors.Is(err, k.err) {
 			return &rpcError{Code: k.code, Kind: k.kind, Message: err.Error()}
@@ -80,6 +86,9 @@ func (e *remoteError) Unwrap() error { return e.is }
 func fromRPCError(e *rpcError) error {
 	if e.Kind == "denied" && e.Denied != nil {
 		return e.Denied
+	}
+	if e.Kind == "key_rotated" && e.KeyRotated != nil {
+		return &remoteError{msg: e.Message, is: e.KeyRotated} // Is ErrKeyRotated, As *KeyRotatedError
 	}
 	for _, k := range errKinds {
 		if k.kind == e.Kind {
