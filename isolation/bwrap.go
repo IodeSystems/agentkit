@@ -636,7 +636,7 @@ func (d bwrapDriver) prepareWith(spec Spec, ex ExecSpec, agent string, o bwrapNe
 	}
 	scratch, lock, err := newScratch(scratchRootOf(spec), table)
 	if err != nil {
-		return nil, fmt.Errorf("isolation: box scratch: %w", err)
+		return nil, &UnavailableError{Kind: KindBwrap, Reason: "cannot make the box's scratch", Err: err}
 	}
 	b := &prepared{scratch: scratch, lock: lock, marks: newBoxMarks()}
 	unlock := func() { lock.Close() }
@@ -645,14 +645,14 @@ func (d bwrapDriver) prepareWith(spec Spec, ex ExecSpec, agent string, o bwrapNe
 		if err := writeBoxHosts(filepath.Join(scratch, "hosts"), h.hostname); err != nil {
 			_ = os.RemoveAll(scratch)
 			unlock()
-			return nil, fmt.Errorf("isolation: box hosts file: %w", err)
+			return nil, &UnavailableError{Kind: KindBwrap, Reason: "cannot write the box's hosts file", Err: err}
 		}
 	}
 	if dp != nil {
 		if b.events, b.control, err = writeGuardScratch(scratch, dp, upstream, h.nft); err != nil {
 			_ = os.RemoveAll(scratch)
 			unlock()
-			return nil, fmt.Errorf("isolation: box resolver: %w", err)
+			return nil, &UnavailableError{Kind: KindBwrap, Reason: "cannot write the box's resolver files", Err: err}
 		}
 		h.dnsConf = filepath.Join(scratch, "dns.json")
 	}
@@ -692,7 +692,7 @@ func (d bwrapDriver) prepareWith(spec Spec, ex ExecSpec, agent string, o bwrapNe
 	}
 	if err != nil {
 		_, _, _ = b.release(false)
-		return nil, err
+		return nil, &UnavailableError{Kind: KindBwrap, Reason: "cannot make an overlay's dirs in the box's scratch", Err: err}
 	}
 	h.tmpfsSize = 0
 	if bwrapHasSize() {
@@ -711,7 +711,7 @@ func (d bwrapDriver) prepareWith(spec Spec, ex ExecSpec, agent string, o bwrapNe
 		// shell before bwrap runs (secretArgsFile).
 		if err := os.WriteFile(filepath.Join(scratch, secretArgsFile), secretArgs(ex.Secrets), 0o600); err != nil {
 			_, _, _ = b.release(false)
-			return nil, fmt.Errorf("isolation: box secrets: %w", err)
+			return nil, &UnavailableError{Kind: KindBwrap, Reason: "cannot write the box's secrets file", Err: err}
 		}
 	}
 	return b, nil

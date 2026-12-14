@@ -21,7 +21,7 @@ package isolation
 //     linkedWorktree): the common dir read-only (config, hooks, refs,
 //     packed-refs, info, modules), its objects/ writable; the worktree's
 //     own gitdir writable (index, HEAD, logs/HEAD, per-worktree refs, an
-//     in-progress rebase's state) EXCEPT the files git reads to find the
+//     in-progress rebase's state, whoever started it) EXCEPT the files git reads to find the
 //     rest: commondir, gitdir and config.worktree, each bound read-only
 //     over itself, and the tree's .git file. A bind's mount point cannot
 //     be unlinked or renamed over (EBUSY), so a box cannot swap one
@@ -46,11 +46,20 @@ package isolation
 // checkout is in the work tree. A tree with no .git of its own (inside a
 // larger checkout) can get one from the box, which a git run INSIDE the
 // tree then finds first. A host that runs git on a tree a box wrote runs
-// it with `-c diff.ignoreSubmodules=all` (and `-c core.fsmonitor=false`
-// for good measure: -c reaches the child gits through
-// GIT_CONFIG_PARAMETERS), from the tree's root, and never continues an
-// operation the box started (`git rebase --continue` runs the box's todo,
-// exec lines included). objects/ is writable, so objects/info/alternates
+// it with HostGitArgs (hostgit.go: diff.ignoreSubmodules=all,
+// core.fsmonitor=false, core.hooksPath=/dev/null and the rest; -c reaches
+// the child gits through GIT_CONFIG_PARAMETERS), or as HostGit, from the
+// tree's root, and never continues a rebase or other sequenced operation
+// whose state the box could write: that includes one the HOST started,
+// since rebase-merge/, rebase-apply/ and sequencer/ live in the gitdir the
+// box writes (`git rebase --continue` runs the todo as it finds it, exec
+// lines included; `git am --continue`, `cherry-pick --continue` and
+// `revert --continue` read the same kind of state). A host never runs
+// `rebase --continue` or `am --continue` on a box-written tree: it drops
+// the state (`rebase --quit`, `am --quit`: they run nothing and move no
+// ref; `--abort` resets HEAD to the state's orig-head, box-writable) and restarts the
+// operation from what IT holds (the base, and the commits or patches it
+// chose, kept outside the box's reach). objects/ is writable, so objects/info/alternates
 // is too: it makes the host's git READ another object store (parser
 // surface, never a command; `git gc` and `git repack -l` leave borrowed
 // objects where they are).
@@ -324,6 +333,22 @@ func linkedWorktree(tree string) (gitdir, common string, ok bool) {
 // a git config parser: anything it cannot read is not a finding, and a
 // command a driver runs from the tree (filter.x.clean = sh tools/x.sh) is
 // the host's action on the box's work tree (the file comment).
+//
+// Two simplifications, both erring toward dropping the claim, never toward
+// keeping one git would not honor:
+//   - ~user/ and %(prefix)/ are not expanded (git's other user's home and
+//     its runtime prefix: this reader cannot place either the way that
+//     git would). Such a value is not followed; it is a finding, judged
+//     box-writable, worded as such. ~/ is expanded (this process's home,
+//     which is the owner's: the host agent runs as the owner).
+//   - includeIf.<cond>.path is followed WHATEVER its condition (gitdir:,
+//     onbranch:, hasconfig:): a condition false today (onbranch:) can be
+//     true at the host's next git, after the box switched the branch.
+//
+// The reason names the key, its value and the config file it came from, so
+// a user reading "fs.git-ro is dropped for this box" (UnmetError,
+// Probe.Narrowed) sees the one line of their config to change (husky's
+// core.hooksPath=.husky is the common one), not a wall.
 func gitConfigWeak(tree string, repoConfigs []string, writable func(string) bool, guard []string) (string, []string) {
 	home, _ := os.UserHomeDir()
 	var files []string
@@ -353,14 +378,22 @@ func gitConfigWeak(tree string, repoConfigs []string, writable func(string) bool
 		guard = append(guard, p) // a read-write Mount must not reach it either
 		return writable(p)
 	}
-	expand := func(v, rel string) string {
+	// expand places v as git would, false for a value this reader does not
+	// expand (the doc's first simplification): the caller then judges it
+	// box-writable.
+	expand := func(v, rel string) (string, bool) {
 		switch {
-		case strings.HasPrefix(v, "~/") && home != "":
-			return filepath.Join(home, v[2:])
+		case strings.HasPrefix(v, "~/"):
+			return filepath.Join(home, v[2:]), home != ""
+		case strings.HasPrefix(v, "~"), strings.HasPrefix(v, "%(prefix)/"):
+			return "", false
 		case filepath.IsAbs(v):
-			return filepath.Clean(v)
+			return filepath.Clean(v), true
 		}
-		return filepath.Join(rel, v)
+		return filepath.Join(rel, v), true
+	}
+	unplaced := func(key, v, file string) string {
+		return key + " (" + v + ", in " + file + ") names a path this reader does not expand (~user/ or %(prefix)/): judged box-written; an absolute path outside the tree, or ~/, keeps fs.git-ro"
 	}
 	var why string
 	var scan func(file string, depth int)
@@ -378,17 +411,29 @@ func gitConfigWeak(tree string, repoConfigs []string, writable func(string) bool
 			}
 			switch {
 			case section == "core" && key == "hookspath" && value != "":
-				if p := expand(value, tree); inWritable(p) {
-					why = "core.hooksPath (" + value + ", in " + file + ") is in a path the box writes: its hooks are box-written"
+				p, ok := expand(value, tree)
+				switch {
+				case !ok:
+					why = unplaced("core.hooksPath", value, file)
+				case inWritable(p):
+					why = "core.hooksPath (" + value + ", in " + file + ") is in a path the box writes, so its hooks are box-written (husky and similar tools set it; a hooks path outside the tree keeps fs.git-ro)"
 				}
-			case section == "core" && key == "fsmonitor" && !gitBool(value) && strings.ContainsRune(value, '/'):
-				if p := expand(value, tree); inWritable(p) {
-					why = "core.fsmonitor (" + value + ", in " + file + ") is in a path the box writes"
+			case section == "core" && key == "fsmonitor" && !gitBool(value) && (strings.ContainsRune(value, '/') || strings.HasPrefix(value, "~")):
+				p, ok := expand(value, tree)
+				switch {
+				case !ok:
+					why = unplaced("core.fsmonitor", value, file)
+				case inWritable(p):
+					why = "core.fsmonitor (" + value + ", in " + file + ") is in a path the box writes, so the command is box-written"
 				}
 			case (section == "include" || strings.HasPrefix(section, "includeif.")) && key == "path" && value != "":
-				p := expand(value, filepath.Dir(file))
+				p, ok := expand(value, filepath.Dir(file))
+				if !ok {
+					why = unplaced(section+".path", value, file)
+					return
+				}
 				if inWritable(p) {
-					why = "an included git config (" + value + ", in " + file + ") is in a path the box writes"
+					why = "an included git config (" + section + ".path " + value + ", in " + file + ") is in a path the box writes"
 					return
 				}
 				scan(p, depth+1)

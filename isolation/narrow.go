@@ -97,9 +97,13 @@ func narrow(p Probe, spec Spec, verified map[int]string) Probe {
 			hidden = append(hidden, real(d))
 		}
 	}
+	// why is the reason a drop is worded with (Probe.Narrowed), for the
+	// drops whose cause is not plain from the Spec: fs.git-ro's.
+	why := map[Guarantee]string{}
 	gitRO, gitWeak := gitReadOnly(spec.Tree)
-	if gitWeak {
+	if gitWeak != "" {
 		drop[GFSGitRO] = true
+		why[GFSGitRO] = gitWeak
 	}
 	exposes := func(src string) bool {
 		for _, d := range hidden {
@@ -158,6 +162,9 @@ func narrow(p Probe, spec Spec, verified map[int]string) Probe {
 		for _, g := range gitRO {
 			if under(dst, g) || under(src, g) || under(g, src) {
 				drop[GFSGitRO] = true
+				if why[GFSGitRO] == "" {
+					why[GFSGitRO] = "the read-write Mount of " + m.Src + " reaches the tree's read-only git (" + g + ")"
+				}
 			}
 		}
 	}
@@ -174,9 +181,18 @@ func narrow(p Probe, spec Spec, verified map[int]string) Probe {
 	// adds one.
 	p.Provenance = maps.Clone(p.Provenance)
 	p.Basis = maps.Clone(p.Basis)
+	p.Narrowed = maps.Clone(p.Narrowed)
 	for g := range drop {
 		delete(p.Provenance, g)
 		delete(p.Basis, g)
+		if why[g] != "" && had[g] != "" {
+			// Only a claim the provider made was taken away: a reason for a
+			// guarantee it never had would send a user after the wrong fix.
+			if p.Narrowed == nil {
+				p.Narrowed = map[Guarantee]string{}
+			}
+			p.Narrowed[g] = why[g]
+		}
 	}
 	// Verified mounts alone: the claim stays, declared, on their word. Only
 	// a claim the provider made (it had a provenance) is kept: a statement
@@ -238,18 +254,18 @@ func cachePaths(home string) []string {
 
 // gitReadOnly is what must stay read-only in tree's git (gitLayout.guard:
 // the read-only binds, not the writable objects/gitdir beneath them, and
-// the config files and hooks the host's git reads), and whether the tree's
-// git cannot be held at all (weak).
-func gitReadOnly(tree string) ([]string, bool) {
+// the config files and hooks the host's git reads), and why the tree's
+// git cannot be held at all (weak; "" = it can).
+func gitReadOnly(tree string) ([]string, string) {
 	if tree == "" {
-		return nil, false
+		return nil, ""
 	}
 	l := gitLayoutOf(tree)
 	out := make([]string, len(l.guard))
 	for i, g := range l.guard {
 		out[i] = real(g)
 	}
-	return out, l.weak != ""
+	return out, l.weak
 }
 
 // under reports whether p is dir or inside it; unlike within, dir may be

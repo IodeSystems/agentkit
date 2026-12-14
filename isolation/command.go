@@ -94,10 +94,15 @@ type OneShot struct {
 // CommandOptions.ProbeMaxAge relaxes "now" to "at most that long ago".
 //
 // One failure channel: an error that matches ErrUnavailable (from Command:
-// no provider here, or none meets the policy; from Run: the provider's
-// binary failed to start) or ErrBootstrap (from Run or Bootstrap: the box
-// never started the command) is an environment gap, never the command's
-// failure. A command that ran and exited nonzero is its ExitStatus.
+// no provider here, or none meets the policy, or the host could not set
+// the box up: its scratch file system below the disk floor, which ALSO
+// matches ErrAtCapacity and carries the *AtCapacityError's RetryAfter, or
+// a scratch, cgroup or resolver file it could not write; from Run: the
+// provider's binary failed to start) or ErrBootstrap (from Run or
+// Bootstrap: the box never started the command) is an environment gap,
+// never the command's failure. A command that ran and exited nonzero is
+// its ExitStatus. Any other error from Command is the caller's (a Spec or
+// ExecSpec it refuses, ErrNotImplemented for what a one-shot cannot do).
 //
 // With a cgroup, Cmd.SysProcAttr carries UseCgroupFD and CgroupFD. A caller
 // that REPLACES SysProcAttr (aw4's proc.Run sets Setpgid on a new one)
@@ -152,9 +157,16 @@ func Command(ctx context.Context, spec Spec, ex ExecSpec, opts ...CommandOptions
 	}
 	spec.Kind = res.Kind
 	// A bwrap one-shot's scratch is on disk: below the floor of its file
-	// system it is refused (*AtCapacityError, ErrAtCapacity), statfs only
-	// (diskhost.go).
+	// system it is refused, statfs only (diskhost.go). The refusal is an
+	// environment gap like any other here, so it is an *UnavailableError
+	// wrapping the *AtCapacityError: it matches ErrUnavailable (the test
+	// Command's doc tells a caller to make) AND ErrAtCapacity (the
+	// RetryAfter is still there for one that waits).
 	if err := oneShotDiskCheck(res.Kind, spec); err != nil {
+		var ac *AtCapacityError
+		if errors.As(err, &ac) && !errors.Is(err, ErrUnavailable) {
+			err = &UnavailableError{Kind: res.Kind, Err: ac}
+		}
 		return nil, err
 	}
 	runCtx, stop := ctx, context.CancelFunc(func() {})
@@ -603,7 +615,7 @@ func pickOnce(spec Spec, hr *hostRules) (Resolution, Probe, error) {
 		return Resolution{}, Probe{}, &UnavailableError{Kind: res.Kind, Reason: fresh.Reason}
 	}
 	if missing, floor, unacc := unmet(fresh, a.require); missing != nil {
-		return Resolution{}, Probe{}, &UnmetError{Require: uniqueG(a.require), Closest: res.Kind, Missing: missing, Floor: floor, Unaccepted: unacc}
+		return Resolution{}, Probe{}, &UnmetError{Require: uniqueG(a.require), Closest: res.Kind, Missing: missing, Floor: floor, Unaccepted: unacc, Narrowed: narrowedFor(fresh, missing)}
 	}
 	res.Delivered = slices.Clone(fresh.Guarantees)
 	res.Warnings = RuleWarnings(spec.Rules)

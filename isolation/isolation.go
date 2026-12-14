@@ -797,14 +797,35 @@ var (
 // UnavailableError is the error when a provider cannot run here: an
 // environment gap (bwrap missing, no /dev/net/tun, no delegated cgroup for
 // the limits asked), not the command's failure. Nothing ran.
+//
+// Err is the cause when the gap has a typed one (Command's disk floor is an
+// *AtCapacityError; a scratch the host could not write is the os error):
+// Unwrap keeps errors.Is(err, ErrAtCapacity) and errors.As(err,
+// &*AtCapacityError) working for a caller that wants the RetryAfter, while
+// errors.Is(err, ErrUnavailable) stays the one test a caller following
+// Command's doc makes. Without the wrap a full disk read as the command
+// failing (aw4).
 type UnavailableError struct {
 	Kind   Kind
 	Reason string
+	Err    error
 }
 
 func (e *UnavailableError) Error() string {
-	return fmt.Sprintf("isolation: %s cannot run here: %s", e.Kind, e.Reason)
+	reason := e.Reason
+	if e.Err != nil {
+		cause := strings.TrimPrefix(e.Err.Error(), "isolation: ")
+		if reason == "" {
+			reason = cause
+		} else {
+			reason += ": " + cause
+		}
+	}
+	return fmt.Sprintf("isolation: %s cannot run here: %s", e.Kind, reason)
 }
+
+// Unwrap is the typed cause, nil when there is none.
+func (e *UnavailableError) Unwrap() error { return e.Err }
 
 // Is makes errors.Is(err, ErrUnavailable) match: one test for "no box
 // could be had here" whatever the detail type.
