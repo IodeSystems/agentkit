@@ -177,14 +177,19 @@ func encodeLine(m rpcMsg) ([]byte, error) {
 
 // The method names on the link.
 const (
-	mSecretAsk     = "secret.ask"
-	mPermitAsk     = "permit.ask"
-	mGrantAsk      = "grant.ask"
-	mSignAsk       = "sign.ask"
-	mSignClaim     = "sign.claim"
-	mRunRequest    = "run.request"
-	mRequestStatus = "request.status"
-	mRequestWait   = "request.wait"
+	mSecretAsk = "secret.ask"
+	mPermitAsk = "permit.ask"
+	mGrantAsk  = "grant.ask"
+	mSignAsk   = "sign.ask"
+	mSignClaim = "sign.claim"
+	// A proposal (proposal.go): filed, then claimed and reported by its
+	// requester, as a run by its target.
+	mProposalRequest = "proposal.request"
+	mProposalClaim   = "proposal.claim"
+	mProposalReport  = "proposal.report"
+	mRunRequest      = "run.request"
+	mRequestStatus   = "request.status"
+	mRequestWait     = "request.wait"
 	// mRequestWithdraw is Authority.Withdraw: the requester's own.
 	mRequestWithdraw = "request.withdraw"
 	mRunClaim        = "run.claim"
@@ -226,9 +231,12 @@ type enrollParams struct {
 // profile-grant key (Ed25519), the run-grant key targets pin as
 // trust.pub (Grant), and the link key.
 type KeysInfo struct {
-	Ed25519 []byte   `json:"ed25519"`
-	Grant   []byte   `json:"grant"`
-	X25519  [32]byte `json:"x25519"`
+	Ed25519 []byte `json:"ed25519"`
+	Grant   []byte `json:"grant"`
+	// Proposal is the admission key (Authority.ProposalKey): what a
+	// consumer pins as TrustKeys.Proposal, which ClaimProposal verifies by.
+	Proposal []byte   `json:"proposal"`
+	X25519   [32]byte `json:"x25519"`
 }
 
 type listParams struct {

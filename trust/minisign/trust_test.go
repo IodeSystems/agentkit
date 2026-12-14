@@ -615,3 +615,5 @@ func TestProductAskersLimitWhoMayAsk(t *testing.T) {
 		t.Fatalf("another host: %v, want ErrForbidden naming it", err)
 	}
 }
+
+func (k keys) ProposalSigner() crypto.Signer { return nil }

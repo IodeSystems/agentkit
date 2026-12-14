@@ -177,3 +177,5 @@ func TestATrustPermitIsMintedPerCallAndTheBoxNeverSeesIt(t *testing.T) {
 	}
 	mu.Unlock()
 }
+
+func (k trustKeys) ProposalSigner() crypto.Signer { return nil }

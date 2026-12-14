@@ -12,6 +12,7 @@ package trust
 // never be claimed between a Get and a Put.
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ed25519"
@@ -104,6 +105,19 @@ func NewAuthority(h Hooks) (*Authority, error) {
 	if h.Keys.Signer().Public().(ed25519.PublicKey).Equal(h.Keys.GrantSigner().Public()) {
 		return nil, fmt.Errorf("%w: NewAuthority: Keys.GrantSigner is Keys.Signer's key (%s): run grants need a key of their own (hooks.go Keys)",
 			ErrInvalid, KeyID(h.Keys.Signer().Public().(ed25519.PublicKey)))
+	}
+	// The admission key exists to be out of the server's reach (hooks.go
+	// Keys.ProposalSigner): one of the other two keys in its role would
+	// undo that.
+	if ps := h.Keys.ProposalSigner(); ps != nil {
+		if err := checkKey("NewAuthority's proposal key", nil, ps); err != nil {
+			return nil, err
+		}
+		pp := ps.Public().(ed25519.PublicKey)
+		if pp.Equal(h.Keys.Signer().Public()) || pp.Equal(h.Keys.GrantSigner().Public()) {
+			return nil, fmt.Errorf("%w: NewAuthority: Keys.ProposalSigner is Keys.Signer's or Keys.GrantSigner's key (%s): admissions need a key of their own, or nil (Signer signs them)",
+				ErrInvalid, KeyID(pp))
+		}
 	}
 	// 0 is the default; a negative lifetime has no meaning a person would
 	// want (a request that never expires holds its slot for good, a Wait
@@ -366,9 +380,12 @@ func settle(r *Request, now time.Time) bool {
 			return true
 		}
 	case StateRunning:
-		if now.After(r.Claimed.Add(ResultWait)) {
+		if now.After(r.Claimed.Add(r.resultWait())) {
 			r.State, r.Ended = StateError, now
 			r.Result = &LiftResult{ExitCode: -1, Error: "no result came from the target in time"}
+			if r.Kind == KindProposal {
+				r.Result.Error = "claimed, never reported: no result came from the requester in time"
+			}
 			return true
 		}
 	}
@@ -540,6 +557,12 @@ func sameAsk(a, b Request) bool {
 		return slices.Equal(a.Diff, b.Diff) && a.Expiry == b.Expiry
 	case KindSign:
 		return a.Sign != nil && b.Sign != nil && a.Sign.same(*b.Sign)
+	case KindProposal:
+		// The same action, canonical args and summary: different args
+		// never merge.
+		return a.Proposal != nil && b.Proposal != nil && a.Proposal.Name == b.Proposal.Name &&
+			bytes.Equal(a.Proposal.Args, b.Proposal.Args) && a.Proposal.Summary == b.Proposal.Summary &&
+			a.Proposal.ReportWithin == b.Proposal.ReportWithin
 	}
 	return false
 }
@@ -565,8 +588,14 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 	if r.Kind == KindSign && r.Sign == nil {
 		return r, false, fmt.Errorf("%w: a sign request needs its artifact (AskSign)", ErrInvalid)
 	}
+	if r.Kind == KindProposal && r.Proposal == nil {
+		return r, false, fmt.Errorf("%w: a proposal needs its action (RequestProposal)", ErrInvalid)
+	}
 	now := a.now()
 	r.ID, r.State, r.Requester, r.Created, r.Expires = randomHex(16), StatePending, who, now, now.Add(a.pendingTTL())
+	if r.Kind == KindProposal {
+		fixProposal(&r) // the admission's bytes, fixed before any person sees it
+	}
 	var err error
 	if r.Ctx, err = checkContext(r.Ctx); err != nil {
 		return r, false, err
@@ -596,8 +625,10 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 	// narrowed (productsign.go).
 	// Nor does it approve a run whose grant key is external: only the
 	// person's ceremony can sign it (grantsign.go); a standing Deny holds.
+	// Nor does it ever admit a proposal (proposal.go): each one reaches a
+	// person, whatever the embedder's Policy says; a standing Deny holds.
 	if r.Kind != KindEnroll && r.Kind != KindReplace && r.Kind != KindSign {
-		if d, ok := a.h.Policy.Standing(ctx, r); ok && !(r.Kind == KindRun && d.Verdict == Approve && a.grantExternal()) {
+		if d, ok := a.h.Policy.Standing(ctx, r); ok && !(d.Verdict == Approve && (r.Kind == KindProposal || r.Kind == KindRun && a.grantExternal())) {
 			if d.By == "" {
 				d.By = "policy"
 			}
@@ -853,6 +884,7 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 	if d.Verdict != Approve && len(d.Narrowed) > 0 {
 		return fmt.Errorf("%w: only an approval narrows", ErrInvalid)
 	}
+	var proposalSig []byte
 	// Every hook a decision needs (Policy.NeedsFresh, the Signer, Hosts
 	// for an enrollment) runs HERE, outside Store.Update, on a read of
 	// the request; the Update then applies the result only if the request
@@ -871,8 +903,11 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 		now := a.now()
 		var dr grantDraft
 		var sig, productSig []byte
-		if signed != nil && pre.Kind != KindSign {
+		if signed != nil && pre.Kind != KindSign && pre.Kind != KindProposal {
 			return fmt.Errorf("%w: %s is a %s request: Signed approves a sign request", ErrInvalid, id, pre.Kind)
+		}
+		if pre.Kind == KindProposal && len(d.Narrowed) > 0 {
+			return fmt.Errorf("%w: %s is a proposal: it is admitted exactly as proposed or not at all (approve or deny; no narrowing)", ErrInvalid, id)
 		}
 		if granted != nil && pre.Kind != KindRun {
 			return fmt.Errorf("%w: %s is a %s request: Granted approves a run", ErrInvalid, id, pre.Kind)
@@ -915,6 +950,22 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 						productSig = signed
 					} else if productSig, err = a.signProduct(ctx, pre); err != nil {
 						return fmt.Errorf("trust: signing %s: %w", pre.Sign.Product, err)
+					}
+				case KindProposal:
+					// The admission: the proposal key signs the canon
+					// fixed at the ask, here outside the Store's lock; or
+					// the embedder's ceremony signed it (Admit), checked
+					// here instead.
+					if pre.Proposal == nil {
+						return fmt.Errorf("%w: %s holds no proposal", ErrInvalid, id)
+					}
+					if signed != nil {
+						if err := a.verifyAdmitted(pre, signed); err != nil {
+							return err
+						}
+						proposalSig = signed
+					} else if proposalSig, err = a.signProposal(pre); err != nil {
+						return err
 					}
 				case KindEnroll, KindReplace:
 					// Re-checked NOW: a stale request must not enroll a name or
@@ -962,6 +1013,10 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 					signed := *r.Sign
 					signed.Signature = productSig
 					r.Sign = &signed
+				case KindProposal:
+					p := *r.Proposal
+					p.Signature = proposalSig
+					r.Proposal = &p
 				case KindEnroll, KindReplace:
 					r.State, r.Ended = StateClaimed, now // the Put below is the whole effect
 				}
@@ -1341,7 +1396,7 @@ func (r Request) deadline() time.Time {
 		}
 		return r.Decided.Add(ClaimWindow)
 	case StateRunning:
-		return r.Claimed.Add(ResultWait)
+		return r.Claimed.Add(r.resultWait())
 	}
 	return time.Time{}
 }
@@ -1608,7 +1663,7 @@ const MaxResultError = 4 << 10
 func (a *Authority) finish(ctx context.Context, id string, res LiftResult, check func(*Request) error) error {
 	var out Request
 	err := a.h.Store.Update(ctx, id, func(r *Request) error {
-		if r.Kind != KindRun {
+		if r.Kind != KindRun && r.Kind != KindProposal {
 			return ErrNotFound
 		}
 		if check != nil {

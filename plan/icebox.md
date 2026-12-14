@@ -176,3 +176,21 @@ Carl: "io listen events that have stt stream input audio that feeds a model", "C
 - **resume condition:** Carl asks for it, or a consumer needs two tenants on one card with a memory bound.
 - **notes:** MPS changes the failure model (a fault in one client can take the card's other clients with it)
   and needs a per-card daemon the host owns; MIG is the hardware alternative, also out of scope.
+
+## trust
+
+### ⏸ `trust exec --grant <id>`: run an admitted proposal's action from the CLI (2026-12-13)
+- **what:** a CLI form of the proposal consumer for non-Go consumers (shell, cron): claim an admitted
+  proposal (KindProposal, trust/proposal.go), verify it by the pinned proposal key, run its bound action,
+  report the result. It claims ONLINE, as `trust exec` does today, so Revoke holds; it never runs a grant
+  offline from a file.
+- **status:** Carl's idea, deferred by Carl.
+- **resume condition:** a consumer without Go code needs admitted proposals (the first consumer is Go and
+  calls `trust.ClaimProposal` / `trust.ReportProposal`).
+
+### ⏸ ExecProposal: claim + fn + always-report wrapper (2026-12-13)
+- **what:** `ExecProposal(ctx, link, id, fn)`: `ClaimProposal`, run fn with the verified action, and
+  ALWAYS `ReportProposal` (fn's error and a panic as a failed result, then re-panic; the report on a fresh
+  short ctx when ctx was canceled after the claim), over the two primitives in trust/proposal.go.
+- **status:** Carl: "maybe icebox for wrap" (2026-12-13). A draft was written and removed.
+- **resume condition:** a second consumer repeats the claim/report pattern.

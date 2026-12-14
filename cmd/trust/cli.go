@@ -337,11 +337,23 @@ func (a *app) report(v trust.View, asJSON, approvedIsOK bool) error {
 		b, _ := json.MarshalIndent(v, "", "  ")
 		a.stdout.Write(append(b, '\n'))
 	} else {
-		if v.Result != nil {
+		if v.Kind == trust.KindProposal && v.Proposal != nil {
+			// A proposal's result is the requester's plaintext: shown
+			// escaped (View.Proposal.Result), never raw.
+			if r := v.Proposal.Result; r != nil && r.Output != "" {
+				fmt.Fprintln(a.stdout, escText(r.Output))
+			}
+		} else if v.Result != nil {
 			io.WriteString(a.stdout, v.Result.Stdout)
 			io.WriteString(a.stderr, v.Result.Stderr)
 		}
 		line := fmt.Sprintf("%s %s: %s", v.Kind, v.ID, v.State)
+		if v.Kind == trust.KindProposal && v.Proposal != nil {
+			line = fmt.Sprintf("%s %s (%s): %s", v.Kind, v.ID, esc(v.Proposal.Name), v.State)
+			if v.State == trust.StateRunning {
+				line += " (claimed, no result yet)"
+			}
+		}
 		if v.Decision != "" && (v.Decision != "approved" || v.DecisionReason != "") {
 			line += fmt.Sprintf(" (%s", v.Decision)
 			if v.DecisionReason != "" {
@@ -349,7 +361,11 @@ func (a *app) report(v trust.View, asJSON, approvedIsOK bool) error {
 			}
 			line += ")"
 		}
-		if v.Result != nil {
+		if v.Result != nil && v.Kind == trust.KindProposal {
+			if v.Result.Error != "" {
+				line += ": " + esc(v.Result.Error)
+			}
+		} else if v.Result != nil {
 			line += fmt.Sprintf(", exit code %d", v.Result.ExitCode)
 			if v.Result.Error != "" {
 				line += ": " + esc(v.Result.Error)

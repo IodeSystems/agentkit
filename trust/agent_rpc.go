@@ -29,6 +29,10 @@ const (
 	// bytes, has them signed, and hands the signature in.
 	MRunGrantBytes = "run.grant_bytes"
 	MRunGranted    = "run.granted"
+	// MProposalAdmit is Authority.Admit over the socket, owner only, as
+	// sign.signed: an approver UI that ran the admission ceremony (an
+	// external proposal key) hands the canon and its signature in.
+	MProposalAdmit = "proposal.admit"
 	// MRequestRevoke is Authority.Revoke, owner only: an approval taken
 	// back before its claim (wire name run.revoke: runs are its use; it
 	// takes an unclaimed secret, permit or profile grant too).
@@ -98,6 +102,18 @@ type GrantedParams struct {
 	Grant     []byte   `json:"grant"`
 	Signature []byte   `json:"signature"`
 	Code      string   `json:"code,omitempty"`
+}
+
+// AdmitParams is proposal.admit's: an approval of proposal request ID,
+// its canon (View.Proposal.Canon) and the signature over
+// DomainProposal‖canon (JSON: base64), and a TOTP code that makes it
+// Fresh.
+type AdmitParams struct {
+	ID        string `json:"id"`
+	Reason    string `json:"reason,omitempty"`
+	Canon     []byte `json:"canon"`
+	Signature []byte `json:"signature"`
+	Code      string `json:"code,omitempty"`
 }
 
 // RevokeParams is run.revoke's: the request whose approval is taken back.
@@ -245,6 +261,28 @@ func (ag *Agent) methods() map[string]Method {
 			}
 			d := Decision{Verdict: Approve, Reason: q.Reason, Narrowed: q.Narrowed, By: "owner (local agent)", Fresh: fresh}
 			if err := a.Granted(ctx, q.ID, d, q.Grant, q.Signature); err != nil {
+				return nil, err
+			}
+			r, err := a.get(ctx, q.ID)
+			if err != nil {
+				return nil, err
+			}
+			return a.View(r), nil
+		}),
+		MProposalAdmit: owner(func(ctx context.Context, _ Peer, raw json.RawMessage) (any, error) {
+			q, err := decode[AdmitParams](raw)
+			if err != nil {
+				return nil, err
+			}
+			a, err := ag.authority()
+			if err != nil {
+				return nil, err
+			}
+			fresh, err := ag.fresh(q.Code)
+			if err != nil {
+				return nil, err
+			}
+			if err := a.Admit(ctx, q.ID, Decision{Verdict: Approve, Reason: q.Reason, By: "owner (local agent)", Fresh: fresh}, q.Canon, q.Signature); err != nil {
 				return nil, err
 			}
 			r, err := a.get(ctx, q.ID)

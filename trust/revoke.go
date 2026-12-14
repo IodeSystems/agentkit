@@ -4,7 +4,8 @@ package trust
 // both; Carl raised the gap).
 //
 //   - Revoke is the OWNER's: an approved request whose effect happens at
-//     its claim (a run, a secret, a permit, a profile grant) and that is
+//     its claim (a run, a secret, a permit, a profile grant, a proposal:
+//     its permit is minted at the claim) and that is
 //     not claimed yet moves to StateRevoked in one compare-and-swap
 //     Store.Update. Its claim then answers ErrGone. After the claim it is
 //     too late (ErrTooLate): the secret was handed out, the permit or
@@ -42,7 +43,7 @@ var ErrTooLate = errors.New("trust: too late: it was claimed already")
 // revocable reports whether an approval of kind k takes effect only at
 // its claim, so it can be taken back before.
 func revocable(k Kind) bool {
-	return k == KindRun || k == KindSecret || k == KindPermit || k == KindGrant
+	return k == KindRun || k == KindSecret || k == KindPermit || k == KindGrant || k == KindProposal
 }
 
 // claimedState reports whether st is a claim's or a later state.

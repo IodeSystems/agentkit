@@ -60,7 +60,11 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  (vault + passphrase/TOTP unlock, a SO_PEERCRED-gated unix socket),
                  Dial over securelink. Run grants and permits signed by Ed25519
                  (trust-vectors.json from iodesystems/trust's code), Resolver for
-                 isolation's trust:// refs. stdlib + securelink only. Product signing:
+                 isolation's trust:// refs. stdlib + securelink only. Proposals
+                 (proposal.go, KindProposal): a run whose action is the requester's own
+                 code; the approval signs an admission (DomainProposal, Keys.ProposalSigner,
+                 may be external: Admit), ClaimProposal verifies it by the link's pin,
+                 ReportProposal records the result. CanonicalJSON (canonjson.go, JCS + refusals). Product signing:
                  SignProduct in Decide (whole key), or Authority.Signed (an embedder's
                  ceremony's .minisig, verified by stdlib Ed25519 over the ask's prehash;
                  SignProduct answers ErrSignExternal; wire `sign.signed`, owner only).

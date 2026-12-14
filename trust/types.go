@@ -201,7 +201,10 @@ const (
 	// DomainProfile is a profile grant's (profilegrant.go): an approved
 	// GrantAsk, carried by a host as a profile layer.
 	DomainProfile = "trust profile v1\n"
-	DomainHost    = "trust host v1"
+	// DomainProposal is an admission's (proposal.go): an approved
+	// ProposalAsk's exact action, signed by Keys.ProposalSigner.
+	DomainProposal = "trust proposal v1\n"
+	DomainHost     = "trust host v1"
 )
 
 // Verdict is a decision's answer.
@@ -231,6 +234,11 @@ const (
 	// Hooks.Signers. The format lives in the nested module
 	// trust/minisign, since BLAKE2b is not in the standard library.
 	KindSign Kind = "sign"
+	// KindProposal is one exact action a person admits (proposal.go): a
+	// run whose action is the requester's own code. Its approval signs an
+	// admission of the action and its args (Keys.ProposalSigner); the
+	// requester claims it once, runs it, and reports the result.
+	KindProposal Kind = "proposal"
 )
 
 // State is where a request is. The run states and their names are trust's
@@ -330,6 +338,11 @@ type Request struct {
 	// sign: the artifact, the comment, the key, and (once approved) the
 	// signature
 	Sign *SignSpec `json:"sign,omitempty"`
+	// proposal: the action, its canonical args, the summary, the admission
+	// canon fixed at the ask, and (once approved) its signature; its claim
+	// and result are the run's fields below (Claimed, ClaimedBy,
+	// TokenHash, Result)
+	Proposal *ProposalSpec `json:"proposal,omitempty"`
 
 	Decision *Decision `json:"decision,omitempty"`
 	Decided  time.Time `json:"decided,omitzero"`
@@ -749,6 +762,13 @@ func Explain(r Request) []string {
 				size = fmt.Sprintf("%d bytes", s.FileSize)
 			}
 			out = append(out, fmt.Sprintf("the requester states the file's SHA-256 %s, size %s: NOT checked, the signature covers the BLAKE2b-512 only", sha, size))
+		}
+	}
+	if r.Kind == KindProposal && r.Proposal != nil {
+		p := r.Proposal
+		out = append(out, fmt.Sprintf("PROPOSAL %s, args sha256 %s: approving admits exactly these args (nothing narrows them), and %s runs the action itself", p.Name, SHA256Hex(p.Args), r.Requester.Label()))
+		if n := unusual(p.Name) + unusual(string(p.Args)) + unusual(p.Summary); n > 0 {
+			out = append(out, fmt.Sprintf("the proposal has %d unusual character(s) (not printable ASCII, tab or newline) in its name, args or summary: read them escaped; a look-alike letter or a hidden character changes what is admitted", n))
 		}
 	}
 	if r.Kind == KindEnroll && r.Enroll != nil {
