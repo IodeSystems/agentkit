@@ -264,3 +264,75 @@ func TestALooseningHiddenByAnotherLayersDenyIsLabelledLoosen(t *testing.T) {
 		t.Fatalf("the hidden secrets loosening was not asked as its op")
 	}
 }
+
+// A malformed update (an entry in the wrong part, an allow that changes
+// nothing, an unknown item, no layers) was refused with box.profile asked
+// first, with no direction labels: a Policy that refuses on that (dun:
+// "no direction labels") hid the reason. It is the update's own error,
+// and the Authorizer is not asked; a valid loosening still is, labelled.
+func TestAMalformedProfileUpdateIsRefusedWithItsReasonAndTheGateIsNotAsked(t *testing.T) {
+	needSeccomp(t)
+	var log profileAccessLog
+	h, _ := newTestHost(t, LocalHostConfig{CgroupParent: cgroupParent(t), Authorizer: log.authz(func(a Access) bool {
+		if a.Op != "box.profile" {
+			return true
+		}
+		for k := range a.TargetLabels {
+			if strings.HasPrefix(k, profileLabelPrefix) {
+				return true
+			}
+		}
+		return false // "no direction labels"
+	})})
+	b := acquire(t, h, Spec{Limits: capped, Profile: &ProfileSpec{Name: ProfileBalanced}})
+	ctx := WithIdentity(t.Context(), me)
+	for _, c := range []struct {
+		name   string
+		layers []ProfileLayer
+		want   []string
+	}{
+		{"an allow of a call the preset decides, under add", []ProfileLayer{layer(SourceUser, "io_uring",
+			ProfileSet{}, ProfileSet{Syscalls: SyscallSet{Allow: []string{"bpf"}}})},
+			[]string{"user[0]", "bpf", "override.syscalls, not add.syscalls"}},
+		{"an allow that changes nothing", []ProfileLayer{layer(SourceUser, "ppid",
+			ProfileSet{}, ProfileSet{Syscalls: SyscallSet{Allow: []string{"getppid"}}})},
+			[]string{"user[0]", "getppid"}},
+		{"an unknown secrets item", []ProfileLayer{layer(SourceUser, "",
+			ProfileSet{}, ProfileSet{Secrets: ProfileItems{Deny: []string{"nope"}}})},
+			[]string{"user[0]", `"nope" is not a secrets item`}},
+		{"a limits item in the wrong part", []ProfileLayer{layer(SourceUser, "tight",
+			ProfileSet{Limits: ProfileItems{Deny: []string{itemLimOverTight}}}, ProfileSet{})},
+			[]string{"user[0]", "limits over-tight", "an addition, not an override"}},
+		{"a limits loosening with no reason", []ProfileLayer{layer(SourceUser, "",
+			ProfileSet{Limits: ProfileItems{Allow: []string{itemLimMemoryMax}}}, ProfileSet{})},
+			[]string{"user[0]", "limits " + itemLimMemoryMax, "needs a reason"}},
+		{"no layers", nil, []string{"needs layers"}},
+	} {
+		before := len(log.of("box.profile"))
+		err := h.UpdateProfile(ctx, b.ID(), ProfileUpdate{Layers: c.layers})
+		if err == nil {
+			t.Errorf("%s: accepted", c.name)
+			continue
+		}
+		for _, w := range c.want {
+			if !strings.Contains(err.Error(), w) {
+				t.Errorf("%s: %v: does not say %q", c.name, err, w)
+			}
+		}
+		if errors.Is(err, ErrDenied) && strings.Contains(err.Error(), "test policy") {
+			t.Errorf("%s: the gate's refusal hid the reason: %v", c.name, err)
+		}
+		if n := len(log.of("box.profile")) - before; n != 0 {
+			t.Errorf("%s: box.profile asked %d times for a malformed update", c.name, n)
+		}
+	}
+	// A valid loosening is still asked, with its direction.
+	loose := layer(SourceUser, "bpftrace", ProfileSet{Syscalls: SyscallSet{Allow: []string{"bpf"}}}, ProfileSet{})
+	if err := h.UpdateProfile(ctx, b.ID(), ProfileUpdate{Layers: []ProfileLayer{loose}}); err != nil {
+		t.Fatalf("a valid loosening: %v", err)
+	}
+	asked := log.of("box.profile")
+	if len(asked) != 1 || asked[0].TargetLabels["profile.syscalls"] != dirLoosen || asked[0].TargetLabels["profile.syscalls.bpf"] != dirLoosen {
+		t.Fatalf("the valid loosening was not asked with its direction: %+v", asked)
+	}
+}

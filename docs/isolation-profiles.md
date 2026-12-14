@@ -178,6 +178,14 @@ that the box's profile denied is `loosen` even when another layer's deny hides i
 pin expiring, the allow decides), and its op is asked. The box's own labels under `profile.` are dropped first, so
 whoever acquired the box cannot answer the question in advance.
 
+An update that is malformed in itself is refused with its own error, and `box.profile` is not asked: no layers, or
+a layer refused for what it says (an entry in the wrong part, an allow that changes nothing, an unknown item, a
+loosening with no reason, in any dimension). The error names the layer, the entry and the reason, for example
+`isolation: box box-1: isolation: profile user[0]: syscalls bpf: ... balanced's preset decides it (deny EPERM), so it
+goes in override.syscalls, not add.syscalls`. Asked first, the Authorizer would see no direction labels, and a Policy that
+refuses on that would hide the reason. Any other failure before the direction is known asks `box.profile` first, with
+the box's labels and none under `profile.`.
+
 A caller sideways to the box is asked `box.sideways` first, before anything is resolved, as before. The per-dimension
 ops (`OpSyscallsLoosen`, `OpRaiseLimits`, `OpSecretsLoosen`) are still asked after `box.profile`, so allowing
 `box.profile` alone never allows a loosening. Each of those asks carries the same direction labels, with the
