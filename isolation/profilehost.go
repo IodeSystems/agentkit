@@ -1,0 +1,756 @@
+package isolation
+
+// What a LocalHost does with a Spec's profile (design §20).
+//
+// At Resolve and Acquire, after the host owner's Filter (which may set or
+// change Spec.Profile: the Filter is the owner's) and before the pick:
+//
+//   - the profile is resolved with the host's layers for that profile
+//     (HostPolicy.Profiles), the project files it trusts and its grant
+//     verifier (profilelayer.go);
+//   - every item the Spec's own fields ask for that the profile denies is
+//     refused, unless the spec layer loosens it (Spec.Profile.Reason):
+//     *ProfileRefusedError, wrapping ErrDenied, its records the refusals.
+//     A missing required cap is one, naming the field
+//     ("Spec.Limits.MemoryMax"): never an implied unlimited;
+//   - the Spec the box starts with is rewritten, and recorded so: its
+//     default Network, Syscalls composed from the profile's preset and
+//     every layer, Policy.Require plus what the profile requires
+//     (fs.hide-host-data, fs.git-ro, proc.syscalls, limits.cgroup), its
+//     Accept, and for paranoid the kinds VM first;
+//   - the pick sees only the kinds the profile allows. A profile this host
+//     cannot meet fails with *ProfileUnmetError (ErrUnavailable), naming
+//     the dimension and the install tokens of what is missing: never a
+//     quiet downgrade to a kind, a filter or a guarantee the profile does
+//     not allow.
+//
+// On a live box: an exec's own layers tighten only (ExecSpec.Profile);
+// the box's secrets and the never-negotiable argv rule are checked at each
+// exec; SetLimits keeps paranoid's tight bounds; a Release's apply drops
+// .git entries and escaping symlinks, ApplyOptions.Git or not; and
+// UpdateProfile changes the box's layers: tightening needs the box,
+// loosening a dimension is its owner op (OpSyscallsLoosen, OpRaiseLimits,
+// OpSecretsLoosen), and a dimension fixed at Acquire is refused. A grant
+// that expires on a live box is dropped at the box's next exec: its
+// syscall loosening is undone (a tightening update) before that exec
+// starts, and every other check re-resolves at its own time.
+
+import (
+	"archive/tar"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// ProfileUnmetError is a profile this host cannot meet: Dimension names
+// which (kinds, syscalls, filesystem, limits), Item what in it, Missing the
+// install tokens (hints.go's grammar: bin:limactl, kernel:userns) of what
+// would meet it. It matches ErrUnavailable.
+type ProfileUnmetError struct {
+	Profile   ProfileStamp
+	Dimension string
+	Item      string
+	Reason    string
+	Missing   []string
+	Err       error
+}
+
+func (e *ProfileUnmetError) Error() string {
+	s := fmt.Sprintf("isolation: profile %s@%s cannot be met here: %s", e.Profile.Name, e.Profile.Revision, e.Dimension)
+	if e.Item != "" {
+		s += " " + e.Item
+	}
+	s += ": " + e.Reason
+	if len(e.Missing) > 0 {
+		s += " (missing " + strings.Join(e.Missing, ", ") + ")"
+	}
+	return s
+}
+
+func (e *ProfileUnmetError) Is(target error) bool { return target == ErrUnavailable }
+func (e *ProfileUnmetError) Unwrap() error        { return e.Err }
+
+// filterKinds marks every probe of a kind the profile denies unavailable,
+// saying so: the resolver ranks only what the profile allows.
+func (pa *profileApplied) filterKinds(probes []Probe) []Probe {
+	out := slices.Clone(probes)
+	for i, p := range out {
+		if p.Available && !slices.Contains(pa.kinds, p.Kind) {
+			out[i].Available = false
+			out[i].Reason = fmt.Sprintf("profile %s denies kind %s", pa.st.stamp.Name, p.Kind)
+		}
+	}
+	return out
+}
+
+// unmetKinds is the profile's kinds or syscalls dimension unmet: no
+// allowed kind is available on this machine (raw), or none is for this
+// box because of its filter (box). nil when one is.
+func (pa *profileApplied) unmetKinds(raw, box []Probe) error {
+	var allowed []Probe
+	for _, p := range raw {
+		if slices.Contains(pa.kinds, p.Kind) && (p.Kind != KindHost || slices.Contains(pa.spec.Policy.Providers, KindHost) || pa.spec.Kind == KindHost) {
+			allowed = append(allowed, p)
+		}
+	}
+	var missing, reasons []string
+	anyRaw := false
+	for _, p := range allowed {
+		if p.Available {
+			anyRaw = true
+			continue
+		}
+		reasons = append(reasons, fmt.Sprintf("%s: %s", p.Kind, cmpOr(p.Reason, "unavailable")))
+		for _, m := range p.Missing {
+			if !slices.Contains(missing, m) {
+				missing = append(missing, m)
+			}
+		}
+	}
+	slices.Sort(missing)
+	if !anyRaw {
+		var ks []string
+		for _, k := range pa.kinds {
+			ks = append(ks, string(k))
+		}
+		return &ProfileUnmetError{Profile: pa.st.stamp, Dimension: DimKinds,
+			Reason:  fmt.Sprintf("no kind it allows (%s) is available here: %s", strings.Join(ks, ", "), cmpOr(strings.Join(reasons, "; "), "none is registered")),
+			Missing: missing, Err: ErrUnavailable}
+	}
+	byKind := map[Kind]Probe{}
+	for _, p := range box {
+		byKind[p.Kind] = p
+	}
+	var sysWhy []string
+	for _, p := range allowed {
+		if !p.Available {
+			continue
+		}
+		bp := byKind[p.Kind]
+		if bp.Available {
+			return nil
+		}
+		if !strings.HasPrefix(bp.Reason, "Spec.Syscalls") {
+			return nil // another rule (an image, a medium): the pick says it
+		}
+		sysWhy = append(sysWhy, fmt.Sprintf("%s: %s", p.Kind, bp.Reason))
+	}
+	if len(sysWhy) == 0 {
+		return nil
+	}
+	return &ProfileUnmetError{Profile: pa.st.stamp, Dimension: DimSyscalls, Item: pa.spec.Syscalls.Preset,
+		Reason: "every profiled box runs a filter (the non-native ABI block is never negotiable), and no allowed kind here takes one: " + strings.Join(sysWhy, "; "),
+		Err:    ErrUnavailable}
+}
+
+// unmetErr is err, a pick's, as the profile's dimension when what is
+// missing is a guarantee the profile required. A nil pa returns err.
+func (pa *profileApplied) unmetErr(err error) error {
+	if pa == nil || err == nil {
+		return err
+	}
+	var ue *UnmetError
+	if !errors.As(err, &ue) {
+		return err
+	}
+	for _, g := range ue.Missing {
+		dim, ok := pa.reqDim[g]
+		if !ok {
+			continue
+		}
+		var missing []string
+		for _, h := range ue.Hints {
+			for _, m := range h.Missing {
+				if !slices.Contains(missing, m) {
+					missing = append(missing, m)
+				}
+			}
+		}
+		slices.Sort(missing)
+		reason := fmt.Sprintf("it requires %s, which no allowed kind here delivers", g)
+		if ue.Closest != "" {
+			reason = fmt.Sprintf("it requires %s, which %s does not deliver for this box", g, ue.Closest)
+		}
+		if pv := ue.Unaccepted[g]; pv != "" {
+			reason += fmt.Sprintf(" (claimed %s, a provenance the profile does not accept)", pv)
+		}
+		return &ProfileUnmetError{Profile: pa.st.stamp, Dimension: dim, Item: string(g), Reason: reason, Missing: missing, Err: err}
+	}
+	return err
+}
+
+// profileOptions is this host's side of a resolution for a box.
+func (h *LocalHost) profileOptions(spec Spec, box string) ProfileOptions {
+	pol := h.cfg.Policy
+	o := ProfileOptions{TrustedProjects: pol.TrustedProjects, VerifyGrant: pol.VerifyGrant, Box: box, Labels: spec.Labels,
+		Mounts: pol.Mounts, ScratchMax: h.cfg.ScratchMax}
+	if spec.Profile != nil {
+		name, _, _ := strings.Cut(spec.Profile.Name, "@")
+		o.Host = pol.Profiles[name]
+	}
+	if h.clk != nil {
+		o.Now = h.clk.Now()
+	}
+	return o
+}
+
+// applySpecProfile is Resolve's and Acquire's profile step on spec (the
+// box's record) and bound (what starts: named mounts as binds): nil, nil
+// when spec names none, else both rewritten and the pick's rules.
+func (h *LocalHost) applySpecProfile(spec, bound Spec, hr *hostRules) (Spec, Spec, *profileApplied, error) {
+	if spec.Profile == nil {
+		return spec, bound, nil, nil
+	}
+	pa, err := applyProfile(spec, h.profileOptions(spec, ""))
+	if err != nil {
+		return Spec{}, Spec{}, nil, err
+	}
+	if len(pa.refused) > 0 {
+		return Spec{}, Spec{}, nil, &ProfileRefusedError{Profile: pa.st.stamp, Records: pa.st.finish(pa.refused)}
+	}
+	rw := pa.spec
+	bound.Profile, bound.Network, bound.Syscalls, bound.Policy = rw.Profile, rw.Network, rw.Syscalls, rw.Policy
+	hr.prof = pa
+	return rw, bound, pa, nil
+}
+
+// profileOf is b's profile resolved now (grants judged now), nil when it
+// has none.
+func (b *localBox) profileOf() (*profileApplied, error) {
+	b.mu.Lock()
+	spec := b.spec
+	if spec.Profile != nil {
+		p := *spec.Profile
+		p.Layers = slices.Clone(p.Layers)
+		spec.Profile = &p
+	}
+	b.mu.Unlock()
+	if spec.Profile == nil {
+		return nil, nil
+	}
+	return applyProfile(spec, b.h.profileOptions(spec, b.id))
+}
+
+// profileInfo is BoxInfo.Profile.
+func (b *localBox) profileInfo() *ProfileResolved {
+	pa, err := b.profileOf()
+	if err != nil || pa == nil {
+		return nil
+	}
+	return pa.resolved
+}
+
+// ExplainBox explains box's profile now: the same records as
+// ExplainProfile, judged with this host's layers at this time, plus the
+// asked items (a sys.denied event's call: {syscalls, bpf}).
+func (h *LocalHost) ExplainBox(ctx context.Context, box string, asked ...ProfileAsk) (ProfileExplanation, error) {
+	b := h.box(box)
+	if b == nil {
+		return ProfileExplanation{}, fmt.Errorf("isolation: box %s: %w", box, ErrNotFound)
+	}
+	if err := h.owns(ctx, b, "explain"); err != nil {
+		return ProfileExplanation{}, err
+	}
+	pa, err := b.profileOf()
+	if err != nil {
+		return ProfileExplanation{}, err
+	}
+	if pa == nil {
+		return ProfileExplanation{}, fmt.Errorf("isolation: box %s has no profile", box)
+	}
+	return pa.explain(asked), nil
+}
+
+// ---- per exec -------------------------------------------------------
+
+// profileExec is the box's profile at one exec: an expired grant's
+// syscall loosening undone first, the exec's own layers (tightening only:
+// syscalls join ExecSpec.Syscalls, secrets are checked), its secrets
+// against the box's secrets dimension, and no secret in its argv. Before
+// the exec's SecretRefs are resolved: the values are checked after
+// (profileArgv).
+func (b *localBox) profileExec(ctx context.Context, spec *ExecSpec) (*profileApplied, error) {
+	pa, err := b.profileOf()
+	if err != nil {
+		return nil, err
+	}
+	if pa == nil {
+		if len(spec.Profile) > 0 {
+			return nil, fmt.Errorf("isolation: ExecSpec.Profile on box %s, which has no profile: %w", b.id, ErrDenied)
+		}
+		return nil, nil
+	}
+	if err := b.expireSyscallGrants(ctx, pa); err != nil {
+		return nil, err
+	}
+	ex := pa
+	if len(spec.Profile) > 0 {
+		for _, l := range spec.Profile {
+			for _, dim := range ProfileDimensions {
+				if dim == DimSyscalls || dim == DimSecrets {
+					continue
+				}
+				if !l.Override.items(dim).empty() || !l.Add.items(dim).empty() {
+					return nil, fmt.Errorf("isolation: ExecSpec.Profile: %s is the box's, not an exec's (an exec tightens syscalls and secrets)", dim)
+				}
+			}
+		}
+		b.mu.Lock()
+		ps := *b.spec.Profile
+		b.mu.Unlock()
+		st, err := resolveProfile(&ps, b.h.profileOptions(b.spec, b.id), spec.Profile)
+		if err != nil {
+			return nil, err
+		}
+		ex = &profileApplied{st: st}
+		for _, l := range spec.Profile {
+			for _, set := range []SyscallSet{l.Override.Syscalls, l.Add.Syscalls} {
+				if !set.empty() {
+					// The box checks each one mechanically against the box's
+					// policy (tightenOnly), as every ExecSpec.Syscalls layer.
+					lay := SyscallLayer{Reason: cmpOr(strings.TrimSpace(l.Reason), "exec profile layer"), Add: set}
+					spec.Syscalls = append(spec.Syscalls, reclassifyOn(pa.st.sysR, lay))
+				}
+			}
+		}
+	}
+	var refused []ProfileRecord
+	check := func(item, field string) {
+		if d := ex.st.items[DimSecrets][item]; d.Verdict == verdictDeny {
+			refused = append(refused, ProfileRecord{Dimension: DimSecrets, Item: item, Verdict: "refused", Layer: d.Layer, Source: string(d.Source), Kind: d.Kind, Reason: d.Reason, Field: field})
+		}
+	}
+	if len(spec.Secrets) > 0 {
+		check(itemSecretEnv, "ExecSpec.Secrets")
+	}
+	if len(spec.SecretFiles) > 0 {
+		check(itemSecretFile, "ExecSpec.SecretFiles")
+	}
+	for _, r := range spec.SecretRefs {
+		if r.Env != "" {
+			check(itemSecretEnv, "ExecSpec.SecretRefs["+r.Env+"]")
+		}
+		if r.File != "" {
+			check(itemSecretFile, "ExecSpec.SecretRefs["+r.File+"]")
+		}
+	}
+	if len(refused) > 0 {
+		return nil, &ProfileRefusedError{Profile: pa.st.stamp, Records: ex.st.finish(refused)}
+	}
+	return pa, nil
+}
+
+// reclassifyOn is l with each entry in the part the policy r needs it in
+// (Override where r decides it, Add where it is left to the default), so
+// an exec's layer written against the profile applies on the box's
+// composed policy.
+func reclassifyOn(r *sysResolved, l SyscallLayer) SyscallLayer {
+	out := SyscallLayer{Reason: l.Reason}
+	for _, set := range []SyscallSet{l.Override, l.Add} {
+		lists := []struct {
+			names []string
+			pick  func(*SyscallSet) *[]string
+		}{
+			{set.Allow, func(s *SyscallSet) *[]string { return &s.Allow }},
+			{set.Deny, func(s *SyscallSet) *[]string { return &s.Deny }},
+			{set.ENOSYS, func(s *SyscallSet) *[]string { return &s.ENOSYS }},
+		}
+		for _, ls := range lists {
+			for _, n := range ls.names {
+				dst := &out.Add
+				if _, _, explicit := r.decisionOf(n); explicit {
+					dst = &out.Override
+				}
+				*ls.pick(dst) = append(*ls.pick(dst), n)
+				if len(set.Deny) > 0 {
+					dst.Errno = set.Errno
+				}
+			}
+		}
+		for _, ru := range set.Rules {
+			b := r.names[ru.Name]
+			if b != nil && slices.ContainsFunc(b.rules, func(x sysRuleR) bool { return x.Arg == ru.Arg && x.MaskSet == ru.MaskSet }) {
+				out.Override.Rules = append(out.Override.Rules, ru)
+			} else {
+				out.Add.Rules = append(out.Add.Rules, ru)
+			}
+		}
+	}
+	for _, s := range []*SyscallSet{&out.Override, &out.Add} {
+		if len(s.Deny) == 0 {
+			s.Errno = 0
+		}
+	}
+	return out
+}
+
+// minArgvSecret is the shortest secret value the argv rule looks for: a
+// shorter one matches ordinary words, and the masker skips it too.
+const minArgvSecret = 6
+
+// profileArgv refuses an exec whose argv holds one of its secrets'
+// values: never allowed, in every profile.
+func profileArgv(pa *profileApplied, spec ExecSpec) error {
+	if pa == nil {
+		return nil
+	}
+	var vals []string
+	for _, kv := range spec.Secrets {
+		if _, v, ok := strings.Cut(kv, "="); ok {
+			vals = append(vals, v)
+		}
+	}
+	for _, v := range spec.SecretFiles {
+		vals = append(vals, strings.TrimSpace(v))
+	}
+	for i, a := range spec.Argv {
+		for _, v := range vals {
+			if len(v) >= minArgvSecret && strings.Contains(a, v) {
+				r := ProfileRecord{Dimension: DimSecrets, Item: "argv", Verdict: "never", Layer: "never-negotiable", Source: "never",
+					Reason: neverItems[DimSecrets]["argv"], Field: fmt.Sprintf("ExecSpec.Argv[%d]", i)}
+				return &ProfileRefusedError{Profile: pa.st.stamp, Records: pa.st.finish([]ProfileRecord{r})}
+			}
+		}
+	}
+	return nil
+}
+
+// expireSyscallGrants undoes, on the box's filter, what a grant that has
+// expired since it was applied loosened: every call the box's current
+// filter allows that the profile resolved now denies is denied again by
+// a tightening update, before the exec it precedes starts.
+func (b *localBox) expireSyscallGrants(ctx context.Context, pa *profileApplied) error {
+	hs := b.sys.Load()
+	if hs == nil {
+		return nil
+	}
+	hs.mu.Lock()
+	cur := hs.policy
+	hs.mu.Unlock()
+	want, err := runsSyscalls(pa)
+	if err != nil {
+		return err
+	}
+	delta, err := syscallDelta(cur, want, true)
+	if err != nil || len(delta) == 0 {
+		return err
+	}
+	for i := range delta {
+		delta[i].Reason = "a grant expired: " + delta[i].Reason
+	}
+	return b.h.UpdateSyscalls(WithIdentity(ctx, Identity{ID: b.owner, Owner: true}), b.id, SyscallUpdate{Layers: delta})
+}
+
+// runsSyscalls is the filter a box with pa's spec runs: the composed one
+// as effectiveSyscalls makes it (GPUProfiling's perf_event_open layer
+// included), so a delta against the box's live policy never undoes what
+// the host itself added.
+func runsSyscalls(pa *profileApplied) (*sysResolved, error) {
+	ep, err := effectiveSyscalls(pa.spec.Syscalls, pa.spec)
+	if err != nil {
+		return nil, err
+	}
+	r, _, err := ep.resolve()
+	return r, err
+}
+
+// syscallDelta is the layers that take cur to want's decisions by name:
+// every call whose base verdict differs, grouped by verdict (each group
+// one layer, its entries placed as cur needs them), and want's rules cur
+// lacks. tightenOnly keeps only the calls cur allows and want denies.
+func syscallDelta(cur SyscallPolicy, want *sysResolved, tightenOnly bool) ([]SyscallLayer, error) {
+	cr, _, err := cur.resolve()
+	if err != nil {
+		return nil, err
+	}
+	names := map[string]bool{}
+	for _, tab := range []map[string]uint32{sysTabX8664, sysTabAArch64} {
+		for n := range tab {
+			names[n] = true
+		}
+	}
+	sorted := make([]string, 0, len(names))
+	for n := range names {
+		sorted = append(sorted, n)
+	}
+	slices.Sort(sorted)
+	groups := map[sysVerdict]*SyscallLayer{}
+	var order []sysVerdict
+	for _, n := range sorted {
+		have, _, explicit := cr.decisionOf(n)
+		got, _, _ := want.decisionOf(n)
+		if have == got || (tightenOnly && (have.denies() || !got.denies())) {
+			continue
+		}
+		l := groups[got]
+		if l == nil {
+			l = &SyscallLayer{Reason: "profile update to " + got.String()}
+			groups[got] = l
+			order = append(order, got)
+		}
+		dst := &l.Add
+		if explicit {
+			dst = &l.Override
+		}
+		switch got.Action {
+		case SysAllow:
+			dst.Allow = append(dst.Allow, n)
+		case SysENOSYS:
+			dst.ENOSYS = append(dst.ENOSYS, n)
+		default:
+			dst.Deny, dst.Errno = append(dst.Deny, n), got.Errno
+		}
+	}
+	var out []SyscallLayer
+	for _, v := range order {
+		out = append(out, *groups[v])
+	}
+	if !tightenOnly {
+		var rules SyscallLayer
+		rules.Reason = "profile update: argument rules"
+		for n, b := range want.names {
+			for _, ru := range b.rules {
+				cb := cr.names[n]
+				if cb == nil || !slices.ContainsFunc(cb.rules, func(x sysRuleR) bool { return x.Arg == ru.Arg && x.MaskSet == ru.MaskSet }) {
+					rules.Add.Rules = append(rules.Add.Rules, ru.SyscallRule)
+				}
+			}
+		}
+		if len(rules.Add.Rules) > 0 {
+			slices.SortFunc(rules.Add.Rules, func(a, b SyscallRule) int {
+				return strings.Compare(a.Name+fmt.Sprint(a.Arg, a.MaskSet), b.Name+fmt.Sprint(b.Arg, b.MaskSet))
+			})
+			out = append(out, rules)
+		}
+	}
+	return out, nil
+}
+
+// ---- limits ---------------------------------------------------------
+
+// profileLimits refuses limits l a box's profile does not take: above its
+// tight bounds when it denies over-tight (paranoid). A SetLimits never
+// unsets a field, so the required caps stay set.
+func (b *localBox) profileLimits(l Limits) error {
+	pa, err := b.profileOf()
+	if err != nil || pa == nil {
+		return err
+	}
+	t := pa.st.def.Tight
+	if d := pa.st.items[DimLimits][itemLimOverTight]; d.Verdict == verdictDeny &&
+		((t.MemoryMax > 0 && l.MemoryMax > t.MemoryMax) || (t.Pids > 0 && l.Pids > t.Pids)) {
+		r := ProfileRecord{Dimension: DimLimits, Item: itemLimOverTight, Verdict: "refused", Layer: d.Layer, Source: string(d.Source), Kind: d.Kind, Reason: d.Reason, Field: "SetLimits"}
+		return &ProfileRefusedError{Profile: pa.st.stamp, Records: pa.st.finish([]ProfileRecord{r})}
+	}
+	return nil
+}
+
+// ---- release: the never-negotiable apply rules ----------------------
+
+// profileApply wraps apply for a profiled box: the changes' tar is read
+// from spool, its .git entries, escaping symlinks and .git deletions are
+// dropped (ApplyChangesWith's rules, Git off, whatever the engine's
+// ApplyOptions say), and the rest goes to apply. Each drop is appended to
+// refused.
+func profileApply(apply func(TreeRef, io.Reader, []string) error, spool string, refused *[]RefusedChange) func(TreeRef, io.Reader, []string) error {
+	return func(where TreeRef, in io.Reader, deleted []string) error {
+		f, err := os.CreateTemp(spool, ".profile-changes-*.tar")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(f.Name())
+		defer f.Close()
+		tr, tw := tar.NewReader(in), tar.NewWriter(f)
+		for {
+			h, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			if why := applyNever(h); why != "" {
+				*refused = append(*refused, RefusedChange{Path: h.Name, Why: why})
+				continue
+			}
+			if err := tw.WriteHeader(h); err != nil {
+				return err
+			}
+			if _, err := io.Copy(tw, tr); err != nil {
+				return err
+			}
+		}
+		if err := tw.Close(); err != nil {
+			return err
+		}
+		var keep []string
+		for _, d := range deleted {
+			if gitComponent(filepath.Clean(d)) {
+				*refused = append(*refused, RefusedChange{Path: d, Why: "a deletion in a .git: never allowed under a profile"})
+				continue
+			}
+			keep = append(keep, d)
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		return apply(where, f, keep)
+	}
+}
+
+// applyNever is why tar entry h is never applied from a profiled box, ""
+// when it may be.
+func applyNever(h *tar.Header) string {
+	rel := filepath.Clean(strings.TrimPrefix(h.Name, "./"))
+	if gitComponent(rel) {
+		return "an entry in a .git: never allowed under a profile"
+	}
+	if h.Typeflag == tar.TypeSymlink || h.Typeflag == tar.TypeLink {
+		t := h.Linkname
+		if filepath.IsAbs(t) {
+			return "a link to an absolute path (" + t + "): never allowed under a profile"
+		}
+		to := filepath.Join(filepath.Dir(rel), t)
+		if h.Typeflag == tar.TypeLink {
+			to = filepath.Clean(t)
+		}
+		if to == ".." || strings.HasPrefix(to, "../") {
+			return "a link out of the tree (" + t + "): never allowed under a profile"
+		}
+		if gitComponent(to) {
+			return "a link into a .git (" + t + "): never allowed under a profile"
+		}
+	}
+	return ""
+}
+
+// ---- live updates ---------------------------------------------------
+
+// ProfileUpdate is a live box's profile change: layers appended to its
+// profile (user, project or grant: the Spec's sources).
+type ProfileUpdate struct {
+	Layers []ProfileLayer `json:"layers"`
+}
+
+// fixedDims are the dimensions a running box cannot change.
+var fixedDims = []string{DimKinds, DimNetwork, DimFilesystem, DimCaches, DimAccept, DimGPUs}
+
+// UpdateProfile appends layers to a live box's profile. The change is
+// judged per dimension against the box's profile now: one that changes a
+// dimension fixed at Acquire is refused, naming it; a loosening of
+// syscalls is OpSyscallsLoosen (through UpdateSyscalls, which applies it
+// to the box's filter and measures it), of limits OpRaiseLimits, of
+// secrets OpSecretsLoosen: the host owner's own call passes, anyone else
+// is Sideways to the Authorizer (a trust grant answers there). A
+// tightening needs the box. The box's record (Spec.Profile, BoxInfo) is
+// the new layers; a "box.profile" event carries its stamp.
+func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpdate) error {
+	b := h.box(box)
+	if b == nil {
+		return fmt.Errorf("isolation: box %s: %w", box, ErrNotFound)
+	}
+	if err := h.owns(ctx, b, "profile"); err != nil {
+		return err
+	}
+	if len(u.Layers) == 0 {
+		return errors.New("isolation: a profile update needs layers")
+	}
+	old, err := b.profileOf()
+	if err != nil {
+		return err
+	}
+	if old == nil {
+		return fmt.Errorf("isolation: box %s has no profile: a profile is chosen at Acquire", box)
+	}
+	b.mu.Lock()
+	next := b.spec
+	np := *b.spec.Profile
+	np.Layers = append(slices.Clone(np.Layers), u.Layers...)
+	next.Profile = &np
+	b.mu.Unlock()
+	nw, err := applyProfile(next, h.profileOptions(next, b.id))
+	if err != nil {
+		return err
+	}
+	for _, dim := range fixedDims {
+		for _, it := range profileItems[dim] {
+			if old.st.items[dim][it].Verdict != nw.st.items[dim][it].Verdict {
+				return fmt.Errorf("isolation: box %s: the update changes %s %s, and a running box's %s is fixed at Acquire: acquire a new box: %w", box, dim, it, dim, ErrNotImplemented)
+			}
+		}
+	}
+	if len(nw.refused) > 0 {
+		return &ProfileRefusedError{Profile: nw.st.stamp, Records: nw.st.finish(nw.refused)}
+	}
+	who := IdentityFrom(ctx)
+	loosens := func(dim string) bool {
+		for _, it := range profileItems[dim] {
+			if old.st.items[dim][it].Verdict == verdictDeny && nw.st.items[dim][it].Verdict == verdictAllow {
+				return true
+			}
+		}
+		return false
+	}
+	op := "box.profile"
+	for _, dim := range []string{DimLimits, DimSecrets} {
+		if !loosens(dim) {
+			continue
+		}
+		op = liveOps[dim]
+		if !who.Owner {
+			if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: liveOps[dim],
+				Box: b.id, Target: b.id, Owner: b.owner, Sideways: true, TargetLabels: b.spec.Labels, TargetProvided: b.provided()}); err != nil {
+				return err
+			}
+		}
+	}
+	if hs := b.sys.Load(); hs != nil {
+		hs.mu.Lock()
+		cur := hs.policy
+		hs.mu.Unlock()
+		want, err := runsSyscalls(nw)
+		if err != nil {
+			return err
+		}
+		delta, err := syscallDelta(cur, want, false)
+		if err != nil {
+			return err
+		}
+		if len(delta) > 0 {
+			// UpdateSyscalls decides the op (OpSyscallsLoosen for a
+			// loosening), measures the new filter, and undoes it on a
+			// failure.
+			if err := h.UpdateSyscalls(ctx, b.id, SyscallUpdate{Layers: delta}); err != nil {
+				return err
+			}
+			if slices.ContainsFunc(delta, func(l SyscallLayer) bool { return len(l.Override.Allow)+len(l.Add.Allow) > 0 }) {
+				op = OpSyscallsLoosen
+			}
+		}
+	}
+	b.mu.Lock()
+	b.spec.Profile = nw.spec.Profile
+	b.spec.Syscalls = nw.spec.Syscalls
+	b.mu.Unlock()
+	st := nw.st.stamp
+	h.event(Event{Kind: "box.profile", Access: &Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: op, Box: b.id, Target: nw.resolved.Effective}, Profile: &st})
+	return nil
+}
+
+// profileHost is a Host that updates a live box's profile.
+type profileHost interface {
+	UpdateProfile(ctx context.Context, box string, u ProfileUpdate) error
+}
+
+// UpdateProfile is host.profile: LocalHost.UpdateProfile at the far end,
+// as this link's caller.
+func (rh *RemoteHost) UpdateProfile(ctx context.Context, box string, u ProfileUpdate) error {
+	in := rh.params(ctx)
+	in.ID, in.Profile = box, &u
+	return rh.call(ctx, "host.profile", in, nil)
+}

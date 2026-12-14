@@ -198,6 +198,16 @@ type Spec struct {
 	// bwrap, docker and lima (each in the box agent); refused elsewhere.
 	// GPUProfiling adds a layer allowing perf_event_open (EffectiveSyscalls).
 	Syscalls *SyscallPolicy `json:"syscalls,omitempty"`
+	// Profile is the box's isolation profile (profile.go, design §20):
+	// open, loose, balanced, secure or paranoid, at a revision, with
+	// layers, graded across every dimension (kinds, network, filesystem,
+	// caches, syscalls, limits, accepted provenance, GPUs, secrets). nil:
+	// none, and the box is exactly as before profiles existed. With one,
+	// the host refuses what the profile denies (ProfileRefusedError),
+	// fails what it cannot meet (ProfileUnmetError, ErrUnavailable), and
+	// rewrites the Spec it records: its default Network, its composed
+	// Syscalls, the guarantees it requires. Command refuses it.
+	Profile *ProfileSpec `json:"profile,omitempty"`
 	// gpu is the host's resolved binding (Acquire): the driver binds it,
 	// so the cards started are the ones the ledger holds.
 	gpu *gpuPlan
@@ -413,6 +423,9 @@ type BoxInfo struct {
 	// Limits is the box's limits now: Spec.Limits (the Acquire's) until a
 	// SetLimits changes them. A setlimits' direction is decided from it.
 	Limits Limits `json:"limits,omitzero"`
+	// Profile is the box's profile as resolved now (Spec.Profile): name,
+	// revision, content hash, each dimension's setting and its records.
+	Profile *ProfileResolved `json:"profile,omitempty"`
 }
 
 // Usage is what a box, workspace or run used.

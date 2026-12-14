@@ -24,6 +24,10 @@ The wire spec is ../trust/docs/wire.md §6–§9 v1.1, and this package is its
 reference implementation. trust's run grants and `trust exec` (wire §3–§4)
 stay trust's own.
 
+In the isolation design doc (plan/isolation-v0.50-design.md) trust's integration is **§21**: §20 is isolation
+profiles, whose grant layer (`ProfileLayer` with `Source: grant`, `ProfileGrant{ID, Scope, Expires, Diff}`, checked
+by `HostPolicy.VerifyGrant`) is how a trust approval reaches a box.
+
 What agentkit/trust does NOT include: passkeys, TOTP, key splitting,
 device storage, or approval pages. Carl, 2026-12-13: those are "icing on
 the basic trust server". How a person authenticates and decides sits

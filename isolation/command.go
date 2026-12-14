@@ -139,6 +139,11 @@ func Command(ctx context.Context, spec Spec, ex ExecSpec, opts ...CommandOptions
 		// The filter is installed and answered by a box agent.
 		return nil, errors.New("isolation: Command refuses Spec.Syscalls and ExecSpec.Syscalls: a one-shot has no box agent to install the filter and answer it (Host.Acquire a box)")
 	}
+	if spec.Profile != nil || len(ex.Profile) > 0 {
+		// A profile always carries a filter, and grades a box's host-side
+		// decisions: a one-shot has neither.
+		return nil, errors.New("isolation: Command refuses Spec.Profile and ExecSpec.Profile: a profile's filter needs a box agent and its decisions a host (Host.Acquire a box)")
+	}
 	if err := unbuiltExec(ex); err != nil {
 		return nil, err
 	}
@@ -439,6 +444,9 @@ type hostRules struct {
 	drivers map[Kind]Driver
 	// probeMaxAge is CommandOptions.ProbeMaxAge: 0 re-probes every pick.
 	probeMaxAge time.Duration
+	// prof is the Spec's profile applied (profilehost.go): the kinds it
+	// allows, and the dimension an unmet pick names. nil: no profile.
+	prof *profileApplied
 }
 
 // driver is k's driver for this pick: the host's own, else the registered.
@@ -593,9 +601,19 @@ func pickOnce(spec Spec, hr *hostRules) (Resolution, Probe, error) {
 		}
 		probes = append(probes, p)
 	}
+	if hr.prof != nil {
+		raw := make([]Probe, len(kinds))
+		for i, k := range kinds {
+			raw[i] = hr.probe(k)
+		}
+		probes = hr.prof.filterKinds(probes)
+		if err := hr.prof.unmetKinds(raw, probes); err != nil {
+			return Resolution{}, Probe{}, err
+		}
+	}
 	res, err := resolve(a, probes, hostDistro(), InstallSteps)
 	if err != nil {
-		return Resolution{}, Probe{}, err
+		return Resolution{}, Probe{}, hr.prof.unmetErr(err)
 	}
 	d := hr.driver(res.Kind)
 	fresh := forBox(d, hr.freshProbe(res.Kind, d, spec), spec, hr)
@@ -603,7 +621,7 @@ func pickOnce(spec Spec, hr *hostRules) (Resolution, Probe, error) {
 		return Resolution{}, Probe{}, &UnavailableError{Kind: res.Kind, Reason: fresh.Reason}
 	}
 	if missing, floor, unacc := unmet(fresh, a.require); missing != nil {
-		return Resolution{}, Probe{}, &UnmetError{Require: uniqueG(a.require), Closest: res.Kind, Missing: missing, Floor: floor, Unaccepted: unacc}
+		return Resolution{}, Probe{}, hr.prof.unmetErr(&UnmetError{Require: uniqueG(a.require), Closest: res.Kind, Missing: missing, Floor: floor, Unaccepted: unacc})
 	}
 	res.Delivered = slices.Clone(fresh.Guarantees)
 	res.Warnings = RuleWarnings(spec.Rules)
