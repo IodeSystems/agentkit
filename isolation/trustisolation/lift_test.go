@@ -50,7 +50,7 @@ func TestALiftCarriesOnlyTableKeysAndTheTablesText(t *testing.T) {
 			}
 		}
 	}
-	if script != want || script != "set -e\nsudo apt install bubblewrap passt\nsudo apt install nftables\n" {
+	if script != want || script != "set -e\nsudo apt-get install -y bubblewrap passt\nsudo apt-get install -y nftables\n" {
 		t.Fatalf("script %q", script)
 	}
 	for _, bad := range []string{
@@ -157,7 +157,7 @@ func TestALiftIsANormalRunRequestThatEndsWithItsReport(t *testing.T) {
 		done <- l.Lift(context.Background(), isolation.Identity{ID: "session-a"}, []string{"bwrap/debian/bin:nft"}, "")
 	}()
 	r := w.decide(t, trust.Decision{Verdict: trust.Approve})
-	if r.Kind != trust.KindRun || r.Run.Host != "hz" || r.Run.RunAs != "root" || r.Run.Script != "set -e\nsudo apt install nftables\n" ||
+	if r.Kind != trust.KindRun || r.Run.Host != "hz" || r.Run.RunAs != "root" || r.Run.Script != "set -e\nsudo apt-get install -y nftables\n" ||
 		strings.Join(r.Run.Args, " ") != "bwrap/debian/bin:nft" || r.Ctx.For != "session-a" {
 		t.Fatalf("the run: %+v %+v", r, r.Run)
 	}

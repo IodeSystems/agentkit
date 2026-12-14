@@ -1229,7 +1229,7 @@ func TestTheBoxAgentKeepsOnlyTheSpecsEnvironment(t *testing.T) {
 // Each docker Missing token comes with the step that fixes it.
 func TestADockerHintNamesTheStepForEachMissingToken(t *testing.T) {
 	for tok, want := range map[string]string{
-		"bin:docker":                "sudo apt install docker.io",
+		"bin:docker":                "sudo apt-get install -y docker.io",
 		"service:dockerd-rootless":  "dockerd-rootless-setuptool.sh install",
 		"service:cgroup-delegation": "Delegate=cpu cpuset io memory pids",
 		"image:nft-helper":          "Docker.NetHelper",

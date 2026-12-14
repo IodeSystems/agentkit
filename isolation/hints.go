@@ -149,8 +149,8 @@ type InstallStep struct {
 // InstallSteps is the default table: the provider's own install facts,
 // with no implementor's command names in it.
 var InstallSteps = []InstallStep{
-	{Kind: KindBwrap, When: "debian", Install: []string{"sudo apt install bubblewrap passt"}},
-	{Kind: KindBwrap, When: "debian", Missing: "bin:nft", Install: []string{"sudo apt install nftables"}},
+	{Kind: KindBwrap, When: "debian", Install: []string{"sudo apt-get install -y bubblewrap passt"}},
+	{Kind: KindBwrap, When: "debian", Missing: "bin:nft", Install: []string{"sudo apt-get install -y nftables"}},
 	{Kind: KindBwrap, When: "ubuntu>=24.04", Notes: []string{
 		"bwrap needs unprivileged user namespaces: an AppArmor profile for bwrap (recommended),",
 		"or sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0"}},
@@ -159,7 +159,7 @@ var InstallSteps = []InstallStep{
 	{Kind: KindBwrap, When: "arch", Install: []string{"sudo pacman -S bubblewrap passt"}},
 	{Kind: KindBwrap, When: "arch", Missing: "bin:nft", Install: []string{"sudo pacman -S nftables"}},
 	{Kind: KindLandlock, When: "linux", Notes: []string{"Landlock needs Linux 5.13+ with lsm=landlock enabled (net.tcp-ports: 6.7+, ABI 4)"}},
-	{Kind: KindDocker, When: "debian", Missing: "bin:docker", Install: []string{"sudo apt install docker.io rootlesskit uidmap"}},
+	{Kind: KindDocker, When: "debian", Missing: "bin:docker", Install: []string{"sudo apt-get install -y docker.io rootlesskit uidmap"}},
 	{Kind: KindDocker, When: "linux", Missing: "service:dockerd-rootless",
 		Install: []string{"dockerd-rootless-setuptool.sh install", "systemctl --user enable --now docker"},
 		Notes:   []string{"the docker socket must be rootless (the user's own, $XDG_RUNTIME_DIR/docker.sock); never add yourself to the docker group"}},

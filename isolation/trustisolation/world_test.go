@@ -120,6 +120,10 @@ type fakeTrust struct {
 func (f *fakeTrust) Secret(context.Context, trust.SecretAsk) (trust.Secret, error) {
 	return trust.Secret{}, trust.ErrForbidden
 }
+func (f *fakeTrust) Sign(context.Context, trust.SignAsk) (trust.ProductSignature, error) {
+	return trust.ProductSignature{}, trust.ErrForbidden
+}
+
 func (f *fakeTrust) Permit(context.Context, trust.PermitAsk) (trust.Permit, error) {
 	return trust.Permit{}, trust.ErrForbidden
 }
