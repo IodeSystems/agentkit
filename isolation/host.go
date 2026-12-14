@@ -855,13 +855,18 @@ func (h *LocalHost) acquireOnce(ctx context.Context, spec Spec) (_ Box, _ Resolu
 	start := bound
 	var held *heldGrants
 	if spec.Workspace != nil {
-		g, lerr := h.acquireLeases(ctx, id, *spec.Workspace)
-		if lerr != nil {
-			return nil, Resolution{}, lerr
+		// A move hands the workspace's grants over (move.go): they are
+		// not acquired here, and a failure leaves them the old box's.
+		g, moved := movedGrantsFor(ctx, spec.Workspace.Name)
+		if !moved {
+			var lerr error
+			if g, lerr = h.acquireLeases(ctx, id, *spec.Workspace); lerr != nil {
+				return nil, Resolution{}, lerr
+			}
 		}
 		held = &g
 		defer func() { // err is Acquire's own result: every return below sets it
-			if err != nil {
+			if err != nil && !moved {
 				if rerr := h.releaseGrants(id, spec.Workspace.Name, g); rerr != nil {
 					err = errors.Join(err, rerr)
 				}
