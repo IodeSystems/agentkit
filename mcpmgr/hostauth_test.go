@@ -182,16 +182,24 @@ func startCorpRouted(t *testing.T, m *mcpmgr.Manager, auth mcpmgr.MCPAuth, url s
 // MCPAuth for it: a 401 then has nobody to refresh for it.
 func startRouted(t *testing.T, m *mcpmgr.Manager, url string) {
 	t.Helper()
-	m.RegisterHost("laptop", &laptopHost{mgr: m, name: "laptop", hc: &http.Client{}})
+	startRoutedOn(t, m, "laptop", "corp-wiki", url)
+}
+
+// startRoutedOn is startRouted under a host's and a server's own name, for the
+// tests that need more than one host or more than one server on a host. The
+// gate is keyed by the host, so a test about keying has to be able to name it.
+func startRoutedOn(t *testing.T, m *mcpmgr.Manager, host, id, url string) {
+	t.Helper()
+	m.RegisterHost(host, &laptopHost{mgr: m, name: host, hc: &http.Client{}})
 	if err := m.StartServer(context.Background(), mcpmgr.MCPConfig{
-		ID: "corp-wiki", Name: "corp-wiki", Host: "laptop", URL: url,
+		ID: id, Name: id, Host: host, URL: url,
 	}); err != nil {
-		t.Fatalf("StartServer: %v", err)
+		t.Fatalf("StartServer %s: %v", id, err)
 	}
 	deadline := time.Now().Add(10 * time.Second)
-	for !m.ServerReady("corp-wiki") {
+	for !m.ServerReady(id) {
 		if time.Now().After(deadline) {
-			t.Fatalf("corp-wiki never became ready: %v", m.ServerReadyErr("corp-wiki"))
+			t.Fatalf("%s never became ready: %v", id, m.ServerReadyErr(id))
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -640,5 +648,395 @@ func TestRegisterMCPAuthResolvesThroughTheRegistry(t *testing.T) {
 	}
 	if _, ok := m.MCPAuthFor("tablet"); ok {
 		t.Error("MCPAuthFor found a hook for a host that never registered one")
+	}
+}
+
+// TestReentrantReauthDoesNotWaitOnItsOwnGate — a host whose Reauth calls home.
+//
+// The gate is one slot per owning host, held across Reauth. A hook that reaches
+// back into the Manager for a server of the SAME host therefore asks for the
+// slot its own episode is holding: taking it means waiting for a call that is
+// waiting for this one to return, and nothing ends that but the ctx going done.
+// The hook below calls for corp-notes — the same host, a different server — on
+// the ctx it was handed, and with the episode carried in that ctx the nested
+// call is recognised as a re-entry and left to fail on its own merits: the 401
+// comes back as it came, and nothing waits.
+//
+// innerWait is the measured half. Without the guard the nested call sits on the
+// slot until its own 3s deadline, so the wait assertion is the one that fails;
+// the episode count and the notice count say the nested call also started
+// nothing of its own.
+func TestReentrantReauthDoesNotWaitOnItsOwnGate(t *testing.T) {
+	var expired atomic.Bool
+	srv := newCorpServer(func(r *http.Request) bool {
+		return !expired.Load() && r.Header.Get("Authorization") == "Bearer "+freshToken
+	})
+	defer srv.Close()
+
+	m := mcpmgr.NewManager()
+	defer m.Close()
+
+	var notesMu sync.Mutex
+	var notes []mcpmgr.Notification
+	m.SetNotificationHandler(func(nn mcpmgr.Notification) {
+		notesMu.Lock()
+		notes = append(notes, nn)
+		notesMu.Unlock()
+	})
+
+	var (
+		reauths   atomic.Int64
+		innerMu   sync.Mutex
+		innerErr  error
+		innerWait time.Duration
+	)
+	// Registered before the servers start: discovery is a request too, and the
+	// host resolves its hook from the manager per request.
+	m.RegisterMCPAuth("laptop", mcpmgr.MCPAuth{
+		Headers: func(context.Context) (http.Header, error) {
+			tok := freshToken
+			if expired.Load() {
+				tok = staleToken
+			}
+			h := http.Header{}
+			h.Set("Authorization", "Bearer "+tok)
+			return h, nil
+		},
+		Reauth: func(ctx context.Context, _ string) error {
+			reauths.Add(1)
+			// Call home for a server of the same host, on the ctx handed over,
+			// while the credential is still the stale one: the nested call must
+			// meet the 401 and be left to it.
+			innerCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			start := time.Now()
+			_, err := m.CallTool(innerCtx, "corp-notes", "corp_wiki_search", map[string]any{"q": "vpn"})
+			innerMu.Lock()
+			innerErr, innerWait = err, time.Since(start)
+			innerMu.Unlock()
+			// Only now is the credential fixed, so the outer retry gets through.
+			expired.Store(false)
+			return nil
+		},
+	})
+
+	// Both servers are behind ONE host's gate, which is the point: the nested
+	// call is for a server of the same host, not a neighbour's.
+	startRoutedOn(t, m, "laptop", "corp-wiki", srv.URL)
+	startRoutedOn(t, m, "laptop", "corp-notes", srv.URL)
+
+	expired.Store(true)
+	out, err := m.CallTool(context.Background(), "corp-wiki", "corp_wiki_search", map[string]any{"q": "vpn"})
+	if err != nil {
+		t.Fatalf("the outer call failed although the host refreshed: %v", err)
+	}
+	if out == "" {
+		t.Error("the outer call returned no result although the host refreshed")
+	}
+
+	if got := reauths.Load(); got != 1 {
+		t.Errorf("Reauth ran %d time(s), want 1: the nested call started an episode of its own", got)
+	}
+	innerMu.Lock()
+	waited, ierr := innerWait, innerErr
+	innerMu.Unlock()
+	if ierr == nil {
+		t.Error("the nested call succeeded: it was not left to fail on its own merits")
+	} else if !errors.Is(ierr, mcpmgr.ErrUnauthorized) {
+		t.Errorf("the nested call failed with %v, want the 401 it was sent with", ierr)
+	}
+	if waited > time.Second {
+		t.Errorf("the nested call waited %v on the slot its own episode holds", waited)
+	}
+
+	notesMu.Lock()
+	defer notesMu.Unlock()
+	var needed []mcpmgr.Notification
+	for _, nn := range notes {
+		if nn.Method == mcpmgr.MethodMCPAuthNeeded {
+			needed = append(needed, nn)
+		}
+	}
+	if len(needed) != 1 {
+		t.Errorf("mcp.auth-needed published %d time(s), want 1: a re-entry is not a second line to the desk: %+v",
+			len(needed), notes)
+	}
+}
+
+// TestOneRefreshGateIsKeyedPerOwningHost — the gate's key is the host, in both
+// directions.
+//
+// Two servers of ONE owning host refuse at the same time: one host's slot means
+// one refresh and one notice for both, and the call that waited behind it is
+// retried on what the first refresh obtained rather than starting a second.
+//
+// The discriminating half is the third server, on ANOTHER host: it refuses while
+// the first host's episode is still holding its slot — the laptop hook waits here
+// for the desktop call to be served — and it is served anyway, by its own
+// host's gate. A gate keyed per server, or one shared by all hosts, fails the
+// laptop hook's wait: it would end on the timeout, and laptopGated says so.
+func TestOneRefreshGateIsKeyedPerOwningHost(t *testing.T) {
+	var laptopExpired, deskExpired atomic.Bool
+	laptopSrv := newCorpServer(func(r *http.Request) bool {
+		return !laptopExpired.Load() && r.Header.Get("Authorization") == "Bearer "+freshToken
+	})
+	defer laptopSrv.Close()
+	deskSrv := newCorpServer(func(r *http.Request) bool {
+		return !deskExpired.Load() && r.Header.Get("Authorization") == "Bearer "+freshToken
+	})
+	defer deskSrv.Close()
+
+	m := mcpmgr.NewManager()
+	defer m.Close()
+
+	var notesMu sync.Mutex
+	var notes []mcpmgr.Notification
+	m.SetNotificationHandler(func(nn mcpmgr.Notification) {
+		notesMu.Lock()
+		notes = append(notes, nn)
+		notesMu.Unlock()
+	})
+
+	var (
+		laptopReauths atomic.Int64
+		deskReauths   atomic.Int64
+		laptopIn      = make(chan struct{})
+		laptopOnce    sync.Once
+		deskServed    = make(chan struct{})
+		deskOnce      sync.Once
+		laptopGated   atomic.Bool
+	)
+	m.RegisterMCPAuth("laptop", mcpmgr.MCPAuth{
+		Headers: func(context.Context) (http.Header, error) {
+			tok := freshToken
+			if laptopExpired.Load() {
+				tok = staleToken
+			}
+			h := http.Header{}
+			h.Set("Authorization", "Bearer "+tok)
+			return h, nil
+		},
+		Reauth: func(context.Context, string) error {
+			laptopReauths.Add(1)
+			// Say that this host's slot is now held, so the other host's call is
+			// made while it is: the premise of the test is that ordering, not a
+			// race the scheduler happens to grant.
+			laptopOnce.Do(func() { close(laptopIn) })
+			// Hold this host's slot until the other host's 401 has been served.
+			// It can only be served by a gate of its own.
+			select {
+			case <-deskServed:
+			case <-time.After(3 * time.Second):
+				laptopGated.Store(true)
+			}
+			laptopExpired.Store(false)
+			return nil
+		},
+	})
+	m.RegisterMCPAuth("desktop", mcpmgr.MCPAuth{
+		Headers: func(context.Context) (http.Header, error) {
+			tok := freshToken
+			if deskExpired.Load() {
+				tok = staleToken
+			}
+			h := http.Header{}
+			h.Set("Authorization", "Bearer "+tok)
+			return h, nil
+		},
+		Reauth: func(context.Context, string) error {
+			deskReauths.Add(1)
+			deskOnce.Do(func() { close(deskServed) })
+			deskExpired.Store(false)
+			return nil
+		},
+	})
+
+	// Two servers on one host, one URL each is enough — the gate is keyed by
+	// host, so what the two share is the slot, and what the third shares with
+	// them is nothing at all.
+	startRoutedOn(t, m, "laptop", "corp-wiki", laptopSrv.URL)
+	startRoutedOn(t, m, "laptop", "corp-notes", laptopSrv.URL)
+	startRoutedOn(t, m, "desktop", "desk-notes", deskSrv.URL)
+
+	laptopExpired.Store(true)
+	deskExpired.Store(true)
+
+	var wg sync.WaitGroup
+	var laptopErr [2]error
+	for i, id := range []string{"corp-wiki", "corp-notes"} {
+		wg.Add(1)
+		go func(i int, id string) {
+			defer wg.Done()
+			_, laptopErr[i] = m.CallTool(context.Background(), id, "corp_wiki_search", map[string]any{"q": "vpn"})
+		}(i, id)
+	}
+	// The third server's 401, made only once the laptop episode is holding its
+	// slot: waiting on the laptop hook's entry is what puts the two 401s in the
+	// order the test is about, instead of leaving it to the scheduler.
+	select {
+	case <-laptopIn:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the laptop episode never started: there is no held slot for the desktop 401 to be gated against")
+	}
+	_, deskErr := m.CallTool(context.Background(), "desk-notes", "corp_wiki_search", map[string]any{"q": "vpn"})
+	wg.Wait()
+
+	if laptopGated.Load() {
+		t.Error("the laptop hook waited for the other host's 401 and timed out: the desktop call was gated by it")
+	}
+	for i, id := range []string{"corp-wiki", "corp-notes"} {
+		if laptopErr[i] != nil {
+			t.Errorf("%s failed although its host refreshed: %v", id, laptopErr[i])
+		}
+	}
+	if deskErr != nil {
+		t.Errorf("desk-notes failed although its own host refreshed: %v", deskErr)
+	}
+	if got := laptopReauths.Load(); got != 1 {
+		t.Errorf("the laptop's Reauth ran %d time(s), want 1: one host, one refresh for both of its servers", got)
+	}
+	if got := deskReauths.Load(); got != 1 {
+		t.Errorf("the desktop's Reauth ran %d time(s), want 1: the other host's gate is its own", got)
+	}
+
+	notesMu.Lock()
+	defer notesMu.Unlock()
+	byHost := map[string]int{}
+	for _, nn := range notes {
+		if nn.Method == mcpmgr.MethodMCPAuthNeeded {
+			host, _ := nn.Params["host"].(string)
+			byHost[host]++
+		}
+	}
+	if byHost["laptop"] != 1 || byHost["desktop"] != 1 {
+		t.Errorf("mcp.auth-needed per host is %v, want laptop=1 desktop=1: %+v", byHost, notes)
+	}
+}
+
+// TestReauthCallingHomeForAnotherHostIsNotTreatedAsAReEntry — the marker is per
+// HOST, not per goroutine, and this is the case that says so.
+//
+// A laptop episode is in flight, holding the laptop's slot, and the laptop's
+// Reauth calls home for a server of ANOTHER host on the ctx it was handed. That
+// ctx names the laptop, so the nested call is an ordinary caller of the desktop:
+// it takes the desktop's own gate, publishes the desktop's notice, runs the
+// desktop's hook and is retried on what that obtained. It succeeds, from inside
+// an episode belonging to a different host, and it does not wait on the laptop's
+// slot — which is held for the whole of it.
+//
+// A guard that asked only whether the ctx names ANY episode — the marker keyed
+// per goroutine rather than per host — fails here three ways at once: the nested
+// call comes back with the 401 it was sent with instead of a result, the
+// desktop's hook never runs, and the desk hears nothing about the desktop.
+func TestReauthCallingHomeForAnotherHostIsNotTreatedAsAReEntry(t *testing.T) {
+	var laptopExpired, deskExpired atomic.Bool
+	laptopSrv := newCorpServer(func(r *http.Request) bool {
+		return !laptopExpired.Load() && r.Header.Get("Authorization") == "Bearer "+freshToken
+	})
+	defer laptopSrv.Close()
+	deskSrv := newCorpServer(func(r *http.Request) bool {
+		return !deskExpired.Load() && r.Header.Get("Authorization") == "Bearer "+freshToken
+	})
+	defer deskSrv.Close()
+
+	m := mcpmgr.NewManager()
+	defer m.Close()
+
+	var notesMu sync.Mutex
+	var notes []mcpmgr.Notification
+	m.SetNotificationHandler(func(nn mcpmgr.Notification) {
+		notesMu.Lock()
+		notes = append(notes, nn)
+		notesMu.Unlock()
+	})
+
+	headersFor := func(expired *atomic.Bool) func(context.Context) (http.Header, error) {
+		return func(context.Context) (http.Header, error) {
+			tok := freshToken
+			if expired.Load() {
+				tok = staleToken
+			}
+			h := http.Header{}
+			h.Set("Authorization", "Bearer "+tok)
+			return h, nil
+		}
+	}
+
+	var (
+		laptopReauths atomic.Int64
+		deskReauths   atomic.Int64
+		innerMu       sync.Mutex
+		innerErr      error
+		innerWait     time.Duration
+	)
+	m.RegisterMCPAuth("laptop", mcpmgr.MCPAuth{
+		Headers: headersFor(&laptopExpired),
+		Reauth: func(ctx context.Context, _ string) error {
+			laptopReauths.Add(1)
+			// Home for a server of another host, on the ctx handed over: the
+			// credential it needs is fixed by THAT host, not by this episode.
+			innerCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			start := time.Now()
+			_, err := m.CallTool(innerCtx, "desk-notes", "corp_wiki_search", map[string]any{"q": "vpn"})
+			innerMu.Lock()
+			innerErr, innerWait = err, time.Since(start)
+			innerMu.Unlock()
+			// Only now is this host's own credential fixed, so the outer retry
+			// gets through.
+			laptopExpired.Store(false)
+			return nil
+		},
+	})
+	m.RegisterMCPAuth("desktop", mcpmgr.MCPAuth{
+		Headers: headersFor(&deskExpired),
+		Reauth: func(context.Context, string) error {
+			deskReauths.Add(1)
+			deskExpired.Store(false)
+			return nil
+		},
+	})
+
+	startRoutedOn(t, m, "laptop", "corp-wiki", laptopSrv.URL)
+	startRoutedOn(t, m, "desktop", "desk-notes", deskSrv.URL)
+
+	laptopExpired.Store(true)
+	deskExpired.Store(true)
+
+	out, err := m.CallTool(context.Background(), "corp-wiki", "corp_wiki_search", map[string]any{"q": "vpn"})
+	if err != nil {
+		t.Fatalf("the outer call failed although its host refreshed: %v", err)
+	}
+	if out == "" {
+		t.Error("the outer call returned no result although its host refreshed")
+	}
+
+	innerMu.Lock()
+	waited, ierr := innerWait, innerErr
+	innerMu.Unlock()
+	if ierr != nil {
+		t.Errorf("the nested call for the other host failed with %v: it was left to the episode of a host it does not belong to", ierr)
+	}
+	if waited > time.Second {
+		t.Errorf("the nested call waited %v on the laptop's slot, which belongs to no episode of its own", waited)
+	}
+	if got := deskReauths.Load(); got != 1 {
+		t.Errorf("the other host's Reauth ran %d time(s), want 1: it is the host that owns the refused server", got)
+	}
+	if got := laptopReauths.Load(); got != 1 {
+		t.Errorf("the laptop's Reauth ran %d time(s), want 1", got)
+	}
+
+	notesMu.Lock()
+	defer notesMu.Unlock()
+	byHost := map[string]int{}
+	for _, nn := range notes {
+		if nn.Method == mcpmgr.MethodMCPAuthNeeded {
+			host, _ := nn.Params["host"].(string)
+			byHost[host]++
+		}
+	}
+	if byHost["laptop"] != 1 || byHost["desktop"] != 1 {
+		t.Errorf("mcp.auth-needed per host is %v, want laptop=1 desktop=1: %+v", byHost, notes)
 	}
 }

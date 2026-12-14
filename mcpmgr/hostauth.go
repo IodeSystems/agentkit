@@ -17,6 +17,12 @@ package mcpmgr
 // notice carries the server and the host and nothing else: no token, no
 // challenge, no response body.
 //
+// One refresh per host — and a host that refreshes by calling home is not made
+// to wait twice: the episode is carried in the ctx handed to Reauth, so a
+// Reauth that calls back into the Manager for a server of the same host fails
+// on its own merits instead of queueing behind the slot it holds. See
+// hostAuthNeeded.
+//
 // Register the hook under the host's name with RegisterMCPAuth. When the host
 // is the same process as the engine its Reauth runs here; a host across a link
 // runs the same two functions on its own side and reports the 401 the same
@@ -52,6 +58,21 @@ type MCPAuth struct {
 	// 9728 discovery — see mcpauth). It should obtain whatever Headers then
 	// returns. Returning nil makes the engine retry the request once; an
 	// error, or no hook at all, leaves the 401 to the caller.
+	//
+	// Reauth may call back into the engine — another tool call, anything that
+	// reaches a host-routed server — for any server. For a server of ANOTHER
+	// host it is an ordinary call, gated by that host's own gate. For a server
+	// of this host it does not start a second episode and does not wait for
+	// this one: the ctx it arrives on names the episode in flight, so the call
+	// is left to fail on its own merits — a 401 comes back as it came, with no
+	// second notice and no second Reauth. Handing this ctx on is therefore
+	// safe; dropping it is what makes such a call wait forever.
+	//
+	// The marker names the episode in flight, and it is not bounded to the
+	// call: a ctx kept past this return still carries it, and a later 401 for
+	// this host arriving on that ctx is read as a re-entry too — it goes back
+	// to its caller with no notice and no Reauth, silently. Let the ctx die
+	// with Reauth; a call made after this returns wants a fresh one.
 	Reauth func(ctx context.Context, wwwAuthenticate string) error
 }
 
@@ -86,7 +107,15 @@ func (m *Manager) MCPAuthFor(host string) (MCPAuth, bool) {
 // second time.
 //
 // The gate is per owning host, because that is the name Reauth is registered
-// under: one laptop answering 401 for two of its servers refreshes once.
+// under: one laptop answering 401 for two of its servers refreshes once, and a
+// third server on another laptop is gated by that laptop's own gate, never by
+// this one's.
+//
+// A gate is also per EPISODE, not per goroutine: the slot says "one refresh at
+// a time for this host", and a caller whose ctx came out of a Reauth for this
+// host is already inside the one refresh in flight. hostAuthNeeded reads
+// reauthEpisode for that and lets such a caller past the slot rather than
+// making it wait on the episode it belongs to.
 type hostAuthGate struct {
 	// slot is a one-slot semaphore rather than a mutex so a caller waiting
 	// behind a refresh (which may be an interactive login) can give up on its
@@ -146,6 +175,28 @@ func (m *Manager) hostAuthGateFor(host string) *hostAuthGate {
 	return g
 }
 
+// reauthEpisode is the context key an episode is carried under. Reauth is
+// handed the caller's ctx, so a host whose Reauth calls back into the Manager
+// for a server of the same host hands that ctx along and the nested call can
+// tell it is inside the episode already in flight. The value is the owning
+// host's NAME, not a token: the marker is per host, so it cannot be mistaken
+// for another host's episode, and a ctx that carries none (every ordinary
+// caller) is never treated as a re-entry.
+type reauthEpisode struct{}
+
+// withReauthEpisode names host as the episode in flight, for the ctx handed to
+// that host's Reauth.
+func withReauthEpisode(ctx context.Context, host string) context.Context {
+	return context.WithValue(ctx, reauthEpisode{}, host)
+}
+
+// reenteringHost reports the owning host named by ctx, when it names one: the
+// host whose episode this call is inside.
+func reenteringHost(ctx context.Context) (string, bool) {
+	host, ok := ctx.Value(reauthEpisode{}).(string)
+	return host, ok
+}
+
 // hostAuthNeeded is the engine's half of one host-routed 401: publish the
 // notice, then run the owning host's Reauth. It reports whether the request
 // may be retried — true only when a Reauth was registered and returned nil.
@@ -162,7 +213,18 @@ func (m *Manager) hostAuthGateFor(host string) *hostAuthGate {
 // The params are the server's name and the owning host's name and nothing
 // else, so the notice cannot carry a credential by accident. ServerID is the
 // server's id, as every Notification's is.
+//
+// A Reauth that calls home for a server of its OWN host is not a second
+// episode: the slot it would take is the one its own episode is holding, so
+// taking it means waiting for a call that is waiting for this one to return.
+// Such a call is left to fail on its own merits — the 401 comes back as it
+// came, and nothing is published, run or recorded a second time. A ctx that
+// names a different host, or none, is an ordinary caller and waits its turn.
 func (m *Manager) hostAuthNeeded(ctx context.Context, cfg MCPConfig, wwwAuthenticate string, sent uint64) bool {
+	if host, ok := reenteringHost(ctx); ok && host == cfg.Host {
+		return false
+	}
+
 	g := m.hostAuthGateFor(cfg.Host)
 
 	// Wait behind any episode already running for this host. Reauth is
@@ -192,7 +254,8 @@ func (m *Manager) hostAuthNeeded(ctx context.Context, cfg MCPConfig, wwwAuthenti
 	}
 	// The episode is recorded whatever the hook did: a request that was in
 	// flight during it must not run the same refusal again.
-	retry := ok && auth.Reauth != nil && auth.Reauth(ctx, wwwAuthenticate) == nil
+	retry := ok && auth.Reauth != nil &&
+		auth.Reauth(withReauthEpisode(ctx, cfg.Host), wwwAuthenticate) == nil
 	g.record(retry)
 	return retry
 }
