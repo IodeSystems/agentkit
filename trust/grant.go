@@ -50,6 +50,15 @@ type RunGrant struct {
 	Nonce        string   `json:"nonce"`
 }
 
+// SecretEnvPrefix is what `trust exec` sets a run's secret NAME under in
+// the script's environment, always, whatever the grant's age: the secret
+// NPM is TRUST_SECRET_NPM, and NPM itself is never set. The name is fixed
+// by exec, not by the grant, so no grant format carries it (iodesystems/
+// trust's exec does the same). The script exports what a tool needs, in
+// the text the person approves: export NPM_TOKEN="$TRUST_SECRET_NPM".
+// TRUST_ is a reserved family, so no secret name can collide with it.
+const SecretEnvPrefix = "TRUST_SECRET_"
+
 // The field checks, trust's exactly.
 var (
 	HostNameRE   = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$`)
@@ -84,9 +93,16 @@ func (g RunGrant) Canonical() []byte {
 	return bytes.TrimSuffix(b.Bytes(), []byte("\n"))
 }
 
-// A run's secret NAMES are environment variable names: `trust exec` sets
-// each one in the script's environment, as root's child, before bash
-// starts. So a name is also a lever on what runs: BASH_ENV names a file
+// A run's secret NAMES are environment variable names, and `trust exec`
+// sets each only as TRUST_SECRET_<NAME> (SecretEnvPrefix): the name a
+// requester picks never reaches a tool's environment, and the script
+// exports what a tool needs in the text the person approves. The list
+// below is the SECOND wall (Carl, secreview-4 C1): it no longer gates
+// what reaches the environment, it keeps a secret from being NAMED like
+// the variables a script would export it to; it errs long because no deny list of
+// tool variables is ever complete (secreview-4 found thirteen that ran
+// code: git's config, make's, gcc's, OpenSSL's, Go's, less's, npm's, AWS's,
+// the JVM's). So a name is also a lever on what runs: BASH_ENV names a file
 // bash sources before the approved script, LD_PRELOAD a library every
 // program loads, PATH which `ls` it is, GCONV_PATH a module glibc loads
 // on iconv. A person approving "secret BASH_ENV" approves code the script
@@ -143,10 +159,41 @@ var reservedEnvNames = map[string]bool{
 	"RUBY_CRASH_REPORT": true, "IRBRC": true,
 	"GEM_HOME": true, "GEM_PATH": true, "GEM_SPEC_CACHE": true, "GEMRC": true, "RUBYGEMS_GEMDEPS": true,
 	"NODE_OPTIONS": true, "NODE_PATH": true, "JAVA_TOOL_OPTIONS": true, "_JAVA_OPTIONS": true,
-	// git runs these
-	"GIT_SSH": true, "GIT_SSH_COMMAND": true, "GIT_EXEC_PATH": true, "GIT_CONFIG_GLOBAL": true, "GIT_CONFIG_SYSTEM": true,
-	"EDITOR": true, "VISUAL": true, "PAGER": true,
+	// git: the whole GIT_ family is a prefix (reservedEnvPrefixes).
+	// Editors and pagers a tool starts.
+	"EDITOR": true, "VISUAL": true, "PAGER": true, "MANPAGER": true, "MANOPT": true, "FCEDIT": true,
+	"SYSTEMD_PAGER": true, "SYSTEMD_EDITOR": true, "SYSTEMD_LESS": true,
+	// less: an input preprocessor (LESSOPEN "|cmd %s" runs cmd), its
+	// close hook, its key file, and its options ("+!cmd").
+	"LESSOPEN": true, "LESSCLOSE": true, "LESSKEY": true, "LESSKEYIN": true, "LESS": true,
+	// XDG_ is a family: XDG_CONFIG_HOME is where git, and many more, read
+	// their config (git's core.fsmonitor runs a command).
+	// make: extra makefiles read first ($(shell ...)), its flags.
+	"MAKEFILES": true, "MAKEFLAGS": true, "MFLAGS": true,
+	// compilers: where gcc finds as/ld/cc1 (it runs them), and the
+	// compilers themselves.
+	"COMPILER_PATH": true, "GCC_EXEC_PREFIX": true, "LIBRARY_PATH": true, "CPATH": true, "C_INCLUDE_PATH": true,
+	"CPLUS_INCLUDE_PATH": true, "CC": true, "CXX": true, "CPP": true,
+	"RUSTC": true, "RUSTC_WRAPPER": true, "RUSTDOC": true, "RUSTFLAGS": true,
+	// OpenSSL: a config loads provider and engine modules (.so).
+	"OPENSSL_CONF": true, "OPENSSL_MODULES": true, "OPENSSL_ENGINES": true,
+	// Go: GOFLAGS -toolexec runs a program around every tool; GOENV a
+	// config of the same; GOTOOLCHAIN downloads and runs another go;
+	// where modules come from.
+	"GOFLAGS": true, "GOENV": true, "GOTOOLCHAIN": true, "GOROOT": true, "GOPROXY": true, "GOSUMDB": true,
+	"GONOSUMDB": true, "GONOSUMCHECK": true, "GOINSECURE": true, "GOPRIVATE": true, "GOEXPERIMENT": true,
+	// JVM: picked up by every java start (-javaagent loads code).
+	"JDK_JAVA_OPTIONS": true, "CLASSPATH": true,
+	// configs that name programs to run, or the trust roots TLS checks.
+	"APT_CONFIG": true, "KRB5_CONFIG": true, "KUBECONFIG": true, "AWS_CONFIG_FILE": true, "AWS_SHARED_CREDENTIALS_FILE": true,
+	"DOCKER_CONFIG": true, "DOCKER_HOST": true, "GNUPGHOME": true, "SSLKEYLOGFILE": true,
+	"CURL_CA_BUNDLE": true, "CURL_HOME": true, "REQUESTS_CA_BUNDLE": true, "NODE_EXTRA_CA_CERTS": true, "WGETRC": true,
 }
+
+// reservedEnvSuffixes are whole families by their end: every *_PROXY
+// (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY, FTP_PROXY) moves where
+// a tool's traffic goes.
+var reservedEnvSuffixes = []string{"_PROXY"}
 
 // reservedEnvPrefixes are whole families: the dynamic loader (LD_, and
 // DYLD_ on macOS), bash (BASH_ENV, BASH_FUNC_x%%), the locale (LC_ALL
@@ -170,8 +217,18 @@ var reservedEnvNames = map[string]bool{
 // RUBY_DEBUG_ is the debug gem's (RUBY_DEBUG_INIT_SCRIPT runs a file,
 // RUBY_DEBUG_OPEN opens a remote debugger), loaded by any app whose
 // Gemfile requires it.
+//
+// GIT_ is git's whole namespace, as open as Bundler's: GIT_CONFIG_PARAMETERS
+// and GIT_CONFIG_COUNT/KEY_n/VALUE_n set any config (core.fsmonitor,
+// core.sshCommand run a command), GIT_EXTERNAL_DIFF, GIT_ASKPASS,
+// GIT_PROXY_COMMAND, GIT_PAGER, GIT_EDITOR and GIT_SEQUENCE_EDITOR run
+// one, GIT_TEMPLATE_DIR installs hooks on clone, GIT_DIR and
+// GIT_WORK_TREE move the repository, GIT_TRACE* write files. XDG_ moves
+// every XDG-reading tool's config (git's included). NPM_CONFIG_ is npm's
+// config (script-shell runs every script), PIP_ pip's (an index, a config
+// file), SSL_CERT_ OpenSSL's trust roots.
 var reservedEnvPrefixes = []string{"LD_", "DYLD_", "BASH_", "LC_", "GLIBC_", "SUDO_", "TRUST_", "WEBSIGN_",
-	"BUNDLE_", "BUNDLER_", "RUBY_DEBUG_"}
+	"BUNDLE_", "BUNDLER_", "RUBY_DEBUG_", "GIT_", "XDG_", "NPM_CONFIG_", "PIP_", "SSL_CERT_"}
 
 // ReservedEnvName reports whether name may not be a run's secret name
 // (see reservedEnvNames): it would set a variable that changes what the
@@ -188,6 +245,11 @@ func ReservedEnvName(name string) bool {
 	}
 	for _, p := range reservedEnvPrefixes {
 		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	for _, x := range reservedEnvSuffixes {
+		if strings.HasSuffix(name, x) {
 			return true
 		}
 	}

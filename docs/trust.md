@@ -351,35 +351,45 @@ line:
   runs; an ID or nonce already there refuses. That root-owned file is the
   ONLY used record exec reads: a vault a user's agent unlocks is a file that
   user can edit or roll back, so no record there may let a grant run twice;
-- **secret names are environment variable names**: each secret is set in
-  the script's environment under its name, before bash starts, as root's
-  child. So a name that a loader, shell or interpreter reads is refused
-  as a secret name (`trust.ReservedEnvName`): `LD_*`, `DYLD_*`, `BASH_*`,
-  `LC_*`, `GLIBC_*`, `SUDO_*`, `TRUST_*`, `WEBSIGN_*`, `BUNDLE_*`,
-  `BUNDLER_*`, `RUBY_DEBUG_*` (Bundler reads every `BUNDLE_X` as config
-  key x, an open set in which `BUNDLE_GEMFILE`, `BUNDLE_PATH`,
-  `BUNDLE_LOCAL__*` and `BUNDLE_MIRROR__*` choose code and credentials
-  share the namespace: a script that needs one exports it itself, in the
-  text the person approves); the interpreters'
-  loaders by exact name (`PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONHOME`,
-  `PYTHONINSPECT`, `PYTHONUSERBASE`, `PYTHONEXECUTABLE`,
-  `PYTHONPLATLIBDIR`, `PYTHONPYCACHEPREFIX`, `PYTHONBREAKPOINT`,
-  `PYTHON_PRESITE`, `PYTHONWARNINGS`, `PYTHONCASEOK`,
-  `PYTHON_FROZEN_MODULES`, `BROWSER`, `PERL5LIB`, `PERL5OPT`, `PERLLIB`,
-  `PERL5DB`, `PERLDB_OPTS`, `PERL_USE_UNSAFE_INC`, `PERL5SHELL`, `RUBYOPT`,
-  `RUBYLIB`, `RUBYLIB_PREFIX`, `RUBYPATH`, `RUBYSHELL`,
-  `RUBY_CRASH_REPORT`, `IRBRC`, `GEM_HOME`, `GEM_PATH`, `GEM_SPEC_CACHE`,
-  `GEMRC`, `RUBYGEMS_GEMDEPS`: so `RUBY_TOKEN`, `RUBYGEMS_API_KEY` and
-  `PYTHON_PACKAGE_INDEX_TOKEN` are fine); and `ENV`, `IFS`, `PS4`, `SHELLOPTS`, `BASHOPTS`,
-  `GLOBIGNORE`, `CDPATH`, `PROMPT_COMMAND`, `TMPDIR`, `GCONV_PATH`,
-  `NLSPATH`, `LOCPATH`, `HOSTALIASES`, `RESOLV_HOST_CONF`, `MALLOC_CHECK_`,
-  `NODE_OPTIONS`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, and every
-  name exec sets itself (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`,
-  `LANG`, `TRUST_GRANT`); the full list is in trust/grant.go. It is refused
-  at the ask, in every grant a target parses (a grant another trust signed
-  with `BASH_ENV` is refused), again by exec before the run, and the
-  clean environment drops any such name and writes its own variables
-  last, so they win whatever the order;
+- **a secret reaches the script only as `TRUST_SECRET_<NAME>`** (Carl,
+  secreview-4 C1), never as `<NAME>`, for every grant whatever its age:
+  exec fixes where a secret is set, the grant holds names only (no grant
+  format change; iodesystems/trust's exec does the same). The requester
+  picks the names, and a name a tool reads ran code the approved script
+  never showed (`GIT_CONFIG_PARAMETERS` set core.fsmonitor on `git status`,
+  `MAKEFILES`, `COMPILER_PATH`, `OPENSSL_CONF`, `GOFLAGS=-toolexec`,
+  `LESSOPEN`, `NPM_CONFIG_SCRIPT_SHELL`, `AWS_CONFIG_FILE`,
+  `JDK_JAVA_OPTIONS`): no deny list of such variables is complete. A
+  script that needs a tool to see a secret exports it, in the text the
+  person approves:
+
+  ```bash
+  export NPM_TOKEN="$TRUST_SECRET_NPM"   # the run asked for secret NPM
+  npm publish
+  ```
+
+  Names stay environment-variable-shaped (`[A-Z_][A-Z0-9_]{0,63}`), so the
+  prefixed name is a valid variable. `trust.ReservedEnvName` is kept as the
+  second wall, at the ask, in every grant a target parses and in exec
+  before the run: a secret is never NAMED like the variables a script
+  would export it to. It refuses the loaders', shells' and interpreters'
+  names and families (`LD_*`, `DYLD_*`, `BASH_*`, `LC_*`, `GLIBC_*`,
+  `SUDO_*`, `TRUST_*`, `WEBSIGN_*`, `BUNDLE_*`, `BUNDLER_*`, `RUBY_DEBUG_*`,
+  `PYTHONPATH` and the rest by exact name, `NODE_OPTIONS`,
+  `JAVA_TOOL_OPTIONS`), the tools' config families (`GIT_*`, `XDG_*`,
+  `NPM_CONFIG_*`, `PIP_*`, `SSL_CERT_*`, every `*_PROXY`), the tools'
+  names (`MAKEFILES`, `MAKEFLAGS`, `COMPILER_PATH`, `GCC_EXEC_PREFIX`,
+  `CC`, `CXX`, `OPENSSL_CONF`, `OPENSSL_MODULES`, `OPENSSL_ENGINES`,
+  `GOFLAGS`, `GOENV`, `GOTOOLCHAIN`, `LESSOPEN`, `LESSKEY`, `LESS`,
+  `MANPAGER`, `SYSTEMD_PAGER`, `SYSTEMD_EDITOR`, `FCEDIT`, `EDITOR`,
+  `PAGER`, `APT_CONFIG`, `KRB5_CONFIG`, `KUBECONFIG`, `AWS_CONFIG_FILE`,
+  `JDK_JAVA_OPTIONS`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`,
+  `NODE_EXTRA_CA_CERTS`, `GNUPGHOME`, `SSLKEYLOGFILE`, ...) and every name
+  exec sets itself (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`,
+  `TRUST_GRANT`); the full list is in trust/grant.go. A refused name is
+  renamed (`GIT_TOKEN` -> `GITTOKEN`) and exported by the script. The
+  clean environment writes its own variables last, so they win whatever
+  the order;
 - `bash -c SCRIPT trust ARGS...`, a clean environment, stdin /dev/null, its
   own process group, a timeout, the last 64 KiB of output, every secret value
   masked (`secretmask`: "***", where trust printed "[secret NAME]").

@@ -380,7 +380,7 @@ func requestRunCmd() *command {
 			fs.StringVar(&in.RunAs, "as", "", "the user it runs as")
 			fs.StringVar(&script, "script", "", "the script (bash), shown and run byte for byte")
 			fs.Var(&args, "arg", "an argument ($1, $2, ...: repeat, in order)")
-			fs.Var(&secrets, "secret", "a secret's name, set in the script's environment on the host (repeat)")
+			fs.Var(&secrets, "secret", "a secret's name NAME, set in the script's environment on the host as TRUST_SECRET_NAME (repeat; the script exports what a tool needs)")
 			fs.StringVar(&in.Reason, "reason", "", "why, in a line: shown to the approver as yours")
 			fs.BoolVar(&wait, "wait", false, "wait for the result")
 			fs.DurationVar(&timeout, "timeout", 30*time.Minute, "with --wait: how long to wait")

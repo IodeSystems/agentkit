@@ -25,14 +25,22 @@ package main
 //
 // Then it runs `bash -c SCRIPT trust ARGS...` as run_as, the arguments as
 // argv only, with a clean environment (PATH, HOME, USER, LOGNAME, SHELL,
-// LANG, TRUST_GRANT, and the grant's secrets), stdin /dev/null, its own
+// LANG, TRUST_GRANT, and each secret as TRUST_SECRET_<NAME>), stdin /dev/null, its own
 // process group, a time limit; keeps the last max_output bytes of stdout
 // and stderr; masks every secret value in them (secretmask); and reports
 // the result to trust with the result token the claim returned.
 //
 // Secrets: trust sends the run's values with the claim (RunClaim.Secrets),
-// inside the link. secrets_dir (a root 0600 file per NAME) is the old
-// path, read only when it is configured AND the claim carries no values:
+// inside the link. The script gets each as TRUST_SECRET_<NAME>, never as
+// <NAME>, whatever the grant's age (exec fixes it; the grant holds names
+// only; iodesystems/trust's exec does the same): the requester picks the
+// names, and a name a tool reads (GIT_CONFIG_PARAMETERS, OPENSSL_CONF,
+// GOFLAGS, ...) would run code the script never shows. The script exports
+// what a tool needs, in the text the person approves:
+//
+//	export NPM_TOKEN="$TRUST_SECRET_NPM"
+//
+// secrets_dir (a root 0600 file per NAME) is the old path, read only when it is configured AND the claim carries no values:
 // for the cut-over from trust's HTTP claim, and then to be deleted.
 
 import (
@@ -455,12 +463,13 @@ type runSpec struct {
 }
 
 // cleanEnv is the script's whole environment: the fixed variables, then
-// the grant's secrets. A secret whose name is reserved (trust.ReservedEnvName:
-// BASH_ENV, LD_PRELOAD, PATH, ...) or one of the fixed names is DROPPED,
-// not set: exec refuses such a grant before it gets here (secretNamesOK),
-// so this is the second wall, and it does not lean on exec.Cmd keeping
-// the last of two equal names. The fixed variables are written last as
-// well, so they win whatever order the rest took.
+// the grant's secrets, each ONLY as TRUST_SECRET_<NAME> (secreview-4 C1:
+// a requester-picked name a tool reads, GIT_CONFIG_PARAMETERS or
+// MAKEFILES, ran code the script never showed). A prefixed name never
+// equals a fixed one, and a name that is not variable-shaped is dropped.
+// exec has refused a reserved name before it gets here (secretNamesOK):
+// that is the second wall, not this. The fixed variables are written last,
+// so they win whatever order the rest took.
 func cleanEnv(u *user.User, id string, secrets map[string]string) []string {
 	fixed := []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=" + u.HomeDir,
 		"USER=" + u.Username, "LOGNAME=" + u.Username, "SHELL=/bin/bash", "LANG=C.UTF-8", "TRUST_GRANT=" + id}
@@ -471,7 +480,7 @@ func cleanEnv(u *user.User, id string, secrets map[string]string) []string {
 	}
 	names := make([]string, 0, len(secrets))
 	for n := range secrets {
-		if isFixed[n] || trust.ReservedEnvName(n) || !trust.SecretNameRE.MatchString(n) {
+		if !trust.SecretNameRE.MatchString(n) || isFixed[trust.SecretEnvPrefix+n] {
 			continue
 		}
 		names = append(names, n)
@@ -479,7 +488,7 @@ func cleanEnv(u *user.User, id string, secrets map[string]string) []string {
 	sort.Strings(names)
 	env := make([]string, 0, len(names)+len(fixed))
 	for _, n := range names {
-		env = append(env, n+"="+secrets[n])
+		env = append(env, trust.SecretEnvPrefix+n+"="+secrets[n])
 	}
 	return append(env, fixed...)
 }
