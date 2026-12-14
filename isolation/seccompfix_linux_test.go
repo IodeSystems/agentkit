@@ -333,6 +333,12 @@ func TestAProfiledBoxsHandoverKeepsItsUpdatedFilterAndProfile(t *testing.T) {
 	if err := h.UpdateProfile(ctx, b.ID(), ProfileUpdate{Layers: []ProfileLayer{tight}}); err != nil {
 		t.Fatal(err)
 	}
+	// And a syscall update on the profiled box: in its filter, not in its
+	// Spec, so a successor that rebuilt the filter from the Spec lost it.
+	owner := WithIdentity(t.Context(), Identity{ID: "owner", Owner: true})
+	if err := h.UpdateSyscalls(owner, b.ID(), SyscallUpdate{Layers: []SyscallLayer{{Reason: "no getuid", Add: SyscallSet{Deny: []string{"getuid"}}}}}); err != nil {
+		t.Fatal(err)
+	}
 	before, _ := b.Info(t.Context())
 	lb := h.box(b.ID())
 	lb.mu.Lock()
@@ -354,13 +360,15 @@ func TestAProfiledBoxsHandoverKeepsItsUpdatedFilterAndProfile(t *testing.T) {
 	if before.Profile == nil || after.Profile == nil || before.Profile.Effective != after.Profile.Effective {
 		t.Fatalf("the handover changed the box's profile: %+v -> %+v", before.Profile, after.Profile)
 	}
-	more := layer(SourceUser, "", ProfileSet{}, ProfileSet{Syscalls: SyscallSet{Deny: []string{"getppid"}}})
-	if err := h.UpdateProfile(ctx, b.ID(), ProfileUpdate{Layers: []ProfileLayer{more}}); err != nil {
+	// The successor's next update starts from what was carried. (A profile
+	// update would reconcile the filter to the profile, which does not
+	// deny getuid: that is a loosening, the owner's.)
+	if err := h.UpdateSyscalls(ctx, b.ID(), SyscallUpdate{Layers: []SyscallLayer{{Reason: "no getppid", Add: SyscallSet{Deny: []string{"getppid"}}}}}); err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range []string{"uname", "getppid"} {
+	for _, n := range []string{"uname", "getppid", "getuid"} {
 		if got := canaryIn(t, b, n); got != strconv.Itoa(linuxEPERM) {
-			t.Fatalf("after the handover and a second profile update, %s returns errno %s", n, got)
+			t.Fatalf("after the handover and the next update, %s returns errno %s", n, got)
 		}
 	}
 }
@@ -433,16 +441,19 @@ func TestAHandoverWaitsForAnUpdateInFlightAndHoldsOffTheNext(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	_, err = h.Handover(ctx)
+	ho, err := h.Handover(ctx)
 	cancel()
 	lb.sysMu.Unlock()
+	if err == nil {
+		h.Thaw(ho)
+	}
 	if err == nil || !strings.Contains(err.Error(), "in flight") {
 		t.Fatalf("a handover with an update in flight: %v", err)
 	}
 	if err := h.BeginHandover(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	ho, err := h.Handover(t.Context())
+	ho, err = h.Handover(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
