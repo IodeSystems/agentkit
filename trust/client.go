@@ -290,6 +290,13 @@ func (c *Client) Status(ctx context.Context, id string) (View, error) {
 	return v, c.Call(ctx, mRequestStatus, idParams{ID: id}, &v)
 }
 
+// Withdraw takes back this requester's own request id, pending or
+// approved before its claim (Authority.Withdraw), and is its view after.
+func (c *Client) Withdraw(ctx context.Context, id string) (View, error) {
+	var v View
+	return v, c.Call(ctx, mRequestWithdraw, idParams{ID: id}, &v)
+}
+
 // Wait blocks until request id leaves state from, or within (at most
 // MaxWait) passes.
 func (c *Client) Wait(ctx context.Context, id string, from State, within time.Duration) (View, error) {

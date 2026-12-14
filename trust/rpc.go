@@ -55,7 +55,7 @@ var errKinds = []struct {
 	{ErrNeedFresh, "need_fresh", 401}, {ErrBadCode, "bad_code", 401}, {ErrCodeReplayed, "code_replayed", 401},
 	{ErrLockedOut, "locked_out", 429}, {ErrBadPassphrase, "bad_passphrase", 401},
 	{ErrBadSignature, "bad_signature", 400}, {ErrSignExternal, "sign_external", 409}, {ErrKeyRotated, "key_rotated", 409},
-	{ErrGrantExternal, "grant_external", 409}, {ErrGrantStale, "grant_stale", 409},
+	{ErrGrantExternal, "grant_external", 409}, {ErrGrantStale, "grant_stale", 409}, {ErrTooLate, "too_late", 409},
 }
 
 func toRPCError(err error) *rpcError {
@@ -185,11 +185,13 @@ const (
 	mRunRequest    = "run.request"
 	mRequestStatus = "request.status"
 	mRequestWait   = "request.wait"
-	mRunClaim      = "run.claim"
-	mRunReport     = "run.report"
-	mHostEnroll    = "host.enroll"
-	mTrustKeys     = "trust.keys"
-	mRequestList   = "request.list"
+	// mRequestWithdraw is Authority.Withdraw: the requester's own.
+	mRequestWithdraw = "request.withdraw"
+	mRunClaim        = "run.claim"
+	mRunReport       = "run.report"
+	mHostEnroll      = "host.enroll"
+	mTrustKeys       = "trust.keys"
+	mRequestList     = "request.list"
 )
 
 type askParams[T any] struct {

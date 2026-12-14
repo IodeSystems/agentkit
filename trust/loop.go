@@ -110,6 +110,8 @@ func liftOutcome(v View) (LiftResult, error) {
 		return LiftResult{}, &Denied{Resubmit: v.State == StateResubmit, Reason: v.DecisionReason, Request: v.ID}
 	case StateExpired:
 		return LiftResult{}, fmt.Errorf("%w: run %s", ErrExpired, v.ID)
+	case StateRevoked, StateWithdrawn:
+		return LiftResult{}, fmt.Errorf("%w: run %s was %s", ErrGone, v.ID, v.State)
 	}
 	return LiftResult{}, fmt.Errorf("trust: run %s ended %s", v.ID, v.State)
 }

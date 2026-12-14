@@ -572,3 +572,22 @@ func TestAnOutOfBandClaimOverTheLinkCarriesNoValuesAndExecReadsOnlyTheGrantsName
 		t.Fatalf("a claim adding EXTRA out of band: %+v (ran %d times)", o, tg.ran-ran)
 	}
 }
+
+// Revocation is enforced at the claim: exec runs only what a claim hands
+// out, so a run revoked after its approval (its grant's signature still
+// valid) never runs.
+func TestExecRefusesARevokedRunWhoseGrantIsStillValid(t *testing.T) {
+	tg := newTarget(t)
+	id := tg.approved(t)
+	r, _ := tg.a.Get(t.Context(), id)
+	if _, err := trust.ParseRunGrant(tg.a.GrantKey(), r.GrantCanon, r.GrantSig); err != nil {
+		t.Fatal("the grant should still verify:", err)
+	}
+	if err := tg.a.Revoke(t.Context(), id, "carl"); err != nil {
+		t.Fatal(err)
+	}
+	o := execGrant(tg.cfg, id, tg.deps())
+	if tg.ran != 0 || o.State != "error" || !strings.Contains(o.Error, "revoked") {
+		t.Fatalf("ran %d: %+v", tg.ran, o)
+	}
+}

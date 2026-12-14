@@ -33,6 +33,7 @@ type View struct {
 	// grant anyone can run. Empty until drafted, and once decided.
 	GrantDraft   []byte `json:"grant_draft,omitempty"`
 	ApprovedBy   string `json:"approved_by,omitempty"`
+	RevokedBy    string `json:"revoked_by,omitempty"`
 	ClaimedFrom  string `json:"claimed_from,omitempty"`
 	ClaimVouched string `json:"claim_vouched,omitempty"` // "vouched: <how>": the claim rests on the embedder's word (cut-over)
 	// HostKeyed: a run whose claim rests on the host's own pinned key. For
@@ -145,7 +146,7 @@ func rfc(t time.Time) string {
 func ViewOf(r Request, url string) View {
 	v := View{ID: r.ID, URL: url, State: r.State, Kind: r.Kind, From: r.Requester.Label(), Reason: r.Reason,
 		Args: []string{}, Secrets: []string{}, Created: rfc(r.Created), Expires: rfc(r.Expires),
-		GrantExpires: rfc(r.GrantExpires), ClaimedFrom: r.ClaimedBy, ClaimVouched: r.Vouched, Result: r.Result, Refusal: r.Refusal,
+		GrantExpires: rfc(r.GrantExpires), ClaimedFrom: r.ClaimedBy, RevokedBy: r.RevokedBy, ClaimVouched: r.Vouched, Result: r.Result, Refusal: r.Refusal,
 		ResubmitOf: r.ResubmitOf, OriginalRemoved: r.OriginalRemoved, Ref: r.Ref, Aud: r.Aud, Method: r.Method, Path: r.Path, Box: r.Ctx.Box, For: r.Ctx.For, Diff: r.Diff}
 	if r.Kind == KindRun && r.State == StatePending && len(r.GrantSig) == 0 {
 		v.GrantDraft = r.GrantCanon

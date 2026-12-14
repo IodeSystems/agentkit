@@ -1075,6 +1075,8 @@ func (a *Authority) outcome(r Request) (Pending, error) {
 		return Pending{}, deniedOf(r)
 	case StateExpired:
 		return Pending{}, fmt.Errorf("%w: request %s", ErrExpired, r.ID)
+	case StateRevoked, StateWithdrawn:
+		return Pending{}, fmt.Errorf("%w: request %s was %s", ErrGone, r.ID, r.State)
 	}
 	return Pending{}, fmt.Errorf("%w: request %s is %s", ErrConflict, r.ID, r.State)
 }
@@ -1415,7 +1417,8 @@ func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string) (RunC
 // claimStateErr is why run id in state st cannot be claimed, as one of
 // three answers a target acts on differently: ErrNotYet (pending: wait
 // and claim again), ErrClaimed (running, or claimed: it is someone's,
-// never run it), ErrGone (finished, denied or expired: drop it; an
+// never run it), ErrGone (finished, denied, revoked, withdrawn or
+// expired: drop it; an
 // expired grant is also ErrExpired). ErrConflict is no longer all three.
 func claimStateErr(id string, st State) error {
 	switch st {

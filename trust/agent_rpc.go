@@ -29,6 +29,10 @@ const (
 	// bytes, has them signed, and hands the signature in.
 	MRunGrantBytes = "run.grant_bytes"
 	MRunGranted    = "run.granted"
+	// MRequestRevoke is Authority.Revoke, owner only: an approval taken
+	// back before its claim (wire name run.revoke: runs are its use; it
+	// takes an unclaimed secret, permit or profile grant too).
+	MRequestRevoke = "run.revoke"
 	MSecretSet     = "secret.set"
 	MSecretGet     = "secret.get"
 	MSecretList    = "secret.list"
@@ -94,6 +98,11 @@ type GrantedParams struct {
 	Grant     []byte   `json:"grant"`
 	Signature []byte   `json:"signature"`
 	Code      string   `json:"code,omitempty"`
+}
+
+// RevokeParams is run.revoke's: the request whose approval is taken back.
+type RevokeParams struct {
+	ID string `json:"id"`
 }
 
 // SecretParams is secret.set's, get's and rm's.
@@ -236,6 +245,24 @@ func (ag *Agent) methods() map[string]Method {
 			}
 			d := Decision{Verdict: Approve, Reason: q.Reason, Narrowed: q.Narrowed, By: "owner (local agent)", Fresh: fresh}
 			if err := a.Granted(ctx, q.ID, d, q.Grant, q.Signature); err != nil {
+				return nil, err
+			}
+			r, err := a.get(ctx, q.ID)
+			if err != nil {
+				return nil, err
+			}
+			return a.View(r), nil
+		}),
+		MRequestRevoke: owner(func(ctx context.Context, _ Peer, raw json.RawMessage) (any, error) {
+			q, err := decode[RevokeParams](raw)
+			if err != nil {
+				return nil, err
+			}
+			a, err := ag.authority()
+			if err != nil {
+				return nil, err
+			}
+			if err := a.Revoke(ctx, q.ID, "owner (local agent)"); err != nil {
 				return nil, err
 			}
 			r, err := a.get(ctx, q.ID)

@@ -175,7 +175,7 @@ func enrollCmd() *command {
 				if !wait {
 					return nil
 				}
-				if v, err = a.waitView(c, v, 30*time.Minute, false); err != nil {
+				if v, err = a.waitView(a.ctx, c, v, 30*time.Minute, false); err != nil {
 					return err
 				}
 				if v.State != trust.StateClaimed {
@@ -570,6 +570,30 @@ func verifyCmd() *command {
 				}
 				j, _ := json.MarshalIndent(out, "", "  ")
 				a.stdout.Write(append(j, '\n'))
+				return nil
+			}
+		}}
+}
+
+func revokeCmd() *command {
+	return &command{name: "revoke", short: "take back the approval of request ID before it is claimed (a run, secret, permit or grant)",
+		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
+			var o linkOpts
+			o.flags(fs)
+			return func(pos []string) error {
+				if err := nArgs(pos, 1, "ID"); err != nil {
+					return err
+				}
+				c, err := a.link(o)
+				if err != nil {
+					return err
+				}
+				defer c.Close()
+				var v trust.View
+				if err := c.Call(a.ctx, trust.MRequestRevoke, trust.RevokeParams{ID: pos[0]}, &v); err != nil {
+					return err
+				}
+				fmt.Fprintf(a.stderr, "%s %s: %s\n", v.Kind, v.ID, v.State)
 				return nil
 			}
 		}}

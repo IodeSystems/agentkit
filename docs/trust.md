@@ -422,6 +422,47 @@ vault tier both keys are in one file under one passphrase, so the split
 buys separation of roles there, not protection from the vault's holder;
 the external key is what takes root away from a server.
 
+## Revoke and withdraw
+
+Two ways to take something back before it takes effect (trust/revoke.go):
+
+- **`Authority.Revoke(ctx, id, by string) error`**, the OWNER's (the
+  embedder authenticates the person, as for Decide; `by` is recorded like
+  `Decision.By`, `Request.RevokedBy`, `View.RevokedBy`). An approved
+  request whose effect happens at its claim (a run, a secret, a permit, a
+  profile grant), not yet claimed, moves to `revoked` in one CAS
+  `Store.Update`; audited `revoke`. Its claim then answers `ErrGone`
+  (`ClaimRun`, and the follow-up ask of a secret, permit or grant). After
+  the claim it is `ErrTooLate` (the secret was handed out, the run
+  started). A pending request is `ErrInvalid`: nothing was approved, deny
+  it with `Decide`. A sign approval is not revocable (its signature exists
+  and is public), nor an enrollment's (it is the stored host). A revoke and
+  a claim racing are one CAS each: exactly one wins. Over the local
+  agent's socket: `run.revoke` (`RevokeParams{ID}`), owner only, as
+  `sign.signed`; `trust revoke ID`.
+- **`Authority.Withdraw(ctx, who Requester, id) error`**, the
+  REQUESTER's, by `Requester.ID` only: its own pending request, or its own
+  approved one before the claim, moves to `withdrawn`, one CAS; audited
+  `withdraw`. Withdrawing only tightens, so no person is needed. Another
+  requester's request is `ErrNotFound`, as `ClaimSign` answers; after the
+  claim it is `ErrTooLate`. A MERGED run (other askers joined it) is
+  refused, `ErrConflict` "shared with N other asker(s)", not split: the
+  others asked for it too and wait on it, and dropping only the first
+  requester would leave a request whose requester, slots and limits are
+  someone else's. A requester that only joined never withdraws it
+  (`ErrNotFound`). On the link: `request.withdraw` (`Client.Withdraw`),
+  served to an unenrolled key too (its own enrollment); `trust withdraw
+  ID`. Exit code 7 (`withdrawn`); `revoked` exits 3.
+
+**Revocation is enforced at the claim.** `trust exec` has one path: it
+claims the run over the pinned link (`RunClaim`) before it checks or runs
+anything, and runs only the grant that claim hands out, never a grant
+from a file, a cache or an earlier claim. So a revoked or withdrawn run,
+whose signed grant would still verify, never runs: the claim answers
+`ErrGone` and exec refuses (`TestExecRefusesARevokedRunWhoseGrantIsStillValid`).
+Revoke is as strong as the claim round trip, and nothing need be pushed
+to the host. (It cannot stop a run already claimed: that is `ErrTooLate`.)
+
 ## Runs and `trust exec`
 
 `trust request run --host H --as USER --script F [--arg V]... [--secret
@@ -755,7 +796,9 @@ trust secret set|get|list|rm NAME
 trust pending | decide ID approve|deny|resubmit [--reason] [--fresh] [--narrow D=V]
 trust identity | pubkey         trust's keys; trust.pub (the run-grant key) for targets
 trust enroll --name H           ask to enroll this client's key as host H
-trust request run ... | status ID | wait ID [--approved]
+trust request run ... [--wait [--keep]] | status ID | wait ID [--approved]
+trust withdraw ID               take back your own request (pending, or approved and unclaimed)
+trust revoke ID                 the owner: take back an approval before its claim
 trust exec ID | exec --init     on the target, as root
 trust verify --permit H --aud A --method M --path P | --grant B64 --signature B64
                                 (offline: single use is the service's to check)
@@ -784,5 +827,18 @@ read them from the terminal (echo off) or stdin, as `trust unlock` does;
 
 Long flags take one dash or two, and flags and arguments interleave. Exit
 codes (request run --wait, status, wait, exec): 0 ok, 1 the script failed,
-2 an error, 3 denied, 4 expired, 5 still waiting, 6 denied: refine and
-resubmit. serve, enroll, sign and the agent's commands exit 1 on an error.
+2 an error, 3 denied (or its approval revoked), 4 expired, 5 still
+waiting, 6 denied: refine and resubmit, 7 withdrawn. serve, enroll, sign
+and the agent's commands exit 1 on an error.
+
+Interrupting a wait. Ctrl-C (SIGINT) or SIGTERM while `trust request run
+--wait` waits WITHDRAWS the request, prints `interrupted: run ID
+withdrawn` and exits 7, but only a request this same invocation filed,
+still pending or approved and unclaimed (the withdraw runs on a fresh
+10-second ctx: the wait's is canceled). It never touches a request the
+invocation merely joined (an identical run was waiting already: "left
+waiting (it was joined, not filed, here)"), one waited on with `trust
+wait ID`, or one filed without `--wait`. `--keep` leaves the request in
+place ("left waiting (--keep)"); both exit 5. A withdraw that is refused
+(claimed meanwhile, or shared since) says so ("was NOT withdrawn: ...")
+and exits 5.

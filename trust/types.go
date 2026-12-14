@@ -249,12 +249,17 @@ const (
 	StateResubmit State = "resubmit" // denied: refine and ask again
 	StateExpired  State = "expired"  // not decided, claimed or run in time
 	StateClaimed  State = "claimed"  // an approved secret, permit or grant was handed out (once)
+	// StateRevoked: the owner took the approval back before its claim
+	// (Authority.Revoke); StateWithdrawn: the requester took its ask back,
+	// pending or approved before the claim (Authority.Withdraw).
+	StateRevoked   State = "revoked"
+	StateWithdrawn State = "withdrawn"
 )
 
 // Final reports whether no further change can happen.
 func (s State) Final() bool {
 	switch s {
-	case StateOK, StateFailed, StateError, StateRejected, StateResubmit, StateExpired, StateClaimed:
+	case StateOK, StateFailed, StateError, StateRejected, StateResubmit, StateExpired, StateClaimed, StateRevoked, StateWithdrawn:
 		return true
 	}
 	return false
@@ -358,8 +363,11 @@ type Request struct {
 	// field, not a Result: a Result is what a target reported for a run,
 	// and an enrollment ran nothing, so an "exit code -1" there was a run
 	// that never was.
-	Refusal string    `json:"refusal,omitempty"`
-	Ended   time.Time `json:"ended,omitzero"`
+	Refusal string `json:"refusal,omitempty"`
+	// RevokedBy is who revoked the approval (Authority.Revoke), as the
+	// embedder named them.
+	RevokedBy string    `json:"revoked_by,omitempty"`
+	Ended     time.Time `json:"ended,omitzero"`
 
 	// Version is the Store's, bumped by every Update.
 	Version int `json:"version"`
