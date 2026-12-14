@@ -680,6 +680,19 @@ id, runs in its own goroutine, and its ctx ends with the connection; return
 `Manager.Notify(serverID, "notifications/roots/list_changed", nil)` tells the
 server the list changed. Works on stdio and HTTP.
 
+**Frame cap.** Every frame a server sends is read under a cap, so one endless
+line from a broken or hostile server (a remote one over HTTP above all) cannot
+exhaust the host's memory: a stdio line, an HTTP JSON body, an SSE line, and the
+data of one SSE event. The default, `mcpmgr.DefaultMaxFrameBytes`, is 256 MiB,
+far above any legitimate tool result. Raise it per server with
+`MCPConfig.MaxFrameBytes` (`maxFrameBytes` in JSON), for every server started
+after with `Manager.SetMaxFrameBytes(n)`, or for a relay with
+`HTTPRelayConfig.MaxFrameBytes`; 0 means the default. Past the cap the read
+stops and the error is a `*mcpmgr.FrameTooLargeError` (`errors.Is(err,
+mcpmgr.ErrFrameTooLarge)`) naming the cap and the option. A stdio server's
+connection is then closed and its process torn down; on HTTP only that request
+fails.
+
 **Servers owned by another machine: `MCPConfig.Host`.** A server behind the corp
 VPN, or one whose OAuth flow needs a browser and a keychain, is reached and
 authenticated from the paired laptop while the engine runs elsewhere with no
@@ -688,37 +701,56 @@ GUI. Name the owner in `MCPConfig.Host` and register it with
 spawns `Command` and never dials `URL` — it asks the host for a `HostConn`
 (raw JSON-RPC `Call`/`Notify`, no wire in sight) and speaks MCP over that,
 exactly as over stdio or HTTP. `URL` stays the server's address, as information
-for the host.
+for the host. An owner that is not registered, or that cannot reach the server,
+fails the start with an `*mcpmgr.HostUnavailableError` (`errors.Is
+mcpmgr.ErrHostUnavailable`; `Server` and `Host` named, the host's own error kept
+as the cause) and there is **no local fallback** — the decision is made before
+any transport is built, so there is no other address for a host-routed server.
+`secret_ref` with `Host` is refused: a rendered secret file is for a process
+this machine spawns. The seam is engine→host only, so a host-routed server
+pushes nothing (its notifications are dropped, its server→client requests
+answered method-not-found by `NewStreamConn`) and its challenge must be
+reported by the host. The engine holds what `HostConn.Call` returns to the
+server's frame cap (`Reach` is told it in `cfg.MaxFrameBytes`) and returns
+`ctx.Err()` at once when a call's ctx ends, even from a host that ignores ctx;
+bounding the read itself and sending `notifications/cancelled` are the
+host's. A host that hands over a stream gets both from
+`mcpmgr.NewStreamConn(rwc, cfg.MaxFrameBytes)`. See `mcpmgr/host.go`.
 
-An owner that is not registered, or that cannot reach the server, fails the
-start with an `*HostUnavailableError` — `errors.Is mcpmgr.ErrHostUnavailable`,
-the host's own error kept as the cause, and the server and host both named so a
-desk can render "corp-wiki (laptop) unreachable" — and there is **no local
-fallback**: the choice is made in `spawn` before any transport is built, so
-there is no other address for a host-routed server. `secret_ref` with `Host` is
-refused for the same reason: a rendered secret file is for a process this
-machine spawns. The seam is engine→host only, so this side holds no connection
-to read from — a host-routed server pushes nothing, neither notification nor
-server→client handlers reach it, and its 401 is reported by the host too.
+isolation's host agents are such hosts: `mgr.RegisterHost("laptop",
+isolation.MCPRoute(remoteHost))` routes every `MCPConfig{Host: "laptop"}` server
+through `RemoteHost.MCP(name)` (the host's `mcp.open` gate, its network, its
+`MCPAuth`), over a `NewStreamConn`. The host answers its own challenges there,
+so no 401 reaches the engine through a route. See `isolation/mcproute.go`.
 
-The credentials stay on the host. The engine holds no token for such a server
-and never sees one: it does not dial, so it has no request to put a header on.
-`mgr.RegisterMCPAuth("laptop", mcpmgr.MCPAuth{Headers, Reauth})` registers the
-pair under the owner's name; the host applies `Headers` to the requests **it**
-sends, and what crosses the seam is the server's JSON-RPC answer and nothing
-else. A refusal comes back as a `*mcpmgr.UnauthorizedError` carrying the
-response's `WWW-Authenticate`, exactly as the local HTTP path raises it; the
-engine turns it into one `mcp.auth-needed` notification (`MethodMCPAuthNeeded`,
-naming the server and the host and nothing else — no token, no challenge, no
-body) for a desk to render as "log in on your laptop", then runs the owner's
-`Reauth` with that challenge and retries the request once when `Reauth` returns
-nil. The notice goes out before `Reauth`, because `Reauth` is the interactive
-one, and a second 401 reaches the caller as an error rather than a second
-notice. One refresh is shared by every server a host owns, so N requests
-failing on one expired credential cost one login; a `Reauth` that calls back
-into the engine for a server of its own host is left to fail on its merits
-rather than queue behind the episode it belongs to. See `mcpmgr/host.go` and
-`mcpmgr/hostauth.go`.
+**Authenticating a server whose credential the engine does not hold:
+`MCPAuth`.** One type, `mcpmgr.MCPAuth{Headers(ctx, server), Reauth(ctx, server,
+Challenge)}`, run where the credential lives: on an isolation host agent
+(`LocalHostConfig.MCPAuth`, for the relay of its "http" servers) or, for a
+host-routed server whose host is in-process, on the engine
+(`mgr.RegisterMCPAuth("laptop", auth)`). `Headers` is applied by whoever sends
+the request — what crosses to the engine is the server's JSON-RPC answer and
+nothing else. A **challenge** is one rule everywhere: a 401, or a 403 carrying
+`WWW-Authenticate` (MCP's `insufficient_scope`, step-up: a valid credential too
+narrow, cured by the same re-authorization asked for a wider scope); a bare 403
+is a refusal, never retried. A host reports a challenge out of `HostConn.Call`
+as a `*mcpmgr.UnauthorizedError` with `Status` and `WWWAuthenticate`. `Reauth`
+gets a `mcpmgr.Challenge{Status, WWWAuthenticate, ResourceMetadata}`
+(`ResourceMetadata` is the RFC 9728 URL only when mcpauth's discovery rules
+allow fetching it). Concurrent challenges run ONE `Reauth` through a
+`mcpmgr.AuthGate` (the relay's per server, the Manager's per owning host), and a
+`Reauth` that calls back in behind its own gate fails on its own merits instead
+of deadlocking (the episode rides the ctx; the marker is a chain, so a nested
+call for another host is an ordinary one). Every episode is announced by
+`mcpmgr.RunReauth`: `mcp.auth-needed` before `Reauth` (it is the interactive
+one) and `mcp.auth-done` after, both carrying a `mcpmgr.AuthNotice{Server,
+Host, URL, Status, Outcome}` — the URL without its query or userinfo, never a
+token, header, challenge or body. The Manager publishes them as Notifications
+(`mcpmgr.AuthNoticeOf(n)` reads one back); isolation writes them into the root
+box's record as `Event.MCPAuth`. With no `Reauth` registered the needed notice
+still goes out on the engine and the challenge is the caller's error. A second
+challenge after the retry reaches the caller as an error rather than a second
+episode. See `mcpmgr/hostauth.go` and `mcpmgr/authgate.go`.
 
 *Not on base:* the Authorizer's `mcp.use` op — a host saying which of its
 servers a session may use — is written on a branch whose landing is held for a

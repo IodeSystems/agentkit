@@ -52,7 +52,7 @@ func newSessionID() string {
 // reconnects.
 type ResumeServer struct {
 	Prologue string
-	Static   Keypair
+	Static   Identity
 	// Verify decides each handshake (its Reply is replaced by the welcome).
 	// It is asked again when a NEW session is registered, under the lock
 	// CloseWhere takes, so a key removed between the two never keeps a
@@ -73,6 +73,39 @@ type ResumeServer struct {
 // Serve runs the handshake on c and attaches it to its session, a resumed
 // one or a new one. On error c is closed.
 func (sv *ResumeServer) Serve(ctx context.Context, c Conn) (s *Session, resumed bool, err error) {
+	return sv.ServeWith(ctx, c, nil)
+}
+
+// ServeProof is Serve, and proved is closed when the transport it attached
+// settles: its first frame from the peer arrived (Session.Proven is then
+// true), or it ended without one (it failed, was dropped unproven, a newer
+// transport replaced it, the session closed). The handshake alone proves
+// nothing: an IK first message replays (attachProven), so a caller that
+// holds a resource for a peer until it is known (a fleet Manager's
+// admission slot) holds it until proved, under its own bound.
+func (sv *ResumeServer) ServeProof(ctx context.Context, c Conn) (s *Session, resumed bool, proved <-chan struct{}, err error) {
+	return sv.serve(ctx, c, nil)
+}
+
+// ServeWith is Serve with one more check for this connection only, run
+// inside the handshake after Verify (and again with it at registration):
+// a refusal sends nothing back. It is for a transport set up for one peer
+// (a WebRTC channel a device asked for inside its tunnel): another key's
+// handshake must not complete on it, not complete and then be cut. It
+// narrows Verify; it cannot change who the peer is (Verify's Accepted).
+func (sv *ResumeServer) ServeWith(ctx context.Context, c Conn, check func(Hello) error) (s *Session, resumed bool, err error) {
+	s, resumed, _, err = sv.serve(ctx, c, check)
+	return s, resumed, err
+}
+
+func (sv *ResumeServer) serve(ctx context.Context, c Conn, check func(Hello) error) (s *Session, resumed bool, proved <-chan struct{}, err error) {
+	verify := func(h Hello) (Accepted, error) {
+		a, err := sv.Verify(h)
+		if err == nil && check != nil {
+			err = check(h)
+		}
+		return a, err
+	}
 	var old *Session
 	var peerRecv uint64
 	var welcome resumeWelcome
@@ -81,7 +114,7 @@ func (sv *ResumeServer) Serve(ctx context.Context, c Conn) (s *Session, resumed 
 		if sv.Verify == nil {
 			return Accepted{}, errors.New("securelink: no Verifier")
 		}
-		a, err := sv.Verify(h)
+		a, err := verify(h)
 		if err != nil {
 			return Accepted{}, err
 		}
@@ -108,10 +141,11 @@ func (sv *ResumeServer) Serve(ctx context.Context, c Conn) (s *Session, resumed 
 		return a, nil
 	}})
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	if old != nil {
-		return old, true, old.attachProven(t, peerRecv)
+		pc, err := old.attachProven(t, peerRecv)
+		return old, true, pc, err
 	}
 	s = NewSession(welcome.Session, t.Peer())
 	s.Linger = sv.Linger
@@ -129,10 +163,10 @@ func (sv *ResumeServer) Serve(ctx context.Context, c Conn) (s *Session, resumed 
 	// after proveWithin.
 	var stale []*Session
 	sv.mu.Lock()
-	if _, err := sv.Verify(hello); err != nil {
+	if _, err := verify(hello); err != nil {
 		sv.mu.Unlock()
 		_ = t.Close()
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	for _, o := range sv.sessions {
 		if subtle.ConstantTimeCompare(o.Peer, s.Peer) == 1 && !o.isProven() {
@@ -142,7 +176,7 @@ func (sv *ResumeServer) Serve(ctx context.Context, c Conn) (s *Session, resumed 
 	if len(sv.sessions)-len(stale) >= limit {
 		sv.mu.Unlock()
 		_ = t.Close()
-		return nil, false, errors.New("securelink: too many sessions")
+		return nil, false, nil, errors.New("securelink: too many sessions")
 	}
 	if sv.sessions == nil {
 		sv.sessions = map[string]*Session{}
@@ -178,7 +212,8 @@ func (sv *ResumeServer) Serve(ctx context.Context, c Conn) (s *Session, resumed 
 			s.Close(errors.New("securelink: the peer never proved its handshake"))
 		}
 	})
-	return s, false, s.Attach(t, 0)
+	first := s.awaitProof()
+	return s, false, first, s.Attach(t, 0)
 }
 
 // CloseWhere ends every session f picks (a removed key).
@@ -200,7 +235,7 @@ func (sv *ResumeServer) CloseWhere(f func(*Session) bool, reason error) {
 // resumed by each Connect.
 type ResumeClient struct {
 	Prologue   string
-	Static     Keypair
+	Static     Identity
 	PeerStatic []byte
 	Random     io.Reader
 	// OnSession sees a new session (the first, or the responder lost the
@@ -212,6 +247,29 @@ type ResumeClient struct {
 }
 
 // Session is the current session (nil before the first Connect).
+// SetSession makes s the client's session: the next Connect asks to
+// resume it. For tests (a hello naming a chosen id) and for a client that
+// keeps its session across a restart of its own.
+func (cl *ResumeClient) SetSession(s *Session) {
+	cl.mu.Lock()
+	cl.s = s
+	cl.mu.Unlock()
+}
+
+// ErrNotThisPeer is OnlyKey's refusal.
+var ErrNotThisPeer = errors.New("securelink: another key than the one this transport was set up for")
+
+// OnlyKey is a ServeWith check that accepts the one static key.
+func OnlyKey(static []byte) func(Hello) error {
+	want := append([]byte(nil), static...)
+	return func(h Hello) error {
+		if subtle.ConstantTimeCompare(want, h.Static) != 1 {
+			return ErrNotThisPeer
+		}
+		return nil
+	}
+}
+
 func (cl *ResumeClient) Session() *Session {
 	cl.mu.Lock()
 	defer cl.mu.Unlock()

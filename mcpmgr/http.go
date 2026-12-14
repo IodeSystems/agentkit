@@ -20,9 +20,12 @@ package mcpmgr
 // Authorization instead — asked on every request, so a refreshed token is used
 // without reconnecting — and OnUnauthorized, which runs on a 401 before the
 // request is retried once. See auth.go.
+//
+// Redirects are not followed, an error names the server by its origin only,
+// and credentials are not sent over plain http except to loopback
+// (httpsafe.go says why).
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -40,10 +43,15 @@ import (
 const httpCloseTimeout = 3 * time.Second
 
 type httpClient struct {
-	url     string
+	url string
+	// shown is how errors name the server: url's origin (httpsafe.go).
+	shown   string
 	headers map[string]string
 	auth    *authHooks
 	hc      *http.Client
+	// maxFrame caps a reply body, an SSE line and an SSE event's data
+	// (framecap.go); 0 = the default.
+	maxFrame int64
 
 	mu              sync.Mutex
 	sessionID       string
@@ -64,9 +72,11 @@ type httpClient struct {
 	closeOnce sync.Once
 }
 
-func newHTTPClient(url string, headers map[string]string, auth *authHooks) *httpClient {
+func newHTTPClient(url string, headers map[string]string, auth *authHooks, maxFrame int64) *httpClient {
 	life, cancel := context.WithCancel(context.Background())
-	return &httpClient{url: url, headers: headers, auth: auth, hc: &http.Client{}, done: make(chan struct{}), life: life, cancelLife: cancel}
+	return &httpClient{url: url, shown: serverOrigin(url), headers: headers, auth: auth,
+		hc: &http.Client{CheckRedirect: refuseRedirect}, maxFrame: maxFrame,
+		done: make(chan struct{}), life: life, cancelLife: cancel}
 }
 
 func (c *httpClient) setRequestHandler(fn connRequestHandler) {
@@ -90,7 +100,7 @@ func (c *httpClient) newRequest(ctx context.Context, method string, body []byte)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.url, r)
 	if err != nil {
-		return nil, "", err
+		return nil, "", scrubURLError(err, c.shown)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
@@ -109,6 +119,9 @@ func (c *httpClient) newRequest(ctx context.Context, method string, body []byte)
 		if authz != "" {
 			req.Header.Set("Authorization", authz)
 		}
+	}
+	if err := checkCleartext(req, len(c.headers) > 0, c.shown); err != nil {
+		return nil, "", err
 	}
 	c.mu.Lock()
 	if c.sessionID != "" {
@@ -143,7 +156,7 @@ func (c *httpClient) post(ctx context.Context, msg any) (*http.Response, error) 
 		}
 		resp, err := c.hc.Do(req)
 		if err != nil {
-			return nil, err
+			return nil, scrubURLError(err, c.shown)
 		}
 		if resp.StatusCode == http.StatusUnauthorized {
 			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -163,26 +176,21 @@ func (c *httpClient) post(ctx context.Context, msg any) (*http.Response, error) 
 }
 
 // checkStatus passes a 2xx response through and turns anything else into an
-// error that says what the status means here.
+// *HTTPStatusError (httpstatus.go), whose text says what the status means
+// here.
 func (c *httpClient) checkStatus(resp *http.Response) (*http.Response, error) {
-	if resp.StatusCode/100 != 2 {
-		defer resp.Body.Close()
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		switch resp.StatusCode {
-		case http.StatusForbidden:
-			return nil, fmt.Errorf("mcp: HTTP %d from %s — the server refused the credentials: %s",
-				resp.StatusCode, c.url, strings.TrimSpace(string(snippet)))
-		case http.StatusNotFound:
-			c.mu.Lock()
-			expired := c.sessionID != ""
-			c.mu.Unlock()
-			if expired {
-				return nil, fmt.Errorf("mcp: HTTP 404 from %s — the server ended the session; restart the server", c.url)
-			}
-		}
-		return nil, fmt.Errorf("mcp: HTTP %d from %s: %s", resp.StatusCode, c.url, strings.TrimSpace(string(snippet)))
+	if resp.StatusCode/100 == 2 {
+		return resp, nil
 	}
-	return resp, nil
+	defer resp.Body.Close()
+	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	herr := &HTTPStatusError{Status: resp.StatusCode, URL: c.url, Body: strings.TrimSpace(string(snippet))}
+	if resp.StatusCode == http.StatusNotFound {
+		c.mu.Lock()
+		herr.SessionEnded = c.sessionID != ""
+		c.mu.Unlock()
+	}
+	return nil, herr
 }
 
 func (c *httpClient) call(ctx context.Context, method string, params, out any) (retErr error) {
@@ -216,7 +224,9 @@ func (c *httpClient) call(ctx context.Context, method string, params, out any) (
 		r, err = c.readStream(ctx, resp.Body, fmt.Sprint(id))
 	} else {
 		r = &rpcResponse{}
-		err = json.NewDecoder(resp.Body).Decode(r)
+		// Capped: one endless body must fail this request, not exhaust
+		// the host. Closing it unread (the defer) drops the connection.
+		err = json.NewDecoder(newCappedReader(resp.Body, c.maxFrame, "an HTTP reply body", raiseManager)).Decode(r)
 	}
 	if err != nil {
 		return fmt.Errorf("mcp: %s reply: %w", method, err)
@@ -244,10 +254,13 @@ func (c *httpClient) call(ctx context.Context, method string, params, out any) (
 // readStream reads SSE events until the response to request id arrives,
 // handing any notification before it to the handler.
 func (c *httpClient) readStream(ctx context.Context, body io.Reader, id string) (*rpcResponse, error) {
-	br := bufio.NewReader(body)
+	fr := newFrameReader(body, c.maxFrame, "an SSE line of an HTTP reply", raiseManager)
 	var data strings.Builder
 	for {
-		line, err := br.ReadString('\n')
+		line, err := fr.readLine()
+		if errors.Is(err, ErrFrameTooLarge) {
+			return nil, err
+		}
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" && data.Len() > 0 {
 			if r := c.handleEvent(ctx, data.String(), id); r != nil {
@@ -255,10 +268,10 @@ func (c *httpClient) readStream(ctx context.Context, body io.Reader, id string) 
 			}
 			data.Reset()
 		} else if v, ok := strings.CutPrefix(line, "data:"); ok {
-			if data.Len() > 0 {
-				data.WriteByte('\n')
+			if err := appendEventData(&data, strings.TrimPrefix(v, " "), fr.max,
+				"an SSE event of an HTTP reply", raiseManager); err != nil {
+				return nil, err
 			}
-			data.WriteString(strings.TrimPrefix(v, " "))
 		}
 		if err != nil {
 			if data.Len() > 0 {
@@ -272,6 +285,25 @@ func (c *httpClient) readStream(ctx context.Context, body io.Reader, id string) 
 			return nil, err
 		}
 	}
+}
+
+// appendEventData adds one data: line to an event's data, joined with
+// "\n" as SSE says, failing when the event as a whole passes max: every
+// line under the cap, an event made of many of them must not be unbounded
+// either.
+func appendEventData(data *strings.Builder, v string, max int64, what, raise string) error {
+	n := int64(data.Len()) + int64(len(v))
+	if data.Len() > 0 {
+		n++
+	}
+	if n > max {
+		return &FrameTooLargeError{Limit: max, What: what, Raise: raise}
+	}
+	if data.Len() > 0 {
+		data.WriteByte('\n')
+	}
+	data.WriteString(v)
+	return nil
 }
 
 // handleEvent returns the event's message when it is the response to id, and

@@ -42,6 +42,68 @@ agent/toolfmt/   token-lean re-encoding of tool results (EncodeTightC).
 cmd/toolfmt/     stdin→stdout CLI over agent/toolfmt (tightc's conformance test).
 ragnotify/       parses a retrieval MCP server's hits into []agent.DocHit (ParseHits).
 anthropicadmin/  an Anthropic org's real spend, by Admin key or `ant` login. Used by dun.
+isolation/       the shared isolation layer for dun and aw4: Driver (bwrap boxes:
+                 pasta + nft egress, cgroups, landlock; rootless docker
+                 containers of a pinned image, docker.go, via the CLI), Scope (exec, fs, net,
+                 MCP) served over a link (ServeScope, ServeHost/RemoteHost),
+                 Policy → Resolve, Probes, Slots/Admission (a cross-process flock
+                 budget, slots.go). Boxes are Linux; the package and its
+                 client side build and test on macOS too (sys_linux.go /
+                 sys_darwin.go). stdlib + securelink only.
+securelink/      Noise_IK_25519_AESGCM_SHA256 on the stdlib, wire-compatible with
+                 dun's internal/tunnel (testdata/dun-vectors.json), plus a
+                 resumable Session (ResumeServer/ResumeClient), the static key behind
+                 `Identity` (PublicKey/DH: a vault or HSM may hold it), Fingerprint,
+                 and a stdlib WebSocket Conn (ws.go: WSDial/WSAccept). No internal deps.
+trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift/Grant/Sign)
+                 in three tiers: NewAuthority(Hooks) embedded, the local Agent
+                 (vault + passphrase/TOTP unlock, a SO_PEERCRED-gated unix socket),
+                 Dial over securelink. Run grants and permits signed by Ed25519
+                 (trust-vectors.json from iodesystems/trust's code), Resolver for
+                 isolation's trust:// refs. stdlib + securelink only. Proposals
+                 (proposal.go, KindProposal): a run whose action is the requester's own
+                 code; the approval signs an admission (DomainProposal), ClaimProposal
+                 verifies it by the link's pins, ReportProposal records the result.
+                 CanonicalJSON (canonjson.go, JCS + refusals). Product signing:
+                 SignProduct in Decide (whole key), or Authority.Signed (an embedder's
+                 ceremony's .minisig, verified by stdlib Ed25519 over the ask's prehash;
+                 SignProduct answers ErrSignExternal; wire `sign.signed`, owner only).
+                 SCOPED keys (scope.go, docs/trust.md "Keys and their scopes"):
+                 Keys.Signing() is []SigningKey{Signer, Scope}; trust signs with the
+                 narrowest server-held key covering the ask, else an ExternalSigner via
+                 Draft/ApproveSigned (wire `request.draft`/`request.approve_signed`).
+                 Every VERIFIER checks the body's key id against its OWN Pins and that
+                 pin's Scope (ErrNotPinned/ErrOutOfScope), never the signer's word. Bodies
+                 are v2 (they name their key). exec.json `keys` (legacy `trust_pub` = one
+                 run-only pin, with a notice).
+                 Revoke (owner, approved+unclaimed run/secret/permit/grant -> revoked, wire
+                 `run.revoke`) and Withdraw (requester's own pending or unclaimed -> withdrawn,
+                 `request.withdraw`; merged refused): revoke.go. Enforced at the claim: exec
+                 runs only what ClaimRun hands out.
+trust/internal/minisig/  the ONE strict .minisig/key-line parser (stdlib), used by trust
+                 (Signed) and by trust/minisign across the module line (internal is by path).
+trust/minisign/  NESTED MODULE (own go.mod; the one place x/crypto is allowed: blake2b +
+                 scrypt, Carl 2026-12-13): minisign key/signature files compatible with the
+                 reference tool (testdata made by minisign 0.12, committed), strict Verify
+                 (parsing is trust/internal/minisig's),
+                 Products (a trust.ProductSigners: Hooks.Signers / Agent.Signers), and
+                 cmd/trust-sign. Requires the root via `replace => ../..`; the root never
+                 imports it. Test it from its own directory.
+secretmask/      the output masker (New/Extend/String/Stream): an accident guard,
+                 not a boundary (docs/isolation-security.md "Masking").
+isolation/trustisolation/  the glue of isolation and trust (imports both; neither imports it):
+                 New(trust.Trust, Options) + Apply(*LocalHostConfig) wires trust:// secrets per box,
+                 profile grants (owner-loosen ops → Trust.Grant via Pending; signed grant layers
+                 checked by VerifyGrant; expiry tightens at the time) and opt-in host lifts
+                 (HostPolicy.Remedy: static-table root rows by key, singleflight, 3/hour). Design §21.
+cmd/trust/       the trust program: `trust exec` (iodesystems/trust's exec.go ported
+                 line by line, over the link), the requester CLI (cli.go's flags and
+                 exit codes 0-6, stdlib flag), the agent's commands.
+cmd/box-agent/   isolation's agent binary: `box-agent box`, the first process in a
+                 box, serving its Scope on stdio.
+cmd/boxrun/      `boxrun -- go test ./...`: a heavy command in a bwrap box (isolation.LocalHost,
+                 its own box agent) under a machine-wide isolation.Slots budget
+                 ($XDG_RUNTIME_DIR/boxrun), -warm-cache go|none (SharedRW GOCACHE), cpu.max/weight, GOMAXPROCS + -p. docs/boxrun.md.
 examples/agentkit-demo/  runnable CLI, one subcommand per feature.
 plan/     living plan. plan.md = current state + active work + decisions;
           done.md = archive of finished work; icebox.md = deferred, opt-in
@@ -54,7 +116,9 @@ plan/     living plan. plan.md = current state + active work + decisions;
 0. **The module has NO third-party dependencies.** `go.mod` declares a module
    path, a Go version and one `require`: openai-claude-api-shim, which is ours and
    standard-library only (Carl, 2026-11-01). Verify with `go list -m all` — two
-   lines. Adding a `require` is a decision, not a convenience: this library sits
+   lines. The one exception is a NESTED module with its own go.mod
+   (`trust/minisign`: golang.org/x/crypto, Carl 2026-12-13), which the root
+   never imports: an opt-in a host chooses by importing it. Adding a `require` is a decision, not a convenience: this library sits
    under a host's tree where every module it pulls in is one the host cannot
    refuse, and it runs a loop that executes tool calls. Reach for stdlib, or
    write the ~50 lines. (What that bought so far: mark3labs/mcp-go → `mcpmgr`'s
@@ -115,6 +179,7 @@ plan/     living plan. plan.md = current state + active work + decisions;
   `Scanner` — one frame is one line and a tool result is routinely megabytes;
   (3) `close()`'s cleanup runs under `cleanupOnce` regardless of who closed
   `done` first, or a server that died on its own leaks FDs and a zombie.
+- **Every MCP read is under a frame cap** (framecap.go: `MCPConfig.MaxFrameBytes`, else `Manager.SetMaxFrameBytes`, else `DefaultMaxFrameBytes` 256 MiB; `HTTPRelayConfig.MaxFrameBytes` for the relay): a stdio line, an HTTP JSON body, an SSE line and one event's data, via `frameReader.readLine` (ReadString semantics, not a Scanner). Over it: `*FrameTooLargeError` (`ErrFrameTooLarge`) naming the cap and the option; stdio closes the connection and runs the ladder from the read loop (`fail`), HTTP fails that request only.
 - **MCP cancellation is both ways, on stdio and HTTP.** A server's `notifications/cancelled` cancels the ctx of that server→client request's handler (own ctx per request, from `inflight` in request.go; `mcpmgr.RequestID(ctx)` names it) and no reply is written. A caller's ctx done before a response sends `notifications/cancelled {requestId, reason}` from a goroutine, write errors ignored, never for `initialize`.
 - **Tool `inputSchema` is round-tripped VERBATIM** as `map[string]any`.
   `normalizeSchema` only fills nil `type`/`properties`/`required` (a null
@@ -122,6 +187,7 @@ plan/     living plan. plan.md = current state + active work + decisions;
   everything else through untouched. Decoding it into a struct — what mcp-go
   did — silently deleted `$defs`, `$schema`, `title`, `additionalProperties`
   before any caller saw them. `TestToolSchemaKeepsFullFidelity` guards this.
+- **One MCP auth / host-routing model (mcpmgr owns it; isolation uses it).** `MCPConfig.Host` routes a server through a registered `Host` (`Reach` → `HostConn` Call/Notify, no fallback; failure `*HostUnavailableError{Server, Host, Err}`, the ONE `ErrHostUnavailable`, which isolation also uses for boxes/links with Server ""). `MCPAuth{Headers(ctx, server), Reauth(ctx, server, Challenge)}` runs where the credential lives: isolation's relay host (`LocalHostConfig.MCPAuth`) or the engine for an in-process host (`RegisterMCPAuth`). A challenge is `isChallenge`: 401, or 403 WITH `WWW-Authenticate` (insufficient_scope, `Challenge.Status` 403); a bare 403 is never retried. One `AuthGate` type (relay: per server; Manager: per host): generation counter, a caller that gave up is not recorded, the episode rides the ctx as a CHAIN so a Reauth calling back behind its own gate fails instead of deadlocking. `RunReauth` publishes `mcp.auth-needed` then `mcp.auth-done` with one `AuthNotice` (URL without query/userinfo, never a token). Host path: `hostTransport` caps the returned result at the frame cap and returns on ctx done even if the host ignores ctx; `NewStreamConn` (a stream HostConn; `isolation.MCPRoute`) caps every line and sends notifications/cancelled. Pushes from a host-routed server reach no engine sink.
 - **Raw tool surface.** `MCPTool.OutputSchema`/`Annotations` are tools/list's JSON
   verbatim (nil when absent). `Manager.CallToolRaw` returns `CallToolResult`
   (blocks with `Raw`, `StructuredContent`, `IsError` as data) over the same
@@ -375,6 +441,21 @@ plan/     living plan. plan.md = current state + active work + decisions;
   and BEFORE the deadline check (so the budget measures the real sleep). An
   outer retrier built on `RetryPolicy()` gets the unjittered numbers and should
   jitter them itself.
+- **trust: `trust exec` reads ONE used record, root's `/var/lib/trust/used`**
+  (`<id> <nonce> <RFC3339>`, flock + fsync, written BEFORE the script runs; an
+  id OR nonce match refuses). Never a record in the vault: a user's agent can
+  edit or roll that back. The claim's secret names must equal the grant's
+  (exact set), values come with `RunClaim.Secrets` (fetched at claim time, never
+  in the Store/Audit). Ownership checks use `expectedOwner` (tests inject it).
+- **trust: every state change is one `Store.Update` (CAS)**, and the limits and
+  merge are one `Store.CreateIf`: claim-once, decide-once, finish-once hold under
+  any embedder concurrency. Expiry is settled inside those Updates. Requests key
+  on `Requester.ID` (host = securelink.KeyID, token = "token:"+id), never a name.
+  Enrollment: the key is the LINK's, never a body field; Standing never answers it;
+  approval re-checks names, aliases and the replaced key. Trust's signing key signs
+  only under `DomainGrant`/`DomainPermit`/`DomainProfile`/`DomainProposal` (DomainSigner), checked before each
+  signature (`checkKey`). `Decision.Fresh` is the embedder's word (the agent: a TOTP
+  code); TOTP gates the running agent, never the vault file (the KDF does).
 - **`AGENTKIT_WIRE_DUMP=<dir>` captures raw wire bytes** (wiredump.go), read per
   request in `Client.do`, so every request (chat, probes, embed, transcribe) is
   covered. One text file per HTTP attempt (`<UTC>-<seq>-<trace>-a<N>.txt`): request

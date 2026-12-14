@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -80,6 +81,16 @@ type Session struct {
 	// Linger is how long a detached session waits for a transport before
 	// it closes; 0 waits until Close.
 	Linger time.Duration
+	// FlushTimeout bounds Stream's Close: it waits for the peer to
+	// acknowledge what was written only while acks keep coming, and gives
+	// up (closing abortively) after FlushTimeout with none. 0 is
+	// defaultFlushTimeout; negative does not wait at all. Unbounded, a
+	// Close hung for good on a peer that would never ack: a transport
+	// dropped with Linger 0 and nothing reattaching, or a peer whose
+	// reader is stuck behind its own full Stream buffer (OnData blocks,
+	// so no ack is sent). Measured in isolation/fleet: a test's deferred
+	// link Close hung the run instead of failing it.
+	FlushTimeout time.Duration
 
 	wmu sync.Mutex // seq order is write order
 	// dmu holds one frame's handling, OnData included: a new transport's
@@ -100,8 +111,22 @@ type Session struct {
 	err          error
 	lingerT      *time.Timer
 	ackT         *time.Timer
+	ackedAt      time.Time // when an ack last dropped unacked frames: Stream's Close's progress
 	done         chan struct{}
 	proven       bool // a frame from the peer has decrypted
+	// unproven: the attached transport came from a resume hello and has
+	// not yet carried a frame (attachProven). Linger keeps running and
+	// the transport is dropped after proveWithin until one arrives.
+	unproven bool
+	// Each attach that needs proof has its own channel (ServeProof),
+	// closed once by the path that settles it: unprovenCh the attached
+	// unproven transport's, firstCh a new session's first frame's, and a
+	// deferred attach's (attachProven, a live transport) its goroutine's.
+	unprovenCh chan struct{}
+	firstCh    chan struct{}
+	// lastRecv is when the peer's last frame was handled (unix nanos), any
+	// type, acks included: LastRecv.
+	lastRecv atomic.Int64
 }
 
 // NewSession makes a session with no transport.
@@ -131,6 +156,20 @@ func (s *Session) sentSeq() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.next
+}
+
+// LastRecv is when the last frame from the peer arrived on an attached
+// transport, of any type (an ack too), and the zero Time before the first.
+// It is the link's sign of life that costs nothing extra: a caller that
+// checks liveness (a fleet Manager's member.ping) asks only when this is
+// old, so a ping never queues behind bulk data on a slow link to prove
+// what the acks of that data already prove.
+func (s *Session) LastRecv() time.Time {
+	n := s.lastRecv.Load()
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n)
 }
 
 // Closed reports whether the session has ended, and why.
@@ -197,6 +236,7 @@ func (s *Session) Detach() {
 	t := s.t
 	s.t = nil
 	s.gen++
+	s.dropUnprovenLocked()
 	s.lingerLocked()
 	s.mu.Unlock()
 	if t != nil {
@@ -208,12 +248,15 @@ func (s *Session) Detach() {
 // peer has received (from the resume handshake): what follows it is sent
 // again.
 func (s *Session) Attach(t *Transport, peerRecv uint64) error {
-	return s.attachWith(t, peerRecv, nil)
+	return s.attachWith(t, peerRecv, nil, nil)
 }
 
 // attachWith is Attach with the transport's first message already read
-// (attachProven): it is handled before anything else read on t.
-func (s *Session) attachWith(t *Transport, peerRecv uint64, first []byte) error {
+// (attachProven): it is handled before anything else read on t. unproven
+// attaches a transport no frame has proven yet (attachProven, with no live
+// transport to lose): it sends, but Linger runs on until a frame arrives,
+// and it is dropped after proveWithin if none does.
+func (s *Session) attachWith(t *Transport, peerRecv uint64, first []byte, unproven chan struct{}) error {
 	s.wmu.Lock()
 	s.mu.Lock()
 	if s.closed {
@@ -235,7 +278,13 @@ func (s *Session) attachWith(t *Transport, peerRecv uint64, first []byte) error 
 	s.t = t
 	s.gen++
 	gen := s.gen
-	if s.lingerT != nil {
+	s.dropUnprovenLocked() // the transport it was for is replaced
+	s.unproven, s.unprovenCh = unproven != nil, unproven
+	if unproven != nil {
+		// The session is still as good as detached: a replayed hello
+		// must not stop the clock on a peer that is gone.
+		s.lingerLocked()
+	} else if s.lingerT != nil {
 		s.lingerT.Stop()
 		s.lingerT = nil
 	}
@@ -260,30 +309,60 @@ func (s *Session) attachWith(t *Transport, peerRecv uint64, first []byte) error 
 		werr = t.Write(frame(frameData, f.seq, ack, f.data))
 	}
 	s.wmu.Unlock()
+	if unproven != nil {
+		time.AfterFunc(proveWithin, func() {
+			s.mu.Lock()
+			stale := s.gen == gen && s.unproven
+			s.mu.Unlock()
+			if stale {
+				s.detach(t, errNotProven)
+			}
+		})
+	}
 	if werr != nil {
 		s.detach(t, werr)
 	}
 	return nil
 }
 
+// errNotProven drops a resumed transport that sent no frame in proveWithin.
+var errNotProven = errors.New("securelink: the resumed transport never proved its handshake")
+
 // proveWithin bounds how long a transport that has not yet sent a valid
 // frame is kept (attachProven, a new unproven session).
 var proveWithin = 30 * time.Second
 
-// attachProven attaches t once it has sent one valid frame, unless the
-// session has no live transport to lose. The Noise IK first message has
-// no freshness from the responder, so a recorded one replays: it decrypts,
-// names this session and its key, and passes the Verifier. If that alone
-// replaced the transport, anyone on the path could cut a live session off
-// by replaying. Only a frame under the new keys proves the initiator.
-func (s *Session) attachProven(t *Transport, peerRecv uint64) error {
+// attachProven attaches t, from a resume hello, as far as a hello alone
+// may. The Noise IK first message has no freshness from the responder, so
+// a recorded one replays: it decrypts, names this session and its key,
+// and passes the Verifier. Only a frame under the new keys proves the
+// initiator, so until one arrives:
+//
+//   - a live transport is kept: t is attached only after its first frame
+//     (within proveWithin), else anyone on the path could cut a live
+//     session off by replaying;
+//   - with no live transport, t is attached at once but unproven: it may
+//     carry this side's frames (only the key holder reads them; they stay
+//     unacknowledged for the real peer), but Linger keeps running, and t
+//     is dropped after proveWithin with no frame. A replayed hello used
+//     to stop the Linger timer here: a session whose peer was gone for
+//     good stayed open as long as the replayer held the connection.
+//
+// Attaching at once rather than waiting is for initiators that send
+// nothing first on a resume (dun's tunnel and the desk's TypeScript
+// client resend only what is unacknowledged): they read this side's
+// frames, acknowledge them, and that proves them. The channel returned is
+// closed when the attempt settles (ServeProof).
+func (s *Session) attachProven(t *Transport, peerRecv uint64) (<-chan struct{}, error) {
 	s.mu.Lock()
 	live := s.t != nil
 	s.mu.Unlock()
+	pc := make(chan struct{})
 	if !live {
-		return s.Attach(t, peerRecv)
+		return pc, s.attachWith(t, peerRecv, nil, pc)
 	}
 	go func() {
+		defer close(pc)
 		stop := time.AfterFunc(proveWithin, func() { _ = t.Close() })
 		b, err := t.Read()
 		stop.Stop()
@@ -291,9 +370,42 @@ func (s *Session) attachProven(t *Transport, peerRecv uint64) error {
 			_ = t.Close()
 			return
 		}
-		_ = s.attachWith(t, peerRecv, b)
+		_ = s.attachWith(t, peerRecv, b, nil)
 	}()
-	return nil
+	return pc, nil
+}
+
+// Proven reports whether a frame from the peer has arrived on the attached
+// transport: false for a new session before its first frame and for a
+// resumed transport before its first (attachProven).
+func (s *Session) Proven() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.proven && !s.unproven && s.t != nil
+}
+
+// awaitProof marks a new session's first attach as needing proof: the
+// channel is closed at its first frame or its end (ServeProof).
+func (s *Session) awaitProof() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.firstCh = make(chan struct{})
+	return s.firstCh
+}
+
+// dropUnprovenLocked settles the attached unproven transport's attempt: it
+// is detached or replaced, unproven.
+func (s *Session) dropUnprovenLocked() {
+	s.unproven = false
+	closeCh(&s.unprovenCh)
+}
+
+// closeCh closes *c once and forgets it.
+func closeCh(c *chan struct{}) {
+	if *c != nil {
+		close(*c)
+		*c = nil
+	}
 }
 
 func (s *Session) dropAckedLocked(ack uint64) {
@@ -304,6 +416,7 @@ func (s *Session) dropAckedLocked(ack uint64) {
 	}
 	if i > 0 {
 		s.unacked = append([]pending(nil), s.unacked[i:]...)
+		s.ackedAt = time.Now()
 		s.cond.Broadcast()
 	}
 }
@@ -336,11 +449,37 @@ func (s *Session) handle(t *Transport, gen uint64, b []byte) bool {
 	seq := binary.BigEndian.Uint64(b[1:])
 	ack := binary.BigEndian.Uint64(b[9:])
 	s.mu.Lock()
-	if gen != s.gen || s.closed {
+	if s.closed {
 		s.mu.Unlock()
 		return false
 	}
+	if gen != s.gen {
+		s.mu.Unlock()
+		// A stale transport's frames are ignored, but not the peer's
+		// close: it is the peer's word (under that transport's keys) that
+		// the session is over, whatever this side did to the transport
+		// meanwhile. Racing it was a write that failed as the peer closed
+		// its end after the close frame: the write's detach bumped gen
+		// first, the close was dropped, and the session sat detached
+		// (to its Linger, or for good with Linger 0: a Send waiting on
+		// MaxUnacked never returned).
+		if typ == frameClose {
+			s.Close(PeerClosed{string(b[frameHeader:])})
+		}
+		return false
+	}
+	// A new session's first frame, or a resumed transport's: the peer
+	// holds the keys.
+	closeCh(&s.firstCh)
 	s.proven = true
+	if s.unproven {
+		s.dropUnprovenLocked()
+		if s.lingerT != nil {
+			s.lingerT.Stop()
+			s.lingerT = nil
+		}
+	}
+	s.lastRecv.Store(time.Now().UnixNano())
 	if ack > s.next {
 		s.mu.Unlock()
 		s.Close(ErrProtocol)
@@ -422,6 +561,7 @@ func (s *Session) detach(t *Transport, err error) {
 	}
 	s.t = nil
 	s.gen++
+	s.dropUnprovenLocked()
 	s.lingerLocked()
 	closed := s.closed
 	s.mu.Unlock()
@@ -465,6 +605,8 @@ func (s *Session) Close(reason error) {
 	s.gen++
 	s.unacked = nil
 	s.unackedBytes = 0
+	s.dropUnprovenLocked()
+	closeCh(&s.firstCh)
 	close(s.done)
 	s.mu.Unlock()
 	if t != nil {
@@ -566,16 +708,65 @@ func (st *sessionStream) Write(p []byte) (int, error) {
 	return n, nil
 }
 
+// defaultFlushTimeout is Session.FlushTimeout's 0: long enough for a
+// reconnect or a slow link's next ack, short enough that a peer that is
+// gone does not hold a Close (and the goroutine calling it) for good.
+const defaultFlushTimeout = 30 * time.Second
+
 // Close waits until everything written is acknowledged (across a
 // reconnect, if one comes: bounded by Linger), then closes the session, so
-// the far end reads it all and then io.EOF.
+// the far end reads it all and then io.EOF. The wait ends early when no
+// ack has arrived for FlushTimeout (the peer is not going to take it):
+// Close never hangs, the far end then reads the session's error.
 func (st *sessionStream) Close() error {
 	s := st.s
+	d := s.FlushTimeout
+	if d == 0 {
+		d = defaultFlushTimeout
+	}
 	s.mu.Lock()
-	for !s.closed && len(s.unacked) > 0 {
+	start := time.Now()
+	var wake *time.Timer
+	for d > 0 && !s.closed && len(s.unacked) > 0 {
+		// Progress is the later of this Close's start and the last ack:
+		// a long flush that keeps moving is not cut off.
+		since := start
+		if s.ackedAt.After(since) {
+			since = s.ackedAt
+		}
+		left := d - time.Since(since)
+		if left <= 0 {
+			break
+		}
+		// sync.Cond has no timed wait: a timer broadcasts under s.mu, and
+		// the loop rechecks progress.
+		if wake == nil {
+			wake = time.AfterFunc(left, func() {
+				s.mu.Lock()
+				s.cond.Broadcast()
+				s.mu.Unlock()
+			})
+		} else {
+			wake.Reset(left)
+		}
 		s.cond.Wait()
 	}
+	cut := !s.closed && len(s.unacked) > 0
 	s.mu.Unlock()
+	if wake != nil {
+		wake.Stop()
+	}
+	if cut {
+		// Not ErrClosed: the far end must not read a clean io.EOF after a
+		// stream that lost its tail.
+		s.Close(ErrFlushTimeout)
+		return ErrFlushTimeout
+	}
 	s.Close(nil)
 	return nil
 }
+
+// ErrFlushTimeout is Stream's Close giving up on frames the peer did not
+// acknowledge within Session.FlushTimeout: they are dropped, and the
+// session closes with this error (the far end's reads return it).
+var ErrFlushTimeout = errors.New("securelink: the peer acknowledged nothing within the flush timeout; unacknowledged data was dropped")

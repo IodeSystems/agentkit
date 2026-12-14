@@ -1,0 +1,195 @@
+{
+ "description": "agentkit trust.CanonicalJSON vectors (trust/canonjson.go): RFC 8785 (JCS) with refusals of duplicate names, invalid UTF-8, lone surrogates and numbers JCS would round. input is JSON text (or input_hex: its bytes); canonical is the exact output, sha256 its lower-case hex SHA-256; refused: the input has no canonical form.",
+ "vectors": [
+  {
+   "name": "empty object",
+   "input": "{}",
+   "canonical": "{}",
+   "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+  },
+  {
+   "name": "whitespace and key order",
+   "input": " { \"b\" : 2 ,\n\t\"a\" : 1 } ",
+   "canonical": "{\"a\":1,\"b\":2}",
+   "sha256": "43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777"
+  },
+  {
+   "name": "nested key order",
+   "input": "{\"z\":{\"y\":1,\"x\":[3,{\"d\":4,\"c\":5}]},\"a\":null}",
+   "canonical": "{\"a\":null,\"z\":{\"x\":[3,{\"c\":5,\"d\":4}],\"y\":1}}",
+   "sha256": "95fd5508c579329b215a4c80110161bb3dc4933eb97d44b9eb632977a3d404b1"
+  },
+  {
+   "name": "literals",
+   "input": "[true,false,null]",
+   "canonical": "[true,false,null]",
+   "sha256": "4d0f18de2133118249c26acc481838d4f6bb6bc1de882d99abbd19ae9397e8df"
+  },
+  {
+   "name": "top-level string",
+   "input": "\"x\"",
+   "canonical": "\"x\"",
+   "sha256": "ba2df4903a2c14e86dc3bcca58911b44ac1d2514b7227bf6eb08cfb978f55a1b"
+  },
+  {
+   "name": "RFC 8785 3.2.3 sort by UTF-16 code units",
+   "input": "{\"\\u20ac\":\"Euro Sign\",\"\\r\":\"Carriage Return\",\"\\ufb33\":\"Hebrew Letter Dalet With Dagesh\",\"1\":\"One\",\"\\ud83d\\ude00\":\"Emoji: Grinning Face\",\"\\u0080\":\"Control\",\"\\u00f6\":\"Latin Small Letter O With Diaeresis\"}",
+   "canonical": "{\"\\r\":\"Carriage Return\",\"1\":\"One\",\"\":\"Control\",\"ö\":\"Latin Small Letter O With Diaeresis\",\"€\":\"Euro Sign\",\"😀\":\"Emoji: Grinning Face\",\"דּ\":\"Hebrew Letter Dalet With Dagesh\"}",
+   "sha256": "5e321556d22018a9656991a9e94f77ec175fa193e52a2429d312f8419ec8b08c"
+  },
+  {
+   "name": "string escapes minimal",
+   "input": "\"\\u0041\\/\\\"\\\\\\b\\f\\n\\r\\t\\u0001\\u001f\\u007f\\u00e9\\u2028\"",
+   "canonical": "\"A/\\\"\\\\\\b\\f\\n\\r\\t\\u0001\\u001fé \"",
+   "sha256": "45efb0c53be3ebccc43431686da9c478eb404e541541589602b218ae14d3258a"
+  },
+  {
+   "name": "raw UTF-8 kept",
+   "input": "\"café 😀\"",
+   "canonical": "\"café 😀\"",
+   "sha256": "89fa4ccbaa53bc2ebec0726f73beccbe1618075d3ef9e740cf34ec284b07a66e"
+  },
+  {
+   "name": "escaped NUL",
+   "input": "\"a\\u0000b\"",
+   "canonical": "\"a\\u0000b\"",
+   "sha256": "9db18af7360cd5d03bddf6a34395bcbe2a9a0c79ef7c495e5bd149c3c490defe"
+  },
+  {
+   "name": "duplicate-looking but distinct names",
+   "input": "{\"a\":1,\"A\":2}",
+   "canonical": "{\"A\":2,\"a\":1}",
+   "sha256": "a166305513c7b0cbb7a16b969b021e6e05d91d5f56fa3d8b7d7e2d1232811c68"
+  },
+  {
+   "name": "integer",
+   "input": "[0,-1,42,9007199254740992]",
+   "canonical": "[0,-1,42,9007199254740992]",
+   "sha256": "914358d94c38d0702eaa28817401991116d72a71b8d849c33146f4bb2d558e65"
+  },
+  {
+   "name": "trailing fraction zeros",
+   "input": "[1.0,4.50,-0.0,0e5]",
+   "canonical": "[1,4.5,0,0]",
+   "sha256": "66b57b8105db0022c232e6d32d4e70f0e259243724e730fea4311cad601b1de1"
+  },
+  {
+   "name": "exponent forms",
+   "input": "[1e2,2e-3,1E+0,1e20,1e21,1e-6,1e-7,1.5e300,-1.25e-10]",
+   "canonical": "[100,0.002,1,100000000000000000000,1e+21,0.000001,1e-7,1.5e+300,-1.25e-10]",
+   "sha256": "dda1a64db7c3e4dc78342dbf82ff67c5682d97b7e6d7fa95f76aa8d088754cf0"
+  },
+  {
+   "name": "shortest round trip",
+   "input": "[0.1,0.5,123.456,5e-324,1.7976931348623157e308]",
+   "canonical": "[0.1,0.5,123.456,5e-324,1.7976931348623157e+308]",
+   "sha256": "b42f51f8d733133b078353846bae6d356c3ae730fc4ce60ea8467f4abdd50c93"
+  },
+  {
+   "name": "a deploy body",
+   "input": "{\n  \"version\": \"1.4.2\",\n  \"environment\": \"prod\"\n}",
+   "canonical": "{\"environment\":\"prod\",\"version\":\"1.4.2\"}",
+   "sha256": "88d1e1c39becca351d351ceefd7b683abf7a15c5d3a33b442e8b4ea781726df4"
+  },
+  {
+   "name": "duplicate name",
+   "input": "{\"a\":1,\"a\":2}",
+   "refused": true
+  },
+  {
+   "name": "duplicate name after unescaping",
+   "input": "{\"a\":1,\"\\u0061\":2}",
+   "refused": true
+  },
+  {
+   "name": "lone high surrogate",
+   "input": "\"\\ud800\"",
+   "refused": true
+  },
+  {
+   "name": "lone low surrogate",
+   "input": "\"\\udc00x\"",
+   "refused": true
+  },
+  {
+   "name": "high surrogate then non-low",
+   "input": "\"\\ud800\\u0041\"",
+   "refused": true
+  },
+  {
+   "name": "integer beyond a double's precision",
+   "input": "12345678901234567890",
+   "refused": true
+  },
+  {
+   "name": "2^53+1",
+   "input": "9007199254740993",
+   "refused": true
+  },
+  {
+   "name": "decimal beyond a double's precision",
+   "input": "0.10000000000000001",
+   "refused": true
+  },
+  {
+   "name": "overflow",
+   "input": "1e400",
+   "refused": true
+  },
+  {
+   "name": "underflow to zero",
+   "input": "1e-400",
+   "refused": true
+  },
+  {
+   "name": "leading zero",
+   "input": "01",
+   "refused": true
+  },
+  {
+   "name": "trailing data",
+   "input": "{} {}",
+   "refused": true
+  },
+  {
+   "name": "trailing comma",
+   "input": "[1,]",
+   "refused": true
+  },
+  {
+   "name": "raw control in string",
+   "input": "\"a\tb\"",
+   "refused": true
+  },
+  {
+   "name": "single quotes",
+   "input": "{'a':1}",
+   "refused": true
+  },
+  {
+   "name": "NaN",
+   "input": "NaN",
+   "refused": true
+  },
+  {
+   "name": "empty input",
+   "input": "",
+   "refused": true
+  },
+  {
+   "name": "bad escape",
+   "input": "\"\\x41\"",
+   "refused": true
+  },
+  {
+   "name": "invalid UTF-8 byte in a string",
+   "input_hex": "2261ff6222",
+   "refused": true
+  },
+  {
+   "name": "UTF-8-encoded surrogate",
+   "input_hex": "22eda08022",
+   "refused": true
+  }
+ ]
+}

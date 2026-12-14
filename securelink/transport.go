@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 )
 
 // Conn carries whole messages: a WebSocket, a relay channel, or a byte
@@ -27,10 +28,13 @@ type Conn interface {
 
 // FrameConn is a Conn over a byte stream: each message is a 2-byte
 // big-endian length and its bytes (the Noise spec's suggested framing).
-func FrameConn(rw io.ReadWriteCloser) Conn { return &frameConn{rw: rw} }
+// A write that makes no progress for 30 s fails when rw takes deadlines
+// (writeTimeout).
+func FrameConn(rw io.ReadWriteCloser) Conn { return &frameConn{rw: rw, wto: writeTimeout} }
 
 type frameConn struct {
 	rw  io.ReadWriteCloser
+	wto time.Duration // per message, when rw takes write deadlines; 0 none
 	wmu sync.Mutex
 	rmu sync.Mutex
 }
@@ -52,12 +56,28 @@ func (f *frameConn) ReadMessage() ([]byte, error) {
 	return b, nil
 }
 
+// writeTimeout bounds one message's write on a FrameConn over a stream that
+// takes deadlines (a net.Conn): past it the write fails, and a Session
+// drops the transport (Linger then runs). Without it a peer that stops
+// reading (a zero TCP window; a replayed resume hello whose sender never
+// reads) blocks the write for as long as the connection stays up, and with
+// it every Session.Send and every ack behind the transport's lock. 30 s of
+// no progress on one message (at most 64 KiB) is a dead peer, not a slow
+// one. A stream without deadlines (a pipe, a WebSocket wrapper) is not
+// bounded here: its own transport has to be.
+const writeTimeout = 30 * time.Second
+
 func (f *frameConn) WriteMessage(b []byte) error {
 	if len(b) > MaxMessage {
 		return ErrTooLarge
 	}
 	f.wmu.Lock()
 	defer f.wmu.Unlock()
+	if d, ok := f.rw.(interface{ SetWriteDeadline(time.Time) error }); ok && f.wto > 0 {
+		if d.SetWriteDeadline(time.Now().Add(f.wto)) == nil {
+			defer d.SetWriteDeadline(time.Time{})
+		}
+	}
 	// One Write per message: a datagram-ish rw (a pipe a peer reads in
 	// chunks) never sees a header without its body interleaved.
 	buf := make([]byte, 2+len(b))
@@ -120,16 +140,16 @@ func Pinned(keys map[string]Accepted) Verifier {
 // InitConfig is the initiator's side.
 type InitConfig struct {
 	Prologue   string
-	Static     Keypair
-	PeerStatic []byte // the responder's key, pinned: no other completes
-	Payload    []byte // sent in the first message
+	Static     Identity // a Keypair, or a key held elsewhere
+	PeerStatic []byte   // the responder's key, pinned: no other completes
+	Payload    []byte   // sent in the first message
 	Random     io.Reader
 }
 
 // RespConfig is the responder's side.
 type RespConfig struct {
 	Prologue string
-	Static   Keypair
+	Static   Identity // a Keypair, or a key held elsewhere
 	Verify   Verifier // required
 	Random   io.Reader
 }
@@ -157,6 +177,9 @@ func Initiate(ctx context.Context, c Conn, cfg InitConfig) (*Transport, []byte, 
 	err := closeOnDone(ctx, c, func() error {
 		if len(cfg.PeerStatic) != keyLen {
 			return fmt.Errorf("%w: no responder key", ErrHandshake)
+		}
+		if cfg.Static == nil {
+			return fmt.Errorf("%w: no static key", ErrHandshake)
 		}
 		e, err := keypairFrom(cfg.Random)
 		if err != nil {
@@ -211,7 +234,11 @@ func Respond(ctx context.Context, c Conn, cfg RespConfig) (*Transport, Accepted,
 		if len(m1) > MaxMessage {
 			return ErrTooLarge
 		}
-		s := newIK(cfg.Prologue, cfg.Static.Public)
+		if cfg.Static == nil {
+			return fmt.Errorf("%w: no static key", ErrHandshake)
+		}
+		pub := cfg.Static.PublicKey()
+		s := newIK(cfg.Prologue, pub[:])
 		re, rs, payload, err := respMsg1(s, cfg.Static, m1)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrHandshake, err)

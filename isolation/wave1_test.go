@@ -1,0 +1,234 @@
+package isolation
+
+// Tests for the v0.50 types (design §11, wave 1): what is not built fails
+// closed, provenance is never assumed, and a release says it did not check.
+
+import (
+	"context"
+	"errors"
+	"io"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/iodesystems/agentkit/mcpmgr"
+)
+
+func TestAGuaranteeWithNoProvenanceIsNotMet(t *testing.T) {
+	p := Probe{Kind: KindBwrap, Available: true, Implemented: true, Guarantees: []Guarantee{GFSWriteScoped, GProcReap}}
+	if p.Meets(GProcReap) {
+		t.Fatal("a guarantee with no provenance was met")
+	}
+	_, err := Resolve(Policy{Require: []Guarantee{GProcReap}}, []Probe{p}, ubuntu2404)
+	var ue *UnmetError
+	if !errors.As(err, &ue) {
+		t.Fatalf("got %v, want an UnmetError", err)
+	}
+	if pv := provided(p); len(pv.Guarantees) != 0 {
+		t.Errorf("a box was delivered claims with no provenance: %v", pv.Guarantees)
+	}
+}
+
+func TestADeclaredGuaranteeNeverMeetsRequireUnlessAccepted(t *testing.T) {
+	p := Probe{Kind: KindHost, Available: true, Implemented: true, Guarantees: []Guarantee{GProcPidNS, GEnvClean},
+		Provenance: map[Guarantee]Provenance{GProcPidNS: Declared, GEnvClean: Probed},
+		Basis:      map[Guarantee]string{GProcPidNS: "declared by k8s/agents-small"}}
+	pol := Policy{Require: []Guarantee{GProcPidNS}, Providers: []Kind{KindHost}}
+	if _, err := Resolve(pol, []Probe{p}, ubuntu2404); err == nil {
+		t.Fatal("a declared guarantee met a Require that accepts only probed")
+	}
+	pol.Accept = []Provenance{Declared}
+	r, err := Resolve(pol, []Probe{p}, ubuntu2404)
+	if err != nil || r.Kind != KindHost {
+		t.Fatalf("with Accept declared: %+v %v", r, err)
+	}
+	// A Prefer is decided the same way: unaccepted, it is a miss, said.
+	r, err = Resolve(Policy{Prefer: []Guarantee{GProcPidNS}, Providers: []Kind{KindHost}}, []Probe{p}, ubuntu2404)
+	if err != nil || !slices.Contains(r.Missed, GProcPidNS) {
+		t.Fatalf("an unaccepted declared Prefer was not a miss: %+v %v", r, err)
+	}
+	pv := provided(p)
+	if pv.Provenance[GProcPidNS] != Declared || pv.Basis[GProcPidNS] == "" {
+		t.Errorf("the box's record lost the declaration: %+v", pv)
+	}
+}
+
+func TestAnUnknownProvenanceInAcceptIsRefused(t *testing.T) {
+	_, err := Resolve(Policy{Accept: []Provenance{"trusted"}}, []Probe{bwrapHere}, ubuntu2404)
+	if err == nil || !strings.Contains(err.Error(), "provenance") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestNarrowingDropsTheProvenanceOfWhatItDrops(t *testing.T) {
+	p := forSpec(bwrapHere, Spec{Network: NetFull})
+	if _, ok := p.Provenance[GNetPolicy]; ok || slices.Contains(p.Guarantees, GNetPolicy) {
+		t.Fatalf("net.policy kept on a NetFull box: %+v", p)
+	}
+	if _, ok := bwrapHere.Provenance[GNetPolicy]; !ok {
+		t.Fatal("narrowing changed the probe it was given")
+	}
+	for _, g := range p.Guarantees {
+		if p.Provenance[g] != Probed {
+			t.Errorf("%s lost its provenance", g)
+		}
+	}
+}
+
+func TestTheBwrapProbeMarksEveryClaimProbed(t *testing.T) {
+	p := bwrapDriver{}.Reprobe()
+	for _, g := range p.Guarantees {
+		if p.Provenance[g] != Probed {
+			t.Errorf("bwrap claims %s with provenance %q", g, p.Provenance[g])
+		}
+	}
+}
+
+func TestANotCheckedReportIsNeitherCleanNorDirty(t *testing.T) {
+	r := notChecked("box-1")
+	if r.Clean || r.Dirty() {
+		t.Fatalf("clean %v, dirty %v; want neither", r.Clean, r.Dirty())
+	}
+	if !slices.Equal(r.NotChecked, AllChecks) {
+		t.Errorf("not checked: %v", r.NotChecked)
+	}
+	ran := CleanupReport{Box: "box-1", Reaped: false, ScratchRemoved: true, NotChecked: []string{CheckCgroup, CheckListeners}}
+	if !ran.Dirty() {
+		t.Error("a reaped check that ran and failed was not dirty")
+	}
+}
+
+func TestARedactedReportKeepsCountsAndDropsWhatIsLeft(t *testing.T) {
+	r := CleanupReport{Box: "b", Killed: 2, ProcessesLeft: []LeftProcess{{PID: 9, Argv: []string{"x"}}},
+		PathsLeft: []string{"/home/me/scratch"}, ListenersLeft: []Listener{{Proto: "tcp", Addr: "127.0.0.1:1"}},
+		ResourcesLeft: []string{"vol"}, Errors: []string{"e"}}
+	x := r.Redacted()
+	if x.ProcessesLeft != nil || x.PathsLeft != nil || x.ListenersLeft != nil || x.ResourcesLeft != nil {
+		t.Fatalf("a non-owner sees what is left: %+v", x)
+	}
+	if x.Killed != 2 || len(x.Errors) != 1 {
+		t.Errorf("redaction lost the counts: %+v", x)
+	}
+	// r was never counted (a Host outside this package): Redacted counts
+	// before it empties, or the non-owner is told nothing was left.
+	if want := (LeftCounts{Processes: 1, Paths: 1, Listeners: 1}); x.Left != want {
+		t.Errorf("redaction lost Left: %+v, want %+v", x.Left, want)
+	}
+	// Redacting again (a report relayed through a second link) keeps it.
+	if y := x.Redacted(); y.Left != x.Left {
+		t.Errorf("a second redaction changed Left: %+v", y.Left)
+	}
+}
+
+func TestEveryUnbuiltSpecFieldIsRefusedBeforeAProbe(t *testing.T) {
+	h, err := NewLocalHost(LocalHostConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	for field, spec := range map[string]Spec{
+		"Target": {Target: "pool:gpu"},
+	} {
+		spec.Kind = Kind("no-such-kind") // a probe would fail differently
+		if _, err := h.Resolve(t.Context(), spec); !errors.Is(err, ErrNotImplemented) || !strings.Contains(err.Error(), field) {
+			t.Errorf("Resolve %s: got %v", field, err)
+		}
+		if _, _, err := h.Acquire(t.Context(), spec); err == nil {
+			t.Errorf("Acquire %s: accepted", field)
+		}
+	}
+}
+
+func TestAnInvalidReuseOrAfterIsRefusedAndTheValidOnesPass(t *testing.T) {
+	for _, s := range []Spec{{Reuse: "any"}, {Reuse: "label:"}, {After: "keep"}} {
+		if err := unbuiltSpec(s); err == nil {
+			t.Errorf("%+v accepted", s)
+		}
+	}
+	for _, s := range []Spec{{}, {Reuse: ReuseOwner, After: AfterWipe}, {Reuse: "label:project"}} {
+		if err := unbuiltSpec(s); err != nil {
+			t.Errorf("%+v: %v", s, err)
+		}
+	}
+}
+
+func TestCommandRefusesResourcesAndUnbuiltExecFields(t *testing.T) {
+	spec := Spec{Kind: KindBwrap}
+	if _, err := Command(t.Context(), Spec{Kind: KindBwrap, Resources: []Resource{{Name: "db"}}}, ExecSpec{Argv: []string{"true"}}); err == nil {
+		t.Error("Command took a Spec with Resources")
+	}
+	for name, ex := range map[string]ExecSpec{
+		"NoMask":     {Argv: []string{"true"}, NoMask: true},
+		"SecretRefs": {Argv: []string{"true"}, SecretRefs: []SecretRef{{Ref: "env:X", Env: "X"}}},
+	} {
+		if _, err := Command(t.Context(), spec, ex); !errors.Is(err, ErrNotImplemented) {
+			t.Errorf("Command %s: got %v", name, err)
+		}
+	}
+}
+
+// (Short name: macOS caps a socket path, and t.TempDir holds the name.)
+func TestTaintsAreOwnerOnly(t *testing.T) {
+	h, err := NewLocalHost(LocalHostConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	rh := remoteHost(t, serveHostLink(t, h), RemoteHostOptions{})
+	ts, err := rh.Taints(t.Context())
+	if err != nil || len(ts) != 0 {
+		t.Fatalf("owner: %v %v", ts, err)
+	}
+	if err := rh.ClearTaint(t.Context(), "box-9"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("clearing an untainted box: %v", err)
+	}
+	sess := WithSession(t.Context(), "s1")
+	if _, err := rh.Taints(sess); !errors.Is(err, ErrDenied) {
+		t.Errorf("a session read the taints: %v", err)
+	}
+	if err := rh.ClearTaint(sess, "box-9"); !errors.Is(err, ErrDenied) {
+		t.Errorf("a session cleared a taint: %v", err)
+	}
+}
+
+func TestAnInvalidLinkOptionIsRefusedBeforeAnyDial(t *testing.T) {
+	for _, l := range []LinkOptions{{Window: 64 << 20}, {Window: 1024}, {Window: -1}, {TreeMaxBytes: -1}, {TreeMaxFiles: -1}} {
+		dialed := false
+		_, err := NewRemoteHost(t.Context(), func(context.Context) (io.ReadWriteCloser, error) {
+			dialed = true
+			return nil, errors.New("no")
+		}, RemoteHostOptions{Link: l})
+		if err == nil || !strings.Contains(err.Error(), "RemoteHostOptions.Link") || dialed {
+			t.Errorf("%+v: got %v, dialed %v", l, err, dialed)
+		}
+	}
+}
+
+func TestTheRootBoxHoldsNoResourceAndIsTheOwnersToAsk(t *testing.T) {
+	h, err := NewLocalHost(LocalHostConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	owner := WithIdentity(t.Context(), Identity{ID: "me", Owner: true})
+	b, err := h.Root(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.AcquireResource(owner, "db", ResourceAcquireOptions{}); !errors.Is(err, ErrNotImplemented) {
+		t.Errorf("acquire: %v", err)
+	}
+	if err := b.ReleaseResource(owner, "db", ResourceReleaseOptions{Force: true}); !errors.Is(err, ErrNotImplemented) {
+		t.Errorf("release: %v", err)
+	}
+	if _, err := b.AcquireResource(WithIdentity(t.Context(), Identity{ID: "s"}), "db", ResourceAcquireOptions{}); !errors.Is(err, ErrDenied) {
+		t.Errorf("a session's acquire on the root box: %v", err)
+	}
+}
+
+func TestHostUnavailableIsItsSentinel(t *testing.T) {
+	err := error(&mcpmgr.HostUnavailableError{Host: "laptop", Err: ErrClosed})
+	if !errors.Is(err, mcpmgr.ErrHostUnavailable) || !errors.Is(err, ErrClosed) || !strings.Contains(err.Error(), "laptop") {
+		t.Fatalf("%v", err)
+	}
+}

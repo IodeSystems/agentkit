@@ -1,0 +1,210 @@
+{
+  "_comment": "agentkit/trust's vectors, v2 (scoped keys: every signed body names its signing key in \"key\", KeyID, right after \"kind\"; docs/trust.md \"Keys and their scopes\"). grants: first produced by iodesystems/trust's own grant.go SignGrant at v1, then moved to v2 here (the key field inserted, re-signed with the same seed: Ed25519 is deterministic); iodesystems/trust must reproduce these. permits: wire §8 v1.1 field order plus key, signed over 'trust permit v1\\n' + canonical. A second implementation checks itself against these.",
+  "key": {
+    "ed25519_seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+    "ed25519_public_base64": "ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ="
+  },
+  "grants": {
+    "ok": [
+      {
+        "name": "args, html chars, unicode, a secret",
+        "canonical": "{\"v\":2,\"kind\":\"run\",\"key\":\"ed25519:65b60673d6ed884b\",\"id\":\"00112233445566778899aabbccddeeff\",\"script_sha256\":\"0afb5b170012489ed32af7e5104517a32a05b110e29cf33b6a1d558c1a7288a0\",\"host\":\"hz\",\"run_as\":\"root\",\"args\":[\"<a&b>\",\"x\\ny\",\"ü\"],\"secrets\":[\"TOKEN\"],\"not_before\":\"2026-12-13T18:00:00Z\",\"not_after\":\"2026-12-13T18:10:00Z\",\"nonce\":\"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\"}",
+        "signature": "rTbayiSL7POyc3Gbx+KbNPCt+A9Ykr5FBiw/kRM5o5phzfs8XJ/HlMfk6SEBQWSkWCsozDjd2RWEC4qIbD9GAQ=="
+      },
+      {
+        "name": "no args, no secrets (empty lists)",
+        "canonical": "{\"v\":2,\"kind\":\"run\",\"key\":\"ed25519:65b60673d6ed884b\",\"id\":\"ffeeddccbbaa99887766554433221100\",\"script_sha256\":\"e10d5dad706ab5ce4aa7c4a49e3924bb9a2f29079085e83f87650a7326245cfc\",\"host\":\"192.168.1.160\",\"run_as\":\"nthalk\",\"args\":[],\"secrets\":[],\"not_before\":\"2026-12-13T19:00:00Z\",\"not_after\":\"2026-12-13T19:10:00Z\",\"nonce\":\"a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\"}",
+        "signature": "K+qPvPcziE8ONwhJChXpebVwLzbgL6s02yPD/yvxQQtcOQHqZQRoC6mq6F/1XZvm4JWLX3QzKlD3i0IUENH9AQ=="
+      }
+    ],
+    "not_canonical": [
+      {
+        "name": "case",
+        "canonical": "{\"v\":2,\"kind\":\"run\",\"key\":\"ed25519:65b60673d6ed884b\",\"id\":\"00112233445566778899aabbccddeeff\",\"script_sha256\":\"0afb5b170012489ed32af7e5104517a32a05b110e29cf33b6a1d558c1a7288a0\",\"Host\":\"hz\",\"run_as\":\"root\",\"args\":[\"<a&b>\",\"x\\ny\",\"ü\"],\"secrets\":[\"TOKEN\"],\"not_before\":\"2026-12-13T18:00:00Z\",\"not_after\":\"2026-12-13T18:10:00Z\",\"nonce\":\"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\"}",
+        "signature": "1R6IFj+v8H8/Zi64b/jP2YY4uPy2Dx3r0QaZVg9rBayZAS/y8isyiKMDRN/amlPjuVoyyl268gcipPl2Ed1xDA=="
+      },
+      {
+        "name": "duplicate",
+        "canonical": "{\"v\":2,\"kind\":\"run\",\"key\":\"ed25519:65b60673d6ed884b\",\"id\":\"00112233445566778899aabbccddeeff\",\"script_sha256\":\"0afb5b170012489ed32af7e5104517a32a05b110e29cf33b6a1d558c1a7288a0\",\"host\":\"other\",\"host\":\"hz\",\"run_as\":\"root\",\"args\":[\"<a&b>\",\"x\\ny\",\"ü\"],\"secrets\":[\"TOKEN\"],\"not_before\":\"2026-12-13T18:00:00Z\",\"not_after\":\"2026-12-13T18:10:00Z\",\"nonce\":\"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\"}",
+        "signature": "JWARO2NT6ao/CxsM2pXVbdkb4rfZVMy9lFRQD4Zd6Rnf8laUllYJCub+pjZ0JxtSC8tGjfHrFLVOsx6GJG35Dw=="
+      },
+      {
+        "name": "escaped",
+        "canonical": "{\"v\":2,\"kind\":\"run\",\"key\":\"ed25519:65b60673d6ed884b\",\"id\":\"00112233445566778899aabbccddeeff\",\"script_sha256\":\"0afb5b170012489ed32af7e5104517a32a05b110e29cf33b6a1d558c1a7288a0\",\"host\":\"hz\",\"run_as\":\"root\",\"args\":[\"\\u003ca&b>\",\"x\\ny\",\"ü\"],\"secrets\":[\"TOKEN\"],\"not_before\":\"2026-12-13T18:00:00Z\",\"not_after\":\"2026-12-13T18:10:00Z\",\"nonce\":\"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\"}",
+        "signature": "Eo96o4Z74D1zn3v70LbEPJe1nTNhTBnjT9uRPRfzQi03mPhP/0DgN6asInIla0XZlYcg0i75Sm4ODkn+VsGNBA=="
+      },
+      {
+        "name": "extra",
+        "canonical": "{\"v\":2,\"x\":1,\"kind\":\"run\",\"key\":\"ed25519:65b60673d6ed884b\",\"id\":\"00112233445566778899aabbccddeeff\",\"script_sha256\":\"0afb5b170012489ed32af7e5104517a32a05b110e29cf33b6a1d558c1a7288a0\",\"host\":\"hz\",\"run_as\":\"root\",\"args\":[\"<a&b>\",\"x\\ny\",\"ü\"],\"secrets\":[\"TOKEN\"],\"not_before\":\"2026-12-13T18:00:00Z\",\"not_after\":\"2026-12-13T18:10:00Z\",\"nonce\":\"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\"}",
+        "signature": "UOISyG9oAHtmMT+h6Ax5CzrDroYpHotniuxjDyGLaxQv5ddRFnJrWkPzFCEqmKQc8EXoTw1hgrfCPLEt91o8AQ=="
+      },
+      {
+        "name": "null args",
+        "canonical": "{\"v\":2,\"kind\":\"run\",\"key\":\"ed25519:65b60673d6ed884b\",\"id\":\"ffeeddccbbaa99887766554433221100\",\"script_sha256\":\"e10d5dad706ab5ce4aa7c4a49e3924bb9a2f29079085e83f87650a7326245cfc\",\"host\":\"192.168.1.160\",\"run_as\":\"nthalk\",\"args\":null,\"secrets\":[],\"not_before\":\"2026-12-13T19:00:00Z\",\"not_after\":\"2026-12-13T19:10:00Z\",\"nonce\":\"a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\"}",
+        "signature": "MZPvqo6JYklmZPJEmim2kqSaRmRVYmXtmmDETWSjWk87Oo+dJTcdkEW4MXMovlHdcSVppzJa7+zxo0qvbNECAA=="
+      },
+      {
+        "name": "reordered",
+        "canonical": "{\"kind\":\"run\",\"key\":\"ed25519:65b60673d6ed884b\",\"v\":2,\"id\":\"00112233445566778899aabbccddeeff\",\"script_sha256\":\"0afb5b170012489ed32af7e5104517a32a05b110e29cf33b6a1d558c1a7288a0\",\"host\":\"hz\",\"run_as\":\"root\",\"args\":[\"<a&b>\",\"x\\ny\",\"ü\"],\"secrets\":[\"TOKEN\"],\"not_before\":\"2026-12-13T18:00:00Z\",\"not_after\":\"2026-12-13T18:10:00Z\",\"nonce\":\"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\"}",
+        "signature": "mXqjWIbfI9RwmQ4jTtJ2MGrPYUQVLtbyCalqt65l8DpBaoxKD1MuxVnD69Z2xYbjY9+YNZ8fXJTbXQFebVscCA=="
+      },
+      {
+        "name": "spaced",
+        "canonical": "{\"v\": 2, \"kind\":\"run\",\"key\":\"ed25519:65b60673d6ed884b\",\"id\":\"00112233445566778899aabbccddeeff\",\"script_sha256\":\"0afb5b170012489ed32af7e5104517a32a05b110e29cf33b6a1d558c1a7288a0\",\"host\":\"hz\",\"run_as\":\"root\",\"args\":[\"<a&b>\",\"x\\ny\",\"ü\"],\"secrets\":[\"TOKEN\"],\"not_before\":\"2026-12-13T18:00:00Z\",\"not_after\":\"2026-12-13T18:10:00Z\",\"nonce\":\"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\"}",
+        "signature": "PckLg3YUQTowQd//peUwwu/BHZsIskWQw34JyJB7XULkWoD0u5HF5uwqnl9q6ociPKvepBUoAG4PsWtgdjLzAg=="
+      },
+      {
+        "name": "trailing",
+        "canonical": "{\"v\":2,\"kind\":\"run\",\"key\":\"ed25519:65b60673d6ed884b\",\"id\":\"00112233445566778899aabbccddeeff\",\"script_sha256\":\"0afb5b170012489ed32af7e5104517a32a05b110e29cf33b6a1d558c1a7288a0\",\"host\":\"hz\",\"run_as\":\"root\",\"args\":[\"<a&b>\",\"x\\ny\",\"ü\"],\"secrets\":[\"TOKEN\"],\"not_before\":\"2026-12-13T18:00:00Z\",\"not_after\":\"2026-12-13T18:10:00Z\",\"nonce\":\"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\"} {}",
+        "signature": "l5Y0olLyUu4xUc5g398Do4t/JTiNcD0z3bUVw6u1lbPqwArSghTJzwsXra6HuaQTRcfRmtXnOVILmMCTW59GDg=="
+      }
+    ],
+    "no_domain_signature": "BmBoOEI6NTqY2twrbfkrD/pasMvyBJWeICMipumEBefbfL1Jk8Fvvz7M8HraEZMpzH1GJl89VJ/g2U+aV2tRBg=="
+  },
+  "permits": {
+    "ok": [
+      {
+        "canonical": "{\"v\":2,\"kind\":\"permit\",\"key\":\"ed25519:65b60673d6ed884b\",\"id\":\"0123456789abcdef0123456789abcdef\",\"aud\":\"https://svc.example:443\",\"method\":\"GET\",\"path\":\"/v1/thing/\",\"box\":\"box-7a2\",\"for\":\"carl\",\"not_before\":\"2026-12-13T18:00:00Z\",\"not_after\":\"2026-12-13T18:05:00Z\",\"nonce\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"}",
+        "header": "eyJ2IjoyLCJraW5kIjoicGVybWl0Iiwia2V5IjoiZWQyNTUxOTo2NWI2MDY3M2Q2ZWQ4ODRiIiwiaWQiOiIwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZiIsImF1ZCI6Imh0dHBzOi8vc3ZjLmV4YW1wbGU6NDQzIiwibWV0aG9kIjoiR0VUIiwicGF0aCI6Ii92MS90aGluZy8iLCJib3giOiJib3gtN2EyIiwiZm9yIjoiY2FybCIsIm5vdF9iZWZvcmUiOiIyMDI2LTEyLTEzVDE4OjAwOjAwWiIsIm5vdF9hZnRlciI6IjIwMjYtMTItMTNUMTg6MDU6MDBaIiwibm9uY2UiOiI1YTVhNWE1YTVhNWE1YTVhNWE1YTVhNWE1YTVhNWE1YSJ9.8VvRlrEXrrWeGyX77szMagULQvDQ1xvjlg28RGhvBwX0uicGlH_7ptnPubxrOHwv0ZtCFBKsaGsN25CS3UR-Bw",
+        "check": {
+          "aud": "https://SVC.example",
+          "method": "GET",
+          "now": "2026-12-13T18:01:00Z",
+          "allowed_paths": [
+            "/v1/thing/",
+            "/v1/thing/42",
+            "/v1/thing/a/b"
+          ],
+          "refused_paths": [
+            "/v1/thing",
+            "/v1/thingx",
+            "/v1/thing/../admin",
+            "/v1/thing//x",
+            "/v1/thing/%2e%2e/x",
+            "/v1/thing/%2F",
+            "/v1/thing/./x",
+            "/v2/thing/"
+          ]
+        }
+      }
+    ],
+    "replayed_nonce": "the ok permit verified twice against one seen-set: the second is refused"
+  },
+  "aud": {
+    "accept": [
+      [
+        "https://SVC.example",
+        "https://svc.example:443"
+      ],
+      [
+        "http://a.b",
+        "http://a.b:80"
+      ],
+      [
+        "https://a.b:8443/",
+        "https://a.b:8443"
+      ],
+      [
+        "https://[::1]",
+        "https://[::1]:443"
+      ]
+    ],
+    "refuse": [
+      "https://a.b/path",
+      "https://u@a.b",
+      "ftp://a.b",
+      "https://a.b?q=1",
+      "a.b:443"
+    ]
+  },
+  "paths": {
+    "accept": [
+      "/",
+      "/v1/thing/",
+      "/v1/thing",
+      "/a-b_c.d/~e",
+      "/v1/%20x"
+    ],
+    "refuse": [
+      "",
+      "v1/thing",
+      "//",
+      "/a//b",
+      "/a/../b",
+      "/..",
+      "/a/.",
+      "/a/%2e%2e/b",
+      "/a/%2E/b",
+      "/a%2fb",
+      "/a%2Fb",
+      "/a%5cb",
+      "/a\\b",
+      "/a?x=1",
+      "/a#f",
+      "/a\u0000b"
+    ]
+  },
+  "narrowing": {
+    "refused": [
+      {
+        "dimension": "permit.path",
+        "kind": "prefix",
+        "ask": "/v1/thing/",
+        "approved": "/v1/"
+      },
+      {
+        "dimension": "ttl",
+        "kind": "duration",
+        "ask": "5m0s",
+        "approved": "10m"
+      },
+      {
+        "dimension": "net.domains",
+        "kind": "subset",
+        "ask": "a.com",
+        "approved": "a.com,b.com"
+      },
+      {
+        "dimension": "mount./src",
+        "kind": "access",
+        "ask": "ro",
+        "approved": "rw"
+      },
+      {
+        "dimension": "gpu",
+        "kind": "exact",
+        "ask": "1",
+        "approved": "2"
+      }
+    ],
+    "allowed": [
+      {
+        "dimension": "permit.path",
+        "kind": "prefix",
+        "ask": "/v1/thing/",
+        "approved": "/v1/thing/42"
+      },
+      {
+        "dimension": "mount./src",
+        "kind": "access",
+        "ask": "rw",
+        "approved": "ro"
+      }
+    ]
+  },
+  "resubmit_without_reason": {
+    "decision": {
+      "verdict": "resubmit"
+    },
+    "refused": true
+  },
+  "zero_dh": {
+    "_comment": "X25519 with each low-order point is all zeros: refused",
+    "x25519_private_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+    "low_order_points_hex": [
+      "0000000000000000000000000000000000000000000000000000000000000000",
+      "0100000000000000000000000000000000000000000000000000000000000000",
+      "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"
+    ]
+  }
+}

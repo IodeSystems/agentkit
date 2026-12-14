@@ -165,3 +165,143 @@ Carl: "io listen events that have stt stream input audio that feeds a model", "C
 - **status:** Carl approved (2026-11-27). dun-2a then said hold: its pilot (exec moved into eval) showed no gain on Qwen.
 - **resume condition:** dun-2a (or Carl) says the exec-in-eval line continues. Capacity: a decision (Carl, via dun).
 - **evidence:** dun-2a message 2026-11-27; outbound ids already tracked for cancel in `mcpmgr/jsonrpc.go` `call()` and `mcpmgr/http.go` (6f52d0d).
+
+### ⏸ isolation: per-box GPU memory and compute caps on a shared card (2026-12-13)
+- **what:** limit a box's GPU memory and compute share on a card it shares with other boxes (NVIDIA MPS:
+  `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT`, `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`, an MPS control daemon per card).
+  v0.50 ships `Spec.GPUs` (device-node scoping, `dev.gpu-scoped`), `GPUExclusive` (refuses a card a box or a
+  host process holds), per-box GPU memory in Usage, and NO limits.
+- **status:** Carl: "interesting, but for later" (relayed by corrallm, 2026-12-13; corrallm's plan/icebox.md
+  has the same entry).
+- **resume condition:** Carl asks for it, or a consumer needs two tenants on one card with a memory bound.
+- **notes:** MPS changes the failure model (a fault in one client can take the card's other clients with it)
+  and needs a per-card daemon the host owns; MIG is the hardware alternative, also out of scope.
+
+## isolation v0.50 deferrals (release gate, 2026-12-13)
+
+Each is in `plan/v0.50-findings.md` as deferred. None leaves a guarantee claimed that does not hold: each fails
+closed (refused, `ErrNotImplemented`, or a claim not made), and where a user is exposed meanwhile the caveat is in
+docs/isolation-security.md.
+
+### ⏸ Fleet: forward `host.profile` and `host.move`; moves between hosts
+- **what:** the fleet's sessionHost and Manager implement neither `UpdateProfile` nor `MoveWorkspace`, so both
+  answer `ErrNotImplemented` for a fleet box (design §20 "Not in it", §22 "Open"). A move between two hosts (two
+  members) is not built either (both boxes on one LocalHost), and a pushed tree inside a named mount is copied, not
+  referenced (the plan does not know the mount's path).
+- **resume condition:** a consumer (dun, aw4) updates a profile or moves a workspace on a box it got from a fleet
+  Manager.
+
+### ⏸ The typed grant denial across a link
+- **what:** `Decision.Err` (a `*trustisolation.GrantDeniedError`: Resubmit, Request) and `Resubmitting(ctx)` are
+  in-process; a `RemoteHost` caller gets the `ErrDenied` text (design §21 "Not in it"). Carry the request id and
+  Resubmit in the wire error and a resubmission field in the call.
+- **resume condition:** a remote caller (dun's daemon over a link) needs to refine and resubmit a denied loosening
+  rather than file a new one.
+
+### ⏸ Broker follow-ups
+- **what:** `network: broker` as a profile item and `net.broker` as a guarantee (v0.50's profile hashes are frozen,
+  so the next revision); a test that measures the broker in docker and lima boxes (the kind table says "not
+  measured"); per-route rate limits; routes from `HostPolicy` (the host owner's file) as well as
+  `LocalHostConfig.Broker` (docs/isolation-broker.md "Follow-ups").
+- **resume condition:** the next profile revision (for the item); a consumer runs a broker route in docker or lima
+  (for the measurement, before that consumer relies on it); a host owner asks to configure routes in the policy
+  file.
+
+### ⏸ paranoid on Linux, and paranoid's file secrets
+- **what:** paranoid needs a VM kind, and lima is the only one, so paranoid is unavailable on every Linux host
+  (a layer adding `kinds: bwrap` is the way round). Its "files, removed after first read" is not built, so paranoid
+  denies file secrets as well as env (docs/isolation-profiles.md "Safe readings").
+- **resume condition:** a Linux VM kind (firecracker, a lima-on-Linux driver) is built, or a consumer asks for
+  paranoid on Linux; for the files: a consumer needs a secret in a paranoid box.
+
+### ⏸ Stop the expiry timers at release
+- **what:** a `Decision.Until` expiry and a grant layer's expiry are clock timers that are not stopped when the
+  box is released (`seccomphost.go`, `profilehost.go`); one that fires finds the box gone. Box ids are never reused
+  within an instance, so it cannot act on another box. The cost is a timer held until it fires (the approval's own
+  window: a trust grant's is at most `Hooks.MaxGrantTTL`, 24h by default).
+- **resume condition:** a host acquires and releases boxes with timed grants fast enough that held timers show in
+  its memory, or the next change to either file.
+
+### ⏸ Carry a move's push record across a handover
+- **what:** the host's record of the `.git` entries and links it pushed (movepristine.go) is not in
+  `BoxHandover`, so after a keep-boxes handover a move refuses a pushed tree's `.git` rather than carry it (fails
+  closed, docs/isolation-security.md "Moving a workspace").
+- **resume condition:** a consumer moves a workspace whose pushed tree has a `.git` after an upgrade.
+
+### ⏸ A client drop through a fleet Manager
+- **what:** a client drop at a ServeHost serving a fleet Manager reaches the member as a Close, so its jobs run on
+  (the Box interface has no drop; design §8 "Known limit"). Needs drop propagation through fleetBox.
+- **resume condition:** a consumer serves a Manager through ServeHost and relies on a drop killing jobs.
+
+### ⏸ `SecretRef.Broker`
+- **what:** reserved in v0.50 (design §9): a ref with Broker is refused (`ErrNotImplemented`). The egress broker
+  (`Spec.Broker`) is how a box uses a credential it never holds; this would bind one secret ref to a route.
+- **resume condition:** a consumer wants a route's credential named by a SecretRef rather than by the route's
+  Authorize hook.
+
+## trust
+
+### ⏸ `trust exec --grant <id>`: run an admitted proposal's action from the CLI (2026-12-13)
+- **what:** a CLI form of the proposal consumer for non-Go consumers (shell, cron): claim an admitted
+  proposal (KindProposal, trust/proposal.go), verify it by the pinned proposal key, run its bound action,
+  report the result. It claims ONLINE, as `trust exec` does today, so Revoke holds; it never runs a grant
+  offline from a file.
+- **status:** Carl's idea, deferred by Carl.
+- **resume condition:** a consumer without Go code needs admitted proposals (the first consumer is Go and
+  calls `trust.ClaimProposal` / `trust.ReportProposal`).
+
+### ⏸ ExecProposal: claim + fn + always-report wrapper (2026-12-13)
+- **what:** `ExecProposal(ctx, link, id, fn)`: `ClaimProposal`, run fn with the verified action, and
+  ALWAYS `ReportProposal` (fn's error and a panic as a failed result, then re-panic; the report on a fresh
+  short ctx when ctx was canceled after the claim), over the two primitives in trust/proposal.go.
+- **status:** Carl: "maybe icebox for wrap" (2026-12-13). A draft was written and removed.
+- **resume condition:** a second consumer repeats the claim/report pattern.
+
+### ⏸ A stock product-signing agent (2026-12-13)
+- **what:** `trust serve` sets no `Signers` (the root module cannot import trust/minisign), so the stock agent
+  refuses every KindSign ask (`ErrForbidden`); signing needs an embedder's `trust.Agent{Signers: ...}`. A
+  `trust-sign serve` (in the nested module) would be the stock one.
+- **resume condition:** someone wants product signing from the local agent without writing an embedder.
+
+### ⏸ Check `ReservedEnvName`'s ruby entries against ruby(1) (2026-12-13)
+- **what:** the interpreter names in trust/grant.go's reserved list cite ruby(1)'s ENVIRONMENT, but they were
+  written without a ruby man page on the machine. Since secreview-4 C1 a secret is set only as
+  `TRUST_SECRET_<NAME>`, so the list is a second wall and a missed name exposes nothing.
+- **resume condition:** a machine with ruby (and its man page) is at hand; diff its ENVIRONMENT section and
+  RubyGems' and Bundler's documented variables against the list.
+
+## Key rotation by a signed key list
+
+Hosts pin a VERSIONED key list (keys, scopes, optional per-key expiry). A host
+accepts a new list only if a key it already pins signed it, and only a key whose
+scope has a new `keys` permission (the device key; never the server's). The
+version is monotonic, so an older list can't be replayed to bring back a retired
+key. Hosts pick the list up at their next claim. Rotation: sign a list that adds
+the new key, switch trust to it, sign a list that drops the old one. A FROST
+device key re-shares with its public key unchanged, so no host changes. The first
+list is still placed by hand. Today rotation is a hand edit of every host's
+exec.json `keys` (and every consumer's TrustKeys).
+
+**Resume:** scheduled by Carl for Tuesday night, 2026-12-15, after v0.50.
+
+## isolation-provider-aws (design §10c)
+
+A nested module providing fleet machines on AWS (its own go.mod, like
+trust/minisign, so the root stays dependency-free). Not built for v0.50 (Carl,
+2026-12-14); building and testing it needs AWS spend, which needs Carl's OK.
+
+**Resume:** when a consumer needs cloud boxes, with Carl's OK for the spend.
+
+## WorkspaceSpec.Parent
+
+A workspace derived from another (today `ErrNotImplemented`). Not built for v0.50
+(Carl, 2026-12-14).
+
+**Resume:** when a consumer needs nested workspaces.
+
+## KindSeatbelt (macOS sandbox-exec boxes)
+
+The kind is a stub; Mac boxes go through lima. Not built for v0.50 (Carl,
+2026-12-14).
+
+**Resume:** when Mac boxes must run without a VM.

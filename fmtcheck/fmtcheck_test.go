@@ -6,6 +6,7 @@
 package fmtcheck
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,32 +36,67 @@ func fileExists(p string) bool {
 	return err == nil
 }
 
-// unformatted runs `gofmt -l` over dir and returns the files it lists, one
-// path per line. gofmt walks directories recursively and skips hidden
-// directories, _-prefixed files and testdata, which is the standard scope.
+// unformatted runs `gofmt -l` over the module's Go files under dir and
+// returns the files it lists. The files are collected here, not by gofmt's
+// own walk: gofmt descends into hidden directories, and an agent's git
+// worktree under .claude/worktrees is a whole second copy of the module,
+// half-edited, that is not this tree. Skipped, as the go tool skips them:
+// directories starting with "." or "_", and testdata.
 func unformatted(t *testing.T, dir string) []string {
 	t.Helper()
-	out, err := exec.Command(gofmtPath(t), "-l", dir).Output()
-	if err != nil {
-		t.Fatalf("gofmt -l %s: %v", dir, err)
-	}
-	trimmed := strings.TrimSpace(string(out))
-	if trimmed == "" {
+	var files []string
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if p != dir && (strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || name == "testdata") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(name, ".go") && !strings.HasPrefix(name, ".") && !strings.HasPrefix(name, "_") {
+			files = append(files, p)
+		}
 		return nil
+	})
+	if err != nil {
+		t.Fatalf("walking %s: %v", dir, err)
 	}
-	return strings.Split(trimmed, "\n")
+	var listed []string
+	for len(files) > 0 {
+		n := min(len(files), 200) // keep each argv well under the OS limit
+		out, err := exec.Command(gofmtPath(t), append([]string{"-l"}, files[:n]...)...).Output()
+		if err != nil {
+			t.Fatalf("gofmt -l: %v", err)
+		}
+		if trimmed := strings.TrimSpace(string(out)); trimmed != "" {
+			listed = append(listed, strings.Split(trimmed, "\n")...)
+		}
+		files = files[n:]
+	}
+	return listed
 }
 
 // moduleRoot is the directory holding go.mod, derived from this file's own
 // location (<root>/fmtcheck/fmtcheck_test.go) so the test works regardless
-// of where the suite is run from.
+// of where the suite is run from. The path is the one compiled in, so a
+// test binary run on another machine (cross-compiled for a Mac) has no
+// tree there: the test skips, naming the path, rather than fail on a
+// missing source it was never meant to see. Only a missing go.mod skips;
+// a tree that is there but unreadable still fails the walk.
 func moduleRoot(t *testing.T) string {
 	t.Helper()
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("runtime.Caller failed")
 	}
-	return filepath.Dir(filepath.Dir(thisFile))
+	root := filepath.Dir(filepath.Dir(thisFile))
+	if _, err := os.Stat(filepath.Join(root, "go.mod")); errors.Is(err, os.ErrNotExist) {
+		t.Skipf("the module source this binary was built from (%s) is not on this machine: run the test from the tree", root)
+	}
+	return root
 }
 
 // TestTreeIsGofmtClean is the formatting guard. It asserts two things:

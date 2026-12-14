@@ -1,0 +1,286 @@
+package trust
+
+// The Authority's side of scoped keys: the key list it was built with, how
+// it picks a key for an object, and its own Pins (the same check a target
+// runs, applied to signatures made outside it). The language and the
+// verifiers' half are scope.go.
+
+import (
+	"crypto"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"time"
+
+	"github.com/iodesystems/agentkit/securelink"
+)
+
+// ErrExternal is an external signer's answer to Sign, and Decide's refusal
+// of an approval whose covering key is external: approve it with
+// Authority.ApproveSigned, over the bytes Authority.Draft returns.
+var ErrExternal = errors.New("trust: this approval is signed by the embedder's ceremony (an external key covers it): approve it with Authority.ApproveSigned over Authority.Draft")
+
+// ExternalSigner is a signing key with only the public half: the private
+// key is the embedder's (a FROST split, a device), and Sign answers
+// ErrExternal. Whatever trust picks it for is approved by ApproveSigned.
+func ExternalSigner(pub ed25519.PublicKey) crypto.Signer {
+	return externalSigner{pub: slices.Clone(pub)}
+}
+
+type externalSigner struct{ pub ed25519.PublicKey }
+
+func (e externalSigner) Public() crypto.PublicKey { return e.pub }
+func (e externalSigner) Sign(io.Reader, []byte, crypto.SignerOpts) ([]byte, error) {
+	return nil, ErrExternal
+}
+
+// External marks the signer external. A signer of the embedder's own that
+// answers ErrExternal must have this method too (answering true): it is
+// how trust knows to prefer a server-held key, and how a standing
+// approval knows it cannot sign.
+func (externalSigner) External() bool { return true }
+
+// IsExternal reports whether s says it is external (External() true).
+func IsExternal(s crypto.Signer) bool {
+	e, ok := s.(interface{ External() bool })
+	return ok && e.External()
+}
+
+// heldKey is one signing key as NewAuthority fixed it.
+type heldKey struct {
+	SigningKey
+	pub ed25519.PublicKey
+	id  string
+	ext bool
+}
+
+// checkKeys is NewAuthority's check of the key list.
+func checkKeys(ks []SigningKey) ([]heldKey, error) {
+	if len(ks) == 0 {
+		return nil, errors.New("trust: NewAuthority: Keys.Signing is empty: trust signs nothing without a key")
+	}
+	var out []heldKey
+	for i, k := range ks {
+		if k.Signer == nil {
+			return nil, fmt.Errorf("%w: NewAuthority: signing key %d is nil", ErrInvalid, i)
+		}
+		pub, ok := k.Signer.Public().(ed25519.PublicKey)
+		if !ok || len(pub) != ed25519.PublicKeySize {
+			return nil, fmt.Errorf("%w: NewAuthority: signing key %d is %T, not an Ed25519 key", ErrInvalid, i, k.Signer.Public())
+		}
+		if err := k.Scope.Validate(); err != nil {
+			return nil, fmt.Errorf("NewAuthority: signing key %d (%s): %w", i, KeyID(pub), err)
+		}
+		id := KeyID(pub)
+		for _, o := range out {
+			if o.pub.Equal(pub) || o.id == id {
+				return nil, fmt.Errorf("%w: NewAuthority: key %s is listed twice", ErrInvalid, id)
+			}
+		}
+		out = append(out, heldKey{SigningKey: SigningKey{Signer: k.Signer, Scope: k.Scope}, pub: slices.Clone(pub), id: id, ext: IsExternal(k.Signer)})
+	}
+	return out, nil
+}
+
+// Pins is the Authority's own keys and scopes, as a verifier's pins: what
+// a signature made outside it (ApproveSigned) is checked through, and
+// what an in-process consumer verifies by (ProposalLink).
+func (a *Authority) Pins() Pins {
+	out := make(Pins, 0, len(a.keys))
+	for _, k := range a.keys {
+		out = append(out, Pin{Pub: slices.Clone(k.pub), Scope: k.Scope})
+	}
+	return out
+}
+
+// pick is the key trust signs o with: a covering server-held key first,
+// the narrowest (fewest kinds; ties in list order), then, unless
+// serverOnly, a covering external one. None: ErrNoKey, with why.
+func (a *Authority) pick(o subject, serverOnly bool) (heldKey, error) {
+	var best *heldKey
+	for _, ext := range []bool{false, true} {
+		if ext && serverOnly {
+			break
+		}
+		for i := range a.keys {
+			k := &a.keys[i]
+			if k.ext != ext || k.Scope.covers(o) != nil {
+				continue
+			}
+			if best == nil || len(k.Scope.kinds()) < len(best.Scope.kinds()) {
+				best = k
+			}
+		}
+		if best != nil {
+			return *best, nil
+		}
+	}
+	held := "key"
+	if serverOnly {
+		held = "server-held key"
+	}
+	return heldKey{}, fmt.Errorf("%w: no %s's scope covers %s", ErrNoKey, held, o.describe)
+}
+
+// key is trust's key with id kid.
+func (a *Authority) key(kid string) (heldKey, bool) {
+	for _, k := range a.keys {
+		if k.id == kid {
+			return k, true
+		}
+	}
+	return heldKey{}, false
+}
+
+// sign signs domain‖canon with k, after checking its public half is
+// still the one NewAuthority fixed (a key that changed under trust is
+// refused, naming both key IDs). An external key answers ErrExternal.
+func (k heldKey) sign(domain string, canon []byte) ([]byte, error) {
+	got, ok := k.Signer.Public().(ed25519.PublicKey)
+	if !ok || !got.Equal(k.pub) {
+		gid := "a non-Ed25519 key"
+		if ok {
+			gid = KeyID(got)
+		}
+		return nil, fmt.Errorf("%w: signing key ID %s now answers as %s: refused", ErrForbidden, k.id, gid)
+	}
+	return k.Signer.Sign(rand.Reader, append([]byte(domain), canon...), crypto.Hash(0))
+}
+
+// KeysInfo is trust's public keys as trust.keys answers.
+func (a *Authority) KeysInfo() KeysInfo {
+	k := KeysInfo{X25519: a.LinkKey()}
+	for _, h := range a.keys {
+		k.Keys = append(k.Keys, KeyInfo{ID: h.id, Pub: slices.Clone(h.pub), Scope: h.Scope, External: h.ext})
+	}
+	return k
+}
+
+// KeyInfo is one signing key as trust states it: information for whoever
+// writes a pin. A verifier's own pin, not this scope, is what counts.
+type KeyInfo struct {
+	ID       string `json:"id"`
+	Pub      []byte `json:"pub"`
+	Scope    Scope  `json:"scope"`
+	External bool   `json:"external,omitempty"`
+}
+
+// Pins is the keys whose scope can sign kind (ScopeAny: every key), with
+// trust's own scopes: the starting point of a verifier's pin file.
+func (k KeysInfo) Pins(kind string) Pins {
+	var out Pins
+	for _, i := range k.Keys {
+		if kind == ScopeAny || i.Scope.MaySign(kind) {
+			out = append(out, Pin{Pub: ed25519.PublicKey(slices.Clone(i.Pub)), Scope: i.Scope})
+		}
+	}
+	return out
+}
+
+// ── what each approval would sign, for the key choice ──
+
+// claimSubject is what claiming permit or profile request pre approved
+// with d would sign (keys.go's pick decides on it at the approval, and
+// again on the real body at the claim).
+func (a *Authority) claimSubject(pre Request, d Decision) (subject, error) {
+	g := applyNarrowing(pre.asked(), d.Narrowed)
+	val := func(dim, def string) string {
+		for _, c := range g {
+			if c.Dimension == dim {
+				return c.Approved
+			}
+		}
+		return def
+	}
+	now := a.now()
+	switch pre.Kind {
+	case KindPermit:
+		ttl, err := time.ParseDuration(val("ttl", pre.TTL.String()))
+		if err != nil {
+			return subject{}, fmt.Errorf("%w: ttl: %v", ErrInvalid, err)
+		}
+		b := PermitBody{Aud: pre.Aud, Method: pre.Method, Path: val("permit.path", pre.Path),
+			NotBefore: now.UTC().Format(time.RFC3339), NotAfter: now.Add(ttl).UTC().Format(time.RFC3339)}
+		return b.subject(), nil
+	case KindGrant:
+		exp, err := time.ParseDuration(val("ttl", pre.Expiry.String()))
+		if err != nil {
+			return subject{}, fmt.Errorf("%w: ttl: %v", ErrInvalid, err)
+		}
+		var changes []Change
+		for _, c := range g {
+			if c.Dimension != "ttl" {
+				changes = append(changes, c)
+			}
+		}
+		pre.Decided = now
+		return profileBody(pre, changes, exp).subject(), nil
+	}
+	return subject{}, fmt.Errorf("%w: a %s request is not signed at its claim", ErrInvalid, pre.Kind)
+}
+
+// claimKey is the server-held key a claim of pre approved with d would be
+// signed by; none is ErrNoKey (an approval that could never be claimed).
+func (a *Authority) claimKey(pre Request, d Decision) (heldKey, error) {
+	o, err := a.claimSubject(pre, d)
+	if err != nil {
+		return heldKey{}, err
+	}
+	return a.pick(o, true)
+}
+
+// standingCannotSign reports whether a standing approval d of r would
+// need a key trust does not hold: standing approvals sign with
+// server-held keys only.
+func (a *Authority) standingCannotSign(r Request, d Decision) bool {
+	switch r.Kind {
+	case KindRun:
+		dr, err := a.draft(r, d, a.now())
+		return err != nil || dr.key.ext
+	case KindPermit, KindGrant:
+		_, err := a.claimKey(r, d)
+		return err != nil
+	}
+	return false
+}
+
+// profileBody is profile request r's grant body (key unset).
+func profileBody(r Request, changes []Change, exp time.Duration) ProfileGrantBody {
+	return ProfileGrantBody{V: 2, Kind: "profile", ID: r.ID, Host: r.Requester.ID, Box: r.Ctx.Box, For: r.Ctx.For, Changes: changes,
+		NotBefore: r.Decided.UTC().Format(time.RFC3339), NotAfter: r.Decided.Add(exp).UTC().Format(time.RFC3339)}
+}
+
+func signPermitWith(k heldKey, b PermitBody) (string, error) {
+	canon := b.Canonical()
+	sig, err := k.sign(DomainPermit, canon)
+	if err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(canon) + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+func signProfileWith(k heldKey, b ProfileGrantBody) (string, error) {
+	canon := b.Canonical()
+	sig, err := k.sign(DomainProfile, canon)
+	if err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(canon) + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+// StaticKeys is a Keys of a link key and a fixed list of signing keys.
+func StaticKeys(x securelink.Identity, keys ...SigningKey) Keys {
+	return staticKeys{x: x, k: slices.Clone(keys)}
+}
+
+type staticKeys struct {
+	x securelink.Identity
+	k []SigningKey
+}
+
+func (s staticKeys) X25519() securelink.Identity { return s.x }
+func (s staticKeys) Signing() []SigningKey       { return slices.Clone(s.k) }

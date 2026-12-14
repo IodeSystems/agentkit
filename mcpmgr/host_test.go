@@ -516,14 +516,15 @@ func TestHostRoutedServerPushReachesNoEngineSink(t *testing.T) {
 	}
 }
 
-// TestHostRoutedServerPublishesOnlyTheSynthesizedAuthNeeded — a host-routed
-// server answers 401, and the only notice the engine publishes for it is the
-// synthesized mcp.auth-needed: no notification arrives from the server itself,
-// because nothing it sends crosses the seam. The control is a server the engine
-// dialls that pushes a notification of its own on the same manager, which
-// arrives — so a server-side notification would have been recorded here had one
-// crossed, and the absence is not a sink that never fires.
-func TestHostRoutedServerPublishesOnlyTheSynthesizedAuthNeeded(t *testing.T) {
+// TestHostRoutedServerPublishesOnlyTheSynthesizedAuthNotices — a host-routed
+// server answers 401, and the only notices the engine publishes for it are the
+// synthesized pair, mcp.auth-needed then mcp.auth-done: no notification
+// arrives from the server itself, because nothing it sends crosses the seam.
+// The control is a server the engine dialls that pushes a notification of its
+// own on the same manager, which arrives — so a server-side notification would
+// have been recorded here had one crossed, and the absence is not a sink that
+// never fires.
+func TestHostRoutedServerPublishesOnlyTheSynthesizedAuthNotices(t *testing.T) {
 	corp := newCorpServer(bearer(freshToken)) // refuses the stale token the host holds
 	defer corp.Close()
 	push := newPushServer() // the control: a server that pushes
@@ -533,7 +534,7 @@ func TestHostRoutedServerPublishesOnlyTheSynthesizedAuthNeeded(t *testing.T) {
 	// first request 401s and the retry gets through.
 	var reauthed atomic.Bool
 	auth := mcpmgr.MCPAuth{
-		Headers: func(context.Context) (http.Header, error) {
+		Headers: func(context.Context, string) (http.Header, error) {
 			tok := staleToken
 			if reauthed.Load() {
 				tok = freshToken
@@ -542,7 +543,7 @@ func TestHostRoutedServerPublishesOnlyTheSynthesizedAuthNeeded(t *testing.T) {
 			h.Set("Authorization", "Bearer "+tok)
 			return h, nil
 		},
-		Reauth: func(context.Context, string) error {
+		Reauth: func(context.Context, string, mcpmgr.Challenge) error {
 			reauthed.Store(true)
 			return nil
 		},
@@ -577,16 +578,19 @@ func TestHostRoutedServerPublishesOnlyTheSynthesizedAuthNeeded(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	var needed int
+	var corpMethods []string
 	for _, n := range notes {
 		switch n.ServerID {
 		case "corp-wiki":
-			needed++
-			if n.Method != mcpmgr.MethodMCPAuthNeeded {
-				t.Errorf("a host-routed server published %q: its only notice is the synthesized %q", n.Method, mcpmgr.MethodMCPAuthNeeded)
+			corpMethods = append(corpMethods, n.Method)
+			an, ok := mcpmgr.AuthNoticeOf(n)
+			if !ok {
+				t.Errorf("a host-routed server published %q: its only notices are the synthesized %q and %q",
+					n.Method, mcpmgr.MethodMCPAuthNeeded, mcpmgr.MethodMCPAuthDone)
+				continue
 			}
-			if n.Params["server"] != "corp-wiki" || n.Params["host"] != "laptop" {
-				t.Errorf("the notice names %+v, want server=corp-wiki host=laptop", n.Params)
+			if an.Server != "corp-wiki" || an.Host != "laptop" || an.Status != 401 || an.Outcome != "" {
+				t.Errorf("the notice is %+v, want server=corp-wiki host=laptop status=401 and no failed outcome", an)
 			}
 		case "local-push":
 			if n.Method != "notifications/message" {
@@ -596,7 +600,8 @@ func TestHostRoutedServerPublishesOnlyTheSynthesizedAuthNeeded(t *testing.T) {
 			t.Errorf("notification from %q: no such server was started", n.ServerID)
 		}
 	}
-	if needed != 1 {
-		t.Errorf("corp-wiki published %d notice(s), want exactly 1: %d 401 must cost one line", needed, len(notes))
+	if len(corpMethods) != 2 || corpMethods[0] != mcpmgr.MethodMCPAuthNeeded || corpMethods[1] != mcpmgr.MethodMCPAuthDone {
+		t.Errorf("corp-wiki published %v, want exactly [%s %s]: one 401 is one episode", corpMethods,
+			mcpmgr.MethodMCPAuthNeeded, mcpmgr.MethodMCPAuthDone)
 	}
 }

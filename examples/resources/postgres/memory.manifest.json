@@ -1,0 +1,40 @@
+{
+  "description": "A PostgreSQL server per box, its data in memory: fast, gone at release, counted against the box's MemoryMax; a full tmpfs is ENOSPC, not the OOM killer.",
+  "durability": "NONE: the data dir is RAM (the box's own sized tmpfs). It dies with the lease (release removes it) and with the box. For tests.",
+  "where": "box",
+  "verbs": {
+    "acquire": [
+      "postgres-resource",
+      "memory"
+    ],
+    "check": [
+      "postgres-resource",
+      "memory"
+    ],
+    "clean": [
+      "postgres-resource",
+      "memory"
+    ],
+    "release": [
+      "postgres-resource",
+      "memory"
+    ],
+    "destroy": [
+      "postgres-resource",
+      "memory"
+    ],
+    "usage": [
+      "postgres-resource",
+      "memory"
+    ]
+  },
+  "required": [
+    "port"
+  ],
+  "ports": [
+    "port"
+  ],
+  "ready_timeout": 30000000000,
+  "data_dir": true,
+  "data_medium": "memory"
+}

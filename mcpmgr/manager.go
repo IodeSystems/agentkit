@@ -58,9 +58,22 @@ type MCPConfig struct {
 	// server's requests fail with -32601.
 	ClientCapabilities map[string]any `json:"clientCapabilities,omitempty"`
 
+	// MaxFrameBytes caps one frame from this server: a stdio line, an HTTP
+	// JSON body, an SSE line, one SSE event's data (framecap.go). 0 takes
+	// the Manager's (SetMaxFrameBytes), whose 0 is DefaultMaxFrameBytes
+	// (256 MiB). Over it, a stdio server's connection is closed and torn
+	// down; an HTTP request fails alone. Either way the error is a
+	// *FrameTooLargeError (errors.Is ErrFrameTooLarge). Raise it for a
+	// trusted server whose results are bigger. It caps each request's
+	// frames, not the connection: concurrent HTTP requests each read under
+	// their own (framecap.go).
+	MaxFrameBytes int64 `json:"maxFrameBytes,omitempty"`
+
 	// URL selects the Streamable HTTP transport (http.go) instead of
 	// spawning Command. Headers go on every request — Authorization: Bearer
-	// <token> for a server that takes a static token.
+	// <token> for a server that takes a static token. A redirect is an
+	// error, never followed; an http:// URL that is not loopback is refused
+	// when the request would carry Headers or an Authorization (httpsafe.go).
 	URL     string            `json:"url,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
 
@@ -78,12 +91,16 @@ type MCPConfig struct {
 	// server, so a host-routed server pushes nothing: its notifications and
 	// its server→client requests are dropped, and neither
 	// Manager.SetNotificationHandler nor Manager.SetRequestHandler reaches
-	// it. A 401 from such a server is reported by the host too, as an
+	// it. A challenge from such a server (a 401, or a 403 with
+	// WWW-Authenticate) is reported by the host too, as an
 	// *UnauthorizedError coming out of HostConn.Call: the engine holds no
-	// wire to read one off, and OnUnauthorized above does not run for it.
+	// wire to read one off, and OnUnauthorized below does not run for it.
 	// What the engine does with that report is publish mcp.auth-needed
-	// naming the server and the host, and run the MCPAuth the owning host
-	// registered (RegisterMCPAuth). See hostauth.go.
+	// naming the server and the host, run the MCPAuth the owning host
+	// registered (RegisterMCPAuth), and publish mcp.auth-done. See
+	// hostauth.go. The frame cap applies to what HostConn.Call returns, and
+	// a done ctx returns at once; bounding the read itself and telling the
+	// server a call was cancelled are the host's (HostConn).
 	Host string `json:"host,omitempty"`
 
 	// Authorization, when set, is called before every HTTP request and its
@@ -199,6 +216,9 @@ type Manager struct {
 	onNotify func(Notification)
 	// onRequest answers server→client requests; see request.go.
 	onRequest RequestHandler
+	// maxFrame is the frame cap for a server whose MCPConfig sets none;
+	// 0 = DefaultMaxFrameBytes. See SetMaxFrameBytes.
+	maxFrame int64
 	// hosts are the paired machines owning host-routed servers, by
 	// MCPConfig.Host name; see host.go. Nil is the common case: no server is
 	// host-routed unless its config says Host.
@@ -211,7 +231,17 @@ type Manager struct {
 	// hostAuthGates is the one-refresh gate per owning host, so N requests
 	// that 401 together cost one notice and one Reauth. Created lazily by
 	// hostAuthGateFor; held by each hostTransport from spawn.
-	hostAuthGates map[string]*hostAuthGate
+	hostAuthGates map[string]*AuthGate
+}
+
+// SetMaxFrameBytes sets the frame cap (framecap.go) for every server
+// started after it whose MCPConfig.MaxFrameBytes is 0. n <= 0 restores
+// DefaultMaxFrameBytes (256 MiB). A running server keeps the cap it was
+// started with.
+func (m *Manager) SetMaxFrameBytes(n int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.maxFrame = n
 }
 
 // Notification is one server→client message, flattened to what a consumer
@@ -453,6 +483,12 @@ func (m *Manager) spawn(ctx context.Context, cfg MCPConfig) (*MCPServer, error) 
 	var t transport
 	var stdio *stdioClient
 
+	maxFrame := cfg.MaxFrameBytes
+	if maxFrame <= 0 {
+		m.mu.RLock()
+		maxFrame = m.maxFrame
+		m.mu.RUnlock()
+	}
 	if cfg.Host != "" {
 		// Host-routed. Decided before any transport is built, so the local
 		// paths below are unreachable for this server rather than skipped by
@@ -462,11 +498,14 @@ func (m *Manager) spawn(ctx context.Context, cfg MCPConfig) (*MCPServer, error) 
 		if cfg.SecretRef != "" {
 			return nil, fmt.Errorf("mcp: %s sets secret_ref and host %q: a host-routed server has no local process; the host must resolve the secret itself", cfg.Name, cfg.Host)
 		}
-		conn, err := m.reachHost(ctx, cfg)
+		// The host is told the cap the engine holds it to (HostConn).
+		hcfg := cfg
+		hcfg.MaxFrameBytes = frameCap(maxFrame)
+		conn, err := m.reachHost(ctx, hcfg)
 		if err != nil {
 			return nil, err
 		}
-		t = &hostTransport{conn: conn, mgr: m, cfg: cfg, gate: m.hostAuthGateFor(cfg.Host)}
+		t = &hostTransport{conn: conn, mgr: m, cfg: hcfg, gate: m.hostAuthGateFor(cfg.Host)}
 	} else {
 		if cfg.SecretRef != "" {
 			var err error
@@ -476,9 +515,9 @@ func (m *Manager) spawn(ctx context.Context, cfg MCPConfig) (*MCPServer, error) 
 			}
 		}
 		if cfg.URL != "" {
-			t = newHTTPClient(cfg.URL, cfg.Headers, newAuthHooks(cfg.Authorization, cfg.OnUnauthorized))
+			t = newHTTPClient(cfg.URL, cfg.Headers, newAuthHooks(cfg.Authorization, cfg.OnUnauthorized), maxFrame)
 		} else {
-			stdio = newStdioClient(cfg.Command, env, args)
+			stdio = newStdioClient(cfg.Command, env, args, maxFrame)
 			t = stdio
 		}
 	}
