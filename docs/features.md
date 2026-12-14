@@ -688,30 +688,42 @@ GUI. Name the owner in `MCPConfig.Host` and register it with
 spawns `Command` and never dials `URL` — it asks the host for a `HostConn`
 (raw JSON-RPC `Call`/`Notify`, no wire in sight) and speaks MCP over that,
 exactly as over stdio or HTTP. `URL` stays the server's address, as information
-for the host. An owner that is not registered, or that cannot reach the server,
-fails the start with an `*HostUnavailableError` (`errors.Is
-mcpmgr.ErrHostUnavailable`, the host's own error kept as the cause) and there is
-**no local fallback** — the decision is made before any transport is built, so
-there is no other address for a host-routed server. `secret_ref` with `Host` is
-refused: a rendered secret file is for a process this machine spawns. The seam
-is engine→host only, so a host-routed server pushes nothing and its 401 must be
-reported by the host. See `mcpmgr/host.go`.
+for the host.
 
-**Authenticating a host-routed server: `MCPAuth`.** The engine holds no token
-for one and never sees one: it does not dial the server, so it has no request to
-put a header on. Register the credential functions under the owner's name with
-`mgr.RegisterMCPAuth("laptop", mcpmgr.MCPAuth{Headers, Reauth})` and the owning
-host applies `Headers` to the requests **it** sends — what crosses the seam is
-the server's JSON-RPC answer and nothing else. When the server refuses, the
-host reports the 401 as a `*mcpmgr.UnauthorizedError` carrying the response's
-`WWW-Authenticate`, exactly as the local HTTP path does; the engine then
-publishes one `mcp.auth-needed` notification (`MethodMCPAuthNeeded`, params
-`server` and `host`, and nothing else — no token, no challenge, no body) for a
-desk to render as "log in on your laptop", runs the owner's `Reauth` with that
-challenge, and retries the request once when `Reauth` returns nil. The notice
-goes out before `Reauth`, because `Reauth` is the interactive one. A second 401
-reaches the caller as an error rather than a second notice. See
+An owner that is not registered, or that cannot reach the server, fails the
+start with an `*HostUnavailableError` — `errors.Is mcpmgr.ErrHostUnavailable`,
+the host's own error kept as the cause, and the server and host both named so a
+desk can render "corp-wiki (laptop) unreachable" — and there is **no local
+fallback**: the choice is made in `spawn` before any transport is built, so
+there is no other address for a host-routed server. `secret_ref` with `Host` is
+refused for the same reason: a rendered secret file is for a process this
+machine spawns. The seam is engine→host only, so this side holds no connection
+to read from — a host-routed server pushes nothing, neither notification nor
+server→client handlers reach it, and its 401 is reported by the host too.
+
+The credentials stay on the host. The engine holds no token for such a server
+and never sees one: it does not dial, so it has no request to put a header on.
+`mgr.RegisterMCPAuth("laptop", mcpmgr.MCPAuth{Headers, Reauth})` registers the
+pair under the owner's name; the host applies `Headers` to the requests **it**
+sends, and what crosses the seam is the server's JSON-RPC answer and nothing
+else. A refusal comes back as a `*mcpmgr.UnauthorizedError` carrying the
+response's `WWW-Authenticate`, exactly as the local HTTP path raises it; the
+engine turns it into one `mcp.auth-needed` notification (`MethodMCPAuthNeeded`,
+naming the server and the host and nothing else — no token, no challenge, no
+body) for a desk to render as "log in on your laptop", then runs the owner's
+`Reauth` with that challenge and retries the request once when `Reauth` returns
+nil. The notice goes out before `Reauth`, because `Reauth` is the interactive
+one, and a second 401 reaches the caller as an error rather than a second
+notice. One refresh is shared by every server a host owns, so N requests
+failing on one expired credential cost one login; a `Reauth` that calls back
+into the engine for a server of its own host is left to fail on its merits
+rather than queue behind the episode it belongs to. See `mcpmgr/host.go` and
 `mcpmgr/hostauth.go`.
+
+*Not on base:* the Authorizer's `mcp.use` op — a host saying which of its
+servers a session may use — is written on a branch whose landing is held for a
+person's approval. It is not part of the surface above, and none of it is owed
+until that op lands.
 
 ## 10. Reliable typed extraction — `structured`
 
