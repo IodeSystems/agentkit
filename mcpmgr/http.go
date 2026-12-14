@@ -176,29 +176,21 @@ func (c *httpClient) post(ctx context.Context, msg any) (*http.Response, error) 
 }
 
 // checkStatus passes a 2xx response through and turns anything else into an
-// error that says what the status means here.
+// *HTTPStatusError (httpstatus.go), whose text says what the status means
+// here.
 func (c *httpClient) checkStatus(resp *http.Response) (*http.Response, error) {
-	if resp.StatusCode/100 != 2 {
-		defer resp.Body.Close()
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		if resp.StatusCode/100 == 3 {
-			return nil, redirectError(resp.StatusCode, c.shown)
-		}
-		switch resp.StatusCode {
-		case http.StatusForbidden:
-			return nil, fmt.Errorf("mcp: HTTP %d from %s — the server refused the credentials: %s",
-				resp.StatusCode, c.shown, strings.TrimSpace(string(snippet)))
-		case http.StatusNotFound:
-			c.mu.Lock()
-			expired := c.sessionID != ""
-			c.mu.Unlock()
-			if expired {
-				return nil, fmt.Errorf("mcp: HTTP 404 from %s — the server ended the session; restart the server", c.shown)
-			}
-		}
-		return nil, fmt.Errorf("mcp: HTTP %d from %s: %s", resp.StatusCode, c.shown, strings.TrimSpace(string(snippet)))
+	if resp.StatusCode/100 == 2 {
+		return resp, nil
 	}
-	return resp, nil
+	defer resp.Body.Close()
+	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	herr := &HTTPStatusError{Status: resp.StatusCode, URL: c.url, Body: strings.TrimSpace(string(snippet))}
+	if resp.StatusCode == http.StatusNotFound {
+		c.mu.Lock()
+		herr.SessionEnded = c.sessionID != ""
+		c.mu.Unlock()
+	}
+	return nil, herr
 }
 
 func (c *httpClient) call(ctx context.Context, method string, params, out any) (retErr error) {

@@ -498,7 +498,7 @@ func TestEveryWaitingStateExpires(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.clk.add(ResultWait + time.Second)
-	if err := w.a.Sweep(t.Context()); err != nil {
+	if err := w.a.Sweep(t.Context(), 0); err != nil {
 		t.Fatal(err)
 	}
 	if s, _ := w.a.Status(t.Context(), HostRequester(w.h), r.ID); s.State != StateError || s.Result == nil || s.Result.ExitCode != -1 {
@@ -614,7 +614,7 @@ func TestARunIsClaimedByItsHostOnceAndFinishedOnce(t *testing.T) {
 	if err != nil || g.ID != r.ID || g.Host != "hz" || g.Args[0] != "a b" || ScriptSHA256(c.Script) != g.ScriptSHA256 {
 		t.Fatalf("%+v %v", g, err)
 	}
-	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID); !errors.Is(err, ErrConflict) {
+	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID); !errors.Is(err, ErrClaimed) {
 		t.Fatalf("a second claim: %v", err)
 	}
 	if err := w.a.ReportRun(t.Context(), w.h, r.ID, "not-the-token", LiftResult{}); !errors.Is(err, ErrForbidden) {

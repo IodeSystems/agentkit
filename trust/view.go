@@ -5,36 +5,52 @@ package trust
 // decision fields of wire §5 and the non-run kinds' asks. It never holds
 // a value, a grant or a token.
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // View is the asker's view of a request.
 type View struct {
-	ID           string      `json:"id"`
-	URL          string      `json:"url"`
-	State        State       `json:"state"`
-	Kind         Kind        `json:"kind"`
-	From         string      `json:"from"`
-	Reason       string      `json:"reason,omitempty"`
-	Host         string      `json:"host,omitempty"`
-	RunAs        string      `json:"run_as,omitempty"`
-	Args         []string    `json:"args"`
-	Secrets      []string    `json:"secrets"`
-	Script       string      `json:"script,omitempty"`
-	ScriptSHA256 string      `json:"script_sha256,omitempty"`
-	Unusual      int         `json:"unusual_chars"`
-	Created      string      `json:"created"`
-	Expires      string      `json:"expires"`
-	GrantExpires string      `json:"grant_expires,omitempty"`
-	ApprovedBy   string      `json:"approved_by,omitempty"`
-	ClaimedFrom  string      `json:"claimed_from,omitempty"`
-	ClaimVouched string      `json:"claim_vouched,omitempty"` // "vouched: <how>": the claim rests on the embedder's word (cut-over)
-	HostKeyed    bool        `json:"host_keyed"`              // only the host's own key can claim it: always, over securelink
-	Result       *LiftResult `json:"result,omitempty"`
+	ID           string   `json:"id"`
+	URL          string   `json:"url"`
+	State        State    `json:"state"`
+	Kind         Kind     `json:"kind"`
+	From         string   `json:"from"`
+	Reason       string   `json:"reason,omitempty"`
+	Host         string   `json:"host,omitempty"`
+	RunAs        string   `json:"run_as,omitempty"`
+	Args         []string `json:"args"`
+	Secrets      []string `json:"secrets"`
+	Script       string   `json:"script,omitempty"`
+	ScriptSHA256 string   `json:"script_sha256,omitempty"`
+	Unusual      int      `json:"unusual_chars"`
+	Created      string   `json:"created"`
+	Expires      string   `json:"expires"`
+	GrantExpires string   `json:"grant_expires,omitempty"`
+	ApprovedBy   string   `json:"approved_by,omitempty"`
+	ClaimedFrom  string   `json:"claimed_from,omitempty"`
+	ClaimVouched string   `json:"claim_vouched,omitempty"` // "vouched: <how>": the claim rests on the embedder's word (cut-over)
+	// HostKeyed: a run whose claim rests on the host's own pinned key. For
+	// a claimed run, a securelink claim (not vouched); for an unclaimed
+	// one (Authority.View), that an enrolled host answers to its host
+	// name, so only that key can claim it. False for a vouched claim, a
+	// run no enrolled host answers to, and every other kind.
+	HostKeyed bool        `json:"host_keyed"`
+	Result    *LiftResult `json:"result,omitempty"`
+	// Refusal is Request.Refusal: why an approved enrollment or
+	// replacement was not stored. Never set for a run (its failure is
+	// Result).
+	Refusal string `json:"refusal,omitempty"`
 
 	Decision       string `json:"decision,omitempty"` // approved | denied | resubmit
 	DecisionReason string `json:"decision_reason,omitempty"`
 	DecidedBy      string `json:"decided_by,omitempty"`
 	ResubmitOf     string `json:"resubmit_of,omitempty"`
+	// OriginalRemoved: the request this one refined was swept
+	// (Request.OriginalRemoved); a page shows "original removed" where
+	// it would link resubmit_of.
+	OriginalRemoved bool `json:"original_removed,omitempty"`
 
 	Ref    string   `json:"ref,omitempty"`
 	Aud    string   `json:"aud,omitempty"`
@@ -43,14 +59,30 @@ type View struct {
 	Box    string   `json:"box,omitempty"`
 	For    string   `json:"for,omitempty"`
 	Diff   []Change `json:"diff,omitempty"`
+	// Asked is what a decision may narrow, each with its Kind and Ask
+	// (a permit's path and ttl, a grant's diff and ttl): `trust decide
+	// --narrow D=V` restates the one it narrows from here.
+	Asked []Change `json:"asked,omitempty"`
 	// Askers names every requester merged into a run request.
 	Askers []string `json:"askers,omitempty"`
+	// AskerContexts is each asker's own account (its context as it asked),
+	// in Askers' order: merged askers keep theirs, not only the first's.
+	AskerContexts []AskerView `json:"asker_contexts,omitempty"`
+	// Merged, on RequestRun's answer only: this ask joined an identical
+	// waiting run rather than filing a new one.
+	Merged bool `json:"merged,omitempty"`
 	// Enroll is an enrollment's or replacement's host, its names first
 	// and prominent: each is a name it will claim runs for.
 	Enroll *EnrollView `json:"enroll,omitempty"`
 	// Warnings is Explain: where the requester's claims disagree with
 	// what is authenticated.
 	Warnings []string `json:"warnings,omitempty"`
+}
+
+// AskerView is one asker as a page shows it.
+type AskerView struct {
+	From    string  `json:"from"`
+	Context Context `json:"context"`
 }
 
 // EnrollView is the host an enrollment would store.
@@ -84,8 +116,8 @@ func rfc(t time.Time) string {
 func ViewOf(r Request, url string) View {
 	v := View{ID: r.ID, URL: url, State: r.State, Kind: r.Kind, From: r.Requester.Label(), Reason: r.Reason,
 		Args: []string{}, Secrets: []string{}, Created: rfc(r.Created), Expires: rfc(r.Expires),
-		GrantExpires: rfc(r.GrantExpires), ClaimedFrom: r.ClaimedBy, ClaimVouched: r.Vouched, HostKeyed: true, Result: r.Result,
-		ResubmitOf: r.ResubmitOf, Ref: r.Ref, Aud: r.Aud, Method: r.Method, Path: r.Path, Box: r.Ctx.Box, For: r.Ctx.For, Diff: r.Diff}
+		GrantExpires: rfc(r.GrantExpires), ClaimedFrom: r.ClaimedBy, ClaimVouched: r.Vouched, Result: r.Result, Refusal: r.Refusal,
+		ResubmitOf: r.ResubmitOf, OriginalRemoved: r.OriginalRemoved, Ref: r.Ref, Aud: r.Aud, Method: r.Method, Path: r.Path, Box: r.Ctx.Box, For: r.Ctx.For, Diff: r.Diff}
 	if r.Run != nil {
 		v.Host, v.RunAs, v.Script, v.ScriptSHA256 = r.Run.Host, r.Run.RunAs, r.Run.Script, r.Run.ScriptSHA256
 		v.Args, v.Secrets, v.Unusual = append(v.Args, r.Run.Args...), append(v.Secrets, r.Run.Secrets...), unusual(r.Run.Script)
@@ -101,8 +133,11 @@ func ViewOf(r Request, url string) View {
 			v.Decision = "resubmit"
 		}
 	}
+	v.Asked = r.asked()
+	v.HostKeyed = r.Kind == KindRun && r.ClaimedBy != "" && r.Vouched == ""
 	for _, a := range r.Askers {
 		v.Askers = append(v.Askers, a.Requester.Label())
+		v.AskerContexts = append(v.AskerContexts, AskerView{From: a.Requester.Label(), Context: a.Ctx})
 	}
 	if r.Enroll != nil {
 		v.Enroll = &EnrollView{Name: r.Enroll.Name, Names: append([]string{r.Enroll.Name}, r.Enroll.Names...),
@@ -112,5 +147,13 @@ func ViewOf(r Request, url string) View {
 	return v
 }
 
-// View is request r as its asker sees it.
-func (a *Authority) View(r Request) View { return ViewOf(r, a.url(r.ID)) }
+// View is request r as its asker sees it. An unclaimed run is HostKeyed
+// when an enrolled host answers to its host name (Hosts.LookupName).
+func (a *Authority) View(r Request) View {
+	v := ViewOf(r, a.url(r.ID))
+	if r.Kind == KindRun && r.ClaimedBy == "" {
+		_, err := a.h.Hosts.LookupName(context.Background(), r.Run.Host)
+		v.HostKeyed = err == nil
+	}
+	return v
+}

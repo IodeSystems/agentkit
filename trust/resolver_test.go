@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 )
 
 type fallback struct{}
@@ -31,5 +32,43 @@ func TestTheResolverAsksTrustForTrustRefsOnlyAndWaitsForThePerson(t *testing.T) 
 	r.Fallback = fallback{}
 	if got, err := r.Resolve(t.Context(), "env:X"); err != nil || got["v"] != "env" {
 		t.Fatal(got, err)
+	}
+}
+
+type boxKey struct{}
+
+// One Resolver serves every box of a host: the box comes from each
+// Resolve's ctx (isolation.BoxIDFrom), so box A's ask and box B's for the
+// same ref are two requests a person sees apart, never one merged
+// approval (secreview-3 M3).
+func TestTheResolverNamesTheBoxFromTheCtxSoTwoBoxesAsksNeverMerge(t *testing.T) {
+	w := newWorld(t)
+	r := &Resolver{Trust: w.a.Host(w.h), Ctx: ctxBox, BoxOf: func(ctx context.Context) string { s, _ := ctx.Value(boxKey{}).(string); return s }}
+	errs := make(chan error, 2)
+	resolve := func(box string) {
+		_, err := r.Resolve(context.WithValue(t.Context(), boxKey{}, box), "trust://GITHUB/token")
+		errs <- err
+	}
+	go resolve("box-a")
+	n1 := <-w.notes
+	go resolve("box-b")
+	var n2 Request
+	select {
+	case n2 = <-w.notes:
+	case <-time.After(10 * time.Second):
+		t.Fatal("box B's ask was merged into box A's: no second request")
+	}
+	if n1.ID == n2.ID || n1.Ctx.Box != "box-a" || n2.Ctx.Box != "box-b" {
+		t.Fatalf("%s %q, %s %q", n1.ID, n1.Ctx.Box, n2.ID, n2.Ctx.Box)
+	}
+	for _, id := range []string{n1.ID, n2.ID} {
+		if err := w.a.Decide(t.Context(), id, Decision{Verdict: Approve}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
 	}
 }

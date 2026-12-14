@@ -254,11 +254,13 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 		if err != nil {
 			return nil, err
 		}
-		r, err := a.RequestRun(ctx, who, q)
+		r, merged, err := a.RequestRunMerged(ctx, who, q)
 		if err != nil {
 			return nil, err
 		}
-		return a.View(r), nil
+		v := a.View(r)
+		v.Merged = merged
+		return v, nil
 	case mRequestStatus:
 		q, err := decode[idParams](raw)
 		if err != nil {

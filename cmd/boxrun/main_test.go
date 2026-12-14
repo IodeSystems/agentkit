@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -85,7 +86,7 @@ func startHolder(t *testing.T, slots Slots) *holder {
 }
 
 func TestASlotHeldByAnotherProcessIsNotTakenAndIsTakenOnceItsHolderLetsGo(t *testing.T) {
-	slots := Slots{Dir: t.TempDir(), N: 1, Poll: time.Millisecond}
+	slots := Slots{Dir: slotDir(t), N: 1, Poll: time.Millisecond}
 	h := startHolder(t, slots)
 	if _, ok, err := slots.TryAcquire(Holder{PID: os.Getpid()}); err != nil || ok {
 		t.Fatalf("took the slot another process holds: ok=%v err=%v", ok, err)
@@ -114,7 +115,7 @@ func TestASlotHeldByAnotherProcessIsNotTakenAndIsTakenOnceItsHolderLetsGo(t *tes
 }
 
 func TestADeadHolderFreesItsSlotWithNoCleanup(t *testing.T) {
-	slots := Slots{Dir: t.TempDir(), N: 1}
+	slots := Slots{Dir: slotDir(t), N: 1}
 	h := startHolder(t, slots)
 	// SIGKILL: the holder runs no code at all, so only the kernel's drop
 	// of the flock with its last fd can free the slot.
@@ -130,7 +131,7 @@ func TestADeadHolderFreesItsSlotWithNoCleanup(t *testing.T) {
 }
 
 func TestTheSecondSlotIsTakenWhenTheFirstIsHeld(t *testing.T) {
-	slots := Slots{Dir: t.TempDir(), N: 2}
+	slots := Slots{Dir: slotDir(t), N: 2}
 	startHolder(t, slots)
 	s, ok, err := slots.TryAcquire(Holder{PID: os.Getpid()})
 	if err != nil || !ok || s.Index != 1 {
@@ -143,7 +144,7 @@ func TestTheSecondSlotIsTakenWhenTheFirstIsHeld(t *testing.T) {
 }
 
 func TestStatusListsTheHoldersPidCwdCommandAndStartAndNotPastHolders(t *testing.T) {
-	slots := Slots{Dir: t.TempDir(), N: 3}
+	slots := Slots{Dir: slotDir(t), N: 3}
 	h := startHolder(t, slots)
 	// A past holder's record stays in its file: it must not be listed.
 	past, _, err := slots.TryAcquire(Holder{PID: 999999, Cwd: "/past", Argv: []string{"gone"}, Start: time.Now()})
@@ -172,7 +173,7 @@ func TestStatusListsTheHoldersPidCwdCommandAndStartAndNotPastHolders(t *testing.
 func TestAWaiterSaysItIsWaitingOnceNotEveryPoll(t *testing.T) {
 	var rounds atomic.Int32
 	enough := make(chan struct{})
-	slots := Slots{Dir: t.TempDir(), N: 1, Poll: time.Millisecond}
+	slots := Slots{Dir: slotDir(t), N: 1, Poll: time.Millisecond}
 	slots.onTry = func() {
 		if rounds.Add(1) == 5 {
 			close(enough)
@@ -205,7 +206,7 @@ func TestAWaiterSaysItIsWaitingOnceNotEveryPoll(t *testing.T) {
 }
 
 func TestAWaiterGivesUpWhenItIsCanceled(t *testing.T) {
-	slots := Slots{Dir: t.TempDir(), N: 1, Poll: time.Millisecond}
+	slots := Slots{Dir: slotDir(t), N: 1, Poll: time.Millisecond}
 	startHolder(t, slots)
 	stop := make(chan struct{})
 	close(stop)
@@ -393,6 +394,71 @@ func TestBadFlagsAreAUsageErrorNotARun(t *testing.T) {
 	}
 }
 
+// -host-port is the narrow way to a host service: it implies egress (a
+// -net none box has no route to forward it on), and it is refused beside a
+// -net none asked outright or a -net full that makes it meaningless,
+// rather than quietly widening or ignoring the network the caller named.
+func TestHostPortImpliesEgressAndRefusesANetworkThatContradictsIt(t *testing.T) {
+	e, _ := testEnv(t)
+	o, err := parse([]string{"-host-port", "5433", "-host-port", "6379", "--", "true"}, e, io.Discard)
+	if err != nil || o.net != "egress" || !slices.Equal([]int(o.hostPorts), []int{5433, 6379}) {
+		t.Fatalf("parse: %+v %v", o, err)
+	}
+	for _, args := range [][]string{
+		{"-net", "none", "-host-port", "5433", "--", "true"},
+		{"-net", "full", "-host-port", "5433", "--", "true"},
+		{"-host-port", "0", "--", "true"},
+		{"-host-port", "pg", "--", "true"},
+	} {
+		if _, err := parse(args, e, io.Discard); err == nil {
+			t.Errorf("%q parsed", args)
+		}
+	}
+}
+
+// A boxed command reaches the host loopback port it was given, and not
+// another one listening beside it: what a DB test needs of a host
+// postgres, without -net full's every port and LAN.
+func TestABoxReachesTheHostPortItWasGivenAndNoOther(t *testing.T) {
+	needBox(t)
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("no bash (its /dev/tcp is the client)")
+	}
+	listen := func() (net.Listener, string) {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { l.Close() })
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				c.Close()
+			}
+		}()
+		_, port, _ := net.SplitHostPort(l.Addr().String())
+		return l, port
+	}
+	_, given := listen()
+	_, other := listen()
+	e, _ := testEnv(t)
+	var out, errb bytes.Buffer
+	script := `for p in ` + given + ` ` + other + `; do if (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; then echo "$p open"; else echo "$p shut"; fi; done`
+	code := run(context.Background(), []string{"-host-port", given, "--", "bash", "-c", script}, e, t.TempDir(), &out, &errb)
+	if code == exitNeverRan && strings.Contains(errb.String(), "no bwrap box here") {
+		t.Skip(errb.String())
+	}
+	if code != 0 {
+		t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, out.String(), errb.String())
+	}
+	if want := given + " open\n" + other + " shut\n"; out.String() != want {
+		t.Fatalf("stdout %q, want %q (stderr: %s)", out.String(), want, errb.String())
+	}
+}
+
 // ---- -nest ---------------------------------------------------------------
 
 func TestGoTestPackagesAreNotTheValuesOfItsFlags(t *testing.T) {
@@ -562,5 +628,109 @@ func TestAMissingReplaceTargetIsNamedBeforeTheBoxStarts(t *testing.T) {
 	want := filepath.Join(filepath.Dir(tree), "gone")
 	if code != exitNeverRan || !strings.Contains(errb.String(), "../gone") || !strings.Contains(errb.String(), want) {
 		t.Fatalf("exit %d, stderr %s", code, errb.String())
+	}
+}
+
+// slotDir is a private temp dir (t.TempDir is 0775 under a 002 umask,
+// which the slot dir check refuses).
+func slotDir(t *testing.T) string {
+	d := t.TempDir()
+	os.Chmod(d, 0o700)
+	return d
+}
+
+// The GO prefix passed GOOGLE_API_KEY into the box; the Go variables are
+// passed by name now (secreview-3).
+func TestTheEnvAllowlistPassesGoVariablesByNameNotByPrefix(t *testing.T) {
+	got := boxEnv([]string{"GOOGLE_API_KEY=AIzaSECRET", "GOOGLE_APPLICATION_CREDENTIALS=/sa.json", "GODADDY_API_SECRET=x", "GOAUTH=netrc",
+		"GOFLAGS=-race", "GOCACHE=/c", "CGO_ENABLED=0", "CGO_SECRET=y"}, nil, 0, false)
+	if !slices.Equal(got, []string{"GOFLAGS=-race", "GOCACHE=/c", "CGO_ENABLED=0"}) {
+		t.Fatalf("%q", got)
+	}
+}
+
+// A slot dir another user made first (the temp-dir fallback), or one
+// others can write, is refused; a planted symlink slot file is never
+// followed (it was truncated).
+func TestTheSlotDirMustBePrivateAndSlotFilesAreNeverFollowed(t *testing.T) {
+	open := t.TempDir()
+	os.Chmod(open, 0o777)
+	if _, _, err := (Slots{Dir: open, N: 1}).TryAcquire(Holder{}); err == nil || !strings.Contains(err.Error(), "not 0700") {
+		t.Fatalf("a 0777 slot dir: %v", err)
+	}
+	if _, err := (Slots{Dir: open, N: 1}).Status(); err == nil {
+		t.Fatal("Status read an open slot dir")
+	}
+	dir := slotDir(t)
+	victim := filepath.Join(t.TempDir(), "precious")
+	os.WriteFile(victim, []byte("keep me"), 0o600)
+	os.Symlink(victim, filepath.Join(dir, "slot-0"))
+	if _, _, err := (Slots{Dir: dir, N: 1}).TryAcquire(Holder{PID: 1}); err == nil {
+		t.Fatal("a symlinked slot file was opened")
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "keep me" {
+		t.Fatalf("the symlink's target was written: %q", b)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	os.Symlink(dir, link)
+	if _, _, err := (Slots{Dir: link, N: 1}).TryAcquire(Holder{}); err == nil {
+		t.Fatal("a symlinked slot dir was used")
+	}
+}
+
+// cgroupScript prints the command's own cgroup's cpu.max and pids.max and
+// its parent's cpu.weight (the run's directory).
+const cgroupScript = `rel=$(sed -n 's/^0:://p' /proc/self/cgroup); d=/sys/fs/cgroup$rel; cat "$d/cpu.max" "$d/pids.max" "$d/../cpu.weight"`
+
+// checkCgroupOut is cgroupScript's output for -cpus 2 -pids 77 -weight 30:
+// the cap and pids are isolation.Limits on the command's own cgroup (not
+// boxrun's own writes on the run directory), and the weight is the run
+// directory's, where it has siblings.
+func checkCgroupOut(t *testing.T, code int, out, errb string) {
+	t.Helper()
+	if strings.Contains(errb, "WITHOUT") {
+		t.Skip(errb)
+	}
+	if code != 0 {
+		t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, out, errb)
+	}
+	if got := strings.Join(strings.Fields(out), " "); got != "200000 100000 77 30" {
+		t.Errorf("cpu.max, pids.max, the run's cpu.weight: %q, want \"200000 100000 77 30\"", got)
+	}
+}
+
+// boxrun wrote cpu.max on its run directory itself (Limits had no CPU cap)
+// and, for -host, built its own cgroup leaf (KindHost refused Limits). Both
+// paths now take -cpus as Limits.CPUMax on the command's own cgroup.
+func TestAHostRunIsCappedThroughIsolationLimitsInACgroupOfItsOwn(t *testing.T) {
+	e, _ := testEnv(t)
+	var out, errb bytes.Buffer
+	code := run(context.Background(), []string{"-host", "-cpus", "2", "-pids", "77", "-weight", "30", "--", "sh", "-c", cgroupScript}, e, t.TempDir(), &out, &errb)
+	checkCgroupOut(t, code, out.String(), errb.String())
+}
+
+func TestABoxRunIsCappedThroughIsolationLimits(t *testing.T) {
+	needBox(t)
+	e, _ := testEnv(t)
+	var out, errb bytes.Buffer
+	code := run(context.Background(), []string{"-cpus", "2", "-pids", "77", "-weight", "30", "--", "sh", "-c", cgroupScript}, e, t.TempDir(), &out, &errb)
+	if code == exitNeverRan && strings.Contains(errb.String(), "no bwrap box here") {
+		t.Skip(errb.String())
+	}
+	checkCgroupOut(t, code, out.String(), errb.String())
+}
+
+// DelegatedCgroup names a run's directory as a slice under a slice; the
+// sweep must still find a dead run's.
+func TestAStaleRunsDirectoryIsFoundUnderEitherName(t *testing.T) {
+	for name, want := range map[string]int{"boxrun_42": 42, "app-boxrun_42.slice": 42, "app-x-boxrun_7.slice": 7} {
+		if pid, ok := runPid(name); !ok || pid != want {
+			t.Errorf("%s: %d %v", name, pid, ok)
+		}
+	}
+	for _, name := range []string{"boxrun-42", "app-other_1.slice", "app-boxrun_x.slice", "isolation-abc"} {
+		if _, ok := runPid(name); ok {
+			t.Errorf("%s was taken for a run's", name)
+		}
 	}
 }

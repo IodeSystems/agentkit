@@ -295,6 +295,7 @@ type askOpts struct {
 
 func (o *askOpts) flags(fs *flag.FlagSet) {
 	o.linkOpts.flags(fs)
+	o.linkOpts.envFlag(fs)
 	fs.BoolVar(&o.json, "json", false, "print JSON (the request's state and result) on stdout")
 }
 
@@ -342,6 +343,9 @@ func (a *app) report(v trust.View, asJSON, approvedIsOK bool) error {
 			if v.Result.Truncated {
 				line += " (output cut to its last part)"
 			}
+		}
+		if v.Refusal != "" {
+			line += ": " + v.Refusal
 		}
 		switch v.State {
 		case trust.StatePending:
@@ -413,6 +417,11 @@ func requestRunCmd() *command {
 				if !o.json {
 					fmt.Fprintln(a.stdout, v.ID)
 					fmt.Fprintf(a.stderr, "run %s on %s as %s, script sha256 %s\n  approve: %s\n", script, v.Host, v.RunAs, v.ScriptSHA256, v.URL)
+					if v.Merged {
+						// A run is host-wide: every merged asker sees its status
+						// and its output (docs/trust.md).
+						fmt.Fprintf(a.stderr, "  merged into an identical waiting request; askers: %s\n", strings.Join(v.Askers, ", "))
+					}
 				}
 				if !wait {
 					if o.json {

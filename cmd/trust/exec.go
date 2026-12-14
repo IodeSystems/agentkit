@@ -45,6 +45,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/user"
@@ -153,6 +154,54 @@ func owned(path string, secret bool) error {
 	return nil
 }
 
+// ownedPath is owned for path and for EVERY directory above it: its own
+// directory must be the expected owner's and not writable by others
+// (owned); each one above, the expected owner's or root's, not a link,
+// and not writable by others unless sticky (/tmp: nobody renames another
+// user's entry in it). A root-owned 0600 host key in a directory another
+// user can write is that user's key: they rename it away and put theirs
+// in its place, or swap the directory itself one level up. The chain is
+// walked as written and again with links resolved, so a link above (macOS
+// /etc -> private/etc) is checked where it points too.
+func ownedPath(path string, secret bool) error {
+	if err := owned(path, secret); err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := owned(dir, false); err != nil {
+		return err
+	}
+	if err := ancestorsSafe(filepath.Dir(dir)); err != nil {
+		return err
+	}
+	if real, err := filepath.EvalSymlinks(dir); err == nil && real != dir {
+		if err := ancestorsSafe(real); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ancestorsSafe checks dir and every directory above it (see ownedPath).
+func ancestorsSafe(dir string) error {
+	for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
+		fi, err := os.Stat(d) // a link here is followed: its target is what holds the files
+		if err != nil {
+			return err
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		switch {
+		case !ok || (int(st.Uid) != expectedOwner() && st.Uid != 0):
+			return fmt.Errorf("%s: a directory above trust's files is not owned by uid %d or root", d, expectedOwner())
+		case fi.Mode().Perm()&0o022 != 0 && fi.Mode()&os.ModeSticky == 0:
+			return fmt.Errorf("%s: mode %v: a directory above trust's files is writable by others", d, fi.Mode().Perm())
+		}
+		if d == filepath.Dir(d) {
+			return nil
+		}
+	}
+}
+
 // loadExecConfig reads the config. As root, only the default path: sudo
 // lets the requester pass any arguments, and a config of theirs would name
 // a key of theirs.
@@ -167,10 +216,7 @@ func loadExecConfig(path string) (ExecConfig, error) {
 	if geteuid() == 0 && path != defaultExecConfig {
 		return c, fmt.Errorf("as root, the config is %s only", defaultExecConfig)
 	}
-	if err := owned(path, false); err != nil {
-		return c, err
-	}
-	if err := owned(filepath.Dir(path), false); err != nil {
+	if err := ownedPath(path, false); err != nil {
 		return c, err
 	}
 	b, err := os.ReadFile(path)
@@ -215,7 +261,7 @@ func (v verifier) verify(id string, c trust.RunClaim) (trust.RunGrant, *user.Use
 	if got := trust.ScriptSHA256(c.Script); got != g.ScriptSHA256 {
 		return g, nil, fmt.Errorf("the script's sha256 is %s, not the grant's %s", got, g.ScriptSHA256)
 	}
-	if !slices.Contains(v.names, g.Host) {
+	if !slices.ContainsFunc(v.names, func(n string) bool { return strings.EqualFold(n, g.Host) }) { // host names: RFC 4343
 		return g, nil, fmt.Errorf("the grant is for host %s; this is %s", g.Host, strings.Join(v.names, ", "))
 	}
 	nb, _ := time.Parse(time.RFC3339, g.NotBefore)
@@ -233,33 +279,54 @@ func (v verifier) verify(id string, c trust.RunClaim) (trust.RunGrant, *user.Use
 	return g, u, nil
 }
 
-// claimSecrets is the run's secrets: the claim's, whose names must be the
-// grant's exactly; or, with none in the claim and secrets_dir configured,
-// the old files.
+// claimSecrets is the run's secrets: the claim's values, plus the names
+// trust sent out of band (RunClaim.OutOfBand, or all of them with
+// SecretsOutOfBand, or the old cut-over claim with none and secrets_dir
+// set) read from secrets_dir. The two together must be the grant's names
+// exactly, and disjoint: a server cannot add an environment variable,
+// nor make exec read a file the grant does not name.
 func claimSecrets(g trust.RunGrant, c trust.RunClaim, secretsDir string) (map[string]string, error) {
-	if len(c.Secrets) == 0 && secretsDir != "" {
-		out := map[string]string{}
-		src := dirSecrets(secretsDir)
-		for _, n := range g.Secrets {
-			val, err := src(n)
-			if err != nil {
-				return nil, err
-			}
-			out[n] = val
-		}
-		return out, nil
+	oob := slices.Clone(c.OutOfBand)
+	if c.SecretsOutOfBand && len(c.Secrets) == 0 && len(oob) == 0 {
+		oob = slices.Clone(g.Secrets)
 	}
-	names := make([]string, 0, len(c.Secrets))
+	if len(c.Secrets) == 0 && len(oob) == 0 && secretsDir != "" {
+		oob = slices.Clone(g.Secrets) // the old claim, with no values: secrets_dir
+	}
+	names := make([]string, 0, len(c.Secrets)+len(oob))
 	for n := range c.Secrets {
 		names = append(names, n)
 	}
+	for _, n := range oob {
+		if _, dup := c.Secrets[n]; dup {
+			return nil, fmt.Errorf("trust sent secret %s both with the claim and out of band", n)
+		}
+	}
+	names = append(names, oob...)
 	sort.Strings(names)
 	want := slices.Clone(g.Secrets)
 	sort.Strings(want)
 	if !slices.Equal(names, want) {
 		return nil, fmt.Errorf("trust sent secrets %v; the grant names %v: exactly the grant's are set", names, want)
 	}
-	return c.Secrets, nil
+	out := maps.Clone(c.Secrets)
+	if out == nil {
+		out = map[string]string{}
+	}
+	if len(oob) > 0 {
+		if secretsDir == "" {
+			return nil, fmt.Errorf("secrets %v come out of band, and this host has no secrets_dir", oob)
+		}
+		src := dirSecrets(secretsDir)
+		for _, n := range oob {
+			val, err := src(n)
+			if err != nil {
+				return nil, err
+			}
+			out[n] = val
+		}
+	}
+	return out, nil
 }
 
 // ── the used record ──
@@ -274,6 +341,9 @@ func recordUse(path, id, nonce string, now time.Time) error {
 		return err
 	}
 	if err := owned(dir, false); err != nil {
+		return err
+	}
+	if err := ancestorsSafe(filepath.Dir(dir)); err != nil {
 		return err
 	}
 	_, statErr := os.Stat(path)
@@ -324,7 +394,7 @@ func dirSecrets(dir string) secretSource {
 			return "", fmt.Errorf("secret %q: not a secret name", name)
 		}
 		p := filepath.Join(dir, name)
-		if err := owned(p, true); err != nil {
+		if err := ownedPath(p, true); err != nil {
 			return "", fmt.Errorf("secret %s is not on this host as %s: %w", name, p, err)
 		}
 		b, err := os.ReadFile(p)
@@ -377,18 +447,47 @@ type runSpec struct {
 	keep    int
 }
 
+// cleanEnv is the script's whole environment: the fixed variables, then
+// the grant's secrets. A secret whose name is reserved (trust.ReservedEnvName:
+// BASH_ENV, LD_PRELOAD, PATH, ...) or one of the fixed names is DROPPED,
+// not set: exec refuses such a grant before it gets here (secretNamesOK),
+// so this is the second wall, and it does not lean on exec.Cmd keeping
+// the last of two equal names. The fixed variables are written last as
+// well, so they win whatever order the rest took.
 func cleanEnv(u *user.User, id string, secrets map[string]string) []string {
-	env := []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=" + u.HomeDir,
+	fixed := []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=" + u.HomeDir,
 		"USER=" + u.Username, "LOGNAME=" + u.Username, "SHELL=/bin/bash", "LANG=C.UTF-8", "TRUST_GRANT=" + id}
+	isFixed := map[string]bool{}
+	for _, kv := range fixed {
+		k, _, _ := strings.Cut(kv, "=")
+		isFixed[k] = true
+	}
 	names := make([]string, 0, len(secrets))
 	for n := range secrets {
+		if isFixed[n] || trust.ReservedEnvName(n) || !trust.SecretNameRE.MatchString(n) {
+			continue
+		}
 		names = append(names, n)
 	}
 	sort.Strings(names)
+	env := make([]string, 0, len(names)+len(fixed))
 	for _, n := range names {
 		env = append(env, n+"="+secrets[n])
 	}
-	return env
+	return append(env, fixed...)
+}
+
+// secretNamesOK is exec's own check of the names it is about to set, just
+// before the run: ParseRunGrant refused a reserved name in the grant
+// already; this holds for whatever path the values came by (the claim,
+// secrets_dir), so no later change to either can set one.
+func secretNamesOK(secrets map[string]string) error {
+	for n := range secrets {
+		if !trust.SecretNameRE.MatchString(n) || trust.ReservedEnvName(n) {
+			return fmt.Errorf("secret %q: a reserved environment variable name: exec does not set it (give the secret a neutral name and have the script export it)", n)
+		}
+	}
+	return nil
 }
 
 func runScript(sp runSpec) trust.LiftResult {
@@ -513,7 +612,7 @@ func execGrant(cfg ExecConfig, id string, d execDeps) execOutcome {
 	if !trust.GrantIDRE.MatchString(id) {
 		return fail("%q is not a grant id", id)
 	}
-	if err := owned(cfg.TrustPub, false); err != nil {
+	if err := ownedPath(cfg.TrustPub, false); err != nil {
 		return fail("the pinned trust key: %v", err)
 	}
 	pb, err := os.ReadFile(cfg.TrustPub)
@@ -566,6 +665,9 @@ func execGrant(cfg ExecConfig, id string, d execDeps) execOutcome {
 	if err != nil {
 		return report(fail("refused: %v", err))
 	}
+	if err := secretNamesOK(secrets); err != nil {
+		return report(fail("refused: %v", err))
+	}
 	if _, err := credential(u); err != nil {
 		return report(fail("refused: %v", err))
 	}
@@ -592,7 +694,7 @@ var beforeCreate = func() {}
 const hostKeyHeader = "# trust host link key (X25519 private, hex): SECRET, root's, 0600\n"
 
 func readHostKey(path string) (securelink.Keypair, error) {
-	if err := owned(path, true); err != nil {
+	if err := ownedPath(path, true); err != nil {
 		return securelink.Keypair{}, err
 	}
 	b, err := os.ReadFile(path)
@@ -612,6 +714,14 @@ func readHostKey(path string) (securelink.Keypair, error) {
 func initHostKey(cfg ExecConfig, w io.Writer) error {
 	k, err := readHostKey(cfg.HostKey)
 	if errors.Is(err, os.ErrNotExist) {
+		// The key is made only in a directory that is root's own all the
+		// way up: one another user can write could hold their key next.
+		if err := owned(filepath.Dir(cfg.HostKey), false); err != nil {
+			return err
+		}
+		if err := ancestorsSafe(filepath.Dir(filepath.Dir(cfg.HostKey))); err != nil {
+			return err
+		}
 		beforeCreate()
 		k, err = securelink.GenerateKeypair()
 		if err != nil {

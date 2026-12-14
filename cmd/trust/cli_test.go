@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"io"
@@ -136,16 +139,20 @@ type cliWorld struct {
 	ag        *trust.Agent
 }
 
-func newCLIWorld(t *testing.T) *cliWorld {
+func newCLIWorld(t *testing.T, setup ...func(*trust.Agent, *trust.Vault)) *cliWorld {
 	t.Helper()
 	dir := tdir(t)
-	w := &cliWorld{dir: dir, sock: filepath.Join(dir, "run", "agent.sock")}
+	os.Mkdir(filepath.Join(dir, "xdg"), 0o700)
+	w := &cliWorld{dir: dir, sock: filepath.Join(dir, "xdg", "trust", "agent.sock")}
 	v, err := trust.CreateVault(filepath.Join(dir, "vault"), []byte("correct horse"), 1000, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	v.Close()
 	w.ag = &trust.Agent{VaultPath: filepath.Join(dir, "vault")}
+	for _, f := range setup {
+		f(w.ag, v)
+	}
+	v.Close()
 	ln, err := w.ag.Listen(w.sock)
 	if err != nil {
 		t.Fatal(err)
@@ -154,15 +161,22 @@ func newCLIWorld(t *testing.T) *cliWorld {
 	done := make(chan struct{})
 	go func() { w.ag.Serve(ctx, ln, time.Hour); close(done) }()
 	t.Cleanup(func() { cancel(); <-done })
-	t.Setenv("TRUST_SOCKET", w.sock)
-	t.Setenv("TRUST_URL", "")
+	// The socket is found where the CLI looks by default: no TRUST_*
+	// variable is read (link.go).
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(dir, "xdg"))
 	return w
 }
 
-// as runs the CLI as the client whose key is in file key.
+// keyPath is where the client named key keeps its key: its own config
+// directory, ~/.config/trust/client.key.
+func (w *cliWorld) keyPath(key string) string {
+	return filepath.Join(w.dir, "cfg-"+key, "trust", "client.key")
+}
+
+// as runs the CLI as the client whose key is named key.
 func (w *cliWorld) as(t *testing.T, key, stdin string, args ...string) (int, string, string) {
 	t.Helper()
-	t.Setenv("TRUST_KEY", filepath.Join(w.dir, key))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(w.dir, "cfg-"+key))
 	var out, errb bytes.Buffer
 	a := &app{name: "trust", stdin: strings.NewReader(stdin), stdout: &out, stderr: &errb, ctx: t.Context()}
 	code := a.run(args)
@@ -181,7 +195,7 @@ func TestTheCLIUnlocksEnrollsAsksDecidesAndExecRunsTheGrantOnce(t *testing.T) {
 		t.Fatal(code, e)
 	}
 	// The target enrolls with its host key; the owner approves.
-	hostKey := filepath.Join(w.dir, "target.key")
+	hostKey := w.keyPath("target.key")
 	code, _, e := w.as(t, "target.key", "", "enroll", "--name", "target")
 	if code != 0 {
 		t.Fatal(code, e)
@@ -240,5 +254,96 @@ func TestTheCLIUnlocksEnrollsAsksDecidesAndExecRunsTheGrantOnce(t *testing.T) {
 	_, out, _ = w.as(t, "owner.key", "", "identity")
 	if !strings.Contains(out, "ed25519 ed25519:") || !strings.Contains(out, "fingerprint ") {
 		t.Fatal(out)
+	}
+}
+
+// decide --fresh reads the code from stdin (never argv), and a policy
+// that needs a fresh code takes it; totp enroll asks for the CURRENT
+// seed's code the same way.
+func TestDecideFreshAndTOTPReenrollReadTheCodeFromStdin(t *testing.T) {
+	seed := trust.NewTOTPSeed()
+	w := newCLIWorld(t, func(ag *trust.Agent, v *trust.Vault) {
+		v.Update(func(d *trust.VaultData) error { d.TOTP = &trust.TOTPState{Seed: seed}; return nil })
+		ag.Policy = &trust.PolicyFile{RequireTOTP: true}
+	})
+	now := time.Now()
+	if code, _, e := w.as(t, "owner.key", "correct horse\n"+trust.TOTPCode(seed, now.Add(-trust.TOTPStep))+"\n", "unlock"); code != 0 {
+		t.Fatal(code, e)
+	}
+	script := filepath.Join(w.dir, "s.sh")
+	os.WriteFile(script, []byte("true\n"), 0o644)
+	_, out, _ := w.as(t, "owner.key", "", "request", "run", "--host", "target", "--as", "nobody", "--script", script)
+	id := strings.TrimSpace(out)
+	if code, _, e := w.as(t, "owner.key", "", "decide", id, "approve"); code == 0 || !strings.Contains(e, "fresh") {
+		t.Fatalf("approve without a code under require_totp: %d %s", code, e)
+	}
+	if code, _, e := w.as(t, "owner.key", trust.TOTPCode(seed, now)+"\n", "decide", "--fresh", id, "approve"); code != 0 {
+		t.Fatal("decide --fresh with the code on stdin:", code, e)
+	}
+	code, out, e := w.as(t, "owner.key", trust.TOTPCode(seed, now.Add(trust.TOTPStep))+"\n000000\n", "totp", "enroll")
+	if !strings.HasPrefix(out, "otpauth://") {
+		t.Fatalf("re-enroll with the current code on stdin: %d %q %s", code, out, e)
+	}
+}
+
+// decide --narrow sends a well-formed Change (the ask's Kind and Ask,
+// restated from the request), and the permit comes back narrowed.
+func TestDecideNarrowSendsAWellFormedChangeAndThePermitIsNarrowed(t *testing.T) {
+	w := newCLIWorld(t)
+	if code, _, e := w.as(t, "owner.key", "correct horse\n\n", "unlock"); code != 0 {
+		t.Fatal(code, e)
+	}
+	k, err := clientKey(w.keyPath("owner.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pb, _ := os.ReadFile(w.sock + ".pub")
+	var pin trust.TrustKeys
+	b, _ := hex.DecodeString(strings.TrimSpace(string(pb)))
+	copy(pin.X25519[:], b)
+	c, err := trust.Dial(t.Context(), "unix://"+w.sock, k, pin, trust.DialOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	got := make(chan trust.Permit, 1)
+	errc := make(chan error, 1)
+	pending := make(chan string, 1)
+	go func() {
+		p, err := c.Permit(t.Context(), trust.PermitAsk{Aud: "https://api.example", Method: "GET", Path: "/v1/", TTL: 5 * time.Minute,
+			OnPending: func(id, _ string) { pending <- id }})
+		got <- p
+		errc <- err
+	}()
+	id := <-pending
+	if code, _, e := w.as(t, "owner.key", "", "decide", id, "approve", "--narrow", "permit.path=/v1/repos/"); code != 0 {
+		t.Fatal(code, e)
+	}
+	p := <-got
+	if err := <-errc; err != nil || p.Body.Path != "/v1/repos/" {
+		t.Fatalf("%+v %v", p.Body, err)
+	}
+	if code, _, e := w.as(t, "owner.key", "", "decide", id, "approve", "--narrow", "nope=x"); code == 0 || !strings.Contains(e, "no dimension") {
+		t.Fatal(code, e)
+	}
+}
+
+// trust verify --permit works offline: a valid permit verifies, and the
+// output says single use is not checked there.
+func TestVerifyPermitWorksOfflineAndSaysItCannotCheckSingleUse(t *testing.T) {
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	dir := t.TempDir()
+	pubPath := filepath.Join(dir, "trust.pub")
+	os.WriteFile(pubPath, []byte(trust.PubText(priv.Public().(ed25519.PublicKey))), 0o644)
+	now := time.Now()
+	hdr, err := trust.SignPermit(priv, trust.PermitBody{V: 1, Kind: "permit", ID: "0123456789abcdef", Aud: "https://api.example:443", Method: "GET",
+		Path: "/v1/", NotBefore: now.UTC().Format(time.RFC3339), NotAfter: now.Add(time.Minute).UTC().Format(time.RFC3339), Nonce: strings.Repeat("ab", 16)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errb bytes.Buffer
+	code := runCLI([]string{"trust", "verify", "--pub", pubPath, "--permit", hdr, "--aud", "https://api.example", "--path", "/v1/x"}, strings.NewReader(""), &out, &errb)
+	if code != 0 || !strings.Contains(out.String(), `"nonce"`) || !strings.Contains(errb.String(), "single use cannot be checked offline") {
+		t.Fatalf("%d %s %s", code, out.String(), errb.String())
 	}
 }

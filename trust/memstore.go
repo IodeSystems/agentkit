@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -86,6 +87,24 @@ func (m *MemStore) Update(_ context.Context, id string, f func(*Request) error) 
 	return nil
 }
 
+func (m *MemStore) DeleteMany(_ context.Context, ids []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	gone := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		gone[id] = true
+	}
+	for id, r := range m.rs {
+		if !gone[id] && r.ResubmitOf != "" && gone[r.ResubmitOf] {
+			return fmt.Errorf("%w: request %s refines %s", ErrConflict, id, r.ResubmitOf)
+		}
+	}
+	for _, id := range ids {
+		delete(m.rs, id)
+	}
+	return nil
+}
+
 func (m *MemStore) List(_ context.Context, f Filter) ([]Request, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -141,21 +160,32 @@ func (m *MemHosts) LookupName(_ context.Context, name string) (HostRecord, error
 	return HostRecord{}, ErrUnknown
 }
 
+// Put is a compare-and-swap (PutConflict under the lock), and all or
+// nothing: the new set of hosts is built aside, OnPut saves it, and only a
+// save that succeeded replaces the live map. Mutating in place and undoing
+// on failure is what lost a host: a rename from "hz" to "HZ" deletes the
+// old spelling's record, and an undo that only knew the new name could not
+// bring it back, so a failed save left neither.
 func (m *MemHosts) Put(_ context.Context, h HostRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	prev, had := m.hs[h.Name]
-	m.hs[h.Name] = h
+	if err := PutConflict(m.all(), h); err != nil {
+		return err
+	}
+	next := make(map[string]HostRecord, len(m.hs)+1)
+	for name, r := range m.hs {
+		if name != h.Name && strings.EqualFold(name, h.Name) {
+			continue // the replaced record, under its old spelling
+		}
+		next[name] = r
+	}
+	next[h.Name] = h
 	if m.OnPut != nil {
-		if err := m.OnPut(m.all()); err != nil {
-			if had {
-				m.hs[h.Name] = prev
-			} else {
-				delete(m.hs, h.Name)
-			}
+		if err := m.OnPut(sortedHosts(next)); err != nil {
 			return err
 		}
 	}
+	m.hs = next
 	return nil
 }
 
@@ -166,9 +196,11 @@ func (m *MemHosts) All() []HostRecord {
 	return m.all()
 }
 
-func (m *MemHosts) all() []HostRecord {
-	out := make([]HostRecord, 0, len(m.hs))
-	for _, h := range m.hs {
+func (m *MemHosts) all() []HostRecord { return sortedHosts(m.hs) }
+
+func sortedHosts(hs map[string]HostRecord) []HostRecord {
+	out := make([]HostRecord, 0, len(hs))
+	for _, h := range hs {
 		out = append(out, h)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })

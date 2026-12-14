@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -904,18 +905,24 @@ func TestAScratchDirThroughASymlinkedParentIsResolvedAndALinkBelowItIsNot(t *tes
 	}
 }
 
-// A one-shot below the floor is refused as at capacity (errors.Is
-// ErrAtCapacity, never ErrUnavailable or a bootstrap failure), naming the
-// path; a ScratchMax is refused (no host samples it).
-func TestACommandBelowTheFloorIsAtCapacity(t *testing.T) {
+// A one-shot below the floor is an environment gap: it matches
+// ErrUnavailable (Command's documented test; matching only ErrAtCapacity
+// made a caller read a full disk as the command failing) AND ErrAtCapacity
+// with the *AtCapacityError reachable for its RetryAfter, never a
+// bootstrap failure, naming the path; a ScratchMax is refused (no host
+// samples it).
+func TestACommandBelowTheFloorIsUnavailableAndAtCapacityNotTheCommandsFailure(t *testing.T) {
 	needBwrap(t, NetNone)
 	defer func(f func(string) (int64, int64, uint64, error)) { oneShotStatfs = f }(oneShotStatfs)
 	oneShotStatfs = func(p string) (int64, int64, uint64, error) { return 1 << 20, 100 << 30, 1, nil }
 	_, err := Command(context.Background(), Spec{Kind: KindBwrap, Network: NetNone}, ExecSpec{Argv: []string{"true"}})
 	var ac *AtCapacityError
 	var ue *UnavailableError
-	if !errors.As(err, &ac) || !errors.Is(err, ErrAtCapacity) || errors.As(err, &ue) || errors.Is(err, ErrBootstrap) {
+	if !errors.As(err, &ac) || !errors.Is(err, ErrAtCapacity) || !errors.As(err, &ue) || !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrBootstrap) {
 		t.Fatalf("Command below the floor: %v", err)
+	}
+	if ac.RetryAfter <= 0 || strings.Count(err.Error(), "isolation: ") != 1 {
+		t.Errorf("the wrapped refusal lost its hint or doubled its prefix: %v (%+v)", err, ac)
 	}
 	var be *BootstrapError
 	if errors.As(err, &be) || !strings.Contains(ac.Name, scratchRootOf(Spec{})) {
@@ -925,6 +932,42 @@ func TestACommandBelowTheFloorIsAtCapacity(t *testing.T) {
 	_, err = Command(context.Background(), Spec{Kind: KindBwrap, Network: NetNone, ScratchMax: 1 << 20}, ExecSpec{Argv: []string{"true"}})
 	if !errors.As(err, &ue) || !strings.Contains(err.Error(), "ScratchMax") {
 		t.Fatalf("a one-shot's ScratchMax: %v", err)
+	}
+}
+
+// A scratch the host cannot make (its root under a regular file here; a
+// full or read-only disk in the field) is an environment gap from Command,
+// ErrUnavailable with the os error kept, not a bare error a caller reads
+// as the command failing.
+func TestACommandWhoseScratchCannotBeMadeIsUnavailable(t *testing.T) {
+	needBwrap(t, NetNone)
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spec := Spec{Kind: KindBwrap, Network: NetNone}
+	spec.scratchRoot = filepath.Join(file, "scratch")
+	_, err := Command(context.Background(), spec, ExecSpec{Argv: []string{"true"}})
+	if !errors.Is(err, ErrUnavailable) || !errors.Is(err, syscall.ENOTDIR) || errors.Is(err, ErrBootstrap) {
+		t.Fatalf("Command with a scratch root under a file: %v", err)
+	}
+}
+
+// The typed cause survives the wrap both ways and the message names it
+// once, so a host that waits on ErrAtCapacity and one that tests only
+// ErrUnavailable both see what they test for. Runs without bwrap.
+func TestAnUnavailableErrorWrappingAtCapacityMatchesBothSentinels(t *testing.T) {
+	ac := &AtCapacityError{Name: "disk:/x", RetryAfter: time.Minute, Reason: "disk /x is below its floor"}
+	err := error(&UnavailableError{Kind: KindBwrap, Err: ac})
+	var got *AtCapacityError
+	if !errors.Is(err, ErrUnavailable) || !errors.Is(err, ErrAtCapacity) || !errors.As(err, &got) || got.RetryAfter != time.Minute {
+		t.Fatalf("%v", err)
+	}
+	if want := "isolation: bwrap cannot run here: disk /x is below its floor, retry after 1m0s"; err.Error() != want {
+		t.Errorf("message %q, want %q", err.Error(), want)
+	}
+	if errors.Is(&UnavailableError{Kind: KindBwrap, Reason: "r"}, ErrAtCapacity) {
+		t.Error("an UnavailableError with no cause matched ErrAtCapacity")
 	}
 }
 

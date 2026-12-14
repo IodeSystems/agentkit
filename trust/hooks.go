@@ -10,6 +10,8 @@ import (
 	"context"
 	"crypto"
 	"crypto/ed25519"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/iodesystems/agentkit/securelink"
@@ -34,6 +36,58 @@ type Hooks struct {
 	// Authority refuses (at NewAuthority and before every signature) a
 	// Signer that is another key, naming both key IDs.
 	SigningPub ed25519.PublicKey
+	// PendingTTL is how long a request waits for a person (0: PendingTTL).
+	// These three are lifetimes: 0 is the package's default, and a
+	// negative is refused by NewAuthority (ErrInvalid), as no lifetime is
+	// meaningful for any of them.
+	PendingTTL time.Duration
+	// GrantTTL is how long an approved run's grant is valid (0: GrantTTL).
+	GrantTTL time.Duration
+	// MaxWait is the longest one Wait blocks (0: MaxWait). An embedder
+	// whose own transport waits longer (a socket with a 60s wait) or
+	// shorter (a proxy that cuts at 30s) sets it just under that bound,
+	// so one Wait is one round trip of its transport: the waiter loops at
+	// its own level, once per window, never inside a wait the transport
+	// already cut.
+	MaxWait time.Duration
+	// RunSecretsOutOfBand, when set, chooses per run and per secret name
+	// how a run's secret travels: true, it is NOT fetched from Secrets and
+	// not sent with the claim (RunClaim.OutOfBand names it; the target
+	// reads it itself, as the old exec reads its secrets_dir); false, it
+	// is fetched at claim time and sent inside the link (the default for
+	// every name when nil). An embedder with no SecretStore of its own
+	// (Secrets refuses everything) answers true and still serves claims
+	// over the link.
+	RunSecretsOutOfBand func(ctx context.Context, r Request, name string) bool
+}
+
+// The waiting limits (WaitingLimiter, OverallWaitingLimiter) read the
+// same way: 0 is the package's default (as is a Policy without the
+// method), a negative is no cap, a positive is the cap. A zero value is
+// never "off": an embedder who wants no cap says so with a negative.
+
+// WaitingLimiter is an optional Policy method: how many requests may wait
+// at once from who (0: MaxWaitingPerHost; negative: no per-requester
+// cap). One unix socket can serve every local user, each a requester of
+// its own; an embedder gives each the slots it should have, rather than
+// one number for all.
+type WaitingLimiter interface {
+	MaxWaiting(ctx context.Context, who Requester) int
+}
+
+// OverallWaitingLimiter is an optional Policy method: how many requests
+// may wait at once from everyone together (0, or a Policy without it:
+// DefaultMaxWaitingOverall; negative: no overall cap, only the
+// per-requester one). Enrollments are outside this count: they have
+// their own cap, MaxPendingEnrolls, so a full queue of runs never keeps a
+// new host from enrolling. A per-requester limit bounds one requester; it
+// does not bound an embedder whose requesters are cheap to make (a token
+// per session, a uid per local user): N of them hold N times the slots,
+// and the person's queue and the Store grow with N. The Authority checks it in the same CreateIf check as the
+// per-requester limit, so racing asks cannot both slip under it. A merge
+// into a waiting run adds no request, so it is never refused by it.
+type OverallWaitingLimiter interface {
+	MaxWaitingOverall(ctx context.Context) int
 }
 
 // Keys holds trust's two keys. Neither private half need leave it.
@@ -66,16 +120,55 @@ type HostRecord struct {
 func (h HostRecord) Fingerprint() string { return securelink.Fingerprint(h.Pub[:]) }
 
 // answersTo reports whether a run grant for host name is this host's.
+// Host names compare case-insensitively (RFC 4343): HZ and hz are one
+// name, so one host holds both or neither.
 func (h HostRecord) answersTo(name string) bool {
-	if name == h.Name {
+	if strings.EqualFold(name, h.Name) {
 		return true
 	}
 	for _, n := range h.Names {
-		if n == name {
+		if strings.EqualFold(n, name) {
 			return true
 		}
 	}
 	return false
+}
+
+// PutConflict is the check every Hosts.Put runs under its own lock, in the
+// same critical section as the write: whether h may be stored beside all
+// (the hosts stored now). A key held by another name, a name or alias
+// another host answers to (case-insensitively), or a replacement whose
+// name's current key is no longer h.Previous (or an enrollment, Previous
+// "", of a name held already) is ErrConflict. The Authority checks all of
+// this at approval too, but two approvals racing both pass that check:
+// only the store, holding its lock, can make the check and the write one
+// step.
+func PutConflict(all []HostRecord, h HostRecord) error {
+	var cur *HostRecord
+	for i := range all {
+		o := all[i]
+		if strings.EqualFold(o.Name, h.Name) {
+			cur = &all[i]
+			continue
+		}
+		if o.Pub == h.Pub {
+			return fmt.Errorf("%w: this key is enrolled already, as %s", ErrConflict, o.Name)
+		}
+		for _, n := range append([]string{h.Name}, h.Names...) {
+			if o.answersTo(n) {
+				return fmt.Errorf("%w: the name %s is held by host %s", ErrConflict, n, o.Name)
+			}
+		}
+	}
+	switch {
+	case h.Previous == "" && cur != nil:
+		return fmt.Errorf("%w: %s is enrolled already; a new key is a replacement", ErrConflict, h.Name)
+	case h.Previous != "" && cur == nil:
+		return fmt.Errorf("%w: %s is not enrolled now: nothing to replace", ErrConflict, h.Name)
+	case h.Previous != "" && cur.Fingerprint() != h.Previous:
+		return fmt.Errorf("%w: %s's key is %s now, not %s: this replacement is stale", ErrConflict, h.Name, cur.Fingerprint(), h.Previous)
+	}
+	return nil
 }
 
 // Hosts only stores and looks up. Enrollment and replacement are requests
@@ -88,7 +181,11 @@ type Hosts interface {
 	// Names), or ErrUnknown: a name is held by one host, and a new key or
 	// new names for it are a replacement.
 	LookupName(ctx context.Context, name string) (HostRecord, error)
-	// Put stores h under h.Name, replacing that name's key if it had one.
+	// Put stores h under h.Name (replacing that name's record when
+	// h.Previous names its current key's fingerprint), as a
+	// compare-and-swap: it must run PutConflict(all, h) under the same
+	// lock as the write and store nothing when it refuses. MemHosts and
+	// the local agent's vault do.
 	Put(ctx context.Context, h HostRecord) error
 }
 
@@ -119,6 +216,17 @@ type Store interface {
 	// Get-then-Put would let two claims both win.
 	Update(ctx context.Context, id string, f func(*Request) error) error
 	List(ctx context.Context, f Filter) ([]Request, error)
+	// DeleteMany removes the requests ids, in one call and all or nothing
+	// (an absent id is skipped: a sweep that raced another is no error).
+	// It must refuse with ErrConflict, deleting none, when a request it
+	// keeps names one it would delete as its resubmit_of (an SQL store's
+	// foreign key does exactly this): Sweep chooses whole resubmit chains,
+	// but a refinement filed between its List and this call is one it
+	// never saw, and only the store, under its lock, can keep that
+	// refinement's resubmit_of from dangling. Only Authority.Sweep calls
+	// it, once per sweep: one round trip and one transaction for a
+	// day's worth of requests, not one each.
+	DeleteMany(ctx context.Context, ids []string) error
 }
 
 // Policy decides what needs no person, and what may not be asked at all.

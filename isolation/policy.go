@@ -62,17 +62,31 @@ type HostPolicy struct {
 	Resources map[string]ResourceRegistration
 	// MaxLimits is the host's ceiling on every box's Limits, per field
 	// (0: none on that field). An Acquire whose Spec (after the Filter)
-	// asks more, or leaves a ceilinged field unset (unlimited memory or
-	// pids; cpu_weight's unset is the kernel's 100), is refused, and so is
+	// asks more, or leaves a ceilinged field unset (unlimited memory, pids
+	// or cpu_max; cpu_weight's unset is the kernel's 100), is refused, and so is
 	// a SetLimits above it, the owner's included: no grant lifts it
 	// (limits.go).
 	MaxLimits Limits
+	// Profiles are the host owner's layers per profile name (Source host):
+	// the ceiling of every box acquired under that profile (profilelayer.go).
+	// A host layer's deny no other source passes; its allow loosens the
+	// profile here. Checked at NewLocalHost against this release's
+	// revision.
+	Profiles map[string][]ProfileLayer
+	// TrustedProjects are the content hashes (ProfileLayer.Hash) of the
+	// project files whose loosening this host honours. Any other project
+	// layer's loosening is ignored, and said in its records.
+	TrustedProjects []string
+	// VerifyGrant checks a grant layer (a trust approval: its signature,
+	// who approved it). nil: no grant is honoured.
+	VerifyGrant func(g ProfileGrant, l ProfileLayer) error
 }
 
 // IsZero is true when no rule is set.
 func (p HostPolicy) IsZero() bool {
 	return len(p.Floor.Require) == 0 && len(p.Floor.Prefer) == 0 && len(p.Floor.Providers) == 0 &&
-		len(p.Floor.Accept) == 0 && len(p.Mounts) == 0 && p.Filter == nil && len(p.Resources) == 0 && p.MaxLimits.IsZero()
+		len(p.Floor.Accept) == 0 && len(p.Mounts) == 0 && p.Filter == nil && len(p.Resources) == 0 && p.MaxLimits.IsZero() &&
+		len(p.Profiles) == 0 && len(p.TrustedProjects) == 0 && p.VerifyGrant == nil
 }
 
 // NamedMount is one host directory a Spec reaches by name.
@@ -192,6 +206,18 @@ func checkHostPolicy(p HostPolicy) error {
 	for _, k := range p.Floor.Providers {
 		if driverOf(k) == nil {
 			return bad("Floor.Providers: %q is not a provider", k)
+		}
+	}
+	for name, ls := range p.Profiles {
+		if profileIndex(name) < 0 || strings.Contains(name, "@") {
+			return bad("Profiles[%s]: not a profile name (%s)", name, strings.Join(ProfileNames, ", "))
+		}
+		st, err := resolveProfile(&ProfileSpec{Name: name}, ProfileOptions{Host: ls}, nil)
+		if err == nil {
+			err = st.composeSyscalls(nil, "")
+		}
+		if err != nil {
+			return bad("Profiles[%s]: %v", name, err)
 		}
 	}
 	for name, m := range p.Mounts {

@@ -475,9 +475,18 @@ func (h *LocalHost) UpdateSyscalls(ctx context.Context, box string, u SyscallUpd
 	// each measure and store their own layers on it, and the first's
 	// tightening would be gone from the second's store while the agent
 	// runs the second's. The measure is inside it: the agent's policy and
-	// this record change together.
+	// this record change together. A profile's update (UpdateProfile, a
+	// grant's expiry) holds the same lock across its own read of the
+	// policy and calls updateSyscallsLocked; a handover holds it from
+	// before it freezes the box's link to its end (handover.go).
 	b.sysMu.Lock()
 	defer b.sysMu.Unlock()
+	return h.updateSyscallsLocked(ctx, b, u)
+}
+
+// updateSyscallsLocked is UpdateSyscalls on b with b.sysMu held, the box's
+// gate passed.
+func (h *LocalHost) updateSyscallsLocked(ctx context.Context, b *localBox, u SyscallUpdate) error {
 	var cur *SyscallPolicy
 	hs := b.sys.Load()
 	if hs != nil {

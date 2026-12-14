@@ -101,8 +101,3 @@ func checkCleartext(req *http.Request, credentialed bool, shown string) error {
 	}
 	return nil
 }
-
-// redirectError is a 3xx: never followed (see the top of this file).
-func redirectError(status int, shown string) error {
-	return fmt.Errorf("mcp: HTTP %d from %s: a redirect, which is not followed (it would carry the request's credentials and body to wherever it points); configure the URL it points to", status, shown)
-}

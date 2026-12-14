@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"net/http/httptest"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -72,10 +73,11 @@ type target struct {
 	ran   int
 	mu    sync.Mutex
 	claim func(trust.RunClaim) trust.RunClaim // tamper with what trust sent
+	x, hk securelink.Keypair                  // trust's link key, the target's host key
 	run   func(runSpec) trust.LiftResult
 }
 
-func newTarget(t *testing.T) *target {
+func newTarget(t *testing.T, hooks ...func(*trust.Hooks)) *target {
 	t.Helper()
 	dir := tdir(t)
 	x, _ := securelink.GenerateKeypair()
@@ -86,8 +88,13 @@ func newTarget(t *testing.T) *target {
 		t.Fatal(err)
 	}
 	tg := &target{me: me, h: trust.HostRecord{Name: "target", Pub: hk.PublicKey()}}
-	tg.a, err = trust.NewAuthority(trust.Hooks{Keys: keys{x, s}, Hosts: trust.NewMemHosts(tg.h), Store: trust.NewMemStore(), Policy: standing{},
-		Approver: standing{}, Secrets: secretMap{"TOKEN": "tok-s3cr3t-value-42"}, Runner: standing{}, Audit: standing{}, SigningPub: s.Public().(ed25519.PublicKey)})
+	h := trust.Hooks{Keys: keys{x, s}, Hosts: trust.NewMemHosts(tg.h), Store: trust.NewMemStore(), Policy: standing{},
+		Approver: standing{}, Secrets: secretMap{"TOKEN": "tok-s3cr3t-value-42"}, Runner: standing{}, Audit: standing{}, SigningPub: s.Public().(ed25519.PublicKey)}
+	for _, f := range hooks {
+		f(&h)
+	}
+	tg.x, tg.hk = x, hk
+	tg.a, err = trust.NewAuthority(h)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -391,4 +398,166 @@ func tdir(t *testing.T) string {
 	d := t.TempDir()
 	os.Chmod(d, 0o755)
 	return d
+}
+
+// A secret named like one of exec's own variables, or a loader's, never
+// reaches the environment, and the fixed values win whichever way the map
+// iterates (secreview-3: BASH_ENV ran a file before the approved script;
+// PATH shadowed the clean one).
+func TestASecretCannotShadowTheCleanEnvOrSetALoaderVariable(t *testing.T) {
+	me, _ := user.Current()
+	for range 20 { // map order varies: every order must hold
+		env := cleanEnv(me, "g1", map[string]string{"BASH_ENV": "/tmp/hook.sh", "PATH": "/evil", "LD_PRELOAD": "/x.so",
+			"HOME": "/evil", "TRUST_GRANT": "forged", "TOKEN": "ok"})
+		seen := map[string]string{}
+		for _, kv := range env {
+			k, v, _ := strings.Cut(kv, "=")
+			if _, dup := seen[k]; dup {
+				t.Fatalf("%s set twice: %q", k, env)
+			}
+			seen[k] = v
+		}
+		if seen["PATH"] == "/evil" || seen["HOME"] == "/evil" || seen["TRUST_GRANT"] != "g1" {
+			t.Fatalf("a secret shadowed a fixed variable: %q", env)
+		}
+		if _, ok := seen["BASH_ENV"]; ok {
+			t.Fatalf("BASH_ENV reached the env: %q", env)
+		}
+		if _, ok := seen["LD_PRELOAD"]; ok {
+			t.Fatalf("LD_PRELOAD reached the env: %q", env)
+		}
+		if seen["TOKEN"] != "ok" {
+			t.Fatalf("an ordinary secret was dropped: %q", env)
+		}
+	}
+	if err := secretNamesOK(map[string]string{"TOKEN": "x", "BASH_ENV": "y"}); err == nil {
+		t.Fatal("exec's own check took BASH_ENV")
+	}
+	if err := secretNamesOK(map[string]string{"TOKEN": "x"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// End to end: a run whose secret is named BASH_ENV runs no file before the
+// approved script.
+func TestBashEnvAsASecretRunsNothingBeforeTheScript(t *testing.T) {
+	if _, err := os.Stat("/bin/bash"); err != nil {
+		t.Skip("no /bin/bash")
+	}
+	dir := t.TempDir()
+	hook := filepath.Join(dir, "hook.sh")
+	os.WriteFile(hook, []byte("echo HOOK-RAN\n"), 0o644)
+	me, _ := user.Current()
+	res := runScript(runSpec{g: trust.RunGrant{ID: "0123456789abcdef"}, script: "echo \"approved PATH=$PATH\"", u: me,
+		secrets: map[string]string{"BASH_ENV": hook, "PATH": "/tmp/attacker-bin"}, timeout: 10 * time.Second, keep: 65536})
+	if strings.Contains(res.Stdout, "HOOK-RAN") || strings.Contains(res.Stdout, "attacker") || !strings.Contains(res.Stdout, "approved PATH=/usr/local/sbin") {
+		t.Fatalf("%q", res.Stdout)
+	}
+}
+
+// The files exec trusts are checked with every directory above them: a
+// root 0600 host key in a directory others can write (or one under such
+// a directory) is theirs to swap.
+func TestExecRefusesItsFilesUnderADirectoryOthersCanWrite(t *testing.T) {
+	tg := newTarget(t)
+	id := tg.approved(t)
+	base := filepath.Dir(tg.cfg.HostKey)
+	open := filepath.Join(base, "open")
+	os.Mkdir(open, 0o777)
+	os.Chmod(open, 0o777)
+	inner := filepath.Join(open, "etc")
+	os.Mkdir(inner, 0o755)
+	key, _ := os.ReadFile(tg.cfg.HostKey)
+	for name, p := range map[string]string{"the key's own dir": filepath.Join(open, "host.key"), "a dir above it": filepath.Join(inner, "host.key")} {
+		os.WriteFile(p, key, 0o600)
+		cfg := tg.cfg
+		cfg.HostKey = p
+		if o := execGrant(cfg, id, tg.deps()); o.State != "error" || !strings.Contains(o.Error, "writable by others") {
+			t.Errorf("%s writable by others: %+v", name, o)
+		}
+	}
+	if err := ownedPath(tg.cfg.HostKey, true); err != nil {
+		t.Fatal("the target's own key:", err)
+	}
+}
+
+// A name trust sends out of band is read from secrets_dir; a server
+// cannot use OutOfBand to add a name, or send one both ways.
+func TestAnOutOfBandSecretIsReadFromSecretsDirAndOnlyForTheGrantsNames(t *testing.T) {
+	g := trust.RunGrant{Secrets: []string{"TOKEN", "NPM"}}
+	dir := tdir(t)
+	os.WriteFile(filepath.Join(dir, "NPM"), []byte("npm-from-dir\n"), 0o600)
+	got, err := claimSecrets(g, trust.RunClaim{Secrets: map[string]string{"TOKEN": "t"}, OutOfBand: []string{"NPM"}}, dir)
+	if err != nil || got["TOKEN"] != "t" || got["NPM"] != "npm-from-dir" {
+		t.Fatal(got, err)
+	}
+	for name, c := range map[string]trust.RunClaim{
+		"an added name": {Secrets: map[string]string{"TOKEN": "t"}, OutOfBand: []string{"NPM", "OTHER"}},
+		"both ways":     {Secrets: map[string]string{"TOKEN": "t", "NPM": "x"}, OutOfBand: []string{"NPM"}},
+	} {
+		if _, err := claimSecrets(g, c, dir); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	if _, err := claimSecrets(g, trust.RunClaim{Secrets: map[string]string{"TOKEN": "t"}, OutOfBand: []string{"NPM"}}, ""); err == nil {
+		t.Fatal("out of band with no secrets_dir")
+	}
+}
+
+// End to end over /link: an embedder with no SecretStore of its own marks
+// every run secret out of band, so the claim that crosses the link carries
+// names and no values, and exec reads exactly the grant's names from
+// secrets_dir: not a file there the grant does not name, and not a name
+// a tampered claim adds.
+func TestAnOutOfBandClaimOverTheLinkCarriesNoValuesAndExecReadsOnlyTheGrantsNames(t *testing.T) {
+	tg := newTarget(t, func(h *trust.Hooks) {
+		h.Secrets = secretMap{} // refuses every ref: nothing may be fetched
+		h.RunSecretsOutOfBand = func(context.Context, trust.Request, string) bool { return true }
+	})
+	srv := &trust.Server{Static: tg.x, Authority: func() (*trust.Authority, error) { return tg.a, nil }}
+	ws := httptest.NewServer(srv.HandleWS(securelink.WSOptions{PingEvery: -1}))
+	t.Cleanup(ws.Close)
+	tg.cfg.URL = "ws://" + strings.TrimPrefix(ws.URL, "http://") + "/link"
+	tg.cfg.SecretsDir = tdir(t)
+	for n, v := range map[string]string{"TOKEN": "tok-from-dir", "NPM": "npm-from-dir", "EXTRA": "not-granted"} {
+		if err := os.WriteFile(filepath.Join(tg.cfg.SecretsDir, n), []byte(v+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var sent []trust.RunClaim
+	d := tg.deps()
+	d.dial = func(ctx context.Context, cfg ExecConfig, me securelink.Identity, pin trust.TrustKeys) (claimer, error) {
+		c, err := trust.Dial(ctx, cfg.URL, me, pin, trust.DialOptions{AllowInsecure: true, WS: securelink.WSOptions{PingEvery: -1}})
+		if err != nil {
+			return nil, err
+		}
+		t.Cleanup(func() { c.Close() })
+		return tamper{c, func(c trust.RunClaim) trust.RunClaim {
+			sent = append(sent, c)
+			if tg.claim != nil {
+				c = tg.claim(c)
+			}
+			return c
+		}}, nil
+	}
+	var got map[string]string
+	tg.run = func(sp runSpec) trust.LiftResult { got = sp.secrets; return trust.LiftResult{Stdout: "ok\n"} }
+
+	id := tg.approved(t, "TOKEN", "NPM")
+	if o := execGrant(tg.cfg, id, d); o.State != "ok" {
+		t.Fatalf("%+v", o)
+	}
+	if len(sent) != 1 || len(sent[0].Secrets) != 0 || !sent[0].SecretsOutOfBand {
+		t.Fatalf("the claim over the link carried values or no out-of-band mark: %+v", sent)
+	}
+	if len(got) != 2 || got["TOKEN"] != "tok-from-dir" || got["NPM"] != "npm-from-dir" {
+		t.Fatalf("the script's secrets: %v", got)
+	}
+
+	tg.claim = func(c trust.RunClaim) trust.RunClaim { c.OutOfBand = append(c.OutOfBand, "EXTRA"); return c }
+	ran := tg.ran
+	id = tg.approved(t, "TOKEN", "NPM")
+	if o := execGrant(tg.cfg, id, d); o.State != "error" || !strings.Contains(o.Error, "EXTRA") || tg.ran != ran {
+		t.Fatalf("a claim adding EXTRA out of band: %+v (ran %d times)", o, tg.ran-ran)
+	}
 }

@@ -818,6 +818,11 @@ func dockerRefuse(spec Spec, cfg DockerConfig) error {
 	case spec.Limits.CPUWeight < 0 || spec.Limits.CPUWeight > 10000:
 		return no("Limits.CPUWeight %d is not 1..10000", spec.Limits.CPUWeight)
 	}
+	if spec.Limits.CPUMax != 0 {
+		if _, err := cpuMaxValue(spec.Limits.CPUMax); err != nil {
+			return no("%v", err)
+		}
+	}
 	n := netOf(spec)
 	switch n {
 	case NetEgress:
@@ -866,8 +871,7 @@ func dockerRefuse(spec Spec, cfg DockerConfig) error {
 // a.slice/a-b.slice). Anything else is refused: a container placed
 // elsewhere than asked would be counted by another parent's memory.peak.
 func dockerSlice(dir string) (string, error) {
-	uid := strconv.Itoa(os.Getuid())
-	base := "/sys/fs/cgroup/user.slice/user-" + uid + ".slice/user@" + uid + ".service/"
+	base := userManagerCgroup() + "/" // DelegatedCgroup's parents are here
 	rel, ok := strings.CutPrefix(filepath.Clean(dir), base)
 	if !ok || rel == "" {
 		return "", fmt.Errorf("CgroupParent %s is not under the user's systemd manager (%s): docker's --cgroup-parent takes a slice there", dir, base)
@@ -933,6 +937,12 @@ func dockerLimitArgs(l Limits) []string {
 	}
 	if l.CPUWeight > 0 {
 		a = append(a, "--cpu-shares", strconv.FormatInt(sharesFor(l.CPUWeight), 10))
+	}
+	if l.CPUMax > 0 {
+		// --cpus is CPUs as a decimal; docker writes cpu.max with its
+		// 100 ms period, the same value cpuMaxValue gives (checkLimits
+		// reads it back).
+		a = append(a, "--cpus", strconv.FormatFloat(float64(l.CPUMax)/1000, 'f', -1, 64))
 	}
 	return a
 }
@@ -1844,7 +1854,15 @@ func (b *dockerBox) checkLimits(l Limits) error {
 		}
 		return nil
 	}
-	return errors.Join(check("memory.max", l.MemoryMax), check("pids.max", l.Pids), check("cpu.weight", l.CPUWeight))
+	var cpuMax error
+	if l.CPUMax != 0 {
+		want, _ := cpuMaxValue(l.CPUMax) // checked before the start
+		b, _ := os.ReadFile(filepath.Join(cg, "cpu.max"))
+		if got := strings.TrimSpace(string(b)); got != want {
+			cpuMax = gap("cpu.max is %q, %q asked (the runtime did not apply the limit)", got, want)
+		}
+	}
+	return errors.Join(check("memory.max", l.MemoryMax), check("pids.max", l.Pids), check("cpu.weight", l.CPUWeight), cpuMax)
 }
 
 // setLimits changes a running box's limits (docker update), then reads
@@ -1855,6 +1873,11 @@ func (b *dockerBox) setLimits(l Limits) error {
 	}
 	if l.CPUWeight < 0 || l.CPUWeight > 10000 {
 		return &UnavailableError{Kind: KindDocker, Reason: fmt.Sprintf("Limits.CPUWeight %d is not 1..10000", l.CPUWeight)}
+	}
+	if l.CPUMax != 0 {
+		if _, err := cpuMaxValue(l.CPUMax); err != nil {
+			return &UnavailableError{Kind: KindDocker, Reason: err.Error()}
+		}
 	}
 	a := dockerLimitArgs(l)
 	if len(a) == 0 {

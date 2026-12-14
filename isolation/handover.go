@@ -154,6 +154,27 @@ type BoxHandover struct {
 	Syscalls *SyscallPolicy `json:"syscalls,omitempty"`
 }
 
+// lockCtx takes mu, or gives up when ctx is done. A poll (the handover's
+// own wait above polls the same way): sync.Mutex has no wait with a
+// deadline, and an update's measure is bounded (90s, 30s for its undo).
+func lockCtx(ctx context.Context, mu *sync.Mutex) error {
+	if mu.TryLock() {
+		return nil
+	}
+	t := time.NewTicker(5 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+			if mu.TryLock() {
+				return nil
+			}
+		}
+	}
+}
+
 // carrySys is b's live policy for its BoxHandover, nil for none.
 func carrySys(b *localBox) *SyscallPolicy {
 	hs := b.sys.Load()
@@ -219,6 +240,11 @@ type frozenBox struct {
 	ls     linkState
 	unprep func() // the driver's handoverPrep undone
 	timers bool   // the resources' timers were stopped: a thaw sets them
+	// sysHeld: the box's syscall lock (localBox.sysMu) is held, from before
+	// its link froze to the thaw (or the exec): no UpdateSyscalls or
+	// UpdateProfile is between its measure and its store while the box's
+	// filter and profile are written down, and none starts after.
+	sysHeld bool
 }
 
 // driverHandover is a driver's part of a box's handover: its record, the
@@ -438,6 +464,14 @@ wait:
 		}
 		fb := &frozenBox{b: b, link: link}
 		ho.frozen = append(ho.frozen, fb)
+		// Before the link freezes: an update in flight needs the link to
+		// finish (its measure, its undo), and then it stores, so the
+		// BoxHandover below has the policy the agent runs and the profile
+		// that goes with it.
+		if err := lockCtx(ctx, &b.sysMu); err != nil {
+			return fail(fmt.Errorf("isolation: handover: box %s: a syscall or profile update is in flight: %w", b.id, err))
+		}
+		fb.sysHeld = true
 		// The driver's own readers first (a box resolver's: its sink calls
 		// box.record on the link, so it stops before the link is quiet).
 		if b.st.handoverPrep != nil {
@@ -524,6 +558,10 @@ func (ho *Handover) thaw() {
 	h.ho.active.Store(false)
 	for _, fb := range ho.frozen {
 		b := fb.b
+		if fb.sysHeld {
+			fb.sysHeld = false
+			defer b.sysMu.Unlock() // after the link is the box's again
+		}
 		if fb.dh != nil && fb.dh.thaw != nil {
 			fb.dh.thaw()
 		}

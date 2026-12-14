@@ -65,7 +65,7 @@ func newCgroup(kind Kind, parent string, l Limits) (*boxCgroup, error) {
 	if l.MemoryHigh != 0 || l.MemoryMax != 0 {
 		want = append(want, "memory")
 	}
-	if l.CPUWeight != 0 {
+	if l.CPUWeight != 0 || l.CPUMax != 0 {
 		want = append(want, "cpu")
 	}
 	if l.Pids != 0 {
@@ -112,8 +112,33 @@ func (c *boxCgroup) set(l Limits) error {
 		}
 		return nil
 	}
-	return errors.Join(w("memory.high", l.MemoryHigh), w("memory.max", l.MemoryMax),
+	err := errors.Join(w("memory.high", l.MemoryHigh), w("memory.max", l.MemoryMax),
 		w("cpu.weight", l.CPUWeight), w("pids.max", l.Pids))
+	if l.CPUMax != 0 {
+		v, verr := cpuMaxValue(l.CPUMax)
+		if verr == nil {
+			if werr := os.WriteFile(filepath.Join(c.dir, "cpu.max"), []byte(v), 0); werr != nil {
+				verr = fmt.Errorf("cannot set cpu.max=%q: %w", v, werr)
+			}
+		}
+		err = errors.Join(err, verr)
+	}
+	return err
+}
+
+// cpuPeriod is cpu.max's period, µs: the kernel's default, and docker's
+// for --cpus.
+const cpuPeriod = 100000
+
+// cpuMaxValue is cpu.max's "<quota> <period>" for Limits.CPUMax, in
+// thousandths of a CPU: the quota is CPUMax/1000 of a period, per period.
+// Below 10 (a quota under the kernel's 1 ms) is refused with the unit named,
+// since CPUMax: 2 almost always meant two CPUs, not 0.002 of one.
+func cpuMaxValue(milli int64) (string, error) {
+	if milli < 10 {
+		return "", fmt.Errorf("Limits.CPUMax=%d: it is thousandths of a CPU (2000 = 2 CPUs), and the least cpu.max takes is 10 (a 1 ms quota)", milli)
+	}
+	return strconv.FormatInt(milli*(cpuPeriod/1000), 10) + " " + strconv.Itoa(cpuPeriod), nil
 }
 
 // adoptCgroup places the box INTO dir, a cgroup the caller made and owns

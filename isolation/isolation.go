@@ -70,10 +70,25 @@ type Overlay struct {
 type Limits struct {
 	MemoryHigh int64 `json:"memory_high,omitempty"`
 	MemoryMax  int64 `json:"memory_max,omitempty"`
-	// CPUWeight is cpu.weight, 1..10000 (100 is the kernel default).
+	// CPUWeight is cpu.weight, 1..10000 (100 is the kernel default): a
+	// SHARE among the box's cgroup's siblings when the CPU is contended,
+	// not a cap. It is written on the box's own cgroup, so the siblings it
+	// competes with are the other boxes made under the same CgroupParent
+	// (with a docker box: the other containers in its slice). A box alone
+	// under its parent gets nothing from it: to weigh a session's boxes
+	// against the rest of the machine, give the session a parent of its own
+	// (DelegatedCgroup) and set cpu.weight on that parent, which competes
+	// with ITS siblings. For a ceiling that holds on an idle machine too,
+	// use CPUMax.
 	CPUWeight int64 `json:"cpu_weight,omitempty"`
 	// Pids is pids.max.
 	Pids int64 `json:"pids,omitempty"`
+	// CPUMax is cpu.max as thousandths of a CPU: 1500 lets the box use one
+	// and a half CPUs' worth of time per period, however idle the machine
+	// (a quota of 150 ms per 100 ms period, spread over any number of
+	// cores). Thousandths keep it an exact integer like every other field;
+	// the least the kernel takes is 10 (a 1 ms quota). docker: --cpus.
+	CPUMax int64 `json:"cpu_max,omitempty"`
 }
 
 // IsZero is true when no limit is set.
@@ -83,10 +98,7 @@ func (l Limits) IsZero() bool { return l == Limits{} }
 // ("memory_max=1073741824 pids=64"); "" when none is.
 func (l Limits) String() string {
 	var parts []string
-	for _, f := range []struct {
-		name string
-		v    int64
-	}{{"memory_high", l.MemoryHigh}, {"memory_max", l.MemoryMax}, {"cpu_weight", l.CPUWeight}, {"pids", l.Pids}} {
+	for _, f := range limitFields(l) {
 		if f.v != 0 {
 			parts = append(parts, f.name+"="+strconv.FormatInt(f.v, 10))
 		}
@@ -198,6 +210,16 @@ type Spec struct {
 	// bwrap, docker and lima (each in the box agent); refused elsewhere.
 	// GPUProfiling adds a layer allowing perf_event_open (EffectiveSyscalls).
 	Syscalls *SyscallPolicy `json:"syscalls,omitempty"`
+	// Profile is the box's isolation profile (profile.go, design §20):
+	// open, loose, balanced, secure or paranoid, at a revision, with
+	// layers, graded across every dimension (kinds, network, filesystem,
+	// caches, syscalls, limits, accepted provenance, GPUs, secrets). nil:
+	// none, and the box is exactly as before profiles existed. With one,
+	// the host refuses what the profile denies (ProfileRefusedError),
+	// fails what it cannot meet (ProfileUnmetError, ErrUnavailable), and
+	// rewrites the Spec it records: its default Network, its composed
+	// Syscalls, the guarantees it requires. Command refuses it.
+	Profile *ProfileSpec `json:"profile,omitempty"`
 	// gpu is the host's resolved binding (Acquire): the driver binds it,
 	// so the cards started are the ones the ledger holds.
 	gpu *gpuPlan
@@ -413,6 +435,9 @@ type BoxInfo struct {
 	// Limits is the box's limits now: Spec.Limits (the Acquire's) until a
 	// SetLimits changes them. A setlimits' direction is decided from it.
 	Limits Limits `json:"limits,omitzero"`
+	// Profile is the box's profile as resolved now (Spec.Profile): name,
+	// revision, content hash, each dimension's setting and its records.
+	Profile *ProfileResolved `json:"profile,omitempty"`
 }
 
 // Usage is what a box, workspace or run used.
@@ -785,14 +810,35 @@ var (
 // UnavailableError is the error when a provider cannot run here: an
 // environment gap (bwrap missing, no /dev/net/tun, no delegated cgroup for
 // the limits asked), not the command's failure. Nothing ran.
+//
+// Err is the cause when the gap has a typed one (Command's disk floor is an
+// *AtCapacityError; a scratch the host could not write is the os error):
+// Unwrap keeps errors.Is(err, ErrAtCapacity) and errors.As(err,
+// &*AtCapacityError) working for a caller that wants the RetryAfter, while
+// errors.Is(err, ErrUnavailable) stays the one test a caller following
+// Command's doc makes. Without the wrap a full disk read as the command
+// failing (aw4).
 type UnavailableError struct {
 	Kind   Kind
 	Reason string
+	Err    error
 }
 
 func (e *UnavailableError) Error() string {
-	return fmt.Sprintf("isolation: %s cannot run here: %s", e.Kind, e.Reason)
+	reason := e.Reason
+	if e.Err != nil {
+		cause := strings.TrimPrefix(e.Err.Error(), "isolation: ")
+		if reason == "" {
+			reason = cause
+		} else {
+			reason += ": " + cause
+		}
+	}
+	return fmt.Sprintf("isolation: %s cannot run here: %s", e.Kind, reason)
 }
+
+// Unwrap is the typed cause, nil when there is none.
+func (e *UnavailableError) Unwrap() error { return e.Err }
 
 // Is makes errors.Is(err, ErrUnavailable) match: one test for "no box
 // could be had here" whatever the detail type.

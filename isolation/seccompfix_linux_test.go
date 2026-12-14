@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // evilTrampoline is what a filtered exec planted at the agent's path in
@@ -166,7 +167,7 @@ func TestSyscallBoxMCPServerRunsUnderTheBoxsFilter(t *testing.T) {
 }
 
 // canaryIn is the errno call name returns in b (1 = EPERM).
-func canaryIn(t *testing.T, b Box, name string) string {
+func canaryIn(t *testing.T, b Scope, name string) string {
 	t.Helper()
 	var out syncBuf
 	p, err := b.Exec(t.Context(), ExecSpec{Argv: []string{agentInBox, sysCanaryArg, nrHere(t, name), "0"}, Stdout: &out})
@@ -317,5 +318,156 @@ func TestSyscallObserveSaysTheErrnoEnforceWouldReturn(t *testing.T) {
 		if e.Syscall == "io_uring_setup" && (e.Errno != linuxENOSYS || e.WouldErrno != e.Errno) {
 			t.Fatalf("enforce: errno %d would %d", e.Errno, e.WouldErrno)
 		}
+	}
+}
+
+// M1 for a profiled box: a handover carries the live filter AND the
+// profile that goes with it (Spec.Profile with the update's layers), so
+// the successor's BoxInfo.Profile and its next update start from them.
+func TestAProfiledBoxsHandoverKeepsItsUpdatedFilterAndProfile(t *testing.T) {
+	needSeccomp(t)
+	h, _ := newTestHost(t, LocalHostConfig{})
+	b := acquire(t, h, Spec{Profile: &ProfileSpec{Name: ProfileOpen}})
+	ctx := WithIdentity(t.Context(), me)
+	tight := layer(SourceUser, "", ProfileSet{}, ProfileSet{Syscalls: SyscallSet{Deny: []string{"uname"}}})
+	if err := h.UpdateProfile(ctx, b.ID(), ProfileUpdate{Layers: []ProfileLayer{tight}}); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := b.Info(t.Context())
+	lb := h.box(b.ID())
+	lb.mu.Lock()
+	raw, err := json.Marshal(BoxHandover{ID: lb.id, Spec: lb.spec, Syscalls: carrySys(lb)})
+	lb.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bh BoxHandover
+	if err := json.Unmarshal(raw, &bh); err != nil {
+		t.Fatal(err)
+	}
+	// What the successor does: the carried Spec, the carried filter.
+	lb.mu.Lock()
+	lb.spec = bh.Spec
+	lb.mu.Unlock()
+	adoptSys(lb, bh)
+	after, _ := b.Info(t.Context())
+	if before.Profile == nil || after.Profile == nil || before.Profile.Effective != after.Profile.Effective {
+		t.Fatalf("the handover changed the box's profile: %+v -> %+v", before.Profile, after.Profile)
+	}
+	more := layer(SourceUser, "", ProfileSet{}, ProfileSet{Syscalls: SyscallSet{Deny: []string{"getppid"}}})
+	if err := h.UpdateProfile(ctx, b.ID(), ProfileUpdate{Layers: []ProfileLayer{more}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"uname", "getppid"} {
+		if got := canaryIn(t, b, n); got != strconv.Itoa(linuxEPERM) {
+			t.Fatalf("after the handover and a second profile update, %s returns errno %s", n, got)
+		}
+	}
+}
+
+// M5 for profiles: two profile updates that read the same profile each
+// stored theirs on it, dropping the other's layer and its deny.
+func TestConcurrentProfileUpdatesKeepBothLayersAndDenies(t *testing.T) {
+	needSeccomp(t)
+	h, _ := newTestHost(t, LocalHostConfig{})
+	b := acquire(t, h, Spec{Profile: &ProfileSpec{Name: ProfileOpen}})
+	ctx := WithIdentity(t.Context(), me)
+	names := []string{"getppid", "uname"}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, len(names))
+	for i, n := range names {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs[i] = h.UpdateProfile(ctx, b.ID(), ProfileUpdate{Layers: []ProfileLayer{layer(SourceUser, "", ProfileSet{}, ProfileSet{Syscalls: SyscallSet{Deny: []string{n}}})}})
+		}()
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("update %s: %v", names[i], err)
+		}
+	}
+	info, _ := b.Info(t.Context())
+	if info.Spec.Profile == nil || len(info.Spec.Profile.Layers) != 2 {
+		t.Fatalf("two concurrent profile updates: the record holds %+v", info.Spec.Profile)
+	}
+	for _, n := range names {
+		if got := canaryIn(t, b, n); got != strconv.Itoa(linuxEPERM) {
+			t.Fatalf("two concurrent profile updates: %s's deny was lost (errno %s)", n, got)
+		}
+	}
+}
+
+// M5 across a handover: the box's filter and profile are written down
+// while an update could be between its measure and its store. The
+// handover takes the box's syscall lock before it freezes the link and
+// holds it to the thaw.
+func TestAHandoverWaitsForAnUpdateInFlightAndHoldsOffTheNext(t *testing.T) {
+	needSeccomp(t)
+	h, _ := newTestHost(t, LocalHostConfig{})
+	// Over a link that drops, as a handover's boxes are: an open handle in
+	// this process refuses it.
+	l := serveHostLink(t, h)
+	rh := remoteHost(t, l, RemoteHostOptions{As: "session-a", NoRedial: true})
+	b, _, err := rh.Acquire(t.Context(), Spec{Kind: KindBwrap, Env: []string{"PATH=/usr/bin:/bin"}, Syscalls: &SyscallPolicy{Preset: SysPresetSecure}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := b.ID()
+	owner := WithIdentity(t.Context(), Identity{ID: "owner", Owner: true})
+	if err := h.UpdateSyscalls(owner, id, SyscallUpdate{Layers: []SyscallLayer{{Reason: "no uname", Add: SyscallSet{Deny: []string{"uname"}}}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.CanHandOver(); err != nil {
+		t.Skipf("this box cannot be handed over here: %v", err)
+	}
+	lb := h.box(id)
+	l.drop()
+	lb.sysMu.Lock() // an update in flight
+	if err := h.BeginHandover(t.Context()); err != nil {
+		lb.sysMu.Unlock()
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	_, err = h.Handover(ctx)
+	cancel()
+	lb.sysMu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "in flight") {
+		t.Fatalf("a handover with an update in flight: %v", err)
+	}
+	if err := h.BeginHandover(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ho, err := h.Handover(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lb.sysMu.TryLock() {
+		lb.sysMu.Unlock()
+		h.Thaw(ho)
+		t.Fatal("an update could start while the box is frozen")
+	}
+	var carried *SyscallPolicy
+	for _, bh := range ho.Boxes {
+		if bh.ID == id {
+			carried = bh.Syscalls
+		}
+	}
+	if err := h.Thaw(ho); err != nil {
+		t.Fatal(err)
+	}
+	if carried == nil || len(carried.Layers) != 1 || carried.Layers[0].Reason != "no uname" {
+		t.Fatalf("the handover carried %+v, not the live policy", carried)
+	}
+	if !lb.sysMu.TryLock() {
+		t.Fatal("the thaw did not give the box's syscall lock back")
+	}
+	lb.sysMu.Unlock()
+	if got := canaryIn(t, lb.scope, "uname"); got != strconv.Itoa(linuxEPERM) {
+		t.Fatalf("after the thaw uname returns errno %s", got)
 	}
 }

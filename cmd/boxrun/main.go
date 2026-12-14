@@ -91,7 +91,22 @@ type options struct {
 	verbose  bool
 	extraEnv stringsFlag
 	ro, rw   stringsFlag
-	argv     []string
+	// hostPorts are host loopback ports the box reaches (Spec.HostPorts).
+	hostPorts portsFlag
+	argv      []string
+}
+
+// portsFlag is a repeatable -host-port.
+type portsFlag []int
+
+func (p *portsFlag) String() string { return fmt.Sprint([]int(*p)) }
+func (p *portsFlag) Set(v string) error {
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 || n > 65535 {
+		return fmt.Errorf("%q is not a port", v)
+	}
+	*p = append(*p, n)
+	return nil
 }
 
 func parse(args []string, e env, stderr io.Writer) (options, error) {
@@ -125,6 +140,7 @@ func parse(args []string, e env, stderr io.Writer) (options, error) {
 	fs.Var(&o.extraEnv, "env", "pass this variable through too (repeat)")
 	fs.Var(&o.ro, "ro", "bind this host path read-only (repeat)")
 	fs.Var(&o.rw, "rw", "bind this host path read-write (repeat)")
+	fs.Var(&o.hostPorts, "host-port", "reach this host loopback TCP port at 127.0.0.1 (repeat; implies -net egress)")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
@@ -142,6 +158,21 @@ func parse(args []string, e env, stderr io.Writer) (options, error) {
 	case "none", "egress", "full":
 	default:
 		return o, fmt.Errorf("-net %q: want none, egress or full", o.net)
+	}
+	if len(o.hostPorts) > 0 {
+		// A host port is forwarded by egress networking only (pasta's
+		// loopback map): the narrowest way for a DB test to reach a host
+		// postgres, where -net full would hand it every host port and the
+		// LAN. -net none asked outright contradicts it; full needs none.
+		netSet := false
+		fs.Visit(func(f *flag.Flag) { netSet = netSet || f.Name == "net" })
+		switch {
+		case o.net == "full":
+			return o, errors.New("-host-port with -net full: full already reaches every host port (drop one)")
+		case o.net == "none" && netSet:
+			return o, errors.New("-host-port needs egress networking, and -net none was asked")
+		}
+		o.net = "egress"
 	}
 	return o, nil
 }
@@ -191,7 +222,7 @@ func run(ctx context.Context, args []string, e env, cwd string, stdout, stderr i
 	}
 	defer slot.Release()
 
-	cg, err := newRunCgroup(o.cpus, o.weight)
+	cg, err := newRunCgroup(o.weight)
 	if err != nil {
 		fmt.Fprintf(stderr, "boxrun: running WITHOUT cpu, memory or pids limits (the slot budget still applies): %v\n", err)
 	} else {
@@ -220,11 +251,13 @@ func runBox(ctx context.Context, o options, cg *runCgroup, argv, cmdEnv []string
 		Tree:    o.tree,
 		Network: isolation.Network(o.net),
 		Env:     cmdEnv,
-		Labels:  map[string]string{"boxrun.pid": strconv.Itoa(os.Getpid())},
+		// Only with egress (parse made sure).
+		HostPorts: o.hostPorts,
+		Labels:    map[string]string{"boxrun.pid": strconv.Itoa(os.Getpid())},
 	}
 	if cg != nil {
 		cfg.CgroupParent = cg.dir
-		spec.Limits = isolation.Limits{MemoryMax: o.mem, Pids: o.pids}
+		spec.Limits = runLimits(o)
 	}
 	g := goDirs(cmdEnv, cwd, stderr, o.verbose)
 	ro := slices.Clone(o.ro)
@@ -307,29 +340,46 @@ func runBox(ctx context.Context, o options, cg *runCgroup, argv, cmdEnv []string
 	return st.Code
 }
 
-// runHost runs argv as a plain child: no box, but the slot is held and,
-// when a delegated cgroup was had, the child is cloned straight into a
-// leaf of the run's cgroup with the memory and pids limits. isolation's
-// KindHost is not used: it refuses Limits and cgroups outright (it has
-// "no walls", and a cgroup counts as one), and a budget without them is
-// half a budget.
+// runLimits are the box's limits: memory.max, pids.max and the -cpus cap
+// as cpu.max (Limits.CPUMax is thousandths of a CPU). cpu.weight is the
+// run directory's (cgroup.go).
+func runLimits(o options) isolation.Limits {
+	return isolation.Limits{MemoryMax: o.mem, Pids: o.pids, CPUMax: int64(o.cpus) * 1000}
+}
+
+// runHost runs argv as isolation's KindHost: a plain child, no box, but the
+// slot is held and, when a delegated cgroup was had, the child is cloned
+// straight into a cgroup of its own under the run's directory with the
+// limits (KindHost takes them through a cgroup; Release kills what is left
+// in it, a setsid escapee included, and removes it).
 func runHost(ctx context.Context, o options, cg *runCgroup, argv, cmdEnv []string, cwd string, stdout, stderr io.Writer) int {
-	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr, cmd.Stdin = cwd, cmdEnv, stdout, stderr, nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	spec := isolation.Spec{Kind: isolation.KindHost}
+	if cg != nil {
+		spec.CgroupParent, spec.Limits = cg.dir, runLimits(o)
+	}
+	one, err := isolation.Command(context.WithoutCancel(ctx), spec, isolation.ExecSpec{Argv: argv, Env: cmdEnv, Dir: cwd})
+	if err != nil && cg != nil {
+		fmt.Fprintf(stderr, "boxrun: -host: running WITHOUT cpu, memory or pids limits: %v\n", err)
+		one, err = isolation.Command(context.WithoutCancel(ctx), isolation.Spec{Kind: isolation.KindHost}, isolation.ExecSpec{Argv: argv, Env: cmdEnv, Dir: cwd})
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "boxrun:", err)
+		return exitNeverRan
+	}
+	cmd := one.Cmd
+	cmd.Stdout, cmd.Stderr, cmd.Stdin = stdout, stderr, nil
 	if lp, err := exec.LookPath(argv[0]); err == nil {
 		cmd.Path = lp
 	}
-	if cg != nil {
-		fd, err := cg.leaf(o.mem, o.pids)
-		if err != nil {
-			fmt.Fprintf(stderr, "boxrun: -host: no memory or pids limits (cpu still capped): %v\n", err)
-		} else {
-			defer syscall.Close(fd)
-			cmd.SysProcAttr.UseCgroupFD, cmd.SysProcAttr.CgroupFD = true, fd
+	defer func() {
+		use, _, err := one.Release()
+		switch {
+		case err != nil:
+			fmt.Fprintf(stderr, "boxrun: release: %v\n", err)
+		case o.verbose:
+			fmt.Fprintf(stderr, "boxrun: cpu %v, peak memory %d MiB\n", time.Duration(use.CPUMS)*time.Millisecond, use.MemoryPeak>>20)
 		}
-		defer cg.kill()
-	}
+	}()
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintln(stderr, "boxrun:", err)
 		return exitNeverRan
@@ -338,16 +388,18 @@ func runHost(ctx context.Context, o options, cg *runCgroup, argv, cmdEnv []strin
 	go func() {
 		select {
 		case <-ctx.Done():
+			// A Ctrl-C gives the command a moment to clean up before the
+			// group is killed (one.Kill), as the box path's KillGrace.
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 			select {
 			case <-waited:
 			case <-time.After(3 * time.Second):
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				_ = one.Kill()
 			}
 		case <-waited:
 		}
 	}()
-	err := cmd.Wait()
+	err = cmd.Wait()
 	close(waited)
 	if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 		return 128 + int(ws.Signal())

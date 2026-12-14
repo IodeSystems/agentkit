@@ -304,6 +304,8 @@ type hostParams struct {
 	Medium Medium `json:"medium,omitempty"`
 	// Syscalls is a host.syscalls update (seccomphost.go).
 	Syscalls *SyscallUpdate `json:"syscalls,omitempty"`
+	// Profile is a host.profile update (profilehost.go).
+	Profile *ProfileUpdate `json:"profile,omitempty"`
 }
 
 type openResult struct {
@@ -420,6 +422,14 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 			return nil, fmt.Errorf("%w: %s", ErrNotImplemented, method)
 		}
 		return nil, sh.UpdateSyscalls(hctx, in.ID, *in.Syscalls)
+	case "host.profile":
+		// The box's holder for a tightening; a loosening is the
+		// dimension's owner op (the host's UpdateProfile decides).
+		ph, ok := s.h.(profileHost)
+		if !ok || in.Profile == nil {
+			return nil, fmt.Errorf("%w: %s", ErrNotImplemented, method)
+		}
+		return nil, ph.UpdateProfile(hctx, in.ID, *in.Profile)
 	case "host.taints", "host.clear-taint":
 		// The owner's, or a grant's (OpTaintRead, OpTaintClear): a taint's
 		// report names what was left on the machine (taintaccess.go).

@@ -306,6 +306,23 @@ func secretsGated(ctx context.Context) bool {
 // person twice and an in-process call is never resolved ungated.
 func SecretRefsAuthorized(ctx context.Context) bool { return secretsGated(ctx) }
 
+// boxIDKey names the box a SecretResolver resolves for.
+type boxIDKey struct{}
+
+func withBoxID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, boxIDKey{}, id)
+}
+
+// BoxIDFrom is the box whose SecretRefs the host is resolving, on the ctx
+// a SecretResolver's Resolve gets ("" elsewhere). A resolver that asks a
+// person (trust.Resolver, BoxOf: isolation.BoxIDFrom) names the box from
+// it, so two boxes' asks for one ref are two asks, never merged into one
+// approval.
+func BoxIDFrom(ctx context.Context) string {
+	id, _ := ctx.Value(boxIDKey{}).(string)
+	return id
+}
+
 // resolvedSecretsKey carries a Spec's box-lifetime values that a fleet
 // manager resolved (its SecretRefs with At "manager"), to the member's
 // LocalHost.Acquire, which hands them to box.init beside its own.
@@ -399,7 +416,7 @@ func (h *LocalHost) execSecrets(ctx context.Context, t secretTarget, ex ExecSpec
 	if err := h.authorizeSecretRefs(ctx, t, ex.SecretRefs); err != nil {
 		return ExecSpec{}, err
 	}
-	env, files, err := ResolveSecretRefs(ctx, h.cfg.Secrets, ex.SecretRefs)
+	env, files, err := ResolveSecretRefs(withBoxID(ctx, t.box), h.cfg.Secrets, ex.SecretRefs)
 	if err != nil {
 		return ExecSpec{}, err
 	}
@@ -424,8 +441,15 @@ func (h *LocalHost) execSecrets(ctx context.Context, t secretTarget, ex ExecSpec
 // Exec resolves the exec's SecretRefs here, at the host agent, and sends
 // on only values (secret.go).
 func (x *boxHandle) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
-	spec, err := x.b.h.execSecrets(ctx, x.b.secretTarget(""), spec)
+	pa, err := x.b.profileExec(ctx, &spec)
 	if err != nil {
+		return nil, err
+	}
+	spec, err = x.b.h.execSecrets(ctx, x.b.secretTarget(""), spec)
+	if err != nil {
+		return nil, err
+	}
+	if err := profileArgv(pa, spec); err != nil {
 		return nil, err
 	}
 	return x.b.flushOnWait(x.RemoteScope.Exec(ctx, spec))
@@ -433,8 +457,15 @@ func (x *boxHandle) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
 
 // Exec resolves the exec's SecretRefs at the host agent, as the box's.
 func (w *hostWorkspace) Exec(ctx context.Context, spec ExecSpec) (Process, error) {
-	spec, err := w.b.h.execSecrets(ctx, w.b.secretTarget(w.spec.Name), spec)
+	pa, err := w.b.profileExec(ctx, &spec)
 	if err != nil {
+		return nil, err
+	}
+	spec, err = w.b.h.execSecrets(ctx, w.b.secretTarget(w.spec.Name), spec)
+	if err != nil {
+		return nil, err
+	}
+	if err := profileArgv(pa, spec); err != nil {
 		return nil, err
 	}
 	return w.b.flushOnWait(w.RemoteScope.Exec(ctx, spec))
@@ -477,7 +508,7 @@ func (h *LocalHost) boxSecrets(ctx context.Context, id string, spec Spec) ([]str
 	if err := h.authorizeSecretRefs(ctx, t, spec.SecretRefs); err != nil {
 		return nil, nil, err
 	}
-	env, files, err := ResolveSecretRefs(ctx, h.cfg.Secrets, spec.SecretRefs)
+	env, files, err := ResolveSecretRefs(withBoxID(ctx, id), h.cfg.Secrets, spec.SecretRefs)
 	if err != nil {
 		return nil, nil, err
 	}

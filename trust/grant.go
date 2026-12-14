@@ -85,6 +85,116 @@ func (g RunGrant) Canonical() []byte {
 	return bytes.TrimSuffix(b.Bytes(), []byte("\n"))
 }
 
+// A run's secret NAMES are environment variable names: `trust exec` sets
+// each one in the script's environment, as root's child, before bash
+// starts. So a name is also a lever on what runs: BASH_ENV names a file
+// bash sources before the approved script, LD_PRELOAD a library every
+// program loads, PATH which `ls` it is, GCONV_PATH a module glibc loads
+// on iconv. A person approving "secret BASH_ENV" approves code the script
+// never shows. The names below are refused as secret names, at the ask
+// (CheckRunFields, so the grant cannot be signed with one), in every
+// grant a target parses (ParseRunGrant, so a grant another trust signed
+// is refused too) and again in exec just before it runs: the exact names
+// of the loaders, shells and interpreters that read code or search paths
+// from the environment, every name exec's clean environment sets itself
+// (PATH HOME USER LOGNAME SHELL LANG TRUST_GRANT), and the prefixes of
+// whole families (LD_ BASH_ LC_ TRUST_ ...). The list errs long: a
+// secret can always be renamed, and a name that cannot change what runs
+// is all a secret needs.
+var reservedEnvNames = map[string]bool{
+	// exec's own environment (cleanEnv)
+	"PATH": true, "HOME": true, "USER": true, "LOGNAME": true, "SHELL": true, "LANG": true,
+	// shells
+	"ENV": true, "IFS": true, "PS1": true, "PS2": true, "PS4": true, "SHELLOPTS": true, "BASHOPTS": true,
+	"GLOBIGNORE": true, "CDPATH": true, "PROMPT_COMMAND": true, "TMPDIR": true, "PWD": true, "OLDPWD": true, "SHLVL": true,
+	// the C library and the resolver
+	"GCONV_PATH": true, "NLSPATH": true, "LOCPATH": true, "HOSTALIASES": true, "RESOLV_HOST_CONF": true,
+	"MALLOC_CHECK_": true, "MALLOC_PERTURB_": true, "LANGUAGE": true, "TZDIR": true,
+	// interpreters, by exact name: the ones their docs (python's "Command
+	// line and environment", perlrun's ENVIRONMENT, ruby(1)) say load or
+	// run code, or move where code is loaded from. Not a PYTHON/PERL5/RUBY
+	// prefix: that refused RUBY_TOKEN and PYTHON_PACKAGE_INDEX_TOKEN,
+	// ordinary secret names, for no gain.
+	//   python: the path and home; a startup file; the user site (its .pth
+	//   files run); the platform lib dir; a .pyc tree (a planted .pyc is
+	//   run); breakpoint()'s callable and the debug build's presite are
+	//   imported; a warnings filter imports its category's module (with
+	//   BROWSER, the known antigravity chain); case-insensitive and
+	//   unfrozen imports change what an import finds; inspect and the
+	//   macOS executable change what runs after or as the script.
+	"PYTHONPATH": true, "PYTHONSTARTUP": true, "PYTHONHOME": true, "PYTHONINSPECT": true, "PYTHONUSERBASE": true,
+	"PYTHONEXECUTABLE": true, "PYTHONPLATLIBDIR": true, "PYTHONPYCACHEPREFIX": true, "PYTHONBREAKPOINT": true,
+	"PYTHON_PRESITE": true, "PYTHONWARNINGS": true, "PYTHONCASEOK": true, "PYTHON_FROZEN_MODULES": true, "BROWSER": true,
+	//   perl: the lib paths; switches (-M loads a module); the debugger's
+	//   code and options; "." back on @INC; Windows' shell for system().
+	"PERL5LIB": true, "PERL5OPT": true, "PERLLIB": true, "PERL5DB": true, "PERLDB_OPTS": true,
+	"PERL_USE_UNSAFE_INC": true, "PERL5SHELL": true,
+	//   ruby: ruby(1)'s ENVIRONMENT: switches (-r loads a file); the lib
+	//   path and its prefix; -S's script path; the shell for system()
+	//   (Windows). Then what ruby(1) lists that is not code (RUBY_GC_*,
+	//   RUBY_THREAD_*, RUBY_YJIT_ENABLE: tuning) is left alone, except
+	//   RUBY_CRASH_REPORT, whose "|cmd" form runs cmd on a crash. irb
+	//   ships with ruby and evaluates IRBRC. RubyGems: GEM_HOME and
+	//   GEM_PATH are where `require` finds gems (a planted gem is
+	//   loaded), GEM_SPEC_CACHE the specs it trusts, GEMRC its config,
+	//   and RUBYGEMS_GEMDEPS makes every ruby start-up evaluate a Gemfile,
+	//   which is Ruby. Exact names again: RUBYGEMS_API_KEY is a secret.
+	//   Bundler and the debug gem are families (reservedEnvPrefixes).
+	"RUBYOPT": true, "RUBYLIB": true, "RUBYLIB_PREFIX": true, "RUBYPATH": true, "RUBYSHELL": true,
+	"RUBY_CRASH_REPORT": true, "IRBRC": true,
+	"GEM_HOME": true, "GEM_PATH": true, "GEM_SPEC_CACHE": true, "GEMRC": true, "RUBYGEMS_GEMDEPS": true,
+	"NODE_OPTIONS": true, "NODE_PATH": true, "JAVA_TOOL_OPTIONS": true, "_JAVA_OPTIONS": true,
+	// git runs these
+	"GIT_SSH": true, "GIT_SSH_COMMAND": true, "GIT_EXEC_PATH": true, "GIT_CONFIG_GLOBAL": true, "GIT_CONFIG_SYSTEM": true,
+	"EDITOR": true, "VISUAL": true, "PAGER": true,
+}
+
+// reservedEnvPrefixes are whole families: the dynamic loader (LD_, and
+// DYLD_ on macOS), bash (BASH_ENV, BASH_FUNC_x%%), the locale (LC_ALL
+// overrides LANG), glibc's tunables, sudo's, trust's own and websign's,
+// Bundler's and the Ruby debug gem's. Only true families, every member of
+// which is the family's: the interpreters' names are listed exactly in
+// reservedEnvNames.
+//
+// Bundler is a prefix, not a list, because Bundler reads EVERY BUNDLE_X
+// as its config key x (bundle-config(1)): the set is open, grows with
+// each release, and many members choose code. BUNDLE_GEMFILE names the
+// Gemfile Bundler evaluates (Ruby), BUNDLE_PATH and BUNDLE_BIN_PATH where
+// gems and binstubs come from, BUNDLE_APP_CONFIG another config file,
+// BUNDLE_LOCAL__<gem> a local checkout used in place of a gem,
+// BUNDLE_MIRROR__<host> another gem source. Even the credential keys
+// (BUNDLE_<HOST>, the one ordinary secret shape in it) share the
+// namespace with those, so no rule tells them apart reliably. A script
+// that needs one exports it itself (export BUNDLE_X="$MY_SECRET"), in
+// the text the person approves. BUNDLER_ (BUNDLER_VERSION picks which
+// Bundler runs) is its own family, as "BUNDLE_" does not cover it.
+// RUBY_DEBUG_ is the debug gem's (RUBY_DEBUG_INIT_SCRIPT runs a file,
+// RUBY_DEBUG_OPEN opens a remote debugger), loaded by any app whose
+// Gemfile requires it.
+var reservedEnvPrefixes = []string{"LD_", "DYLD_", "BASH_", "LC_", "GLIBC_", "SUDO_", "TRUST_", "WEBSIGN_",
+	"BUNDLE_", "BUNDLER_", "RUBY_DEBUG_"}
+
+// ReservedEnvName reports whether name may not be a run's secret name
+// (see reservedEnvNames): it would set a variable that changes what the
+// run executes or overrides exec's own environment.
+//
+// A secret a tool reads under a reserved name (a Bundler credential,
+// BUNDLE_GEMS__EXAMPLE__COM; anything under LD_ or BASH_) is still
+// usable: give the secret a neutral name and let the script export it,
+// `export BUNDLE_GEMS__EXAMPLE__COM="$GEMS_TOKEN"`. The export is then in
+// the text the person approves, not a name chosen at claim time.
+func ReservedEnvName(name string) bool {
+	if reservedEnvNames[name] {
+		return true
+	}
+	for _, p := range reservedEnvPrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
 // CheckRunFields checks what a run request (and so its grant) may contain.
 func CheckRunFields(script, host, runAs string, args, secrets []string) error {
 	switch {
@@ -110,6 +220,9 @@ func CheckRunFields(script, host, runAs string, args, secrets []string) error {
 	for _, s := range secrets {
 		if !SecretNameRE.MatchString(s) || seen[s] {
 			return fmt.Errorf("secret %q: an environment variable name (A-Z, 0-9, _), once each", s)
+		}
+		if ReservedEnvName(s) {
+			return fmt.Errorf("secret %q: a reserved environment variable (a loader, shell or interpreter setting, or one trust exec sets): give the secret a neutral name and have the script export it under %q", s, s)
 		}
 		seen[s] = true
 	}

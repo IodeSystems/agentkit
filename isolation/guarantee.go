@@ -199,6 +199,12 @@ type Probe struct {
 	// (gpu.go), whatever the box asks for: a caller checks a configured
 	// UUID, or chooses a card, before Acquire.
 	GPUs []GPU `json:"gpus,omitempty"`
+	// Narrowed is why the box's Spec took a guarantee the provider makes
+	// away, where the Spec alone does not say (forSpec): fs.git-ro's names
+	// the config file and key, or the Mount, that broke it. Without it a
+	// refusal of fs.git-ro on a husky repository (core.hooksPath=.husky)
+	// read as a wall, when the fix is one line of the user's config.
+	Narrowed map[Guarantee]string `json:"narrowed,omitempty"`
 }
 
 // Meets reports whether p delivers g in full, PROBED: a declared or
@@ -231,6 +237,10 @@ type Resolution struct {
 	// Warnings are the Spec's legal-but-likely-unmeant rules (RuleWarnings:
 	// a wildcard over a zone where anyone can make a name). Never a refusal.
 	Warnings []string `json:"warnings,omitempty"`
+	// Profile is the Spec's isolation profile as resolved (Spec.Profile):
+	// name, revision, hash, each dimension's setting and basis, and the
+	// records of every layer entry and loosening.
+	Profile *ProfileResolved `json:"profile,omitempty"`
 }
 
 // UnmetError is Resolve's error when no available provider meets Require.
@@ -250,7 +260,10 @@ type UnmetError struct {
 	// policy (or the floor) does not accept: Accept, not an install, is
 	// what would meet them.
 	Unaccepted map[Guarantee]Provenance `json:",omitempty"`
-	Hints      []Hint
+	// Narrowed is Closest's Probe.Narrowed for the Missing items: why this
+	// box's Spec (its tree, its Mounts) took them away.
+	Narrowed map[Guarantee]string `json:",omitempty"`
+	Hints    []Hint
 }
 
 // Is matches ErrUnavailable: no box could be had, which a one-shot's
@@ -271,6 +284,9 @@ func (e *UnmetError) Error() string {
 	for _, g := range e.Missing {
 		if pv := e.Unaccepted[g]; pv != "" {
 			fmt.Fprintf(&b, "; %s is %s there, a provenance the policy does not accept (Policy.Accept)", g, pv)
+		}
+		if why := e.Narrowed[g]; why != "" {
+			fmt.Fprintf(&b, "; %s is dropped for this box: %s", g, why)
 		}
 	}
 	// Facts only (Hints is the data a host words): kind, what it adds,
@@ -445,6 +461,7 @@ func resolve(a ask, probes []Probe, distro Distro, steps []InstallStep) (Resolut
 		if n := countMet(p, a.require); p.Available && n > best {
 			best, e.Closest = n, p.Kind
 			e.Missing, e.Floor, e.Unaccepted = unmet(p, a.require)
+			e.Narrowed = narrowedFor(p, e.Missing)
 		}
 	}
 	want := e.Missing
@@ -458,6 +475,20 @@ func resolve(a ask, probes []Probe, distro Distro, steps []InstallStep) (Resolut
 	}
 	e.Hints = hintsFor(e.Closest, want, probes, distro, steps)
 	return Resolution{}, e
+}
+
+// narrowedFor is p.Narrowed for the guarantees in gs, nil when none.
+func narrowedFor(p Probe, gs []Guarantee) map[Guarantee]string {
+	var out map[Guarantee]string
+	for _, g := range gs {
+		if why := p.Narrowed[g]; why != "" {
+			if out == nil {
+				out = map[Guarantee]string{}
+			}
+			out[g] = why
+		}
+	}
+	return out
 }
 
 func countMet(p Probe, ns []need) int {

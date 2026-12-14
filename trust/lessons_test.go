@@ -140,7 +140,7 @@ func TestATimeoutIsExpiredNeverDenied(t *testing.T) {
 	}()
 	w.note(t)
 	w.clk.add(PendingTTL + time.Second)
-	if err := w.a.Sweep(t.Context()); err != nil {
+	if err := w.a.Sweep(t.Context(), 0); err != nil {
 		t.Fatal(err)
 	}
 	err := <-got
@@ -156,7 +156,7 @@ func TestADeniedEnrollmentKeepsItsReasonForTheAsker(t *testing.T) {
 	w.note(t)
 	w.a.Decide(t.Context(), r.ID, Decision{Verdict: Deny, Reason: "not a host of mine"})
 	w.clk.add(48 * time.Hour)
-	w.a.Sweep(t.Context())
+	w.a.Sweep(t.Context(), 0)
 	got, err := w.a.Status(t.Context(), HostRequester(nk), r.ID)
 	if err != nil || got.State != StateRejected || got.Decision.Reason != "not a host of mine" {
 		t.Fatalf("%+v %v", got, err)
@@ -171,7 +171,7 @@ func TestExpiryNeverRemovesWhatALaterFlowRefersTo(t *testing.T) {
 	w.a.Decide(t.Context(), r.ID, Decision{Verdict: Resubmit, Reason: "add --arg"})
 	// Everything that could expire has, and a sweep ran.
 	w.clk.add(PendingTTL + ResultWait + 48*time.Hour)
-	w.a.Sweep(t.Context())
+	w.a.Sweep(t.Context(), 0)
 	ask.ResubmitOf, ask.Args = r.ID, []string{"x"}
 	r2, err := w.a.RequestRun(t.Context(), HostRequester(w.h), ask)
 	if err != nil || r2.ResubmitOf != r.ID {
