@@ -63,7 +63,7 @@ var (
 type KeyID [8]byte
 
 // String is the ID as the reference tool prints it: the little-endian
-// 64-bit number in upper-case hex, with no leading zeros ("%" PRIX64).
+// 64-bit number in upper-case hex, always 16 digits ("%016" PRIX64).
 func (id KeyID) String() string { return minisig.KeyIDString(id) }
 
 // PublicKey is a minisign public key.

@@ -133,7 +133,8 @@ type ProductSigners interface {
 	SignProduct(ctx context.Context, s SignSpec, prehash []byte) ([]byte, error)
 	// Public is s's product key as Signed verifies with it: its key ID,
 	// in minisign's form (the little-endian 64-bit ID in upper-case hex,
-	// no leading zeros, as `minisign` prints it and as Check returns it),
+	// always 16 digits, leading zeros kept, as `minisign` prints it and as
+	// Check returns it),
 	// and its 32-byte Ed25519 public key. Signed needs it; a signer whose
 	// products all sign in Decide may answer an error.
 	Public(ctx context.Context, s SignSpec) (keyID string, pub []byte, err error)

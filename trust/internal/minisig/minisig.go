@@ -100,9 +100,11 @@ func GlobalMessage(sig [ed25519.SignatureSize]byte, trusted string) []byte {
 }
 
 // KeyIDString is a key ID as the reference tool prints it: the
-// little-endian 64-bit number in upper-case hex, with no leading zeros
-// ("%" PRIX64).
-func KeyIDString(id [8]byte) string { return fmt.Sprintf("%X", binary.LittleEndian.Uint64(id[:])) }
+// little-endian 64-bit number in upper-case hex, ALWAYS 16 digits
+// ("%016" PRIX64): "minisign public key 00E711E9FA149B8C". Dropping the
+// leading zeros gives a string no key file, signature comment or user's
+// pin ever shows, so one key in sixteen would never compare equal.
+func KeyIDString(id [8]byte) string { return fmt.Sprintf("%016X", binary.LittleEndian.Uint64(id[:])) }
 
 // SplitLines is data's n lines: "\n" only, a final newline optional,
 // nothing after the last.
