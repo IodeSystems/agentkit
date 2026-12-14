@@ -19,12 +19,16 @@ const (
 	MAgentLock    = "agent.lock"
 	MAgentPending = "agent.pending"
 	MAgentDecide  = "agent.decide"
-	MSecretSet    = "secret.set"
-	MSecretGet    = "secret.get"
-	MSecretList   = "secret.list"
-	MSecretRm     = "secret.rm"
-	MTOTPEnroll   = "totp.enroll"
-	MTOTPConfirm  = "totp.confirm"
+	// MSignSigned is Authority.Signed over the agent's socket, owner
+	// only, beside agent.decide: an approver UI in another process that
+	// ran a product's signing ceremony hands the finished file in.
+	MSignSigned  = "sign.signed"
+	MSecretSet   = "secret.set"
+	MSecretGet   = "secret.get"
+	MSecretList  = "secret.list"
+	MSecretRm    = "secret.rm"
+	MTOTPEnroll  = "totp.enroll"
+	MTOTPConfirm = "totp.confirm"
 )
 
 // AgentStatus is agent.status's answer.
@@ -48,6 +52,16 @@ type DecideParams struct {
 	Reason   string   `json:"reason,omitempty"`
 	Narrowed []Change `json:"narrowed,omitempty"`
 	Code     string   `json:"code,omitempty"`
+}
+
+// SignedParams is sign.signed's: an approval of sign request ID with the
+// signature file the embedder's ceremony made (JSON: base64), and a TOTP
+// code that makes it Fresh.
+type SignedParams struct {
+	ID        string `json:"id"`
+	Reason    string `json:"reason,omitempty"`
+	Signature []byte `json:"signature"`
+	Code      string `json:"code,omitempty"`
 }
 
 // SecretParams is secret.set's, get's and rm's.
@@ -130,6 +144,28 @@ func (ag *Agent) methods() map[string]Method {
 				return nil, err
 			}
 			if err := a.Decide(ctx, q.ID, Decision{Verdict: q.Verdict, Reason: q.Reason, Narrowed: q.Narrowed, By: "owner (local agent)", Fresh: fresh}); err != nil {
+				return nil, err
+			}
+			r, err := a.get(ctx, q.ID)
+			if err != nil {
+				return nil, err
+			}
+			return a.View(r), nil
+		}),
+		MSignSigned: owner(func(ctx context.Context, _ Peer, raw json.RawMessage) (any, error) {
+			q, err := decode[SignedParams](raw)
+			if err != nil {
+				return nil, err
+			}
+			a, err := ag.authority()
+			if err != nil {
+				return nil, err
+			}
+			fresh, err := ag.fresh(q.Code)
+			if err != nil {
+				return nil, err
+			}
+			if err := a.Signed(ctx, q.ID, Decision{Verdict: Approve, Reason: q.Reason, By: "owner (local agent)", Fresh: fresh}, q.Signature); err != nil {
 				return nil, err
 			}
 			r, err := a.get(ctx, q.ID)

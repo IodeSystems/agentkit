@@ -198,8 +198,13 @@ func TestALimitsOrSecretsLooseningIsStillItsOwnOpBehindBoxProfile(t *testing.T) 
 		{OpRaiseLimits, layer(SourceUser, "no memory_high", ProfileSet{Limits: ProfileItems{Allow: []string{itemLimMemoryHigh}}}, ProfileSet{})},
 	} {
 		err := h.UpdateProfile(ctx, b.ID(), ProfileUpdate{Layers: []ProfileLayer{c.l}})
-		if a := log.of(c.op); !errors.Is(err, ErrDenied) || len(a) != 1 || !a[0].Sideways {
-			t.Errorf("%s: %v (asks %+v)", c.op, err, a)
+		a := log.of(c.op)
+		if !errors.Is(err, ErrDenied) || len(a) != 1 || !a[0].Sideways || a[0].Profile == nil {
+			t.Fatalf("%s: %v (asks %+v)", c.op, err, a)
+		}
+		// The op is asked with the update's direction too.
+		if dim := map[string]string{OpSecretsLoosen: DimSecrets, OpRaiseLimits: DimLimits}[c.op]; a[0].TargetLabels[profileLabelPrefix+dim] != dirLoosen {
+			t.Errorf("%s asked without its direction: %v", c.op, a[0].TargetLabels)
 		}
 	}
 	if info, _ := b.Info(t.Context()); len(info.Spec.Profile.Layers) != 0 {

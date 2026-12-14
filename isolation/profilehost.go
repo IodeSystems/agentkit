@@ -32,9 +32,11 @@ package isolation
 // dimension's direction (profiledirection.go), tightening needs the box,
 // loosening a dimension is its owner op (OpSyscallsLoosen, OpRaiseLimits,
 // OpSecretsLoosen), and a dimension fixed at Acquire is refused. A grant
-// that expires on a live box is dropped at the box's next exec: its
-// syscall loosening is undone (a tightening update) before that exec
-// starts, and every other check re-resolves at its own time.
+// that expires on a live box is dropped at its Expires when it came
+// through UpdateProfile (a timer: grantExpired), and in any case at the
+// box's next exec: its syscall loosening is undone (a tightening update)
+// before that exec starts, and every other check re-resolves at its own
+// time.
 
 import (
 	"archive/tar"
@@ -46,6 +48,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 // ProfileUnmetError is a profile this host cannot meet: Dimension names
@@ -443,6 +446,11 @@ func (b *localBox) expireSyscallGrants(ctx context.Context, pa *profileApplied) 
 	// meanwhile is a delta from the wrong policy.
 	b.sysMu.Lock()
 	defer b.sysMu.Unlock()
+	return b.expireSyscallGrantsLocked(ctx, pa)
+}
+
+// expireSyscallGrantsLocked is expireSyscallGrants with b.sysMu held.
+func (b *localBox) expireSyscallGrantsLocked(ctx context.Context, pa *profileApplied) error {
 	hs := b.sys.Load()
 	if hs == nil {
 		return nil
@@ -721,16 +729,24 @@ var fixedDims = []string{DimKinds, DimNetwork, DimFilesystem, DimCaches, DimAcce
 // the caller is asked "box.profile" with each dimension's direction in
 // TargetLabels (profile.<dim> = tighten | loosen | same, profile.<dim>.<item>
 // per changed item), AFTER the new resolution is known, so a host Policy
-// can allow it to a session only when nothing loosens. Then, whoever
-// allowed that: a change to a dimension fixed at Acquire is refused,
-// naming it; a loosening of syscalls is OpSyscallsLoosen (through
-// UpdateSyscalls, which applies it to the box's filter and measures it),
-// of limits OpRaiseLimits, of secrets OpSecretsLoosen: the host owner's
-// own call passes, anyone else is Sideways to the Authorizer (a trust
-// grant answers there). A caller sideways to the box is asked box.sideways
-// first, before anything is resolved, as before. The box's record
+// can allow it to a session only when nothing loosens. A caller sideways
+// to the box is asked box.sideways first, before anything is resolved, as
+// before. Then, whoever allowed that: a change to a dimension fixed at
+// Acquire is refused, naming it; a loosening of syscalls is
+// OpSyscallsLoosen (applied to the box's filter through the syscall update
+// path, which measures it; asked from the profile's change too, so a call
+// the filter already allows is asked), of limits OpRaiseLimits, of secrets
+// OpSecretsLoosen: the host owner's own call passes, anyone else is
+// Sideways to the Authorizer (a trust grant answers there), each op asked
+// with the update (Access.Profile) and the direction labels. An Allow may
+// answer with other layers (Decision.Layers: a narrowed approval, a grant
+// layer): they are judged again and taken in place of the asked ones only
+// when they loosen nothing the asked update did not and every grant among
+// them is honoured. A tightening needs the box. The box's record
 // (Spec.Profile, BoxInfo) is the new layers; a "box.profile" event carries
-// its stamp and the direction labels.
+// its stamp and the direction labels. A grant layer among them arms its
+// expiry (grantExpired): at its Expires the box's filter is tightened
+// again then and there, not at its next exec.
 func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpdate) error {
 	b := h.box(box)
 	if b == nil {
@@ -772,7 +788,9 @@ func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpda
 	// of the profile to the store of the new one: two profile updates, or
 	// one and a syscall update, that read the same state would each store
 	// theirs on it and drop the other's; and a handover (which holds it)
-	// carries the box's filter and its profile as one state.
+	// carries the box's filter and its profile as one state. An approver's
+	// Pending waits under it too: a second update of the same box waits
+	// for the first's answer, never judges against a state about to change.
 	b.sysMu.Lock()
 	defer b.sysMu.Unlock()
 	old, err := b.profileOf(ctx)
@@ -782,99 +800,252 @@ func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpda
 	if old == nil {
 		return fail(fmt.Errorf("isolation: box %s has no profile: a profile is chosen at Acquire", box))
 	}
+	j, err := h.judgeProfileUpdate(ctx, b, old, u.Layers)
+	if err != nil {
+		return fail(err)
+	}
+	labels := j.changes.labels(boxLabels)
+	if err := gate(labels); err != nil {
+		return err
+	}
+	if j.bad != nil {
+		return j.bad
+	}
+	applied := u.Layers
+	if !who.Owner {
+		for _, op := range j.ops {
+			asked := u
+			dec, err := authorizeDecision(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: op,
+				Box: b.id, Target: b.id, Owner: b.owner, Sideways: true, TargetLabels: labels, TargetProvided: b.provided(), Profile: &asked})
+			if err != nil {
+				return err
+			}
+			if dec.Layers == nil {
+				continue
+			}
+			// The approver's answer to the whole update: judged again, and
+			// taken only if it is no wider than the ask.
+			nj, err := h.judgeProfileUpdate(ctx, b, old, dec.Layers)
+			if err == nil {
+				err = nj.bad
+			}
+			if err != nil {
+				return fmt.Errorf("isolation: box %s: the approver's answer to %s: %w", box, op, err)
+			}
+			if err := approvedWithin(j.nw, nj.nw, dec.Layers); err != nil {
+				return fmt.Errorf("isolation: box %s: the approver's answer to %s: %w: %w", box, op, err, ErrDenied)
+			}
+			j, applied = nj, dec.Layers
+			labels = j.changes.labels(boxLabels)
+			break
+		}
+	}
+	if len(j.delta) > 0 {
+		// The syscall path measures the new filter and undoes it on a
+		// failure; its op (OpSyscallsLoosen) was asked above, with the
+		// update, so it is not asked again there.
+		if err := h.updateSyscallsLocked(withProfileAuthorized(ctx), b, SyscallUpdate{Layers: j.delta}); err != nil {
+			return err
+		}
+	}
+	op := "box.profile"
+	if len(j.ops) > 0 {
+		op = j.ops[len(j.ops)-1]
+	}
+	b.mu.Lock()
+	b.spec.Profile = j.nw.spec.Profile
+	b.spec.Syscalls = j.nw.spec.Syscalls
+	b.mu.Unlock()
+	for _, l := range applied {
+		if l.Source == SourceGrant && l.Grant != nil {
+			b.armGrantExpiry(l.Grant.Expires)
+		}
+	}
+	st := j.nw.st.stamp
+	h.event(Event{Kind: "box.profile", Access: &Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: op, Box: b.id, Target: j.nw.resolved.Effective,
+		TargetLabels: labels}, Profile: &st})
+	return nil
+}
+
+// profileJudged is a profile update judged on a box: the profile it
+// makes, its direction per dimension, the filter delta it needs, the
+// owner ops it loosens (in the order they are asked: limits, secrets,
+// syscalls), and why it is refused (bad: a fixed dimension changed, or a
+// Spec field it no longer allows), decided after the direction is asked.
+type profileJudged struct {
+	nw      *profileApplied
+	changes profileDelta
+	delta   []SyscallLayer
+	ops     []string
+	bad     error
+}
+
+// judgeProfileUpdate is layers appended to b's profile, judged against old
+// (b's profile now), with b.sysMu held. Its error is a resolution that
+// fails (the direction is not known); a refusal once it is known is bad.
+func (h *LocalHost) judgeProfileUpdate(ctx context.Context, b *localBox, old *profileApplied, layers []ProfileLayer) (profileJudged, error) {
 	b.mu.Lock()
 	next := b.spec
 	np := *b.spec.Profile
-	np.Layers = append(slices.Clone(np.Layers), u.Layers...)
+	np.Layers = append(slices.Clone(np.Layers), layers...)
 	next.Profile = &np
 	b.mu.Unlock()
 	nw, err := applyProfile(next, h.profileOptions(ctx, next, b.id))
 	if err != nil {
-		return fail(err)
+		return profileJudged{}, err
 	}
 	if nw.st.stamp != old.st.stamp {
 		// Layers only: the profile's name and revision are the Acquire's.
-		return fail(fmt.Errorf("isolation: box %s: an update changes layers only, never the profile (%s, not %s)", box, old.st.stamp, nw.st.stamp))
+		return profileJudged{}, fmt.Errorf("isolation: box %s: an update changes layers only, never the profile (%s, not %s)", b.id, old.st.stamp, nw.st.stamp)
 	}
-	delta := profileChanges(old, nw)
-	labels := delta.labels(boxLabels)
-	if err := gate(labels); err != nil {
-		return err
-	}
+	j := profileJudged{nw: nw, changes: profileChanges(old, nw)}
 	for _, dim := range fixedDims {
 		for _, it := range profileItems[dim] {
-			if delta[dim][it] != "" {
-				return fmt.Errorf("isolation: box %s: the update changes %s %s, and a running box's %s is fixed at Acquire: acquire a new box: %w", box, dim, it, dim, ErrNotImplemented)
+			if j.bad == nil && j.changes[dim][it] != "" {
+				j.bad = fmt.Errorf("isolation: box %s: the update changes %s %s, and a running box's %s is fixed at Acquire: acquire a new box: %w", b.id, dim, it, dim, ErrNotImplemented)
 			}
 		}
 	}
-	if len(nw.refused) > 0 {
-		return &ProfileRefusedError{Profile: nw.st.stamp, Records: nw.st.finish(nw.refused)}
+	if j.bad == nil && len(nw.refused) > 0 {
+		j.bad = &ProfileRefusedError{Profile: nw.st.stamp, Records: nw.st.finish(nw.refused)}
 	}
-	ask := func(op string) error {
-		if who.Owner {
-			return nil
-		}
-		return authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: op,
-			Box: b.id, Target: b.id, Owner: b.owner, Sideways: true, TargetLabels: labels, TargetProvided: b.provided()})
-	}
-	op := "box.profile"
 	for _, dim := range []string{DimLimits, DimSecrets} {
-		if !delta.loosens(dim) {
-			continue
-		}
-		op = liveOps[dim]
-		if err := ask(liveOps[dim]); err != nil {
-			return err
+		if j.changes.loosens(dim) {
+			j.ops = append(j.ops, liveOps[dim])
 		}
 	}
-	// The syscalls loosening is asked by UpdateSyscalls when the box's
-	// filter changes with it; when it does not (no live filter, or one
-	// that already allows it), here, before anything changes: the record
-	// is what a successor and every later resolution start from.
-	var su SyscallUpdate
-	sysLoosens := false
+	// The syscalls loosening is the profile's change OR the filter's: one
+	// the box's filter already allows is still asked (the record is what a
+	// successor and every later resolution start from), and so is a filter
+	// change that loosens what the profile did not (the update reconciles
+	// the filter to the profile by name).
+	sysLoosens := j.changes.loosens(DimSyscalls)
 	if hs := b.sys.Load(); hs != nil {
 		hs.mu.Lock()
 		cur := hs.policy
 		hs.mu.Unlock()
 		want, err := runsSyscalls(nw)
 		if err != nil {
-			return err
+			return profileJudged{}, err
 		}
-		if su.Layers, err = syscallDelta(cur, want, false); err != nil {
-			return err
+		if j.delta, err = syscallDelta(cur, want, false); err != nil {
+			return profileJudged{}, err
 		}
-		if len(su.Layers) > 0 {
-			if _, sysLoosens, err = su.apply(&cur); err != nil {
-				return err
+		if len(j.delta) > 0 {
+			_, loosens, err := SyscallUpdate{Layers: j.delta}.apply(&cur)
+			if err != nil {
+				return profileJudged{}, err
+			}
+			sysLoosens = sysLoosens || loosens
+		}
+	}
+	if sysLoosens {
+		j.ops = append(j.ops, OpSyscallsLoosen)
+	}
+	return j, nil
+}
+
+// approvedWithin refuses an approver's answer (got, from the layers
+// answer) that is wider than the update it answers (asked): an item of a
+// dimension it loosens past asked (itemDirection), a system call or an
+// argument rule its filter allows where asked's denies (syscallChanges:
+// a rule override counts, not only a call by name), or a grant layer
+// among answer that the host does not honour (its loosening would be
+// silently ignored, and the approval would be applied as something it is
+// not).
+func approvedWithin(asked, got *profileApplied, answer []ProfileLayer) error {
+	for _, dim := range ProfileDimensions {
+		if dim == DimSyscalls {
+			continue
+		}
+		for _, it := range profileItems[dim] {
+			if itemDirection(dim, it, asked.st.items[dim][it].Verdict, got.st.items[dim][it].Verdict) == dirLoosen {
+				return fmt.Errorf("it allows %s %s, which the update did not ask", dim, it)
 			}
 		}
 	}
-	if delta.loosens(DimSyscalls) && !sysLoosens {
-		if err := ask(OpSyscallsLoosen); err != nil {
-			return err
+	wa, err := runsSyscalls(asked)
+	if err != nil {
+		return err
+	}
+	wg, err := runsSyscalls(got)
+	if err != nil {
+		return err
+	}
+	var wider []string
+	for n, dir := range syscallChanges(wa, wg) {
+		if dir == dirLoosen {
+			wider = append(wider, n)
 		}
 	}
-	if len(su.Layers) > 0 {
-		// UpdateSyscalls decides the op (OpSyscallsLoosen for a
-		// loosening), measures the new filter, and undoes it on a
-		// failure.
-		if err := h.updateSyscallsLocked(ctx, b, su); err != nil {
-			return err
+	if len(wider) > 0 {
+		slices.Sort(wider)
+		return fmt.Errorf("it allows the system call %s, which the update did not ask (by name or by an argument rule on it)", wider[0])
+	}
+	for _, l := range answer {
+		if l.Source != SourceGrant {
+			continue
+		}
+		hash := l.Hash()
+		for _, r := range got.st.layers {
+			if r.l.Source == SourceGrant && r.l.Hash() == hash && r.invalid != "" {
+				return fmt.Errorf("its grant layer is not honoured here: %s", r.invalid)
+			}
 		}
 	}
-	if sysLoosens || delta.loosens(DimSyscalls) {
-		op = OpSyscallsLoosen
-	}
-	b.mu.Lock()
-	b.spec.Profile = nw.spec.Profile
-	b.spec.Syscalls = nw.spec.Syscalls
-	b.mu.Unlock()
-	st := nw.st.stamp
-	h.event(Event{Kind: "box.profile", Access: &Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: op, Box: b.id, Target: nw.resolved.Effective,
-		TargetLabels: labels}, Profile: &st})
 	return nil
+}
+
+// grantExpirySlack is how long after a grant's Expires its timer fires:
+// the profile judges a grant expired once now is not before Expires, and
+// a timer that fired a hair early would find it still valid.
+const grantExpirySlack = 10 * time.Millisecond
+
+// armGrantExpiry runs grantExpired at at (the host's clock).
+func (b *localBox) armGrantExpiry(at time.Time) {
+	d := at.Sub(b.h.clk.Now()) + grantExpirySlack
+	if d < 0 {
+		d = 0
+	}
+	b.h.clk.AfterFunc(d, func() { b.grantExpired(at) })
+}
+
+// grantExpired is a grant's expiry on a live box, at its time rather than
+// at the box's next exec: under the box's syscall lock (the one every
+// update and a handover hold), the profile is resolved NOW and every call
+// the box's filter allows that it denies is denied again, as the box's
+// owner, exactly as an exec's expireSyscallGrants does. Reading the
+// profile inside the lock is what makes it race-safe: an update that
+// lands a new grant either finished before (and is in what is read) or
+// waits for this. A released box is left alone (its timer is not
+// stopped: it finds the box gone). The other live dimensions need no
+// action: secrets are checked at each exec and limits at each SetLimits
+// against the profile as it is then. A "box.grant-expired" event says
+// what was undone (Denied: why it could not be).
+func (b *localBox) grantExpired(at time.Time) {
+	h := b.h
+	if h.box(b.id) != b {
+		return
+	}
+	if h.clk.Now().Before(at) {
+		b.armGrantExpiry(at) // the wall clock is behind the timer's
+		return
+	}
+	ctx := context.Background()
+	b.sysMu.Lock()
+	defer b.sysMu.Unlock()
+	if h.box(b.id) != b {
+		return
+	}
+	pa, err := b.profileOf(ctx)
+	if err != nil || pa == nil {
+		return
+	}
+	ev := Event{Kind: "box.grant-expired", Access: &Access{Who: Identity{ID: b.owner, Owner: true}, Op: "box.profile", Box: b.id, Target: pa.resolved.Effective}, Profile: &pa.st.stamp}
+	if err := b.expireSyscallGrantsLocked(ctx, pa); err != nil {
+		ev.Denied = err.Error()
+	}
+	h.event(ev)
 }
 
 // profileHost is a Host that updates a live box's profile.

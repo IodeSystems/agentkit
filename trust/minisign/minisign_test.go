@@ -421,3 +421,37 @@ func TestAMalformedPublicKeyIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// A key ID is printed fixed-width: minisign writes "%016" PRIX64, so a key
+// whose ID has a zero high byte is "00E711E9FA149B8C" in its key file, its
+// signatures and every user's pin. Printing it without the leading zeros
+// ("E711E9FA149B8C") made Check/Public answer a string nothing else shows,
+// and Signed refused the product's own key as rotated. The fixture is a
+// key the reference tool generated (minisign 0.12, -W) and a file it
+// signed.
+func TestAKeyIDWithAZeroHighByteKeepsItsLeadingZerosAsTheReferenceToolPrintsIt(t *testing.T) {
+	pubFile := read(t, "zeroid.pub")
+	pub, err := ParsePublicKeyFile(pubFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "00E711E9FA149B8C"
+	if got := pub.ID.String(); got != want {
+		t.Fatalf("key ID printed %q, want %q (the reference tool's)", got, want)
+	}
+	if !strings.HasSuffix(strings.SplitN(string(pubFile), "\n", 2)[0], " "+want) {
+		t.Fatalf("the fixture's own comment does not name %s: %q", want, pubFile)
+	}
+	sig, err := Verify(pub, read(t, "zeroid.txt"), read(t, "zeroid.minisig"))
+	if err != nil {
+		t.Fatalf("the reference tool's signature by that key: %v", err)
+	}
+	if sig.KeyID.String() != want {
+		t.Fatalf("the signature's key ID printed %q, want %q", sig.KeyID.String(), want)
+	}
+	for _, id := range []KeyID{{}, {1}, {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}} {
+		if s := id.String(); len(s) != 16 {
+			t.Errorf("key ID %x printed %q: not 16 digits", id[:], s)
+		}
+	}
+}

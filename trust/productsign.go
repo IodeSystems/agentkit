@@ -28,18 +28,32 @@ package trust
 //     and every lifetime here, and there is no narrowing (a signature is
 //     over these bytes or not), so each one reaches a person, as an
 //     enrollment does.
-//   - Approval signs: the signer runs in Decide (outside the Store's
-//     lock, like a run grant's signature), and the signature is kept on
-//     the request until its asker claims it, once, within ClaimWindow.
-//     A signer that fails leaves the request pending, so the person can
-//     try again or deny it.
+//   - Approval signs, on one of two paths, chosen per product by the
+//     signer (ProductSigners.SignProduct):
+//     A whole key signs in Decide (outside the Store's lock, like a run
+//     grant's signature).
+//     An EXTERNAL signer (a split key: FROST, whose second share is the
+//     person's device, so the device's rounds ARE the approval) answers
+//     SignProduct with ErrSignExternal; the embedder runs its own
+//     ceremony, in as many HTTP calls as it takes, and hands the finished
+//     signature file to Signed, which verifies it (stdlib Ed25519 over
+//     the ask's prehash: no BLAKE2b needed) and records the approval.
+//     Either way the signature is kept on the request until its asker
+//     claims it, once, within ClaimWindow, and a signer or a signature
+//     that fails leaves the request pending, so the person can try again
+//     or deny it (Decide).
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/iodesystems/agentkit/trust/internal/minisig"
 )
 
 // SignAsk asks for a product signature over an artifact named by its hash.
@@ -107,10 +121,35 @@ type ProductSigners interface {
 	Check(ctx context.Context, s SignSpec) (keyID string, err error)
 	// SignProduct signs prehash (s.Prehash decoded, 64 bytes) with s's
 	// product key and the trusted comment s.Comment, and returns the
-	// signature file. It runs when a person approves, and may itself wait
-	// on that person (a split key's second round).
+	// signature file. It runs when a person approves (Decide), after
+	// Check, and may itself wait on that person.
+	//
+	// A product whose signature the EMBEDDER makes, in a ceremony of its
+	// own (a split key whose rounds run on the person's device), answers
+	// ErrSignExternal, and nothing else: Decide then refuses the approval
+	// (the request stays pending), naming Signed, which is that product's
+	// approval. It is the signer's answer per product, so one signer may
+	// hold both kinds.
 	SignProduct(ctx context.Context, s SignSpec, prehash []byte) ([]byte, error)
+	// Public is s's product key as Signed verifies with it: its key ID,
+	// in minisign's form (the little-endian 64-bit ID in upper-case hex,
+	// always 16 digits, leading zeros kept, as `minisign` prints it and as
+	// Check returns it),
+	// and its 32-byte Ed25519 public key. Signed needs it; a signer whose
+	// products all sign in Decide may answer an error.
+	Public(ctx context.Context, s SignSpec) (keyID string, pub []byte, err error)
 }
+
+// ErrSignExternal is SignProduct's answer for a product whose signature
+// the embedder's own ceremony makes (Authority.Signed); Decide's refusal
+// of an approval of one wraps it.
+var ErrSignExternal = errors.New("trust: this product is signed by the embedder's ceremony: approve it with Authority.Signed")
+
+// ErrBadSignature is Signed's refusal of a signature file: malformed, or
+// not a prehashed minisign signature by the product's key of the ask's
+// prehash with the ask's trusted comment. The request stays pending, so
+// the ceremony can run again.
+var ErrBadSignature = errors.New("trust: the signature does not verify")
 
 // Limits on a sign ask.
 const (
@@ -210,12 +249,8 @@ func (a *Authority) signProduct(ctx context.Context, pre Request) ([]byte, error
 		return nil, fmt.Errorf("%w: this trust signs no products", ErrForbidden)
 	}
 	s := *pre.Sign
-	kid, err := a.h.Signers.Check(ctx, s)
-	if err != nil {
-		return nil, fmt.Errorf("product %s: %w", s.Product, err)
-	}
-	if kid != s.KeyID {
-		return nil, fmt.Errorf("%w: product %s's key is %s now, but the request was shown with key %s: ask again", ErrConflict, s.Product, kid, s.KeyID)
+	if err := a.checkKey(ctx, s); err != nil {
+		return nil, err
 	}
 	pre64, err := hex.DecodeString(s.Prehash)
 	if err != nil || len(pre64) != 64 {
@@ -229,4 +264,98 @@ func (a *Authority) signProduct(ctx context.Context, pre Request) ([]byte, error
 		return nil, fmt.Errorf("trust: the signer returned %d bytes: 1..%d", len(sig), MaxSignature)
 	}
 	return sig, nil
+}
+
+// Signed records an approval of sign request id whose signature the
+// embedder made itself (ErrSignExternal: a split key's ceremony), and
+// hands in sig, the finished signature file (minisign's .minisig text).
+// d is the approval: its Verdict must be Approve (a Deny or Resubmit is
+// Decide's), and everything else is Decide's (By and Reason checked the
+// same way, Fresh if the policy needs it, decide-once, within the
+// deadline, through the same compare-and-swap Store.Update).
+//
+// Before anything is recorded, sig is verified, with the standard
+// library only, against the product's public key (ProductSigners.Public,
+// whose key ID, and Check's, must still be the one shown at the ask: a
+// key rotated since is ErrConflict): exactly the four-line file with
+// nothing after it, a PREHASHED ("ED") signature (a legacy one signs the
+// whole file, which the ask never named), by that key ID, whose Ed25519
+// signature is over the ask's 64-byte prehash, whose global signature is
+// over signature | trusted comment, and whose trusted comment is the
+// ask's, byte for byte. A file that fails any of these is ErrBadSignature
+// and the request stays pending. The file is kept as given.
+//
+// Signed works for any product with a Public key, external or not.
+func (a *Authority) Signed(ctx context.Context, id string, d Decision, sig []byte) error {
+	if d.Verdict != Approve {
+		return fmt.Errorf("%w: Signed records an approval: a %q is Decide's", ErrInvalid, d.Verdict)
+	}
+	if len(sig) == 0 {
+		return fmt.Errorf("%w: no signature file", ErrBadSignature)
+	}
+	return a.decideWith(ctx, id, d, "decided", bytes.Clone(sig))
+}
+
+// verifySigned is Signed's check of sig against pre's ask, run in decide
+// before the Store's Update (outside its lock, as signProduct is).
+func (a *Authority) verifySigned(ctx context.Context, pre Request, sig []byte) error {
+	if a.h.Signers == nil {
+		return fmt.Errorf("%w: this trust signs no products", ErrForbidden)
+	}
+	s := *pre.Sign
+	if err := a.checkKey(ctx, s); err != nil {
+		return err
+	}
+	kid, pub, err := a.h.Signers.Public(ctx, s)
+	if err != nil {
+		return fmt.Errorf("product %s: its public key: %w", s.Product, err)
+	}
+	if kid != s.KeyID {
+		return rotated(s, kid)
+	}
+	if len(pub) != ed25519.PublicKeySize {
+		return fmt.Errorf("trust: product %s: a public key of %d bytes, not %d", s.Product, len(pub), ed25519.PublicKeySize)
+	}
+	pre64, err := hex.DecodeString(s.Prehash)
+	if err != nil || len(pre64) != 64 {
+		return fmt.Errorf("%w: prehash", ErrInvalid)
+	}
+	if len(sig) > MaxSignature {
+		return fmt.Errorf("%w: %d bytes: at most %d", ErrBadSignature, len(sig), MaxSignature)
+	}
+	m, err := minisig.Parse(sig)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrBadSignature, err)
+	}
+	switch {
+	case m.Alg != minisig.AlgPrehashed:
+		return fmt.Errorf("%w: a legacy (%q) signature signs the whole file, not the ask's prehash", ErrBadSignature, m.Alg)
+	case minisig.KeyIDString(m.KeyID) != s.KeyID:
+		return fmt.Errorf("%w: signed by key ID %s, not product %s's %s", ErrBadSignature, minisig.KeyIDString(m.KeyID), s.Product, s.KeyID)
+	case !ed25519.Verify(pub, pre64, m.Signature[:]):
+		return fmt.Errorf("%w: the signature is not product %s's over prehash %s...", ErrBadSignature, s.Product, s.Prehash[:16])
+	case !ed25519.Verify(pub, minisig.GlobalMessage(m.Signature, m.Trusted), m.Global[:]):
+		return fmt.Errorf("%w: the trusted comment's (global) signature", ErrBadSignature)
+	case m.Trusted != s.Comment:
+		return fmt.Errorf("%w: the trusted comment is %q, but %q was asked", ErrBadSignature, m.Trusted, s.Comment)
+	}
+	return nil
+}
+
+// checkKey is the approval's key check, on either path: the product's
+// rules still allow the ask (Check), and its key is the one the person
+// was shown.
+func (a *Authority) checkKey(ctx context.Context, s SignSpec) error {
+	kid, err := a.h.Signers.Check(ctx, s)
+	if err != nil {
+		return fmt.Errorf("product %s: %w", s.Product, err)
+	}
+	if kid != s.KeyID {
+		return rotated(s, kid)
+	}
+	return nil
+}
+
+func rotated(s SignSpec, kid string) error {
+	return fmt.Errorf("%w: product %s's key is %s now, but the request was shown with key %s: ask again", ErrConflict, s.Product, kid, s.KeyID)
 }

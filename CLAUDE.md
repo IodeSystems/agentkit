@@ -59,15 +59,26 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  (vault + passphrase/TOTP unlock, a SO_PEERCRED-gated unix socket),
                  Dial over securelink. Run grants and permits signed by Ed25519
                  (trust-vectors.json from iodesystems/trust's code), Resolver for
-                 isolation's trust:// refs. stdlib + securelink only.
+                 isolation's trust:// refs. stdlib + securelink only. Product signing:
+                 SignProduct in Decide (whole key), or Authority.Signed (an embedder's
+                 ceremony's .minisig, verified by stdlib Ed25519 over the ask's prehash;
+                 SignProduct answers ErrSignExternal; wire `sign.signed`, owner only).
+trust/internal/minisig/  the ONE strict .minisig/key-line parser (stdlib), used by trust
+                 (Signed) and by trust/minisign across the module line (internal is by path).
 trust/minisign/  NESTED MODULE (own go.mod; the one place x/crypto is allowed: blake2b +
                  scrypt, Carl 2026-12-13): minisign key/signature files compatible with the
-                 reference tool (testdata made by minisign 0.12, committed), strict Verify,
+                 reference tool (testdata made by minisign 0.12, committed), strict Verify
+                 (parsing is trust/internal/minisig's),
                  Products (a trust.ProductSigners: Hooks.Signers / Agent.Signers), and
                  cmd/trust-sign. Requires the root via `replace => ../..`; the root never
                  imports it. Test it from its own directory.
 secretmask/      THIN placeholder of the output masker (New/Extend/String/Stream);
                  the real package replaces it whole.
+isolation/trustisolation/  the glue of isolation and trust (imports both; neither imports it):
+                 New(trust.Trust, Options) + Apply(*LocalHostConfig) wires trust:// secrets per box,
+                 profile grants (owner-loosen ops → Trust.Grant via Pending; signed grant layers
+                 checked by VerifyGrant; expiry tightens at the time) and opt-in host lifts
+                 (HostPolicy.Remedy: static-table root rows by key, singleflight, 3/hour). Design §21.
 cmd/trust/       the trust program: `trust exec` (iodesystems/trust's exec.go ported
                  line by line, over the link), the requester CLI (cli.go's flags and
                  exit codes 0-6, stdlib flag), the agent's commands.
@@ -424,7 +435,7 @@ plan/     living plan. plan.md = current state + active work + decisions;
   on `Requester.ID` (host = securelink.KeyID, token = "token:"+id), never a name.
   Enrollment: the key is the LINK's, never a body field; Standing never answers it;
   approval re-checks names, aliases and the replaced key. Trust's signing key signs
-  only under `DomainGrant`/`DomainPermit` (DomainSigner), checked before each
+  only under `DomainGrant`/`DomainPermit`/`DomainProfile` (DomainSigner), checked before each
   signature (`checkKey`). `Decision.Fresh` is the embedder's word (the agent: a TOTP
   code); TOTP gates the running agent, never the vault file (the KDF does).
 - **`AGENTKIT_WIRE_DUMP=<dir>` captures raw wire bytes** (wiredump.go), read per

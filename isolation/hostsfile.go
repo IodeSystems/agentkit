@@ -92,9 +92,14 @@ func boxHosts(host []byte, names []string) []byte {
 
 // writeBoxHosts writes the box's hosts file at path from the host's
 // /etc/hosts (empty when it has none) for hostname.
-func writeBoxHosts(path, hostname string) error {
+func writeBoxHosts(path, hostname string, broker bool) error {
 	host, _ := os.ReadFile("/etc/hosts")
-	return os.WriteFile(path, boxHosts(host, selfNames(hostname)), 0o600)
+	b := boxHosts(host, selfNames(hostname))
+	if broker {
+		// The egress broker listens on the box's own 127.0.0.1 (broker.go).
+		b = append(b, "127.0.0.1\t"+BrokerHostname+"\n"...)
+	}
+	return os.WriteFile(path, b, 0o600)
 }
 
 // dockerSelfHosts is the --add-host flags naming a docker box's hostname

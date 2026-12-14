@@ -668,6 +668,12 @@ const MaxDecidedBy = 200
 var errStale = errors.New("trust: the request changed meanwhile")
 
 func (a *Authority) decide(ctx context.Context, id string, d Decision, action string) error {
+	return a.decideWith(ctx, id, d, action, nil)
+}
+
+// decideWith is decide; signed, when not nil, is the signature file an
+// embedder's ceremony made (Signed): verified here instead of signing.
+func (a *Authority) decideWith(ctx context.Context, id string, d Decision, action string, signed []byte) error {
 	switch d.Verdict {
 	case Approve, Deny:
 	case Resubmit:
@@ -708,6 +714,9 @@ func (a *Authority) decide(ctx context.Context, id string, d Decision, action st
 		now := a.now()
 		var g *RunGrant
 		var canon, sig, productSig []byte
+		if signed != nil && pre.Kind != KindSign {
+			return fmt.Errorf("%w: %s is a %s request: Signed approves a sign request", ErrInvalid, id, pre.Kind)
+		}
 		if pre.State == StatePending {
 			if err := checkNarrowing(pre.asked(), d.Narrowed); err != nil {
 				return err
@@ -726,8 +735,14 @@ func (a *Authority) decide(ctx context.Context, id string, d Decision, action st
 					}
 				case KindSign:
 					// The approval signs: the signer runs here, outside the
-					// Store's lock (it may wait on the person: a split key).
-					if productSig, err = a.signProduct(ctx, pre); err != nil {
+					// Store's lock. Or the embedder's ceremony signed
+					// already (Signed): its file is verified here instead.
+					if signed != nil {
+						if err := a.verifySigned(ctx, pre, signed); err != nil {
+							return fmt.Errorf("trust: %s's signature for %s: %w", id, pre.Sign.Product, err)
+						}
+						productSig = signed
+					} else if productSig, err = a.signProduct(ctx, pre); err != nil {
 						return fmt.Errorf("trust: signing %s: %w", pre.Sign.Product, err)
 					}
 				case KindEnroll, KindReplace:
@@ -997,7 +1012,19 @@ func (a *Authority) AskGrant(ctx context.Context, who Requester, q GrantAsk, req
 			changes = append(changes, c)
 		}
 	}
-	return Grant{Request: r.ID, Changes: changes, Expires: r.Decided.Add(exp)}, Pending{}, nil
+	// Signed at the claim, as a permit is: the box, who it is for, what
+	// was approved and the window, under DomainProfile.
+	b := ProfileGrantBody{V: 1, Kind: "profile", ID: r.ID, Box: r.Ctx.Box, For: r.Ctx.For, Changes: changes,
+		NotBefore: r.Decided.UTC().Format(time.RFC3339), NotAfter: r.Decided.Add(exp).UTC().Format(time.RFC3339)}
+	if err := checkKey("a profile grant", a.h.SigningPub, a.h.Keys.Signer()); err != nil {
+		return Grant{}, Pending{}, err
+	}
+	signed, err := SignProfileGrant(a.h.Keys.Signer(), b)
+	if err != nil {
+		return Grant{}, Pending{}, fmt.Errorf("trust: signing the profile grant: %w", err)
+	}
+	expires, _ := time.Parse(time.RFC3339, b.NotAfter)
+	return Grant{Request: r.ID, Changes: changes, Expires: expires, Signed: signed}, Pending{}, nil
 }
 
 // ── runs ──

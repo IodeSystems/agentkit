@@ -42,7 +42,7 @@ func TestAPreferMissRunsWithAHintNamingTheFix(t *testing.T) {
 	}
 	h := r.Hints[0]
 	s := strings.Join(append(append(slices.Clone(h.Install), h.Notes...), joinG(h.Adds)), "\n")
-	for _, want := range []string{"fs.hide-host-data", "apt install bubblewrap passt", "apparmor_restrict_unprivileged_userns"} {
+	for _, want := range []string{"fs.hide-host-data", "apt-get install -y bubblewrap passt", "apparmor_restrict_unprivileged_userns"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("hint lacks %q:\n%s", want, s)
 		}

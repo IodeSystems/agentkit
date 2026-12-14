@@ -17,7 +17,7 @@ import (
 
 var secureSpec = Spec{Kind: KindBwrap, Limits: capped, ScratchMax: 1 << 30}
 
-func applied(t *testing.T, spec Spec, name string, o ProfileOptions, layers ...ProfileLayer) *profileApplied {
+func profiled(t *testing.T, spec Spec, name string, o ProfileOptions, layers ...ProfileLayer) *profileApplied {
 	t.Helper()
 	spec.Profile = &ProfileSpec{Name: name, Layers: layers}
 	pa, err := applyProfile(spec, o)
@@ -113,7 +113,7 @@ func TestAProfileUpdateCarriesLayersOnly(t *testing.T) {
 
 func TestAnUntrustedProjectCannotOverrideAPresetDenyRuleToAllow(t *testing.T) {
 	proj := layer(SourceProject, "rootless podman", allowNewUser.asOverride(), ProfileSet{})
-	pa := applied(t, secureSpec, ProfileSecure, ProfileOptions{}, proj)
+	pa := profiled(t, secureSpec, ProfileSecure, ProfileOptions{}, proj)
 	if v, ok := ruleOn(pa.st.sysR, "clone", cloneNewUser); !ok || !v.denies() {
 		t.Fatalf("an untrusted project overrode secure's CLONE_NEWUSER deny rule: %v %v", v, ok)
 	}
@@ -122,7 +122,7 @@ func TestAnUntrustedProjectCannotOverrideAPresetDenyRuleToAllow(t *testing.T) {
 	}) {
 		t.Errorf("the ignored rule is not recorded: %+v", pa.st.records)
 	}
-	pa = applied(t, secureSpec, ProfileSecure, ProfileOptions{TrustedProjects: []string{proj.Hash()}}, proj)
+	pa = profiled(t, secureSpec, ProfileSecure, ProfileOptions{TrustedProjects: []string{proj.Hash()}}, proj)
 	if v, _ := ruleOn(pa.st.sysR, "clone", cloneNewUser); v.denies() {
 		t.Error("a trusted project's rule override did not apply")
 	}
@@ -132,7 +132,7 @@ func TestASyscallPinTakesBackAnotherLayersAllowOfAPresetDeny(t *testing.T) {
 	allowBPF := layer(SourceUser, "bpftrace", ProfileSet{Syscalls: SyscallSet{Allow: []string{"bpf"}}}, ProfileSet{})
 	pin := layer(SourceUser, "", ProfileSet{Syscalls: SyscallSet{Deny: []string{"bpf"}}}, ProfileSet{})
 	for _, order := range [][]ProfileLayer{{allowBPF, pin}, {pin, allowBPF}} {
-		pa := applied(t, Spec{Kind: KindBwrap, Limits: capped}, ProfileBalanced, ProfileOptions{}, order...)
+		pa := profiled(t, Spec{Kind: KindBwrap, Limits: capped}, ProfileBalanced, ProfileOptions{}, order...)
 		if v, _, _ := pa.st.sysR.decisionOf("bpf"); !v.denies() {
 			t.Errorf("a pin of bpf did not hold against the allow (order %v)", order[0].Reason)
 		}
@@ -141,14 +141,14 @@ func TestASyscallPinTakesBackAnotherLayersAllowOfAPresetDeny(t *testing.T) {
 		}
 	}
 	// A pin alone is a valid layer, and an exec's too.
-	applied(t, Spec{Kind: KindBwrap, Limits: capped}, ProfileBalanced, ProfileOptions{}, pin)
+	profiled(t, Spec{Kind: KindBwrap, Limits: capped}, ProfileBalanced, ProfileOptions{}, pin)
 	if _, err := resolveProfile(&ProfileSpec{Name: ProfileBalanced}, ProfileOptions{}, []ProfileLayer{layer(SourceExec, "", pin.Override, ProfileSet{})}); err != nil {
 		t.Errorf("an exec's pin: %v", err)
 	}
 	// An invalid grant's pin is not one.
 	g := layer(SourceGrant, "", pin.Override, ProfileSet{})
 	g.Grant = &ProfileGrant{ID: "g", Scope: "box:x"}
-	pa := applied(t, Spec{Kind: KindBwrap, Limits: capped}, ProfileBalanced, ProfileOptions{}, allowBPF, g)
+	pa := profiled(t, Spec{Kind: KindBwrap, Limits: capped}, ProfileBalanced, ProfileOptions{}, allowBPF, g)
 	if v, _, _ := pa.st.sysR.decisionOf("bpf"); v.denies() {
 		t.Error("an invalid grant's pin held")
 	}
@@ -206,8 +206,8 @@ func applyDelta(t *testing.T, cur SyscallPolicy, layers []SyscallLayer) (*sysRes
 }
 
 func TestTheLiveDeltaCarriesARuleWhoseVerdictChanged(t *testing.T) {
-	base := applied(t, secureSpec, ProfileSecure, ProfileOptions{})
-	loose := applied(t, secureSpec, ProfileSecure, ProfileOptions{}, layer(SourceUser, "podman", allowNewUser.asOverride(), ProfileSet{}))
+	base := profiled(t, secureSpec, ProfileSecure, ProfileOptions{})
+	loose := profiled(t, secureSpec, ProfileSecure, ProfileOptions{}, layer(SourceUser, "podman", allowNewUser.asOverride(), ProfileSet{}))
 	delta, err := syscallDelta(running(t, base), wants(t, loose), false)
 	if err != nil {
 		t.Fatal(err)
@@ -220,8 +220,8 @@ func TestTheLiveDeltaCarriesARuleWhoseVerdictChanged(t *testing.T) {
 
 func TestAnExpiredGrantsArgumentRulesAreUndone(t *testing.T) {
 	// A grant's override of a rule (secure's CLONE_NEWUSER to allow).
-	base := applied(t, secureSpec, ProfileSecure, ProfileOptions{})
-	loose := applied(t, secureSpec, ProfileSecure, ProfileOptions{}, layer(SourceUser, "podman", allowNewUser.asOverride(), ProfileSet{}))
+	base := profiled(t, secureSpec, ProfileSecure, ProfileOptions{})
+	loose := profiled(t, secureSpec, ProfileSecure, ProfileOptions{}, layer(SourceUser, "podman", allowNewUser.asOverride(), ProfileSet{}))
 	delta, err := syscallDelta(running(t, loose), wants(t, base), true)
 	if err != nil {
 		t.Fatal(err)
@@ -232,8 +232,8 @@ func TestAnExpiredGrantsArgumentRulesAreUndone(t *testing.T) {
 	}
 	// A grant's allow rule added under a denied call (bpf, balanced).
 	bspec := Spec{Kind: KindBwrap, Limits: capped}
-	plain := applied(t, bspec, ProfileBalanced, ProfileOptions{})
-	carve := applied(t, bspec, ProfileBalanced, ProfileOptions{}, layer(SourceUser, "bpf map reads", ProfileSet{},
+	plain := profiled(t, bspec, ProfileBalanced, ProfileOptions{})
+	carve := profiled(t, bspec, ProfileBalanced, ProfileOptions{}, layer(SourceUser, "bpf map reads", ProfileSet{},
 		ProfileSet{Syscalls: SyscallSet{Rules: []SyscallRule{{Name: "bpf", Arg: 0, MaskSet: 1, Action: SysAllow}}}}))
 	delta, err = syscallDelta(running(t, carve), wants(t, plain), true)
 	if err != nil {
@@ -252,8 +252,8 @@ func TestAnExpiredGrantsArgumentRulesAreUndone(t *testing.T) {
 
 func TestTheDirectionLabelsSayWhichWayEachDimensionMoves(t *testing.T) {
 	bspec := Spec{Kind: KindBwrap, Limits: capped}
-	plain := applied(t, bspec, ProfileBalanced, ProfileOptions{})
-	sec := applied(t, secureSpec, ProfileSecure, ProfileOptions{})
+	plain := profiled(t, bspec, ProfileBalanced, ProfileOptions{})
+	sec := profiled(t, secureSpec, ProfileSecure, ProfileOptions{})
 	for _, c := range []struct {
 		name  string
 		old   *profileApplied
@@ -261,22 +261,22 @@ func TestTheDirectionLabelsSayWhichWayEachDimensionMoves(t *testing.T) {
 		want  map[string]string
 		loose string
 	}{
-		{"a call denied", plain, applied(t, bspec, ProfileBalanced, ProfileOptions{},
+		{"a call denied", plain, profiled(t, bspec, ProfileBalanced, ProfileOptions{},
 			layer(SourceUser, "", ProfileSet{}, ProfileSet{Syscalls: SyscallSet{Deny: []string{"getppid"}}})),
 			map[string]string{"profile.syscalls": dirTighten, "profile.syscalls.getppid": dirTighten}, ""},
-		{"an errno changed", plain, applied(t, bspec, ProfileBalanced, ProfileOptions{},
+		{"an errno changed", plain, profiled(t, bspec, ProfileBalanced, ProfileOptions{},
 			layer(SourceUser, "", ProfileSet{Syscalls: SyscallSet{Deny: []string{"bpf"}, Errno: 13}}, ProfileSet{})),
 			map[string]string{"profile.syscalls": dirTighten, "profile.syscalls.bpf": dirTighten}, ""},
-		{"a deny rule allowed", sec, applied(t, secureSpec, ProfileSecure, ProfileOptions{},
+		{"a deny rule allowed", sec, profiled(t, secureSpec, ProfileSecure, ProfileOptions{},
 			layer(SourceUser, "podman", allowNewUser.asOverride(), ProfileSet{})),
 			map[string]string{"profile.syscalls": dirLoosen, "profile.syscalls.clone": dirLoosen}, DimSyscalls},
-		{"an allow rule under a denied call", plain, applied(t, bspec, ProfileBalanced, ProfileOptions{},
+		{"an allow rule under a denied call", plain, profiled(t, bspec, ProfileBalanced, ProfileOptions{},
 			layer(SourceUser, "bpf map reads", ProfileSet{}, ProfileSet{Syscalls: SyscallSet{Rules: []SyscallRule{{Name: "bpf", Arg: 0, MaskSet: 1, Action: SysAllow}}}})),
 			map[string]string{"profile.syscalls": dirLoosen, "profile.syscalls.bpf": dirLoosen}, DimSyscalls},
-		{"env secrets allowed", sec, applied(t, secureSpec, ProfileSecure, ProfileOptions{},
+		{"env secrets allowed", sec, profiled(t, secureSpec, ProfileSecure, ProfileOptions{},
 			layer(SourceUser, "the CLI reads a token from env", ProfileSet{Secrets: ProfileItems{Allow: []string{itemSecretEnv}}}, ProfileSet{})),
 			map[string]string{"profile.secrets": dirLoosen, "profile.secrets.env": dirLoosen}, DimSecrets},
-		{"file secrets denied", plain, applied(t, bspec, ProfileBalanced, ProfileOptions{},
+		{"file secrets denied", plain, profiled(t, bspec, ProfileBalanced, ProfileOptions{},
 			layer(SourceUser, "", ProfileSet{}, ProfileSet{Secrets: ProfileItems{Deny: []string{itemSecretFile}}})),
 			map[string]string{"profile.secrets": dirTighten, "profile.secrets.file": dirTighten}, ""},
 	} {
@@ -315,3 +315,44 @@ func TestTheDirectionLabelsSayWhichWayEachDimensionMoves(t *testing.T) {
 
 // asOverride is s as a layer's Override part.
 func (s SyscallSet) asOverride() ProfileSet { return ProfileSet{Syscalls: s} }
+
+// An approver's Decision.Layers that override a deny rule to allow are
+// wider than an ask that did not: approvedWithin judged the filters by
+// call name only, and clone is allowed by name in both.
+func TestAnApproversAnswerAllowingADenyRuleIsWiderThanTheAsk(t *testing.T) {
+	ask := profiled(t, secureSpec, ProfileSecure, ProfileOptions{}, layer(SourceUser, "", ProfileSet{}, ProfileSet{Syscalls: SyscallSet{Deny: []string{"getppid"}}}))
+	answer := []ProfileLayer{layer(SourceUser, "podman", allowNewUser.asOverride(), ProfileSet{})}
+	got := profiled(t, secureSpec, ProfileSecure, ProfileOptions{}, answer...)
+	if err := approvedWithin(ask, got, answer); err == nil || !strings.Contains(err.Error(), "clone") {
+		t.Errorf("an answer allowing CLONE_NEWUSER the ask did not: %v", err)
+	}
+	if err := approvedWithin(got, got, answer); err != nil {
+		t.Errorf("an answer equal to the ask: %v", err)
+	}
+}
+
+// A move into a box whose filter allows an argument rule the old one
+// denied (secure's CLONE_NEWUSER overridden) is a syscalls loosening: the
+// move's judge read the delta's calls allowed by name only.
+func TestAMoveToAFilterAllowingADenyRuleIsASyscallsLoosening(t *testing.T) {
+	tight := profiled(t, secureSpec, ProfileSecure, ProfileOptions{})
+	loose := profiled(t, secureSpec, ProfileSecure, ProfileOptions{}, layer(SourceUser, "podman", allowNewUser.asOverride(), ProfileSet{}))
+	box := func(pa *profileApplied) *localBox {
+		b := &localBox{}
+		b.sys.Store(newHostSys(running(t, pa)))
+		return b
+	}
+	var h LocalHost
+	ls, _, err := h.moveLoosenings(t.Context(), box(tight), box(loose))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(ls, func(l MoveLoosening) bool {
+		return l.Dimension == DimSyscalls && l.Op == OpSyscallsLoosen && strings.Contains(l.To, "clone")
+	}) {
+		t.Errorf("the move's loosenings miss the rule: %+v", ls)
+	}
+	if ls, _, _ := h.moveLoosenings(t.Context(), box(loose), box(tight)); len(ls) != 0 {
+		t.Errorf("the tighter move: %+v", ls)
+	}
+}

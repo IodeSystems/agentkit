@@ -152,6 +152,9 @@ type LocalHostConfig struct {
 	// disk.go). The zero value keeps a 5% floor on the scratch and state
 	// dirs' file systems and budgets nothing beyond NamedMount.Cache.
 	Disk DiskPolicy
+	// Broker is the host's egress broker (broker.go, NewBroker): the
+	// routes a Spec.Broker names. nil: a Spec naming any is refused.
+	Broker *Broker
 }
 
 // DockerConfig configures the rootless docker driver (design §4,
@@ -578,9 +581,11 @@ type localBox struct {
 	lmu    sync.Mutex
 	// seen is the next event Seq the watch wants: carried by a handover.
 	seen atomic.Int64
+	// broker is the box's egress broker binding (brokerhost.go), under mu.
+	broker *boxBroker
 }
 
-func (h *LocalHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) {
+func (h *LocalHost) resolveOnce(ctx context.Context, spec Spec) (Resolution, error) {
 	if err := unbuiltSpec(spec); err != nil {
 		return Resolution{}, err
 	}
@@ -661,6 +666,7 @@ func cloneForFilter(s Spec) Spec {
 	s.Hide = slices.Clone(s.Hide)
 	s.Rules = slices.Clone(s.Rules)
 	s.HostPorts = slices.Clone(s.HostPorts)
+	s.Broker = slices.Clone(s.Broker)
 	s.Env = slices.Clone(s.Env)
 	s.Named = slices.Clone(s.Named)
 	s.MCP = slices.Clone(s.MCP)
@@ -696,8 +702,9 @@ func cloneForFilter(s Spec) Spec {
 	return s
 }
 
-// Acquire starts a box and returns its first handle.
-func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution, err error) {
+// acquireOnce is one Acquire (remedy.go: Acquire retries it once after
+// a remedy).
+func (h *LocalHost) acquireOnce(ctx context.Context, spec Spec) (_ Box, _ Resolution, err error) {
 	if err := unbuiltSpec(spec); err != nil {
 		return nil, Resolution{}, err
 	}
@@ -848,13 +855,18 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 	start := bound
 	var held *heldGrants
 	if spec.Workspace != nil {
-		g, lerr := h.acquireLeases(ctx, id, *spec.Workspace)
-		if lerr != nil {
-			return nil, Resolution{}, lerr
+		// A move hands the workspace's grants over (move.go): they are
+		// not acquired here, and a failure leaves them the old box's.
+		g, moved := movedGrantsFor(ctx, spec.Workspace.Name)
+		if !moved {
+			var lerr error
+			if g, lerr = h.acquireLeases(ctx, id, *spec.Workspace); lerr != nil {
+				return nil, Resolution{}, lerr
+			}
 		}
 		held = &g
 		defer func() { // err is Acquire's own result: every return below sets it
-			if err != nil {
+			if err != nil && !moved {
 				if rerr := h.releaseGrants(id, spec.Workspace.Name, g); rerr != nil {
 					err = errors.Join(err, rerr)
 				}
@@ -868,6 +880,9 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 		start.Mounts = append(slices.Clone(bound.Mounts), grantMounts(g)...)
 	}
 
+	if err := h.brokerStart(spec, res.Kind, &start); err != nil {
+		return nil, Resolution{}, err
+	}
 	if err := h.scratchFor(res.Kind, &start); err != nil {
 		return nil, Resolution{}, err
 	}
@@ -970,8 +985,19 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 		res.Profile = prof.resolved
 		st := prof.st.stamp
 		acq.Profile = &st
+		// A grant the Spec carries ends at its Expires, not only at the
+		// box's next exec (profilehost.go: grantExpired).
+		for _, l := range spec.Profile.Layers {
+			if l.Source == SourceGrant && l.Grant != nil {
+				b.armGrantExpiry(l.Grant.Expires)
+			}
+		}
 	}
 	h.event(acq)
+	if err := h.attachBroker(ctx, b); err != nil {
+		_, _ = h.release(context.Background(), b, ReleaseOptions{Discard: true}, "broker failed")
+		return nil, Resolution{}, err
+	}
 	// The runtime resources, in Spec order, before the box is handed out
 	// (so before its Main): all or none, the box with them.
 	if err := h.acquireSpecRuntime(ctx, b); err != nil {
@@ -1215,6 +1241,7 @@ func (h *LocalHost) release(ctx context.Context, b *localBox, opts ReleaseOption
 		if h.releaseHook != nil {
 			h.releaseHook(b.id, why, true)
 		}
+		b.closeBroker()
 		return h.runRelease(b, r, refs, opts, why)
 	}
 }

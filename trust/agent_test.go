@@ -229,6 +229,11 @@ func TestAnEnrolledHostAsksAndTheOwnerDecidesWithAFreshCode(t *testing.T) {
 	if err := hc.Call(t.Context(), MSecretList, nil, nil); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("an enrolled host called an owner method: %v", err)
 	}
+	for _, m := range []string{MAgentDecide, MSignSigned} {
+		if err := hc.Call(t.Context(), m, SignedParams{ID: v.ID, Signature: []byte("x")}, nil); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("an enrolled host called %s: %v", m, err)
+		}
+	}
 }
 
 func TestTheAgentLocksWhenIdleAndForgetsTheVault(t *testing.T) {

@@ -267,7 +267,7 @@ func (ag *Agent) hooks(v *Vault) Hooks {
 	}
 	sk := v.Signer()
 	return Hooks{
-		Keys:       vaultKeys{x: v.LinkKey(), s: DomainSigner(sk, DomainGrant, DomainPermit)},
+		Keys:       vaultKeys{x: v.LinkKey(), s: DomainSigner(sk, DomainGrant, DomainPermit, DomainProfile)},
 		Hosts:      &vaultHosts{v: v, ag: ag},
 		Store:      NewMemStore(),
 		Policy:     pol,

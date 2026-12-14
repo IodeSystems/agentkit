@@ -2356,7 +2356,13 @@ docs/isolation-profiles.md; revisions: docs/isolation-profiles-changelog.md.
   allowed it: fixed dimensions, refusals, and the per-op re-asks (OpRaiseLimits, OpSecretsLoosen, OpSyscallsLoosen,
   the last also when the box's filter already allows the call, so no filter change asks it). An update cannot change
   the profile's name or revision (ProfileUpdate is Layers only; a changed stamp is refused). The "box.profile" event
-  carries the labels. A host Policy rule "a session may tighten its own box":
+  carries the labels, and so does each per-op ask (with §21's Access.Profile); an approver's Decision.Layers are
+  judged again, their labels then the event's. With §21 the order is: resolve (judgeProfileUpdate), box.profile with
+  labels, the fixed-dimension and refusal checks, then each loosened op. `approvedWithin` and the move's loosening
+  judge (move.go) use the same `itemDirection` and `syscallChanges`, so an approver's answer or a move that allows an
+  argument rule the ask denied is wider (it was judged by call name only), and the grant-expiry timer
+  (`expireSyscallGrantsLocked`) runs the tighten-only delta that now carries rules. A host Policy rule "a session may
+  tighten its own box":
 
   ```go
   func(ctx context.Context, a isolation.Access) (isolation.Decision, error) {
@@ -2401,7 +2407,9 @@ docs/isolation-profiles.md; revisions: docs/isolation-profiles-changelog.md.
   Mutations (each failed a test, reverted): allow not the looser verdict, the gate before the resolution, the box's
   profile.* labels kept, a rule's loosening judged on the base, changed rules out of the delta, the tighten-only
   delta without rules, no pins, pins not standing, an exec pin not skipped, rules out of the direction, no syscalls
-  ask when the filter already allows, no limits/secrets re-ask, fixed dimensions unchecked.
+  ask when the filter already allows, no limits/secrets re-ask, fixed dimensions unchecked; after §21's merge, the
+  per-op asks without the labels, and the move's own item sense. TestAnApproversAnswerAllowingADenyRuleIsWiderThanTheAsk
+  and TestAMoveToAFilterAllowingADenyRuleIsASyscallsLoosening guard the approver and move paths.
   BEHAVIOR CHANGES: box.profile is asked after the resolution, with direction labels (an Authorizer that keyed on
   Target "profile" still sees it); a syscalls deny of what the preset already denies is accepted (a pin) where it was
   refused; an untrusted project's override of a preset deny rule is ignored; a profile update re-sets an existing
@@ -2422,10 +2430,203 @@ docs/isolation-profiles.md; revisions: docs/isolation-profiles-changelog.md.
   limits.cgroup required; "this host only" holds by resolving at the host agent that starts the box (a fleet member
   resolves against its own probes); secure denies writable named mounts in both filesystem and caches;
   `Spec.Cgroup` cannot meet a required cap.
-- **Not in it.** Fleet's sessionHost does not forward host.profile yet; a live grant expiry re-tightens at the box's
-  next exec, not at the instant.
+- **Not in it.** Fleet's sessionHost does not forward host.profile yet. A grant that reached the box through
+  UpdateProfile or the Spec re-tightens at its Expires (a timer, §21; argument rules included); one that did not (a
+  handover's successor) at the box's next exec.
 
-## 21. Trust integration
+## 21. Trust integration (as built; Carl, 2026-12-13: "Everything in v0.50")
+
+Trust's design (iodesystems/trust's agentkit draft; plan/trust-api-draft.md) builds on §20 (its grant layer is
+§20's `SourceGrant`). The layering holds: isolation imports neither trust nor the glue, trust imports no isolation,
+and the glue is `agentkit/isolation/trustisolation`, which imports both. isolation's hooks are generic (they name
+an approver, a proof, a remedy, never trust). Files: isolation/trustisolation/{trustisolation,grant,diff,lift}.go,
+trust/profilegrant.go, isolation/remedy.go; small hunks in access.go, profilehost.go, seccomphost.go, policy.go,
+profilelayer.go, host.go, trust/{types,sign,agent,authority}.go. Consumer doc: docs/trust.md, "isolation".
+
+- **One constructor.** `trustisolation.New(t trust.Trust, Options{TrustKey, Ctx, GrantExpiry, OnPending,
+  Authorizer, Lift, Now}) (*Integration, error)`, then `(*Integration).Apply(*isolation.LocalHostConfig)` before
+  NewLocalHost: Secrets = a `trust.Resolver` (BoxOf isolation.BoxIDFrom; the config's resolver as its Fallback),
+  Authorizer = `Integration.Authorize` (the owner-loosen ops to trust, the rest to Options.Authorizer or the
+  config's own, else the default rule), Decisions set if nil, Policy.VerifyGrant = `Integration.VerifyGrant`, and
+  with Options.Lift Policy.Remedy = `Lifter.Remedy`. It refuses a config with a VerifyGrant or Remedy already set.
+- **isolation's hooks** (generic): `Access.Profile *ProfileUpdate` and `Access.Syscalls *SyscallUpdate` (what a
+  loosening asks); `Decision.Layers` (an Allow's replacement for the whole profile update), `Decision.Syscalls`
+  (for an UpdateSyscalls), `Decision.Until` (an UpdateSyscalls approval's end), `Decision.Err` (a Deny's typed
+  cause, wrapped beside ErrDenied; in process only); `ProfileGrant.Proof` (opaque, the verifier's);
+  `HostPolicy.Remedy` + `RemedyAsk{Op, Who, Distro, Needs []KindMissing, Err}`; `InstallStep.Key()`,
+  `InstallStep.Matches`, `InstallStepsFor(table, distro, KindMissing)`. UpdateProfile now judges the update once
+  (`judgeProfileUpdate`), asks each loosened op (limits, secrets, syscalls, in that order) with the update, and
+  takes an approver's `Layers` only when `approvedWithin` holds: no item and no system call allowed that the ask did
+  not allow (by call AND argument rule: `syscallChanges`, §20 Direction), every grant layer among them honoured. Its syscall step is not asked again (`withProfileAuthorized`).
+  UpdateSyscalls takes `Decision.Syscalls` only when `syscallsWithin` holds.
+- **Grants (Carl's (d)).** `Integration.Authorize`, for OpRaiseLimits / OpSecretsLoosen / OpSyscallsLoosen with
+  Access.Profile or Access.Syscalls, Sideways: maps the ask to `trust.Change`s (diff.go: an allow list is Subset,
+  every other part Exact, i.e. denies, ENOSYS, errno, argument rules, the reason, a mode; dimension
+  `L<i>.<override|add>.<dim>.<allow|deny>#<chunk>` or `S<i>.…`; a value longer than one change (MaxRef) is chunked;
+  at most 64 changes; the ttl is trust's Duration), starts `Trust.Grant` on a goroutine and answers Pending; the
+  goroutine Decides the id. Box = Access.Box, For = Access.Who.ID (authenticated, never claimed). The profile delta
+  has no domains, mounts or access levels (those dimensions are fixed at Acquire), so Access, Prefix and the
+  path kinds are not produced.
+  - Narrowing is checked twice: trust's Decide (ErrWidening), and `checkApproved` here on what was SIGNED (exactly
+    the asked dimensions, kinds and asks, each Within), so a delegated trust that widened is refused.
+  - trust now signs a grant at its claim: `ProfileGrantBody{v, kind "profile", id, box, for, changes, not_before,
+    not_after}`, canonical JSON, over `DomainProfile = "trust profile v1\n"` (the third domain: DomainSigner's
+    default and the local agent's signer include it), signed form base64url(canon).base64url(sig) in
+    `Grant.Signed`; `Grant.Expires` is the signed not_after (whole seconds). `ParseProfileGrant(pub, signed)`.
+  - An approval becomes one layer per asked layer still non-empty after narrowing: Source grant, Name
+    `trust grant <id> #<i>`, the asked reason, the approved parts, `ProfileGrant{ID, Scope "box:<box>", Expires,
+    Diff: DiffHash, Proof: Grant.Signed}`. `VerifyGrant` (each resolution) parses Proof with the pinned key and
+    checks id, scope, expiry against the signed ones and the layer's DiffHash against the layer rebuilt from the
+    signed changes at index i: an edited, widened, rescoped, re-expired or other-key grant is ignored (recorded).
+  - A denial is a Deny with `Err: *GrantDeniedError{Op, Box, Request, Resubmit, Reason, Asked, Err: *trust.Denied}`;
+    the caller refines and retries with `trustisolation.Resubmitting(ctx, Request)` (trust's resubmit_of).
+  - **Expiry, at the time.** A grant layer that lands by UpdateProfile, or that a Spec carries at Acquire, arms a
+    timer (host clock) at Expires + 10 ms (`grantExpired`): under the box's syscall lock it resolves the profile
+    NOW and denies again every call the filter allows that it denies (the exec path's `expireSyscallGrants`, made
+    `…Locked`), as the owner; event `box.grant-expired`. Reading inside the lock is the race-safety: an update that
+    adds a grant either finished first or waits. A released box's timer finds it gone. Secrets and limits need no
+    timer: each exec and each SetLimits judges the profile as it is then. An UpdateSyscalls approval with `Until`
+    arms the same kind of timer for exactly the calls it allowed (`box.syscalls-expired`).
+  - The Pending wait is under the box's syscall lock (as before): a second update of the same box waits for the
+    first's answer.
+- **Host lifts (Carl's (b)), opt-in** (`Options.Lift *LiftOptions{Host, Steps, Distro, Rate, Per}`; nil = off).
+  isolation's `Resolve`/`Acquire` are now a once-retry around `resolveOnce`/`acquireOnce`: on a *ProfileUnmetError
+  naming kinds, or an *UnmetError (also inside a profile's guarantee dimension), the Remedy gets per kind the
+  probe's Missing tokens (ValidMissing only); nil back → `Reprobe()` and the call once more, else the Remedy's error
+  joined to the refusal. The Lifter: `Keys(needs)` = the keys of `InstallStepsFor` rows that are ROOT rows (every
+  Install line `sudo `; Notes-only and user rows like rootless docker's are never lifted); `Script(keys)` = "set -e"
+  then those rows' Install lines verbatim, an unknown key refused (ErrNotLiftable); a normal run request
+  (`trust.LiftAsk{Host: LiftOptions.Host, RunAs root, Script, Args: the keys, no secrets, For: Who}`), claimed and
+  run once by `sudo trust exec ID` on the host. Identical step sets share one request (singleflight); at most
+  `DefaultLiftRate` 3 per `DefaultLiftPer` hour per host, counted when filed (`ErrLiftRateLimited`); a non-zero exit
+  or an exec refusal is `*LiftFailedError`.
+- **Secrets (Carl's (a)).** The Resolver Apply installs asks `trust://NAME[/KEY]` per box (BoxOf); two boxes' asks
+  are two requests.
+- **Tests** (isolation/trustisolation, an in-process `trust.NewAuthority`, fake hooks, real bwrap boxes where
+  available): a loosen → Pending → approved narrowed → the box's record is exactly the narrowed grant layer → its
+  expiry tightens the box (event, Explain); a narrowed UpdateSyscalls approval ending at Until; a widening refused by
+  trust and by checkApproved; an approver's wider answer refused by the host; a Resubmit as a typed error and its
+  resubmit_of; a flipped signature, another key's, a missing proof, a widened layer: dropped; box scope (a copy, a
+  rescope, a moved expiry, a grant signed for another box); the diff round trip with chunks; lifts: table keys and
+  text only, 10 concurrent asks one request, the rate, a real run request to its report, a Resolve lifted,
+  re-probed and retried once (a fake landlock driver); trust:// per box. trust/profilegrant_test.go: the signed
+  grant, its domain against a permit's, another key, a changed byte. Mutation-checked: checkApproved's Within, the
+  signature check, the singleflight, the root-row check, the box binding (verifier and ask), the Resolver's BoxOf,
+  approvedWithin, the expiry timer, the rate limit.
+- **Not in it.** Decision.Err and the Pending answer do not cross a link: a RemoteHost caller of UpdateProfile gets
+  the ErrDenied text, not a *GrantDeniedError (and Resubmitting is in-process ctx). The broker (Carl's (c)), the
+  nested isolation-provider-trust module, and moving a workspace into a new box are their own items. The default
+  InstallSteps rows are `sudo apt-get install -y …` (they said `sudo apt install` without `-y`, which asks and
+  aborts under `trust exec`, stdin /dev/null). The timers are not stopped at release (they find the box gone).
 
 Trust's design (iodesystems/trust's agentkit draft; plan/trust-api-draft.md) is §21: §20 is isolation profiles,
 which it builds on (its grant layer is §20's `SourceGrant`).
+
+### 21c. The egress broker (as built; Carl, 2026-12-13: "the box talks to an in-box broker endpoint and the host makes the upstream TLS call with the permit attached; no MITM CA")
+
+**Files.** isolation/broker.go holds the mechanism, isolation/brokerhost.go the LocalHost's side. The doc is
+docs/isolation-broker.md. Hunks elsewhere:
+- `Spec.Broker` (isolation.go);
+- `LocalHostConfig.Broker`, plus Acquire and release (host.go);
+- `Event.Broker` (access.go);
+- the bwrap hosts line (bwrap.go, hostsfile.go);
+- Command's refusal (command.go).
+
+**API.**
+- `NewBroker(BrokerConfig{Routes, Port, MaxConcurrent, Rate, Burst, Transport, OnEvent, Clock}) → *Broker`, with
+  `.Routes()`, `.Check(names)`, `.Port()`, `.URL()` and `.Attach(BrokerBox{ID, Owner, Labels, Routes, Record}) → *BrokerBinding`
+  (`.Dial(ctx) net.Conn`, `.Close()`).
+- `BrokerRoute{Name; Upstream "https://host[:port][/base]"; Methods; Paths; Headers; Permit; Authorize func(ctx,
+  BrokerRequest) (http.Header, error); KeepSetCookie; MaxRequestBody; MaxResponseBody; Timeout; FirstByteTimeout;
+  StallTimeout}`.
+- `BrokerRequest{Box, Owner, Labels, Route, Aud, Method, Path, Query}`: Aud and Path are a `trust.PermitAsk`'s.
+- `BrokerCall` (Event kind `net.broker`).
+- Constants: `BrokerHostname` "broker.isolation", `DefaultBrokerPort` 4480, `BrokerEnv` "ISOLATION_BROKER",
+  `BrokerPermitHeader` "Trust-Permit".
+- A trust-backed Authorize (`Trust.Permit` for a permit route, `Trust.Secret` for a static credential) belongs to
+  the trust glue package. isolation imports neither. broker_trust_test.go shows the permit flow against an
+  in-process `trust.Authority`.
+
+**Mechanism.**
+- The box agent listens at 127.0.0.1:<port> in the box's own network namespace (`Scope.Expose`), and each
+  connection is ferried over the box's agent link to that box's binding.
+- So identity comes from the transport (never a header), the broker is reachable in none, egress, domain rules and
+  full alike (lo is always accepted), and no other box or LAN host can reach it: there is no host listener at all.
+- bwrap is measured end to end; docker and lima take the same path but are not measured. host, landlock and
+  Command are refused.
+- Acquire checks the route names, kind and broker before the box starts, sets `$ISOLATION_BROKER` on what starts,
+  and attaches after the box is registered (a failure releases the box). Release closes the binding first.
+
+**Checks.**
+- Requests: origin form only (absolute form, `*`, CONNECT and Upgrade refused; Host never read); the path by
+  NormalizePath's rules (a copy, held to trust's by a test), the route name exact, the rest under a route path.
+- Headers: the box's credential, routing, hop-by-hop, override and Accept-Encoding headers are dropped, along with
+  every header the route adds. Authorize may set only the route's Headers (plus Trust-Permit on a Permit route,
+  where it is required).
+- Responses: Set-Cookie is dropped unless the route keeps it; headers and body are masked with the values
+  Authorize returned; an encoding the mask cannot read is refused; no redirect is followed.
+- Bounds: body caps (413; 502 or a cut response), a whole-call timeout, first-byte and per-read stall watchdogs,
+  and per-box concurrency and token-bucket rate (429).
+- Records: an Event per call, refusals included, into the box's record and OnEvent.
+
+**Not in it.**
+- A handover's thaw does not re-register the box's expose, so the broker is lost until the box is re-acquired.
+- `net.broker` as a guarantee or profile item waits for the next profile revision, since v0.50's hashes are frozen.
+- Docker and lima are unmeasured, there are no per-route rate limits, and routes do not come from HostPolicy.
+
+## 22. Moving a workspace into a new box (as built; Carl, v0.50.0, trust-integration's "its own item")
+
+A session's work in box A (Spec A) moves into a NEW box B (Spec B) without losing it. The model's rule stands
+(only Acquire and Release): a move IS acquire B, carry the tree, release A, as one host-agent step. Files:
+isolation/move.go (host side, policy, wire), isolation/movetree.go (box agent: tree.export, tree.import), small
+hunks in host.go (Acquire takes handed grants), hostwire.go (host.move, the Apply callback factored out), serve.go.
+
+- **API.** `LocalHost.MoveWorkspace(ctx, WorkspaceRef{Box, Workspace}, Spec, MoveOptions{Release ReleaseOptions})
+  (Box, MoveReport, error)`; `RemoteHost.MoveWorkspace` (wire `host.move`: hostParams.Spec + `move {from, discard,
+  apply, apply_timeout}`, answer `{open, report, error}`; A's Apply runs at the client through host.apply);
+  `WorkspaceMover`; `OpMove = "box.move"`, `OpMoveLoosen = "box.move-loosen"`. `MoveReport{From, To, Workspace,
+  Resolution, Trees []MovedTree{From, To, Pushed, Copied, Entries, Bytes, Digest}, References, Jobs []MovedJob,
+  Refused []RefusedChange, Loosened []MoveLoosening{Dimension, Item, From, To, Op}, Released *CleanupReport}`.
+  Workspace "" moves the box's own scope (its pushed trees).
+- **What moves.** As files: the workspace's Dir when it is in A's private scratch, and every pushed tree in A's
+  scratch, each with its manifest (B's Changes reports what changed since the ORIGINAL push: changed paths left out
+  of B's manifest, deleted ones put in as a stamp no file has). By reference: A's Tree (B gets the same one; another
+  Tree is refused), a tree inside one of A's Mounts (B's Spec must mount the same Src at the same Dst, else refused),
+  named mounts and caches (B is acquired as A's owner, so owner-keyed caches are the same), and the workspace's lease
+  grants, HANDED to B's Acquire (their mounts B's binds), never released and re-acquired. Not implicitly: Env,
+  SecretRefs, resources, profile grants (box-scoped): B's Acquire asks again. Empty directories and the workspace's
+  tmp are not carried.
+- **What does not.** Processes. MoveReport.Jobs is every job running in A (box and workspace), argv included; they
+  end with A's release.
+- **Order and atomicity.** Refusals first (another workspace in A, a pushed tree with neither Apply nor Discard, a
+  changed workspace spec or leases, another Tree, a mount B lacks); B acquired; judged (below); A's other processes
+  stopped (quiesce) while each tree streams A → host filter → B; B sums what landed read back from its disk and the
+  host what it sent (sha256 per entry, sorted), unequal fails. Only then: B marks the trees pushed, A's workspace
+  gives up its grants (refused if it ended meanwhile), A is released with MoveOptions.Release (its normal
+  semantics: Apply brings A's trees back too). Any failure before that: B's workspace gives the grants back to A
+  unreleased, B is released (Discard), A is as it was. A failed release of A returns B and the error.
+- **Policy.** A move is the box's owner op (Host.owns, "box.move"). B is judged against A on what each IS after
+  start: a guarantee A had that B lacks, a looser network preset, a new host port, rules that are not A's with
+  denies put in front, a new tree/mount/overlay/named mount, a hidden dir no longer hidden, a new GPU or profiling,
+  a limit above A's current one (unset = unlimited), a syscall filter dropped, in observe, or allowing a call A's
+  denied, and §20's per-item diff (an item A's profile denies that B's allows or B has no profile). Each is asked
+  with its live op (liveOps: OpRaiseLimits with limits.<field> labels, OpSyscallsLoosen, OpSecretsLoosen) or
+  OpMoveLoosen, once per op, Sideways, TargetLabels A's plus move.from, move.to and move.<dim>.<item> = "loosen" (A's
+  own move.* labels dropped). The host's owner is never asked. A tighter move asks nothing.
+- **Never-allowed.** Every box-written entry (all of an unpushed tree; a pushed tree's changed and new ones) is
+  judged by applyNever (a .git entry, an absolute, escaping or into-.git link), and .git deletions are dropped: not
+  carried, in MoveReport.Refused with their tree and "box.move-refused" events. The engine's pushed entries the box
+  left alone are carried (an engine-pushed repository keeps its .git in B; B's release never reports them). A's
+  release still hands the box's own .git writes to the engine's Apply, under its ApplyOptions.
+- **Tests** (move_test.go): TestABwrapMoveCarriesTheWorkspaceIntoABoxWithItsOwnLimitsAndNetwork (files, a 300 KB
+  blob's hash, a link, a pushed /tmp tree, B's memory.max and pids.max read from its cgroup, loopback-only network,
+  A's cgroup gone, B's release returns A's changes since the push, an unpushed .git refused),
+  TestAFailedMoveLeavesTheOldBoxAsItWas, TestALooserMoveWithoutTheOpIsRefusedAndATighterOneIsAllowed,
+  TestABwrapMoveToAWeakerProfileIsAskedPerDimension, TestAMoveOverTheLinkCarriesAPushedWorkspaceTreeAndItsManifest,
+  TestAMoveReportsTheJobsItStops, TestAMoveDoesNotCarryABoxWrittenGit, TestAMoveRefusesWhatItCannotCarry.
+  Mutations (each failed a test, reverted): handed grants acquired again, the manifest not carried, no loosening
+  check, unpushed and pushed entries never judged box-written, B kept on failure, A's workspace keeping its grants,
+  the profile diff skipped. Survived: the digest comparison removed (no test corrupts a landing).
+- **Open.** The fleet's sessionHost does not forward host.move; a move between two hosts (fleet members) is not
+  built (both boxes on one LocalHost); a named mount's path is not known to the plan, so a pushed tree inside one is
+  copied rather than referenced; a moved tree's empty directories are dropped.

@@ -176,6 +176,18 @@ func (ps *Products) SignProduct(ctx context.Context, s trust.SignSpec, prehash [
 	return sig, nil
 }
 
+// Public is trust.ProductSigners.Public: the product's key ID and its
+// Ed25519 public key, which trust.Authority.Signed verifies a signature
+// file with.
+func (ps *Products) Public(_ context.Context, s trust.SignSpec) (string, []byte, error) {
+	p, err := ps.get(s.Product)
+	if err != nil {
+		return "", nil, err
+	}
+	pub := p.Key.Public()
+	return pub.ID.String(), pub.Key, nil
+}
+
 // VerifyProductSignature checks a trust.ProductSignature with the
 // product's public key: the signature file is a prehashed signature of
 // the hash the request named, by that key, with the request's trusted

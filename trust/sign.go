@@ -34,10 +34,10 @@ func KeyID(pub ed25519.PublicKey) string {
 }
 
 // DomainSigner wraps s so that it signs only messages that begin with one
-// of domains (default: DomainGrant and DomainPermit).
+// of domains (default: DomainGrant, DomainPermit and DomainProfile).
 func DomainSigner(s crypto.Signer, domains ...string) crypto.Signer {
 	if len(domains) == 0 {
-		domains = []string{DomainGrant, DomainPermit}
+		domains = []string{DomainGrant, DomainPermit, DomainProfile}
 	}
 	return domainSigner{s: s, domains: domains}
 }

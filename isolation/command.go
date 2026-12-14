@@ -132,6 +132,10 @@ func Command(ctx context.Context, spec Spec, ex ExecSpec, opts ...CommandOptions
 		// one-shot has no host.
 		return nil, errors.New("isolation: Command refuses Spec.Named: named mounts are a host owner's (HostPolicy.Mounts, Host.Acquire)")
 	}
+	if len(spec.Broker) > 0 {
+		// A one-shot has no box agent to listen, nor a host to call.
+		return nil, errors.New("isolation: Command refuses Spec.Broker: the egress broker is a host's (LocalHostConfig.Broker, Host.Acquire)")
+	}
 	if err := unbuiltSpec(spec); err != nil {
 		return nil, err
 	}
