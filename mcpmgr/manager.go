@@ -252,9 +252,12 @@ func (n Notification) Text() string {
 
 // SetNotificationHandler registers the sink for server→client notifications.
 // Call before StartServer: handlers are attached at spawn, so a server
-// already running keeps whatever sink it was spawned with. Every method
-// arrives here, stdio and HTTP alike, including
-// "notifications/tools/list_changed" (Notification.ServerID is MCPConfig.ID).
+// already running keeps whatever sink it was spawned with. Every method of a
+// server the engine reaches itself arrives here, stdio and HTTP alike,
+// including "notifications/tools/list_changed" (Notification.ServerID is
+// MCPConfig.ID). A host-routed server is the exception, and not because a
+// handler skips it: this side holds no connection to read from, so its
+// notifications never arrive — see MCPConfig.Host.
 // The manager does not re-list tools itself.
 func (m *Manager) SetNotificationHandler(fn func(Notification)) {
 	m.mu.Lock()

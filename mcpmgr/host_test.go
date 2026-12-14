@@ -8,11 +8,16 @@ package mcpmgr_test
 // host is bypassed and nothing answers at all.
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -231,3 +236,367 @@ func TestUnavailableHostFailsWithErrHostUnavailableAndDoesNotFallBackLocally(t *
 }
 
 var errAsleep = errors.New("laptop is asleep")
+
+// ---------------------------------------------------------------------------
+// What a host-routed server pushes, and what the engine publishes for it.
+// ---------------------------------------------------------------------------
+
+// hostOwner marks the requests the owning host sends, so a test can tell a
+// request the host made from one the engine made itself.
+const hostOwner = "host"
+
+// pushServer is a server that pushes: inside the stream answering tools/list it
+// sends a notification and asks a server→client request, which is everything an
+// MCP server sends unprompted. Both tests below run the SAME server twice —
+// once behind its owning host, the case under test, and once dialled by the
+// engine itself, the control — so the two halves differ in nothing but who
+// holds the connection.
+type pushServer struct {
+	*httptest.Server
+	mu          sync.Mutex
+	hostNotes   int // notifications the owning host read off the wire
+	hostReqs    int // server→client requests the owning host read off the wire
+	engineDials int // requests the engine made itself: 0 while host-routed
+}
+
+func newPushServer() *pushServer {
+	s := &pushServer{}
+	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
+	return s
+}
+
+func (s *pushServer) serve(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		return
+	}
+	body, _ := io.ReadAll(r.Body)
+	var msg struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+	}
+	_ = json.Unmarshal(body, &msg)
+
+	s.mu.Lock()
+	if r.Header.Get("X-Owner") != hostOwner {
+		s.engineDials++
+	}
+	s.mu.Unlock()
+
+	// A notification owed to the server, or the answer to its request.
+	if msg.Method == "" || len(msg.ID) == 0 {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	id, _ := json.Marshal(msg.ID)
+	if msg.Method == "initialize" {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"corp-wiki"}}}`, id)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	fmt.Fprint(w, `data: {"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"pushed"}}`+"\n\n")
+	fmt.Fprintf(w, `data: {"jsonrpc":"2.0","id":"r1","method":"roots/list"}`+"\n\n")
+	fmt.Fprintf(w, `data: {"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"corp_wiki_search","description":"search the corp wiki","inputSchema":{"type":"object"}}]}}`+"\n\n", id)
+}
+
+// sawHostPush reports what the owning host read off the wire: the premise that
+// the server pushed at all.
+func (s *pushServer) sawHostPush() (notes, reqs int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hostNotes, s.hostReqs
+}
+
+func (s *pushServer) engineMadeDials() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.engineDials
+}
+
+// pushHost owns the pushing server and reaches it over HTTP the way a laptop
+// does. It reads the stream, so the server's push crosses a real wire and stops
+// at the host: the seam carries engine→host traffic only, and nothing on it
+// carries a push back.
+type pushHost struct {
+	srv *pushServer
+	url string
+	hc  *http.Client
+}
+
+func (h *pushHost) Reach(_ context.Context, cfg mcpmgr.MCPConfig) (mcpmgr.HostConn, error) {
+	h.url = cfg.URL
+	return &pushConn{host: h}, nil
+}
+
+type pushConn struct{ host *pushHost }
+
+func (c *pushConn) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.host.url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("X-Owner", hostOwner)
+	resp, err := c.host.hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		var r struct {
+			Result json.RawMessage `json:"result"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+			return nil, fmt.Errorf("mcp: %s reply: %w", method, err)
+		}
+		return r.Result, nil
+	}
+	return c.readStream(resp.Body)
+}
+
+// readStream reads the server's stream to the answer, counting what it passes
+// on the way: the notification and the request the server pushed.
+func (c *pushConn) readStream(r io.Reader) (json.RawMessage, error) {
+	var data strings.Builder
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		line := strings.TrimRight(sc.Text(), "\r")
+		if v, ok := strings.CutPrefix(line, "data:"); ok {
+			if data.Len() > 0 {
+				data.WriteByte('\n')
+			}
+			data.WriteString(strings.TrimPrefix(v, " "))
+			continue
+		}
+		if line != "" || data.Len() == 0 {
+			continue
+		}
+		var msg struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		decoded := json.Unmarshal([]byte(data.String()), &msg) == nil
+		switch {
+		case !decoded:
+		case msg.Method != "" && len(msg.ID) == 0:
+			c.host.srv.mu.Lock()
+			c.host.srv.hostNotes++
+			c.host.srv.mu.Unlock()
+		case msg.Method != "" && len(msg.ID) > 0:
+			c.host.srv.mu.Lock()
+			c.host.srv.hostReqs++
+			c.host.srv.mu.Unlock()
+		case msg.Method == "" && string(msg.ID) == "1":
+			var res struct {
+				Result json.RawMessage `json:"result"`
+			}
+			json.Unmarshal([]byte(data.String()), &res)
+			data.Reset()
+			return res.Result, nil
+		}
+		data.Reset()
+	}
+	return nil, errors.New("mcp: the stream ended without an answer")
+}
+
+func (c *pushConn) Notify(context.Context, string, any) error { return nil }
+func (c *pushConn) Close() error                              { return nil }
+
+// startPushRouted starts the pushing server as host-routed and waits for
+// discovery, so its push has crossed the wire before the test looks.
+func startPushRouted(t *testing.T, m *mcpmgr.Manager, srv *pushServer, url string) {
+	t.Helper()
+	m.RegisterHost("laptop", &pushHost{srv: srv, hc: &http.Client{}})
+	if err := m.StartServer(context.Background(), mcpmgr.MCPConfig{
+		ID: "corp-wiki", Name: "corp-wiki", Host: "laptop", URL: url,
+	}); err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for !m.ServerReady("corp-wiki") {
+		if time.Now().After(deadline) {
+			t.Fatalf("corp-wiki never became ready: %v", m.ServerReadyErr("corp-wiki"))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitFor polls until cond holds, or fails the test.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestHostRoutedServerPushReachesNoEngineSink — a host-routed server pushes a
+// notification and asks a server→client request, and NEITHER sink sees either:
+// the drop is the host transport holding no connection to read from, not a
+// skip inside a handler. Both halves are load-bearing. The control is the same
+// server dialled by the engine itself on the same manager: its notification and
+// its request do arrive, so the sink is live and the absence is a drop and not
+// a dead handler. The premise is measured too — the owning host read the push
+// off a real HTTP wire — and the engine made no request to the server at all
+// while it was host-routed, which is the reason there is nothing to read from.
+func TestHostRoutedServerPushReachesNoEngineSink(t *testing.T) {
+	srv := newPushServer()
+	defer srv.Close()
+
+	var mu sync.Mutex
+	var notes []mcpmgr.Notification
+	var reqs []string
+	m := mcpmgr.NewManager()
+	defer m.Close()
+	m.SetNotificationHandler(func(n mcpmgr.Notification) {
+		mu.Lock()
+		notes = append(notes, n)
+		mu.Unlock()
+	})
+	m.SetRequestHandler(func(_ context.Context, serverID, method string, _ json.RawMessage) (any, error) {
+		mu.Lock()
+		reqs = append(reqs, serverID+" "+method)
+		mu.Unlock()
+		return map[string]any{}, nil
+	})
+
+	startPushRouted(t, m, srv, srv.URL)
+
+	// What the host saw, and what the engine did not do: it never dialed the
+	// server itself, so it holds no stream to read a push off.
+	hostNotes, hostReqs := srv.sawHostPush()
+	if hostNotes == 0 || hostReqs == 0 {
+		t.Fatalf("the server pushed nothing at its host (notifications %d, requests %d): the premise is missing", hostNotes, hostReqs)
+	}
+	if d := srv.engineMadeDials(); d != 0 {
+		t.Errorf("the engine made %d request(s) to a host-routed server, so it holds a connection to read from", d)
+	}
+
+	// The control: the same server, the same push, reached by dialling it.
+	if err := m.StartServer(context.Background(), mcpmgr.MCPConfig{
+		ID: "local-push", Name: "local-push", URL: srv.URL,
+	}); err != nil {
+		t.Fatalf("StartServer (control): %v", err)
+	}
+	waitFor(t, "the control server's push to reach both sinks", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(notes) > 0 && len(reqs) > 0
+	})
+
+	// And the window in which a wrongly delivered push from the host-routed
+	// server would have arrived: the sinks are demonstrably live by now.
+	time.Sleep(200 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, n := range notes {
+		if n.ServerID != "local-push" {
+			t.Errorf("notification %q from %q reached the engine: a host-routed server pushes nothing", n.Method, n.ServerID)
+		}
+	}
+	for _, r := range reqs {
+		if !strings.HasPrefix(r, "local-push ") {
+			t.Errorf("server→client request %q reached the engine from a host-routed server", r)
+		}
+	}
+	if len(notes) != 1 || notes[0].Method != "notifications/message" {
+		t.Errorf("the control's push did not arrive: %+v", notes)
+	}
+	if len(reqs) != 1 || reqs[0] != "local-push roots/list" {
+		t.Errorf("the control's request did not arrive: %v", reqs)
+	}
+}
+
+// TestHostRoutedServerPublishesOnlyTheSynthesizedAuthNeeded — a host-routed
+// server answers 401, and the only notice the engine publishes for it is the
+// synthesized mcp.auth-needed: no notification arrives from the server itself,
+// because nothing it sends crosses the seam. The control is a server the engine
+// dialls that pushes a notification of its own on the same manager, which
+// arrives — so a server-side notification would have been recorded here had one
+// crossed, and the absence is not a sink that never fires.
+func TestHostRoutedServerPublishesOnlyTheSynthesizedAuthNeeded(t *testing.T) {
+	corp := newCorpServer(bearer(freshToken)) // refuses the stale token the host holds
+	defer corp.Close()
+	push := newPushServer() // the control: a server that pushes
+	defer push.Close()
+
+	// The host holds the stale token; Reauth obtains the fresh one, so the
+	// first request 401s and the retry gets through.
+	var reauthed atomic.Bool
+	auth := mcpmgr.MCPAuth{
+		Headers: func(context.Context) (http.Header, error) {
+			tok := staleToken
+			if reauthed.Load() {
+				tok = freshToken
+			}
+			h := http.Header{}
+			h.Set("Authorization", "Bearer "+tok)
+			return h, nil
+		},
+		Reauth: func(context.Context, string) error {
+			reauthed.Store(true)
+			return nil
+		},
+	}
+
+	var mu sync.Mutex
+	var notes []mcpmgr.Notification
+	m := mcpmgr.NewManager()
+	defer m.Close()
+	m.SetNotificationHandler(func(n mcpmgr.Notification) {
+		mu.Lock()
+		notes = append(notes, n)
+		mu.Unlock()
+	})
+
+	startCorpRouted(t, m, auth, corp.URL)
+	if err := m.StartServer(context.Background(), mcpmgr.MCPConfig{
+		ID: "local-push", Name: "local-push", URL: push.URL,
+	}); err != nil {
+		t.Fatalf("StartServer (control): %v", err)
+	}
+	waitFor(t, "the control server's own notification", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, n := range notes {
+			if n.ServerID == "local-push" {
+				return true
+			}
+		}
+		return false
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	var needed int
+	for _, n := range notes {
+		switch n.ServerID {
+		case "corp-wiki":
+			needed++
+			if n.Method != mcpmgr.MethodMCPAuthNeeded {
+				t.Errorf("a host-routed server published %q: its only notice is the synthesized %q", n.Method, mcpmgr.MethodMCPAuthNeeded)
+			}
+			if n.Params["server"] != "corp-wiki" || n.Params["host"] != "laptop" {
+				t.Errorf("the notice names %+v, want server=corp-wiki host=laptop", n.Params)
+			}
+		case "local-push":
+			if n.Method != "notifications/message" {
+				t.Errorf("the control's notification arrived as %q", n.Method)
+			}
+		default:
+			t.Errorf("notification from %q: no such server was started", n.ServerID)
+		}
+	}
+	if needed != 1 {
+		t.Errorf("corp-wiki published %d notice(s), want exactly 1: %d 401 must cost one line", needed, len(notes))
+	}
+}
