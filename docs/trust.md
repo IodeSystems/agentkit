@@ -174,9 +174,10 @@ type SignAsk struct {
 
 ## Signing
 
-trust's Ed25519 key signs exactly two things, each under a fixed domain
-prefix: run grants (`"trust grant v1\n"`) and permits (`"trust permit
-v1\n"`). `DomainSigner` refuses anything else, and the authority checks its
+trust's Ed25519 key signs exactly three things, each under a fixed domain
+prefix: run grants (`"trust grant v1\n"`), permits (`"trust permit
+v1\n"`) and profile grants (`"trust profile v1\n"`, an approved
+GrantAsk: see isolation below). `DomainSigner` refuses anything else, and the authority checks its
 Signer is still the configured trust key before every signature, naming
 both key IDs when it is not. A grant is canonical JSON; a parser re-encodes
 it and refuses one that does not reproduce byte for byte.
@@ -426,18 +427,54 @@ TODO(cut-over): delete `ClaimRunVouched`, `ReportRunVouched`,
 
 ## isolation
 
-`trust.Resolver` has `isolation.SecretResolver`'s method set (no import):
-`LocalHostConfig.Secrets = &trust.Resolver{Trust: t, Ctx: ..., BoxOf:
-isolation.BoxIDFrom}` turns a box's `trust://NAME` (every value) or
-`trust://NAME/KEY` (one) into an ask that waits for a person or a standing
-rule. Other refs go to `Fallback`. One Resolver serves every box of a
-host, so set `BoxOf`: isolation names the box on the ctx it resolves with,
-and the ask carries it, so box A's approved ask is never box B's (asks
-merge only when the box matches too).
+`isolation/trustisolation` is the glue (isolation and trust do not import
+each other): one constructor wires trust onto a LocalHost's config.
 
-Next steps, not built: the profile grant layer (a box profile that
-pre-approves refs), the broker (`SecretRef.Broker`: use without the value
-entering the box), and host lifts (a box asking its host for a run).
+```go
+in, err := trustisolation.New(t, trustisolation.Options{
+    TrustKey: trustPub,                        // trust's Ed25519 key, pinned (required)
+    Ctx:      trust.Context{Name: "agentkit host agent on hz"},
+    Lift:     &trustisolation.LiftOptions{Host: "hz"}, // nil: no lifts (the default)
+})
+cfg := isolation.LocalHostConfig{ /* ... */ }
+err = in.Apply(&cfg) // Secrets, Authorizer, Decisions, Policy.VerifyGrant, Policy.Remedy
+h, err := isolation.NewLocalHost(cfg)
+```
+
+- **Secrets.** `trust://NAME` (every value) or `trust://NAME/KEY` (one)
+  in a box's SecretRefs becomes a secret ask that waits for a person or a
+  standing rule, per box (the Resolver's `BoxOf` is
+  `isolation.BoxIDFrom`: box A's approved ask is never box B's). Other
+  refs go to the resolver the config had.
+- **Grants.** A loosening of a live box by anyone but the host's owner
+  (UpdateProfile loosening limits, secrets or syscalls; a loosening
+  UpdateSyscalls) is a `Trust.Grant` ask through the host's Authorizer and
+  its Pending/Await. The person may narrow it: drop entries of an allow
+  list (each is a Subset change), shorten the ttl; everything else (denies,
+  errnos, rules, reasons) is Exact. The narrowing is checked by trust and
+  again by the glue on what trust signed. An approval is signed under
+  `DomainProfile` ("trust profile v1\n": a third domain, so it is never a
+  run grant or a permit) over the request id, the box, for, the approved
+  changes and the window (`Grant.Signed`, `ParseProfileGrant`), and lands
+  on the box as profile layers of source grant (`ProfileGrant{ID, Scope:
+  "box:<id>", Expires, Diff, Proof}`) that `VerifyGrant` re-checks with the
+  pinned key at every resolution: a copied, edited, widened, rescoped or
+  re-expired grant layer is ignored. At its expiry the box is tightened
+  again, then and there (a timer under the box's syscall lock). A denial
+  is a `*trustisolation.GrantDeniedError` (`Resubmit`, `Request`):
+  refine and call again with `trustisolation.Resubmitting(ctx, Request)`.
+  For is the call's authenticated identity (Access.Who), never a claim.
+- **Host lifts (opt-in).** When Resolve or Acquire fails for want of an
+  install token, the host asks `Trust.Lift` to run the matching ROOT rows
+  of its static install table (`isolation.InstallSteps`, or
+  `LiftOptions.Steps`), sends their keys as the run's args and their text
+  as its script (nothing else is ever put into it), and after `sudo trust
+  exec ID` ran it, re-probes and retries once. Identical step sets share
+  one request; at most 3 requests per hour per host
+  (`DefaultLiftRate`/`DefaultLiftPer`).
+
+Not built: the broker (`SecretRef.Broker`: use without the value
+entering the box).
 
 ## The CLI
 

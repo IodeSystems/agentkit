@@ -7,9 +7,9 @@ package trust
 // for a person (or a standing policy). This package does not import
 // isolation: the method set is the whole contract.
 //
-// Next steps, NOT built here: the profile grant layer (a box profile that
-// pre-approves refs), the broker (use without the value entering the box,
-// SecretRef.Broker), and host lifts (a box asking its host to run a lift).
+// isolation/trustisolation wires one onto a LocalHost (New, Apply), with
+// the profile grant layer and host lifts beside it. Not built: the broker
+// (use without the value entering the box, SecretRef.Broker).
 
 import (
 	"context"

@@ -504,9 +504,31 @@ func (h *LocalHost) updateSyscallsLocked(ctx context.Context, b *localBox, u Sys
 		return err
 	}
 	who := IdentityFrom(ctx)
-	if loosens && !who.Owner {
-		if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: OpSyscallsLoosen,
-			Box: b.id, Target: b.id, Owner: b.owner, Sideways: true, TargetLabels: b.spec.Labels, TargetProvided: b.provided()}); err != nil {
+	var until time.Time
+	if loosens && !who.Owner && !profileAuthorized(ctx) {
+		asked := u
+		dec, err := authorizeDecision(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: OpSyscallsLoosen,
+			Box: b.id, Target: b.id, Owner: b.owner, Sideways: true, TargetLabels: b.spec.Labels, TargetProvided: b.provided(), Syscalls: &asked})
+		if err != nil {
+			return err
+		}
+		if dec.Syscalls != nil {
+			// The approver's answer in place of the ask: no call allowed
+			// that the ask did not allow.
+			got, _, err := dec.Syscalls.apply(cur)
+			if err != nil {
+				return fmt.Errorf("isolation: box %s: the approver's answer: %w", b.id, err)
+			}
+			if err := syscallsWithin(next, got); err != nil {
+				return fmt.Errorf("isolation: box %s: the approver's answer: %w: %w", b.id, err, ErrDenied)
+			}
+			next = got
+		}
+		until = dec.Until
+	}
+	var before *sysResolved
+	if !until.IsZero() && cur != nil {
+		if before, _, err = cur.resolve(); err != nil {
 			return err
 		}
 	}
@@ -546,7 +568,136 @@ func (h *LocalHost) updateSyscallsLocked(ctx context.Context, b *localBox, u Sys
 		op = OpSyscallsLoosen
 	}
 	h.event(Event{Kind: "box.syscalls", Access: &Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: op, Box: b.id, Target: next.Label()}})
+	if before != nil {
+		b.armSyscallsUntil(until, before, next)
+	}
 	return nil
+}
+
+// syscallsWithin refuses got (an approver's answer) when it allows a call
+// that asked (the update as asked) does not.
+func syscallsWithin(asked, got SyscallPolicy) error {
+	ra, _, err := asked.resolve()
+	if err != nil {
+		return err
+	}
+	rg, _, err := got.resolve()
+	if err != nil {
+		return err
+	}
+	for _, tab := range []map[string]uint32{sysTabX8664, sysTabAArch64} {
+		for n := range tab {
+			if g, _, _ := rg.decisionOf(n); !g.denies() {
+				if a, _, _ := ra.decisionOf(n); a.denies() {
+					return fmt.Errorf("it allows the system call %s, which the update did not ask", n)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// armSyscallsUntil ends an UpdateSyscalls approval at until
+// (Decision.Until): every call that before (the filter the update
+// replaced) denied and granted (what the update applied) allows is
+// denied again, with before's verdict, if the box's filter still allows
+// it then. Under the box's syscall lock, as the box's owner, so it races
+// no update; a call a later update allowed on its own stays denied only
+// if before denied it too (the approval's calls are named, not the box's
+// whole filter rolled back).
+func (b *localBox) armSyscallsUntil(until time.Time, before *sysResolved, granted SyscallPolicy) {
+	gr, _, err := granted.resolve()
+	if err != nil {
+		return
+	}
+	var names []string
+	for _, tab := range []map[string]uint32{sysTabX8664, sysTabAArch64} {
+		for n := range tab {
+			if g, _, _ := gr.decisionOf(n); !g.denies() {
+				if v, _, _ := before.decisionOf(n); v.denies() && !slices.Contains(names, n) {
+					names = append(names, n)
+				}
+			}
+		}
+	}
+	slices.Sort(names)
+	if len(names) == 0 {
+		return
+	}
+	d := until.Sub(b.h.clk.Now())
+	if d < 0 {
+		d = 0
+	}
+	b.h.clk.AfterFunc(d, func() {
+		h := b.h
+		if h.box(b.id) != b {
+			return
+		}
+		b.sysMu.Lock()
+		defer b.sysMu.Unlock()
+		hs := b.sys.Load()
+		if hs == nil || h.box(b.id) != b {
+			return
+		}
+		hs.mu.Lock()
+		cur := hs.policy
+		hs.mu.Unlock()
+		cr, _, err := cur.resolve()
+		if err != nil {
+			return
+		}
+		// One layer per verdict to restore (as syscallDelta groups them),
+		// each entry where cur needs it.
+		groups := map[sysVerdict]*SyscallLayer{}
+		var order []sysVerdict
+		for _, n := range names {
+			now, _, explicit := cr.decisionOf(n)
+			if now.denies() {
+				continue
+			}
+			v, _, _ := before.decisionOf(n)
+			l := groups[v]
+			if l == nil {
+				l = &SyscallLayer{Reason: "an approval ended at " + until.UTC().Format(time.RFC3339)}
+				groups[v] = l
+				order = append(order, v)
+			}
+			dst := &l.Add
+			if explicit {
+				dst = &l.Override
+			}
+			if v.Action == SysENOSYS {
+				dst.ENOSYS = append(dst.ENOSYS, n)
+			} else {
+				dst.Deny, dst.Errno = append(dst.Deny, n), v.Errno
+			}
+		}
+		if len(order) == 0 {
+			return
+		}
+		var layers []SyscallLayer
+		for _, v := range order {
+			layers = append(layers, *groups[v])
+		}
+		ev := Event{Kind: "box.syscalls-expired", Access: &Access{Who: Identity{ID: b.owner, Owner: true}, Op: "box.syscalls", Box: b.id, Target: strings.Join(names, ",")}}
+		if err := h.updateSyscallsLocked(WithIdentity(context.Background(), Identity{ID: b.owner, Owner: true}), b, SyscallUpdate{Layers: layers}); err != nil {
+			ev.Denied = err.Error()
+		}
+		h.event(ev)
+	})
+}
+
+// profileAuthorizedKey marks an UpdateProfile's own syscall step: its
+// OpSyscallsLoosen was asked with the whole update (Access.Profile).
+type profileAuthorizedKey struct{}
+
+func withProfileAuthorized(ctx context.Context) context.Context {
+	return context.WithValue(ctx, profileAuthorizedKey{}, true)
+}
+
+func profileAuthorized(ctx context.Context) bool {
+	v, _ := ctx.Value(profileAuthorizedKey{}).(bool)
+	return v
 }
 
 // syscallsHost is a Host that updates a live box's filter (LocalHost, a

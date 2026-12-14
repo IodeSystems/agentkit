@@ -94,13 +94,23 @@ type HostPolicy struct {
 	// VerifyGrant checks a grant layer (a trust approval: its signature,
 	// who approved it). nil: no grant is honoured.
 	VerifyGrant func(g ProfileGrant, l ProfileLayer) error
+	// Remedy is opt-in (nil, the default: off). It is asked when Resolve
+	// or Acquire fails for want of something this machine could install:
+	// a *ProfileUnmetError naming kinds, or an *UnmetError (a
+	// ProfileUnmetError's guarantee dimension is one), whose kinds' probes
+	// list Missing tokens (remedy.go). nil from it means "fixed": the host
+	// probes every driver again (Reprobe) and retries the call ONCE; an
+	// error is returned beside the original refusal. It runs on the
+	// caller's goroutine with no lock held and may wait for a person
+	// (a trust lift); ctx bounds it.
+	Remedy func(ctx context.Context, ask RemedyAsk) error
 }
 
 // IsZero is true when no rule is set.
 func (p HostPolicy) IsZero() bool {
 	return len(p.Floor.Require) == 0 && len(p.Floor.Prefer) == 0 && len(p.Floor.Providers) == 0 &&
 		len(p.Floor.Accept) == 0 && len(p.Mounts) == 0 && p.Filter == nil && len(p.Resources) == 0 && p.MaxLimits.IsZero() &&
-		len(p.Profiles) == 0 && len(p.TrustedProjects) == 0 && p.TrustProject == nil && p.VerifyGrant == nil
+		len(p.Profiles) == 0 && len(p.TrustedProjects) == 0 && p.TrustProject == nil && p.VerifyGrant == nil && p.Remedy == nil
 }
 
 // NamedMount is one host directory a Spec reaches by name.

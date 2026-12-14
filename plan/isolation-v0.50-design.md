@@ -2359,9 +2359,91 @@ docs/isolation-profiles.md; revisions: docs/isolation-profiles-changelog.md.
   resolves against its own probes); secure denies writable named mounts in both filesystem and caches;
   `Spec.Cgroup` cannot meet a required cap.
 - **Not in it.** Fleet's sessionHost does not forward host.profile yet; a grant's syscall argument rules are not
-  undone at expiry (only calls by name); a live grant expiry re-tightens at the box's next exec, not at the instant.
+  undone at expiry (only calls by name). A grant that reached the box through UpdateProfile or the Spec re-tightens
+  at its Expires (a timer, §21); one that did not (a handover's successor) at the box's next exec.
 
-## 21. Trust integration
+## 21. Trust integration (as built; Carl, 2026-12-13: "Everything in v0.50")
 
-Trust's design (iodesystems/trust's agentkit draft; plan/trust-api-draft.md) is §21: §20 is isolation profiles,
-which it builds on (its grant layer is §20's `SourceGrant`).
+Trust's design (iodesystems/trust's agentkit draft; plan/trust-api-draft.md) builds on §20 (its grant layer is
+§20's `SourceGrant`). The layering holds: isolation imports neither trust nor the glue, trust imports no isolation,
+and the glue is `agentkit/isolation/trustisolation`, which imports both. isolation's hooks are generic (they name
+an approver, a proof, a remedy, never trust). Files: isolation/trustisolation/{trustisolation,grant,diff,lift}.go,
+trust/profilegrant.go, isolation/remedy.go; small hunks in access.go, profilehost.go, seccomphost.go, policy.go,
+profilelayer.go, host.go, trust/{types,sign,agent,authority}.go. Consumer doc: docs/trust.md, "isolation".
+
+- **One constructor.** `trustisolation.New(t trust.Trust, Options{TrustKey, Ctx, GrantExpiry, OnPending,
+  Authorizer, Lift, Now}) (*Integration, error)`, then `(*Integration).Apply(*isolation.LocalHostConfig)` before
+  NewLocalHost: Secrets = a `trust.Resolver` (BoxOf isolation.BoxIDFrom; the config's resolver as its Fallback),
+  Authorizer = `Integration.Authorize` (the owner-loosen ops to trust, the rest to Options.Authorizer or the
+  config's own, else the default rule), Decisions set if nil, Policy.VerifyGrant = `Integration.VerifyGrant`, and
+  with Options.Lift Policy.Remedy = `Lifter.Remedy`. It refuses a config with a VerifyGrant or Remedy already set.
+- **isolation's hooks** (generic): `Access.Profile *ProfileUpdate` and `Access.Syscalls *SyscallUpdate` (what a
+  loosening asks); `Decision.Layers` (an Allow's replacement for the whole profile update), `Decision.Syscalls`
+  (for an UpdateSyscalls), `Decision.Until` (an UpdateSyscalls approval's end), `Decision.Err` (a Deny's typed
+  cause, wrapped beside ErrDenied; in process only); `ProfileGrant.Proof` (opaque, the verifier's);
+  `HostPolicy.Remedy` + `RemedyAsk{Op, Who, Distro, Needs []KindMissing, Err}`; `InstallStep.Key()`,
+  `InstallStep.Matches`, `InstallStepsFor(table, distro, KindMissing)`. UpdateProfile now judges the update once
+  (`judgeProfileUpdate`), asks each loosened op (limits, secrets, syscalls, in that order) with the update, and
+  takes an approver's `Layers` only when `approvedWithin` holds: no item and no system call allowed that the ask did
+  not allow, every grant layer among them honoured. Its syscall step is not asked again (`withProfileAuthorized`).
+  UpdateSyscalls takes `Decision.Syscalls` only when `syscallsWithin` holds.
+- **Grants (Carl's (d)).** `Integration.Authorize`, for OpRaiseLimits / OpSecretsLoosen / OpSyscallsLoosen with
+  Access.Profile or Access.Syscalls, Sideways: maps the ask to `trust.Change`s (diff.go: an allow list is Subset,
+  every other part Exact, i.e. denies, ENOSYS, errno, argument rules, the reason, a mode; dimension
+  `L<i>.<override|add>.<dim>.<allow|deny>#<chunk>` or `S<i>.…`; a value longer than one change (MaxRef) is chunked;
+  at most 64 changes; the ttl is trust's Duration), starts `Trust.Grant` on a goroutine and answers Pending; the
+  goroutine Decides the id. Box = Access.Box, For = Access.Who.ID (authenticated, never claimed). The profile delta
+  has no domains, mounts or access levels (those dimensions are fixed at Acquire), so Access, Prefix and the
+  path kinds are not produced.
+  - Narrowing is checked twice: trust's Decide (ErrWidening), and `checkApproved` here on what was SIGNED (exactly
+    the asked dimensions, kinds and asks, each Within), so a delegated trust that widened is refused.
+  - trust now signs a grant at its claim: `ProfileGrantBody{v, kind "profile", id, box, for, changes, not_before,
+    not_after}`, canonical JSON, over `DomainProfile = "trust profile v1\n"` (the third domain: DomainSigner's
+    default and the local agent's signer include it), signed form base64url(canon).base64url(sig) in
+    `Grant.Signed`; `Grant.Expires` is the signed not_after (whole seconds). `ParseProfileGrant(pub, signed)`.
+  - An approval becomes one layer per asked layer still non-empty after narrowing: Source grant, Name
+    `trust grant <id> #<i>`, the asked reason, the approved parts, `ProfileGrant{ID, Scope "box:<box>", Expires,
+    Diff: DiffHash, Proof: Grant.Signed}`. `VerifyGrant` (each resolution) parses Proof with the pinned key and
+    checks id, scope, expiry against the signed ones and the layer's DiffHash against the layer rebuilt from the
+    signed changes at index i: an edited, widened, rescoped, re-expired or other-key grant is ignored (recorded).
+  - A denial is a Deny with `Err: *GrantDeniedError{Op, Box, Request, Resubmit, Reason, Asked, Err: *trust.Denied}`;
+    the caller refines and retries with `trustisolation.Resubmitting(ctx, Request)` (trust's resubmit_of).
+  - **Expiry, at the time.** A grant layer that lands by UpdateProfile, or that a Spec carries at Acquire, arms a
+    timer (host clock) at Expires + 10 ms (`grantExpired`): under the box's syscall lock it resolves the profile
+    NOW and denies again every call the filter allows that it denies (the exec path's `expireSyscallGrants`, made
+    `…Locked`), as the owner; event `box.grant-expired`. Reading inside the lock is the race-safety: an update that
+    adds a grant either finished first or waits. A released box's timer finds it gone. Secrets and limits need no
+    timer: each exec and each SetLimits judges the profile as it is then. An UpdateSyscalls approval with `Until`
+    arms the same kind of timer for exactly the calls it allowed (`box.syscalls-expired`).
+  - The Pending wait is under the box's syscall lock (as before): a second update of the same box waits for the
+    first's answer.
+- **Host lifts (Carl's (b)), opt-in** (`Options.Lift *LiftOptions{Host, Steps, Distro, Rate, Per}`; nil = off).
+  isolation's `Resolve`/`Acquire` are now a once-retry around `resolveOnce`/`acquireOnce`: on a *ProfileUnmetError
+  naming kinds, or an *UnmetError (also inside a profile's guarantee dimension), the Remedy gets per kind the
+  probe's Missing tokens (ValidMissing only); nil back → `Reprobe()` and the call once more, else the Remedy's error
+  joined to the refusal. The Lifter: `Keys(needs)` = the keys of `InstallStepsFor` rows that are ROOT rows (every
+  Install line `sudo `; Notes-only and user rows like rootless docker's are never lifted); `Script(keys)` = "set -e"
+  then those rows' Install lines verbatim, an unknown key refused (ErrNotLiftable); a normal run request
+  (`trust.LiftAsk{Host: LiftOptions.Host, RunAs root, Script, Args: the keys, no secrets, For: Who}`), claimed and
+  run once by `sudo trust exec ID` on the host. Identical step sets share one request (singleflight); at most
+  `DefaultLiftRate` 3 per `DefaultLiftPer` hour per host, counted when filed (`ErrLiftRateLimited`); a non-zero exit
+  or an exec refusal is `*LiftFailedError`.
+- **Secrets (Carl's (a)).** The Resolver Apply installs asks `trust://NAME[/KEY]` per box (BoxOf); two boxes' asks
+  are two requests.
+- **Tests** (isolation/trustisolation, an in-process `trust.NewAuthority`, fake hooks, real bwrap boxes where
+  available): a loosen → Pending → approved narrowed → the box's record is exactly the narrowed grant layer → its
+  expiry tightens the box (event, Explain); a narrowed UpdateSyscalls approval ending at Until; a widening refused by
+  trust and by checkApproved; an approver's wider answer refused by the host; a Resubmit as a typed error and its
+  resubmit_of; a flipped signature, another key's, a missing proof, a widened layer: dropped; box scope (a copy, a
+  rescope, a moved expiry, a grant signed for another box); the diff round trip with chunks; lifts: table keys and
+  text only, 10 concurrent asks one request, the rate, a real run request to its report, a Resolve lifted,
+  re-probed and retried once (a fake landlock driver); trust:// per box. trust/profilegrant_test.go: the signed
+  grant, its domain against a permit's, another key, a changed byte. Mutation-checked: checkApproved's Within, the
+  signature check, the singleflight, the root-row check, the box binding (verifier and ask), the Resolver's BoxOf,
+  approvedWithin, the expiry timer, the rate limit.
+- **Not in it.** Decision.Err and the Pending answer do not cross a link: a RemoteHost caller of UpdateProfile gets
+  the ErrDenied text, not a *GrantDeniedError (and Resubmitting is in-process ctx). The broker (Carl's (c)), the
+  nested isolation-provider-trust module, and moving a workspace into a new box are their own items. The default
+  InstallSteps rows say `sudo apt install …` without `-y`: under `trust exec` (stdin /dev/null) apt asks and aborts
+  when it has something to install; a host lifts its own static table (`LiftOptions.Steps`) until the table rows
+  are non-interactive. The timers are not stopped at release (they find the box gone).

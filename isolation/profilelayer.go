@@ -147,6 +147,12 @@ type ProfileGrant struct {
 	Scope   string    `json:"scope"`
 	Expires time.Time `json:"expires"`
 	Diff    string    `json:"diff"`
+	// Proof is the approver's evidence, opaque here and read only by
+	// HostPolicy.VerifyGrant (a signature over the id, the scope, the
+	// expiry and the approved diff, by a key the host pins): a grant layer
+	// is honoured on what the verifier proves, never on these fields
+	// alone, which anyone appending a layer can write.
+	Proof string `json:"proof,omitempty"`
 }
 
 // ProfileLayer is one layer of a profile: its source and name (a file, a
