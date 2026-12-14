@@ -77,6 +77,28 @@ type MCPConfig struct {
 	URL     string            `json:"url,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
 
+	// Host names the paired host that OWNS this server: one that is only
+	// reachable or only authenticatable from another machine (corp VPN, an
+	// OAuth flow needing a browser). With Host set the server is
+	// host-routed — the manager registers the host with RegisterHost and the
+	// engine reaches the server through it, never locally: Command is not
+	// spawned and URL is not dialed, whatever they hold. URL stays the
+	// server's address, as information for the host. An unreachable owner
+	// fails the start with an *HostUnavailableError (errors.Is
+	// ErrHostUnavailable) rather than connecting some other way. See host.go.
+	//
+	// The seam is engine→host only. This side holds no connection to the
+	// server, so a host-routed server pushes nothing: its notifications and
+	// its server→client requests are dropped, and neither
+	// Manager.SetNotificationHandler nor Manager.SetRequestHandler reaches
+	// it. A 401 from such a server is reported by the host too, as an
+	// *UnauthorizedError coming out of HostConn.Call: the engine holds no
+	// wire to read one off, and OnUnauthorized above does not run for it.
+	// What the engine does with that report is publish mcp.auth-needed
+	// naming the server and the host, and run the MCPAuth the owning host
+	// registered (RegisterMCPAuth). See hostauth.go.
+	Host string `json:"host,omitempty"`
+
 	// Authorization, when set, is called before every HTTP request and its
 	// return value is sent as the Authorization header ("Bearer <token>"),
 	// replacing any in Headers; "" sends none. It is called often and from
@@ -193,6 +215,19 @@ type Manager struct {
 	// maxFrame is the frame cap for a server whose MCPConfig sets none;
 	// 0 = DefaultMaxFrameBytes. See SetMaxFrameBytes.
 	maxFrame int64
+	// hosts are the paired machines owning host-routed servers, by
+	// MCPConfig.Host name; see host.go. Nil is the common case: no server is
+	// host-routed unless its config says Host.
+	hosts map[string]Host
+	// hostAuth is the authentication each owning host registered for its own
+	// host-routed servers, by MCPConfig.Host name; see hostauth.go. The
+	// engine never holds a credential — it publishes mcp.auth-needed and runs
+	// the host's Reauth.
+	hostAuth map[string]MCPAuth
+	// hostAuthGates is the one-refresh gate per owning host, so N requests
+	// that 401 together cost one notice and one Reauth. Created lazily by
+	// hostAuthGateFor; held by each hostTransport from spawn.
+	hostAuthGates map[string]*hostAuthGate
 }
 
 // SetMaxFrameBytes sets the frame cap (framecap.go) for every server
@@ -243,9 +278,12 @@ func (n Notification) Text() string {
 
 // SetNotificationHandler registers the sink for server→client notifications.
 // Call before StartServer: handlers are attached at spawn, so a server
-// already running keeps whatever sink it was spawned with. Every method
-// arrives here, stdio and HTTP alike, including
-// "notifications/tools/list_changed" (Notification.ServerID is MCPConfig.ID).
+// already running keeps whatever sink it was spawned with. Every method of a
+// server the engine reaches itself arrives here, stdio and HTTP alike,
+// including "notifications/tools/list_changed" (Notification.ServerID is
+// MCPConfig.ID). A host-routed server is the exception, and not because a
+// handler skips it: this side holds no connection to read from, so its
+// notifications never arrive — see MCPConfig.Host.
 // The manager does not re-list tools itself.
 func (m *Manager) SetNotificationHandler(fn func(Notification)) {
 	m.mu.Lock()
@@ -438,27 +476,43 @@ func (m *Manager) spawn(ctx context.Context, cfg MCPConfig) (*MCPServer, error) 
 	args := cfg.Args
 	env := cfg.Env
 	var secretDir string
-	if cfg.SecretRef != "" {
-		var err error
-		args, env, secretDir, err = m.materializeSecret(ctx, cfg)
+	var t transport
+	var stdio *stdioClient
+
+	if cfg.Host != "" {
+		// Host-routed. Decided before any transport is built, so the local
+		// paths below are unreachable for this server rather than skipped by
+		// a condition a later change could drop: there is no fallback.
+		// A rendered secret file is for a process this machine spawns, and
+		// this server has none — the host resolves its own credentials.
+		if cfg.SecretRef != "" {
+			return nil, fmt.Errorf("mcp: %s sets secret_ref and host %q: a host-routed server has no local process; the host must resolve the secret itself", cfg.Name, cfg.Host)
+		}
+		conn, err := m.reachHost(ctx, cfg)
 		if err != nil {
 			return nil, err
 		}
-	}
-
-	maxFrame := cfg.MaxFrameBytes
-	if maxFrame <= 0 {
-		m.mu.RLock()
-		maxFrame = m.maxFrame
-		m.mu.RUnlock()
-	}
-	var t transport
-	var stdio *stdioClient
-	if cfg.URL != "" {
-		t = newHTTPClient(cfg.URL, cfg.Headers, newAuthHooks(cfg.Authorization, cfg.OnUnauthorized), maxFrame)
+		t = &hostTransport{conn: conn, mgr: m, cfg: cfg, gate: m.hostAuthGateFor(cfg.Host)}
 	} else {
-		stdio = newStdioClient(cfg.Command, env, args, maxFrame)
-		t = stdio
+		if cfg.SecretRef != "" {
+			var err error
+			args, env, secretDir, err = m.materializeSecret(ctx, cfg)
+			if err != nil {
+				return nil, err
+			}
+		}
+		maxFrame := cfg.MaxFrameBytes
+		if maxFrame <= 0 {
+			m.mu.RLock()
+			maxFrame = m.maxFrame
+			m.mu.RUnlock()
+		}
+		if cfg.URL != "" {
+			t = newHTTPClient(cfg.URL, cfg.Headers, newAuthHooks(cfg.Authorization, cfg.OnUnauthorized), maxFrame)
+		} else {
+			stdio = newStdioClient(cfg.Command, env, args, maxFrame)
+			t = stdio
+		}
 	}
 	mc := mcpClient{t}
 
