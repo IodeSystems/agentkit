@@ -143,6 +143,12 @@ type Spec struct {
 	// HostPorts are host loopback TCP ports the box reaches at 127.0.0.1:
 	// shorthand for egress allow rules to loopback. Only with NetEgress.
 	HostPorts []int `json:"host_ports,omitempty"`
+	// Broker is the egress broker routes the box may use, by name
+	// (broker.go): the host defines them (LocalHostConfig.Broker), the
+	// box sends plain HTTP to $ISOLATION_BROKER/<route>/... and the host
+	// makes the upstream call with the credential, which the box never
+	// holds. bwrap, docker and lima; a name the host lacks is refused.
+	Broker []string `json:"broker,omitempty"`
 
 	Limits Limits `json:"limits,omitempty"`
 	// CgroupParent is a delegated cgroup v2 directory the box's own cgroup
