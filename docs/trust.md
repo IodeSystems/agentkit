@@ -312,6 +312,257 @@ type SignAsk struct {
   serve` sets no Signers, so an agent that signs is an embedder's
   `trust.Agent{Signers: ...}`.
 
+## Keys and their scopes
+
+Carl, for v0.50 (2026-12-13): "wouldn't the split be better at the
+permission layer? This key can do this and that, but not this. That key
+can do everything but not that." So trust has no fixed key ROLES (a permit
+key, a grant key, a proposal key, with rules that two roles' keys differ).
+It has a LIST of signing keys, each with a SCOPE: what it may sign. And the
+scope that counts is the one the VERIFIER pinned, never anything a signer
+says about itself.
+
+### The scope language
+
+Small, closed and declarative: JSON, decoded strictly (an unknown field, an
+unknown kind, a field that does not belong to the rule's kind, a malformed
+value: refused, `ErrInvalid`), with one canonical form (`Scope.Canonical`:
+fields in a fixed order, each list sorted and deduplicated, durations as Go
+prints them; the rules keep their order, which has no meaning).
+
+```json
+{"allow": [RULE, ...], "deny": [RULE, ...]}
+```
+
+A RULE names a `kind` and, optionally, limits for that kind:
+
+| kind | limits (each optional) | an allow rule covers an object when | a deny rule hits an object when |
+|---|---|---|---|
+| `run` | `run_as`, `hosts`, `secrets` (globs), `max_ttl` | run_as and host each match one entry; EVERY secret matches one | run_as matches, host matches, ANY secret matches |
+| `permit` | `aud` (normalised, exact), `methods` (exact), `paths`, `max_ttl` | aud and method are listed; the permit's path is within one entry (an entry ending in `/` is a prefix, else exact; a prefix permit is within only a prefix entry it starts with) | aud listed, method listed, the permit's path overlaps an entry (either is within the other) |
+| `profile` | `dimensions` (dimension patterns), `max_ttl` | EVERY change's dimension matches one | ANY change's dimension matches |
+| `proposal` | `requesters` (Requester.ID globs), `names` (globs) | the requester and the action's name each match one | requester matches, name matches |
+| `*` | none | every object of every kind above | every object |
+
+- **Absent is any; an empty list is none.** `"secrets": []` in an allow rule
+  covers only runs with no secrets. In a deny rule an empty list is refused
+  (it could never hit). `max_ttl` (a Go duration, > 0) is the longest
+  window (not_after - not_before) a key may sign; it is an allow limit only
+  (a deny rule with it is refused). A proposal has no window.
+- **Within one rule every limit must hold** (AND), in allow and deny alike:
+  `{"kind":"run","run_as":["root"],"hosts":["db-*"]}` in deny hits root on
+  db hosts only.
+- **Default deny, deny wins.** An object is IN scope when at least one allow
+  rule covers it and no deny rule hits it. `{}` (or `{"allow":[]}`) signs
+  nothing. "Everything but not that" is `{"allow":[{"kind":"*"}],
+  "deny":[...that...]}`; "this and that, not this" is two allow rules and a
+  deny.
+- **Globs:** `*` matches any run of characters (empty too), everything else
+  is literal; hosts compare case-insensitively (RFC 4343). A dimension
+  pattern is matched segment by segment (`.`-separated, the same count of
+  segments), `*` within one segment; a dimension's trailing `#<n>` (a chunk
+  index, trustisolation's) is dropped before matching.
+- **What a profile dimension means is the asker's.** trust signs a profile
+  grant only for an approved loosening (trustisolation asks for
+  OpRaiseLimits, OpSecretsLoosen, OpSyscallsLoosen), so the DIRECTION is
+  fixed: a profile rule says which dimensions a key may loosen.
+  trustisolation's names are `L<i>.<override|add>.<dimension>.<allow|deny|...>`,
+  `S<i>.<override|add>.syscalls.<list>`, `L<i>.reason`, `mode` (diff.go).
+  "No loosening of secrets or syscalls": `"deny":[{"kind":"profile",
+  "dimensions":["*.*.secrets.*","*.*.syscalls.*","mode"]}]`.
+- **Not in the language:** secrets (KindSecret: values travel inside the
+  link, nothing is signed) and products (KindSign: minisign product keys
+  behind `Hooks.Signers`, verified by minisign public keys; their rules are
+  `ProductSigners.Check`'s). Enrollment signs nothing.
+
+### What is signed, and where the scope is enforced
+
+- **Every signed object names its key** in a `key` field, `KeyID(pub)`
+  (`ed25519:` + 16 hex), right after `kind`, and is covered by the
+  signature like every other field. Run grants, permits, profile grants and
+  admissions are therefore `v: 2` (the `key` field is the change); each is
+  still signed under its OWN domain (`DomainGrant`, `DomainPermit`,
+  `DomainProfile`, `DomainProposal`), so a signature of one kind is never
+  read as another's, whatever the scopes say.
+- **At the verifier, from its own pin.** A verifier holds `Pins`: a list of
+  `{pub, scope}`. `ParseRunGrant(pins, ...)` (and exec), `VerifyPermit`/
+  `ParsePermit(pins, ...)`, `ParseProfileGrant(pins, ...)` (trustisolation's
+  check of a new grant and `VerifyGrant` at every resolution),
+  `ParseAdmission(pins, ...)` (`ClaimProposal`): the object's `key` picks the
+  pin (`ErrNotPinned` when no pin has that id), the signature must verify
+  by that pin's public key over Domain‖canon, the bytes must be canonical,
+  and the object must be IN that pin's scope (`ErrOutOfScope`, naming the
+  rule or limit that refused). A signer cannot widen its own scope: the
+  scope is never on the wire to a verifier, and a scope trust states in
+  `KeysInfo` is information for whoever writes the pin, nothing more.
+- **trust checks its own signatures the same way.** The Authority's own
+  keys and scopes are a `Pins` (`Authority.Pins`), and an externally made
+  signature (`ApproveSigned`) is checked through it, exactly as a target
+  would.
+
+### How trust picks a key
+
+`Keys` is the link key and a list:
+
+```go
+type SigningKey struct {
+	Signer crypto.Signer // Ed25519; ExternalSigner(pub) when the private half is the embedder's
+	Scope  Scope
+}
+type Keys interface {
+	X25519() securelink.Identity
+	Signing() []SigningKey
+}
+```
+
+`NewAuthority` refuses an empty list, a non-Ed25519 key, the same public key
+twice and two keys with one key id. There is no rule that two keys differ in
+role: what separates them is each one's scope, and each verifier's pin.
+
+For each object to sign, trust takes the keys whose scope covers it and
+picks a SERVER-HELD one first (a signer that is not external), the narrowest
+(the fewest kinds its scope can sign; ties in `Keys.Signing` order, so list
+narrower keys first). Only if no server-held key covers it, an EXTERNAL one
+(same order). None: `ErrNoKey`.
+
+- **Runs:** the drafted grant names the chosen key. If it is external,
+  `Decide(Approve)` answers `ErrExternal` and the approval goes through the
+  external path below. The window's ttl is part of the object, so a
+  narrowed ttl can make a narrower key cover.
+- **Proposals:** the admission's canon is fixed at the ask, so the key is
+  chosen at the ask and named in it; an ask no key covers is refused there
+  (`ErrNoKey`). External: `ErrExternal` from `Decide`.
+- **Permits and profile grants are signed at the claim** (a permit's nonce
+  and window are the claim's), so only a server-held key can sign them.
+  `Decide(Approve)` checks first that one covers what the approval would
+  sign (the narrowed path and ttl, the approved changes and ttl), and
+  refuses with `ErrNoKey` otherwise; the request stays pending (the person
+  can narrow, or deny).
+- **Standing approvals use server-held keys only.** A standing Approve is
+  taken only when a server-held key covers what it would sign (for a run,
+  its grant as drafted now); otherwise the request waits for a person, and
+  a standing Deny still applies. Standing approvals still never admit a
+  proposal, enroll, or sign a product (policy, not keys).
+
+### The external path (one, for runs and proposals)
+
+`ExternalSigner(pub)` is a `crypto.Signer` with only the public half: its
+`Sign` answers `ErrExternal`, and it says so (`External() bool`, which
+`DomainSigner` passes through; an embedder's own signer that answers
+`ErrExternal` must have it too). The approval is two calls, one for either
+kind, replacing `GrantBytes`/`Granted` and `Admit`:
+
+- `Authority.Draft(ctx, id, d Decision) (Draft, error)`: `Draft{Kind, Key,
+  Domain, Canon}`, the bytes approving `id` with `d` would sign, and the key
+  id that must sign them (a run's drafted grant, with the window rules of
+  "The external run-grant signer"; a proposal's canon as fixed at the ask).
+  The ceremony signs `Domain‖Canon`.
+- `Authority.ApproveSigned(ctx, id, d, canon, sig)`: canon must be this
+  request's draft for `d` (else `ErrDraftStale`, the request stays
+  pending), the signature must verify through `Authority.Pins` (the named
+  key is one of trust's, and the object is in its scope; else
+  `ErrBadSignature`), then it is `Decide`'s approval in one CAS
+  `Store.Update`.
+- On the local agent's socket: `request.draft` and `request.approve_signed`
+  (owner only), replacing `run.grant_bytes`, `run.granted` and
+  `proposal.admit`; wire errors `external`, `draft_stale`, `no_key` (409).
+
+### The wire and the pins
+
+- `trust.keys` answers `KeysInfo{X25519, Keys: []KeyInfo{ID, Pub, Scope,
+  External}}`: every signing key and the scope trust gives it.
+- A client pins `TrustKeys{X25519, Keys Pins}`. `Dial` refuses when a pinned
+  key is not among trust's (an early, clear failure: the enforcement is the
+  verifier's own check of each object). `ClaimProposal` verifies by
+  `TrustKeys.Keys` (`ErrNoProposalPin` when empty); in process, by
+  `Authority.Pins`.
+- The pin file format, shared by exec.json and `trust pubkey`:
+
+  ```json
+  {"keys": [
+    {"pub": "<base64 Ed25519 public key>",
+     "scope": {"allow": [{"kind": "run", "run_as": ["deploy"], "max_ttl": "15m"}]}}
+  ]}
+  ```
+
+  `ParsePins` is strict (unknown fields, a bad key, a duplicate key id, an
+  invalid scope: refused); `Pins.JSON` is its canonical form.
+- **exec.json** gets `"keys": [...]` (that list, inline: the file is root's
+  and checked as before) in place of `trust_pub`. **Migration for deployed
+  hosts** (iodesystems/trust has them): a file with no `keys` still loads
+  its `trust_pub` file (default `/etc/trust/trust.pub`, the old trust.pub
+  format) as ONE pin scoped `{"allow":[{"kind":"run"}]}`: runs, no other
+  limit, exactly the power it has today, so nothing loosens. exec says so
+  on stderr, once per run, with the command that prints the new form. A
+  file with both `keys` and `trust_pub` is refused. Only that one field
+  migrates; there is no other compatibility path.
+- **trustisolation**: `Options.Pins` (required, non-empty) replaces
+  `Options.TrustKey`; the new grant's check and `VerifyGrant` both parse
+  with it.
+
+### The local agent's defaults
+
+The vault keeps its two keys (`VaultData.Seed`, `GrantSeed`), now with
+scopes, so the stock agent signs exactly what it signed before:
+
+| key | scope |
+|---|---|
+| the grant key (`GrantSeed`) | `{"allow":[{"kind":"run"}]}` |
+| the signing key (`Seed`) | `{"allow":[{"kind":"permit"},{"kind":"profile"},{"kind":"proposal"}]}` |
+
+Both are server-held (the agent's server is the person's own machine).
+`trust identity` prints a `key <id> <base64> <canonical scope>` line per key,
+then the link key and fingerprint. `trust pubkey [--kind run|permit|profile|
+proposal|all]` (default `run`) prints the pin file of trust's keys whose
+scope can sign that kind, with trust's scopes: paste its `keys` into
+exec.json, narrowing each scope to what the host should accept (the pin is
+the host's choice, not trust's).
+
+### iodesystems/trust's keys, mapped
+
+trust.key, permit.key and proposal.key become scoped SERVER keys, and the
+FROST group key (the device holds a share) is the "everything" key,
+external:
+
+| key | held | scope (an example; the operator's to choose) |
+|---|---|---|
+| trust.key | server | `{"allow":[{"kind":"run"}],"deny":[{"kind":"run","run_as":["root"]}]}` |
+| permit.key | server | `{"allow":[{"kind":"permit"},{"kind":"profile"}],"deny":[{"kind":"profile","dimensions":["*.*.secrets.*","*.*.syscalls.*","mode"]}]}` |
+| proposal.key | server | `{"allow":[{"kind":"proposal","names":["environments.*"]}]}` |
+| FROST group key | external (device) | `{"allow":[{"kind":"*"}]}` |
+
+Then a root run, a secrets or syscalls loosening, or an action outside the
+server's proposal names is covered only by the device key, so it reaches
+the person's device (`Draft`/`ApproveSigned`), and every target pins both
+keys it should honour, each with its own scope.
+
+### What existing hosts must change
+
+- **Targets (exec.json):** nothing at once (the legacy `trust_pub` loads as a
+  run-only pin), but the grant format is v2: exec and the trust server
+  move together (an old exec refuses a v2 grant, an old server signs v1,
+  which a new exec refuses). Then replace `trust_pub` with `trust pubkey`'s
+  `keys`.
+- **Embedders (iodesystems/trust):** implement `Keys.Signing()` (above),
+  sign the v2 bodies (`key` after `kind`; testdata/trust-vectors.json is
+  regenerated by this package), use `Draft`/`ApproveSigned` for every
+  external approval, and serve `KeysInfo.Keys`.
+- **Clients:** `TrustKeys{X25519, Keys}` in place of `Ed25519`/`Grant`/
+  `Proposal`; trustisolation's `Options.Pins` in place of `TrustKey`.
+
+### The threat model, per scope
+
+Whoever holds a key can sign exactly what the verifiers' pins allow for that
+key, no more, whatever trust's own scope for it says (a stolen key is
+bounded by every pin of it, not by the server it was stolen from). So:
+
+- a server-held key is the server holder's: what its pins allow is what a
+  compromised server (or a standing policy) can do with no person;
+- an external key's scope is what only the ceremony (the person's device)
+  can sign; a pin that gives a server-held key the same power undoes it;
+- the domains still separate the kinds at the signature, so a key pinned
+  for runs only cannot have a permit read as a grant, nor the reverse.
+
 ## Signing
 
 trust has two Ed25519 signing keys, and they are different keys
