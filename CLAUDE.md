@@ -62,16 +62,20 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  (trust-vectors.json from iodesystems/trust's code), Resolver for
                  isolation's trust:// refs. stdlib + securelink only. Proposals
                  (proposal.go, KindProposal): a run whose action is the requester's own
-                 code; the approval signs an admission (DomainProposal, Keys.ProposalSigner,
-                 may be external: Admit), ClaimProposal verifies it by the link's pin,
-                 ReportProposal records the result. CanonicalJSON (canonjson.go, JCS + refusals). Product signing:
+                 code; the approval signs an admission (DomainProposal), ClaimProposal
+                 verifies it by the link's pins, ReportProposal records the result.
+                 CanonicalJSON (canonjson.go, JCS + refusals). Product signing:
                  SignProduct in Decide (whole key), or Authority.Signed (an embedder's
                  ceremony's .minisig, verified by stdlib Ed25519 over the ask's prehash;
                  SignProduct answers ErrSignExternal; wire `sign.signed`, owner only).
-                 Two signing keys, never one (NewAuthority refuses): Keys.Signer (permits,
-                 profile grants; server-held) and Keys.GrantSigner (run grants = trust.pub;
-                 may be ExternalGrantSigner: GrantBytes drafts the canon, Granted takes a
-                 FROST signature; grantsign.go; wire `run.grant_bytes`/`run.granted`).
+                 SCOPED keys (scope.go, docs/trust.md "Keys and their scopes"):
+                 Keys.Signing() is []SigningKey{Signer, Scope}; trust signs with the
+                 narrowest server-held key covering the ask, else an ExternalSigner via
+                 Draft/ApproveSigned (wire `request.draft`/`request.approve_signed`).
+                 Every VERIFIER checks the body's key id against its OWN Pins and that
+                 pin's Scope (ErrNotPinned/ErrOutOfScope), never the signer's word. Bodies
+                 are v2 (they name their key). exec.json `keys` (legacy `trust_pub` = one
+                 run-only pin, with a notice).
                  Revoke (owner, approved+unclaimed run/secret/permit/grant -> revoked, wire
                  `run.revoke`) and Withdraw (requester's own pending or unclaimed -> withdrawn,
                  `request.withdraw`; merged refused): revoke.go. Enforced at the claim: exec
