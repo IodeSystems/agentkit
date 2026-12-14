@@ -629,3 +629,86 @@ func TestBrokerPathRulesAreTrustsRules(t *testing.T) {
 		}
 	}
 }
+
+// Security review 4: the drop list held by name only, so the underscore
+// spellings an upstream's CGI/WSGI/Rack layer maps to the same variable
+// (X_Forwarded_For is HTTP_X_FORWARDED_FOR) passed, and the rewrite and
+// Envoy headers a router trusts were not on it. Every name with "_" is
+// dropped, and so are those.
+func TestUnderscoreSpellingsAndRouterRewriteHeadersNeverReachTheUpstream(t *testing.T) {
+	u := newUpstream(t, nil)
+	rig := newBrokerRig(t, u, BrokerConfig{Routes: []BrokerRoute{testRoute(u, "gh")}})
+	resp := rig.raw(t, "POST /gh/x HTTP/1.1\r\nHost: b\r\nContent-Length: 0\r\n"+
+		"X_Http_Method_Override: DELETE\r\nX_Forwarded_For: 127.0.0.1\r\nX_Original_Url: /admin\r\nTrust_Permit: forged\r\n"+
+		"Authorization_: x\r\nX-Kept_: y\r\n"+
+		"X-Original-Uri: /admin\r\nX-Original-Method: DELETE\r\nX-Rewrite-Url: /admin\r\nX-Http-Method: DELETE\r\n"+
+		"X-Method-Override: DELETE\r\nX-Envoy-Original-Path: /admin\r\nX-Envoy-Internal: true\r\n"+
+		"X-Kept: yes\r\nConnection: close\r\n\r\n")
+	if resp.StatusCode != 200 {
+		t.Fatalf("%d", resp.StatusCode)
+	}
+	got := u.lastReq().Header
+	for k := range got {
+		if strings.Contains(k, "_") {
+			t.Errorf("%s reached the upstream", k)
+		}
+	}
+	for _, h := range []string{"X-Original-Uri", "X-Original-Method", "X-Rewrite-Url", "X-Http-Method", "X-Method-Override",
+		"X-Envoy-Original-Path", "X-Envoy-Internal"} {
+		if v := got.Get(h); v != "" {
+			t.Errorf("%s reached the upstream: %q", h, v)
+		}
+	}
+	if got.Get("X-Kept") != "yes" {
+		t.Errorf("an ordinary header was dropped: %v", got)
+	}
+}
+
+// Security review 4: a path the upstream DECODES to a NUL, a control
+// character or bytes that are not UTF-8 (an overlong "/" included) passed
+// trust's rules; the broker refuses each before the upstream, and an
+// ordinary escape still passes.
+func TestAPathThatDecodesToANulControlOrBadUTF8IsRefused(t *testing.T) {
+	u := newUpstream(t, nil)
+	rig := newBrokerRig(t, u, BrokerConfig{Routes: []BrokerRoute{testRoute(u, "gh", "/repos/")}})
+	for _, p := range []string{
+		"/gh/repos/a%00", "/gh/repos/a%00.json", "/gh/repos/a%0a", "/gh/repos/a%0D%0Ax", "/gh/repos/a%7f", "/gh/repos/a%1b",
+		"/gh/repos/%c0%af", "/gh/repos/%C0%AE%C0%AE", "/gh/repos/%e0%80%af", "/gh/repos/%ff", "/gh/repos/%80",
+		"/gh/repos/\xff", "/gh/repos/\xc0\xaf", "/gh/repos/a%2", "/gh/repos/a%zz",
+	} {
+		resp := rig.raw(t, "GET "+p+" HTTP/1.1\r\nHost: broker\r\n\r\n")
+		if resp.StatusCode != 400 {
+			t.Errorf("%q: %d", p, resp.StatusCode)
+		}
+	}
+	if n := u.hits.Load(); n != 0 {
+		t.Fatalf("the upstream was reached %d times", n)
+	}
+	for _, p := range []string{"/gh/repos/a%20b", "/gh/repos/%41", "/gh/repos/%C3%A9"} {
+		if resp := rig.raw(t, "GET "+p+" HTTP/1.1\r\nHost: broker\r\n\r\n"); resp.StatusCode != 200 {
+			t.Errorf("an ordinary path %q: %d", p, resp.StatusCode)
+		}
+	}
+}
+
+// Security review 4: the response's header VALUES were masked, not their
+// names, so an upstream that reflected the credential as a header name
+// handed it to the box.
+func TestACredentialInAResponseHeaderNameIsMasked(t *testing.T) {
+	u := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		_, tok, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+		w.Header().Set("X-Key-"+tok, "1")
+		w.Header().Set("X-Plain", "2")
+	})
+	rig := newBrokerRig(t, u, BrokerConfig{Routes: []BrokerRoute{testRoute(u, "gh")}})
+	resp, _ := rig.get(t, "/gh/x")
+	_, tok, _ := strings.Cut(brokerTestCred, " ")
+	for k := range resp.Header {
+		if strings.Contains(strings.ToLower(k), strings.ToLower(tok)) {
+			t.Errorf("the credential reached the box in a header name: %s", k)
+		}
+	}
+	if resp.Header.Get("X-Key-***") != "1" || resp.Header.Get("X-Plain") != "2" {
+		t.Errorf("headers: %v", resp.Header)
+	}
+}

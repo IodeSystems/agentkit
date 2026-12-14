@@ -23,12 +23,19 @@ import (
 // into the box: a constant would be found in it) and returned.
 func brokerHost(t *testing.T, u *upstream, onEvent func(Event)) (*LocalHost, string) {
 	t.Helper()
+	return brokerHostOn(t, u, 0, onEvent)
+}
+
+// brokerHostOn is brokerHost with the broker's in-box port (0: the
+// default).
+func brokerHostOn(t *testing.T, u *upstream, port int, onEvent func(Event)) (*LocalHost, string) {
+	t.Helper()
 	cred := "ghs-run-" + newTestToken(t)
 	route := testRoute(u, "gh", "/x", "/big")
 	route.Authorize = func(context.Context, BrokerRequest) (http.Header, error) {
 		return http.Header{"Authorization": {"Bearer " + cred}}, nil
 	}
-	b, err := NewBroker(BrokerConfig{Transport: u.srv.Client().Transport.(*http.Transport), Routes: []BrokerRoute{route}})
+	b, err := NewBroker(BrokerConfig{Port: port, Transport: u.srv.Client().Transport.(*http.Transport), Routes: []BrokerRoute{route}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,15 +85,7 @@ func TestABwrapBoxReachesItsBrokerInEveryNetworkModeAndNeverSeesTheCredential(t 
 			mu.Unlock()
 		}
 	})
-	modes := map[string]Spec{
-		"egress": {Network: NetEgress},
-		"none":   {Network: NetNone},
-		"full":   {Network: NetFull},
-	}
-	if findNft() != "" {
-		modes["domain rules"] = Spec{Network: NetNone, Rules: []Rule{allowRule("example.com", 443)}}
-	}
-	for name, spec := range modes {
+	for name, spec := range brokerModes() {
 		t.Run(name, func(t *testing.T) {
 			spec.Kind, spec.Env, spec.Broker = KindBwrap, []string{"PATH=/usr/bin:/bin"}, []string{"gh"}
 			box, _, err := h.Acquire(t.Context(), spec)
@@ -123,54 +122,140 @@ func TestABwrapBoxReachesItsBrokerInEveryNetworkModeAndNeverSeesTheCredential(t 
 	}
 }
 
+// brokerModes is every network mode a bwrap box takes a broker in: each
+// a network namespace of the box's own (brokerNamespace). Not full.
+func brokerModes() map[string]Spec {
+	modes := map[string]Spec{
+		"egress": {Network: NetEgress},
+		"none":   {Network: NetNone},
+	}
+	if findNft() != "" {
+		modes["domain rules"] = Spec{Network: NetNone, Rules: []Rule{allowRule("example.com", 443)}}
+	}
+	return modes
+}
+
+// freePort is a TCP port nothing on the host's loopback listens on now.
+func freePort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+// In every mode a broker box is allowed, the listener is the box's own:
+// a box without the broker, a NetFull box (the host's namespace, as any
+// host process), and a dial from the host itself all fail to reach it; a
+// second broker box in the same mode starts (its own namespace, its own
+// port) and its calls are its own; only the box's own calls are recorded
+// as its. Security review 4, H1: under NetFull the listener was the
+// host's loopback, so a host process and another NetFull box called the
+// box's route with its credential, recorded as the box's, and a second
+// NetFull broker box failed EADDRINUSE.
 func TestOnlyItsOwnBoxReachesABrokerAndTheHostHasNoListener(t *testing.T) {
 	needBwrap(t, NetEgress)
 	if _, err := exec.LookPath("curl"); err != nil {
 		t.Skip("no curl")
 	}
-	u := newUpstream(t, nil)
-	var mu sync.Mutex
-	var boxes []string
-	h, _ := brokerHost(t, u, func(ev Event) {
-		if ev.Kind == "net.broker" {
+	for name, mode := range brokerModes() {
+		t.Run(name, func(t *testing.T) {
+			u := newUpstream(t, nil)
+			var mu sync.Mutex
+			var boxes []string
+			port := freePort(t)
+			h, _ := brokerHostOn(t, u, port, func(ev Event) {
+				if ev.Kind == "net.broker" {
+					mu.Lock()
+					boxes = append(boxes, ev.Access.Box)
+					mu.Unlock()
+				}
+			})
+			acq := func(spec Spec) Box {
+				t.Helper()
+				spec.Kind, spec.Env = KindBwrap, []string{"PATH=/usr/bin:/bin"}
+				b, _, err := h.Acquire(t.Context(), spec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { h.Release(context.Background(), b.ID(), ReleaseOptions{Discard: true}) })
+				return b
+			}
+			with := mode
+			with.Broker = []string{"gh"}
+			a := acq(with)
+			second := acq(with) // its own namespace: no EADDRINUSE
+			without := acq(mode)
+			full := acq(Spec{Network: NetFull})
+			p := strconv.Itoa(port)
+			reach := `curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:` + p + `/gh/x; echo " rc=$?"`
+			for _, o := range []Box{without, full} {
+				if out := runIn(t, o, reach); !strings.HasPrefix(out, "000") {
+					t.Errorf("box %s without the broker reached box %s's: %q", o.ID(), a.ID(), out)
+				}
+			}
+			if c, err := net.Dial("tcp", "127.0.0.1:"+p); err == nil {
+				c.Close()
+				t.Errorf("the host's loopback has a listener on the broker's port %s", p)
+			}
+			for _, b := range []Box{a, second} {
+				if out := runIn(t, b, `curl -s -o /dev/null -w '%{http_code}' -H 'X-Box: box-999' http://127.0.0.1:`+p+`/gh/x`); out != "200" {
+					t.Fatalf("box %s's own broker: %q", b.ID(), out)
+				}
+			}
 			mu.Lock()
-			boxes = append(boxes, ev.Access.Box)
-			mu.Unlock()
+			defer mu.Unlock()
+			if !slices.Equal(boxes, []string{a.ID(), second.ID()}) {
+				t.Errorf("the calls were recorded as %v, not [%s %s]", boxes, a.ID(), second.ID())
+			}
+		})
+	}
+}
+
+// A Spec.Broker is refused where the box has no network namespace of its
+// own: a host-kind box, and a bwrap box with network full (the host's
+// namespace: review 4, H1), at Resolve as at Acquire, naming why.
+func TestSpecBrokerIsRefusedForABoxInASharedNetworkNamespace(t *testing.T) {
+	u := newUpstream(t, nil)
+	h, _ := brokerHost(t, u, nil)
+	for _, spec := range []Spec{{Kind: KindHost}, {Kind: KindBwrap, Network: NetFull}} {
+		if spec.Kind == KindBwrap {
+			needBwrap(t, NetNone)
 		}
-	})
-	with, _, err := h.Acquire(t.Context(), Spec{Kind: KindBwrap, Env: []string{"PATH=/usr/bin:/bin"}, Broker: []string{"gh"}})
-	if err != nil {
-		t.Fatal(err)
+		spec.Broker = []string{"gh"}
+		if _, err := h.Resolve(t.Context(), spec); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "Spec.Broker") {
+			t.Errorf("Resolve %s/%s: %v", spec.Kind, spec.Network, err)
+		}
+		if b, _, err := h.Acquire(t.Context(), spec); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "Spec.Broker") {
+			if b != nil {
+				h.Release(context.Background(), b.ID(), ReleaseOptions{Discard: true})
+			}
+			t.Errorf("Acquire %s/%s: %v", spec.Kind, spec.Network, err)
+		}
 	}
-	defer h.Release(context.Background(), with.ID(), ReleaseOptions{Discard: true})
-	without, _, err := h.Acquire(t.Context(), Spec{Kind: KindBwrap, Env: []string{"PATH=/usr/bin:/bin"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Release(context.Background(), without.ID(), ReleaseOptions{Discard: true})
-	port := strconv.Itoa(DefaultBrokerPort)
-	if out := runIn(t, without, `curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:`+port+`/gh/x; echo " rc=$?"`); !strings.HasPrefix(out, "000") {
-		t.Errorf("a box without the broker reached one: %q", out)
-	}
-	// The host's own loopback has no broker: the listener is the box's.
-	if c, err := net.Dial("tcp", "127.0.0.1:"+port); err == nil {
-		c.Close()
-		t.Log("something on the host listens on the broker port (not the broker: it has no host listener)")
-	}
-	if out := runIn(t, with, `curl -s -o /dev/null -w '%{http_code}' -H 'X-Box: box-999' http://127.0.0.1:`+port+`/gh/x`); out != "200" {
-		t.Fatalf("%q", out)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(boxes) != 1 || boxes[0] != with.ID() {
-		t.Errorf("the calls were recorded as %v, not %s's", boxes, with.ID())
+	// The rule per kind and mode, for the kinds this host cannot run.
+	for _, c := range []struct {
+		kind Kind
+		net  Network
+		ok   bool
+	}{
+		{KindBwrap, NetNone, true}, {KindBwrap, NetEgress, true}, {KindBwrap, "", true}, {KindBwrap, NetFull, false},
+		{KindLima, NetNone, true}, {KindLima, NetEgress, true}, {KindLima, NetFull, false},
+		{KindDocker, NetNone, true}, {KindDocker, NetEgress, true}, {KindDocker, NetFull, true},
+		{KindHost, NetFull, false}, {KindLandlock, NetFull, false},
+	} {
+		if why := brokerNamespace(c.kind, Spec{Network: c.net}); (why == "") != c.ok {
+			t.Errorf("%s/%s: %q", c.kind, c.net, why)
+		}
 	}
 }
 
 func TestSpecBrokerIsRefusedWhereItCannotBeServed(t *testing.T) {
 	u := newUpstream(t, nil)
 	h, _ := brokerHost(t, u, nil)
-	if _, _, err := h.Acquire(t.Context(), Spec{Kind: KindHost, Broker: []string{"gh"}}); !errors.Is(err, ErrNotImplemented) {
+	if _, _, err := h.Acquire(t.Context(), Spec{Kind: KindHost, Broker: []string{"gh"}}); !errors.Is(err, ErrUnavailable) {
 		t.Errorf("a host-kind box: %v", err)
 	}
 	if _, _, err := h.Acquire(t.Context(), Spec{Kind: KindBwrap, Broker: []string{"nope"}}); !errors.Is(err, ErrDenied) {

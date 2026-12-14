@@ -68,3 +68,40 @@ func TestALooserBwrapMoveRefusedByPolicyNeverStartsABox(t *testing.T) {
 		t.Errorf("A after the refusal: %q", out)
 	}
 }
+
+// Security review 4: the move's precheck judged B on the FIRST pick, and
+// a prestart resource's mount then re-picked it narrower (a mount of /tmp
+// drops fs.hide-host-data), so B started and was refused only after. The
+// re-pick is judged again: refused before B starts (no box.acquire), its
+// secrets never asked, the resource destroyed, A as it was.
+func TestAMoveIsJudgedAgainAfterAPrestartRepick(t *testing.T) {
+	p := newFakeRes("vol")
+	p.facts = func(ResourceRequest) ResourceFacts {
+		return ResourceFacts{Mounts: []Mount{{Src: "/tmp", Dst: "/mnt/shared"}}}
+	}
+	az := &recordingAuthorizer{allow: map[string]bool{}}
+	h, evs := newTestHost(t, LocalHostConfig{StateDir: t.TempDir(), Authorizer: az.authorize, Policy: HostPolicy{Resources: reg(p)}})
+	ctx := WithIdentity(t.Context(), me)
+	a := acquire(t, h, Spec{Network: NetNone, Workspace: &WorkspaceSpec{Name: "w", Owner: "o"}})
+	defer h.Release(ctx, a.ID(), ReleaseOptions{Discard: true})
+	if ai, _ := a.Info(t.Context()); !slices.Contains(ai.Provided.Guarantees, GFSHideHostData) {
+		t.Skipf("bwrap claims no %s here", GFSHideHostData)
+	}
+	runIn(t, mustWS(t, a, "w"), "echo kept > k.txt")
+	before := len(evs.all("box.acquire"))
+	_, _, err := h.MoveWorkspace(ctx, WorkspaceRef{Box: a.ID(), Workspace: "w"},
+		Spec{Kind: KindBwrap, Network: NetNone, Env: []string{"PATH=/usr/bin:/bin"}, Resources: []Resource{{Name: "vol", Phase: PhasePrestart}}},
+		MoveOptions{Release: ReleaseOptions{Discard: true}})
+	if !errors.Is(err, ErrDenied) || !strings.Contains(err.Error(), string(GFSHideHostData)) {
+		t.Fatalf("a move whose re-pick loses %s: %v", GFSHideHostData, err)
+	}
+	if n := len(evs.all("box.acquire")) - before; n != 0 {
+		t.Errorf("%d box(es) started: the re-pick is judged before B starts", n)
+	}
+	if p.inUse() != 0 {
+		t.Errorf("the refused box's prestart resource was not destroyed: %v", p.Calls())
+	}
+	if out := runIn(t, mustWS(t, a, "w"), "cat k.txt"); out != "kept\n" {
+		t.Errorf("A after the refusal: %q", out)
+	}
+}

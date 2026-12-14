@@ -547,7 +547,11 @@ type localBox struct {
 	gone     map[string]bool
 	// pushed is every tree pushed into the box or one of its workspaces,
 	// for Release's Apply.
-	pushed   map[TreeRef]bool
+	pushed map[TreeRef]bool
+	// pristine is the host's own record of what it pushed that the
+	// never-allowed rules refuse (movepristine.go): a move carries such an
+	// entry only when it is this, unchanged.
+	pristine map[string]pristineEntry
 	released bool
 	// run is the box's release once one has started (release.go): every
 	// caller after it waits for it and gets its report.
@@ -648,7 +652,10 @@ func (h *LocalHost) applyPolicy(ctx context.Context, who Identity, spec Spec, cr
 	if err := limitsUnder(pol.MaxLimits, spec.Limits); err != nil {
 		return Spec{}, Spec{}, nil, err
 	}
-	box, verified, err := resolveNamed(pol, who.ID, spec, create)
+	// Named mounts are keyed by the box's owner (a move's new box: the old
+	// box's, so it binds the same directories); the Filter above is the
+	// caller's.
+	box, verified, err := resolveNamed(pol, boxOwnerFor(ctx, who), spec, create)
 	if err != nil {
 		return Spec{}, Spec{}, nil, err
 	}
@@ -731,8 +738,15 @@ func (h *LocalHost) acquireOnce(ctx context.Context, spec Spec) (_ Box, _ Resolu
 	}
 	defer done()
 	who := IdentityFrom(ctx)
+	// The box's owner: the caller's, but for a move's new box, the old
+	// box's owner (move.go: moveOwnerFor). Every check below is still the
+	// CALLER's (Who), and against that owner: a mover who is not the
+	// owner is asked Sideways, as for anything else of the owner's.
+	owner := boxOwnerFor(ctx, who)
+	sideways := owner != "" && !who.Owner && who.ID != owner
 	asked := spec.Redacted()
-	if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: OpAcquire, Policy: spec.Policy, TargetLabels: spec.Labels, Spec: &asked}); err != nil {
+	if err := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: OpAcquire, Policy: spec.Policy, TargetLabels: spec.Labels, Spec: &asked,
+		Owner: ownerIfMoved(owner, who), Sideways: sideways}); err != nil {
 		return nil, Resolution{}, err
 	}
 	if err := h.refuseTainted(); err != nil {
@@ -762,7 +776,7 @@ func (h *LocalHost) acquireOnce(ctx context.Context, spec Spec) (_ Box, _ Resolu
 		return nil, Resolution{}, err
 	}
 	// The budgeted caches it mounts are held from here to its release.
-	hdirs, hov := h.cacheDirs(who.ID, spec)
+	hdirs, hov := h.cacheDirs(owner, spec)
 	dhold, err := h.disk.hold(hdirs, hov)
 	if err != nil {
 		return nil, Resolution{}, err
@@ -807,19 +821,14 @@ func (h *LocalHost) acquireOnce(ctx context.Context, spec Spec) (_ Box, _ Resolu
 		bound.gpu = gplan
 		bound.Env = gpuEnv(bound.Env, gplan, res.Kind)
 	}
-	// A move judges the new box here (move.go): before its secrets are
-	// asked for, its resources made or anything starts, so a refused
-	// loosening starts nothing.
-	if pc := movePrecheckFor(ctx); pc != nil {
+	// A move judges the new box here (move.go): before its resources are
+	// made, its secrets asked for or anything starts, so a refused
+	// loosening starts nothing. A prestart re-pick below is judged again.
+	pc := movePrecheckFor(ctx)
+	if pc != nil {
 		if err := pc(id, spec, res, fresh, gholds); err != nil {
 			return nil, Resolution{}, err
 		}
-	}
-	// The box's own secrets, decided and resolved before anything starts:
-	// box.init carries the values, and a refused ref starts nothing.
-	secEnv, secFiles, err := h.boxSecrets(ctx, id, spec)
-	if err != nil {
-		return nil, Resolution{}, err
 	}
 
 	// Box resources (resourcehost.go): every registration the Spec names
@@ -830,7 +839,7 @@ func (h *LocalHost) acquireOnce(ctx context.Context, spec Spec) (_ Box, _ Resolu
 	if err := checkKindTakesResources(spec); err != nil {
 		return nil, Resolution{}, err
 	}
-	rt := resTarget{id: id, owner: who.ID, via: viaFrom(ctx).ID, labels: spec.Labels, hostPorts: spec.HostPorts}
+	rt := resTarget{id: id, owner: owner, via: viaFrom(ctx).ID, labels: spec.Labels, hostPorts: spec.HostPorts}
 	if err := h.gateSpecResources(ctx, rt, spec); err != nil {
 		return nil, Resolution{}, err
 	}
@@ -855,6 +864,21 @@ func (h *LocalHost) acquireOnce(ctx context.Context, spec Spec) (_ Box, _ Resolu
 		if err := checkKindTakesResources(spec); err != nil {
 			return nil, Resolution{}, err
 		}
+		// The pick with the resources' mounts is what starts: a move's
+		// new box is judged on it, before its secrets are asked for (the
+		// resources made are destroyed if it is refused). Security
+		// review 4: the precheck saw only the first pick.
+		if pc != nil {
+			if err := pc(id, spec, res, fresh, gholds); err != nil {
+				return nil, Resolution{}, err
+			}
+		}
+	}
+	// The box's own secrets, decided and resolved before anything starts:
+	// box.init carries the values, and a refused ref starts nothing.
+	secEnv, secFiles, err := h.boxSecrets(ctx, id, spec)
+	if err != nil {
+		return nil, Resolution{}, err
 	}
 
 	// The initial workspace's leases come FIRST, all or none: their
@@ -908,7 +932,7 @@ func (h *LocalHost) acquireOnce(ctx context.Context, spec Spec) (_ Box, _ Resolu
 				berr = b
 			}
 		}
-		h.releaseFailed(Taint{Box: id, Owner: who.ID, Labels: spec.Labels, Via: viaFrom(ctx).ID}, st)
+		h.releaseFailed(Taint{Box: id, Owner: owner, Labels: spec.Labels, Via: viaFrom(ctx).ID}, st)
 		return nil, Resolution{}, fmt.Errorf("isolation: the box agent did not answer: %w; stderr: %s", berr, stderrOf(st))
 	}
 	// What THIS box gets (forSpec), not the driver's probe-wide claim.
@@ -929,7 +953,7 @@ func (h *LocalHost) acquireOnce(ctx context.Context, spec Spec) (_ Box, _ Resolu
 				_ = scope.Close()
 				_ = st.Kill()
 				_ = st.Wait()
-				h.releaseFailed(Taint{Box: id, Owner: who.ID, Labels: spec.Labels, Via: viaFrom(ctx).ID}, st)
+				h.releaseFailed(Taint{Box: id, Owner: owner, Labels: spec.Labels, Via: viaFrom(ctx).ID}, st)
 				return nil, Resolution{}, fmt.Errorf("isolation: %s is required and the box's own GPU check did not measure it: %s", g, basis)
 			}
 		}
@@ -941,7 +965,7 @@ func (h *LocalHost) acquireOnce(ctx context.Context, spec Spec) (_ Box, _ Resolu
 		_ = scope.Close()
 		_ = st.Kill()
 		_ = st.Wait()
-		h.releaseFailed(Taint{Box: id, Owner: who.ID, Labels: spec.Labels, Via: viaFrom(ctx).ID}, st)
+		h.releaseFailed(Taint{Box: id, Owner: owner, Labels: spec.Labels, Via: viaFrom(ctx).ID}, st)
 		return nil, Resolution{}, serr
 	}
 	mem := boxMemoryOf(res.Kind, start)
@@ -949,10 +973,10 @@ func (h *LocalHost) acquireOnce(ctx context.Context, spec Spec) (_ Box, _ Resolu
 		_ = scope.Close()
 		_ = st.Kill()
 		_ = st.Wait()
-		h.releaseFailed(Taint{Box: id, Owner: who.ID, Labels: spec.Labels, Via: viaFrom(ctx).ID}, st)
+		h.releaseFailed(Taint{Box: id, Owner: owner, Labels: spec.Labels, Via: viaFrom(ctx).ID}, st)
 		return nil, Resolution{}, fmt.Errorf("isolation: box.init: %w", err)
 	}
-	b := &localBox{h: h, id: id, spec: spec, pv: pv, owner: who.ID, via: viaFrom(ctx).ID, created: time.Now(), hostname: st.Hostname,
+	b := &localBox{h: h, id: id, spec: spec, pv: pv, owner: owner, via: viaFrom(ctx).ID, created: time.Now(), hostname: st.Hostname,
 		st: st, scope: scope, pushed: map[TreeRef]bool{}, handles: 1,
 		ws: map[string]*hostWorkspace{}, wsPending: map[string]bool{}, res: newBoxResHost(), takesRes: takesRes, gpus: gholds, diskHold: dhold,
 		mem: mem, diskScratch: diskScratchOf(res.Kind, start)}
@@ -1615,7 +1639,10 @@ func (x *boxHandle) Endpoints(ctx context.Context) ([]EndpointInfo, error) { ret
 
 // PushTree marks dir pushed: Release then wants Apply or Discard.
 func (x *boxHandle) PushTree(ctx context.Context, dir string, tar io.Reader) error {
-	if err := x.RemoteScope.PushTree(ctx, dir, tar); err != nil {
+	rec, tee := newPushRecorder(dir, tar)
+	err := x.RemoteScope.PushTree(ctx, dir, tee)
+	x.b.recordPushed(rec.done(err != nil))
+	if err != nil {
 		return err
 	}
 	x.b.mu.Lock()

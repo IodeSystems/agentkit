@@ -23,8 +23,8 @@ package isolation
 //   - By reference, never copied: A's Tree (a host directory; B binds the
 //     same one, so a Spec naming another Tree is refused), A's Mounts (B's
 //     Spec must mount the same Src at the same place for a tree inside one),
-//     named mounts and caches (the host's, keyed by owner: B is acquired as
-//     A's owner), and the workspace's leases: its grants are HANDED to B
+//     named mounts and caches (the host's, keyed by owner: B's owner is
+//     A's, though B's Acquire is the caller's), and the workspace's leases: its grants are HANDED to B
 //     (a forked worktree is the work itself; re-asking would fork afresh),
 //     their mounts B's binds, never released and re-acquired.
 //   - Nothing else implicitly. Env, SecretRefs, resources and profile
@@ -47,7 +47,9 @@ package isolation
 // before that releases B (Discard; the handed grants taken back first) and
 // leaves A as it was: running, its workspace, grants and trees its own. A
 // failure of A's release after B holds the tree returns B AND the error,
-// MoveReport.Released saying what A's release did.
+// MoveReport.Released saying what A's release did; when A had handed its
+// workspace's grants to B, A is then released with Discard (never left
+// running beside B with B's lease binds), B carrying its changes.
 //
 // Policy: a move is an owner op (OpMove, Host.owns: the box's holder or
 // the host's owner; anyone else is Sideways). Moving into a LOOSER Spec is
@@ -61,12 +63,18 @@ package isolation
 // the move is refused, and a trust grant can answer it like any other
 // (TargetLabels "move.<dimension>.<item>" = "loosen"; limits' own
 // "limits.<field>" labels). A move that only tightens needs no approval.
+// Every Spec field is classified (moveSpecFields): judged with a
+// direction, on an allowlist of fields that never loosen, or else any
+// change to it is a loosening. B's Acquire is the CALLER's, asked Sideways
+// when the caller is not A's owner, and such a move may give B no secret,
+// resource, lease, named mount or broker route A lacked (sidewaysExtras).
 //
 // Never-allowed rules: a .git the box wrote never reaches the host, and a
-// move must not launder one. Every entry A's box wrote (all of a tree that
-// was never pushed; a pushed tree's changed and new entries) is judged by
-// the profile apply rules (applyNever: an entry in a .git, a link that is
-// absolute, leaves the tree or points into a .git) and a deletion in a .git
+// move must not launder one. EVERY copied entry is judged by the profile
+// apply rules (applyNever: an entry in a .git, a link that is absolute,
+// leaves the tree or points into a .git), whatever A's agent says changed,
+// and one they refuse is carried only when it is what the host pushed,
+// unchanged (movepristine.go: the host's own record); a deletion in a .git
 // is dropped: none is carried, each is in MoveReport.Refused (with its
 // tree) and a "box.move-refused" event. A's release still brings them back
 // (or refuses them) under the engine's own Apply. B's Tree is bound with
@@ -80,7 +88,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -172,11 +182,17 @@ type MoveReport struct {
 	// never copied: "tree:<path>", "mount:<src>:<dst>", "named:<name>",
 	// "lease:<name>" (a handed grant).
 	References []string `json:"references,omitempty"`
-	// Jobs is the jobs that were running in the old box.
-	Jobs []MovedJob `json:"jobs,omitempty"`
-	// Refused is the box-written entries not carried (a .git, an escaping
-	// link), each with its tree.
-	Refused []RefusedChange `json:"refused,omitempty"`
+	// Jobs is the jobs that were running in the old box, at most
+	// maxMoveJobs (256); JobsOver counts the rest. BOX-AUTHORED: the old
+	// box's agent lists them, argv and all, and a box starts what it likes.
+	Jobs     []MovedJob `json:"jobs,omitempty"`
+	JobsOver int        `json:"jobs_over,omitempty"`
+	// Refused is the entries not carried (a .git, an escaping link, not
+	// as the host pushed them), each with its tree, at most maxMoveRefused
+	// (1000); RefusedOver counts the rest. BOX-AUTHORED: the paths are
+	// the box's names, as many as it wrote.
+	Refused     []RefusedChange `json:"refused,omitempty"`
+	RefusedOver int             `json:"refused_over,omitempty"`
 	// Loosened is every way the new box is looser, each decided as its Op.
 	Loosened []MoveLoosening `json:"loosened,omitempty"`
 	// Released is the old box's release (nil when the move failed first).
@@ -193,6 +209,84 @@ var (
 	_ WorkspaceMover = (*LocalHost)(nil)
 	_ WorkspaceMover = (*RemoteHost)(nil)
 )
+
+// moveOwnerKey carries a move's new box's OWNER into its Acquire: the old
+// box's. It names whose box B is (localBox.owner, the owner-keyed caches
+// and named mounts, the Owner every check is made against); it is never
+// an identity: the checks are the caller's (IdentityFrom).
+type moveOwnerKey struct{}
+
+func withMoveOwner(ctx context.Context, owner string) context.Context {
+	return context.WithValue(ctx, moveOwnerKey{}, owner)
+}
+
+// boxOwnerFor is the owner a box acquired with ctx gets: a move's old
+// box's owner, else the caller's ID.
+func boxOwnerFor(ctx context.Context, who Identity) string {
+	if o, ok := ctx.Value(moveOwnerKey{}).(string); ok && o != "" {
+		return o
+	}
+	return who.ID
+}
+
+// ownerIfMoved is OpAcquire's Access.Owner: the box's owner when it is not
+// the caller (a move's), else "" as for any Acquire.
+func ownerIfMoved(owner string, who Identity) string {
+	if owner == who.ID {
+		return ""
+	}
+	return owner
+}
+
+// sidewaysExtras refuses a move by anyone but A's owner (or the host's)
+// whose new Spec names a secret, resource, lease, named mount or broker
+// route A's record does not: B is the owner's box, and a mover who is not
+// the owner does not get to add to what the owner's box holds. (B's
+// Acquire asks the caller for each as well, Sideways; this holds even
+// where a grant would let the caller use one of its own.)
+func sidewaysExtras(who Identity, owner string, aspec Spec, wa *hostWorkspace, spec Spec) error {
+	if who.Owner || owner == "" || who.ID == owner {
+		return nil
+	}
+	var extra []string
+	for _, r := range spec.SecretRefs {
+		if !slices.ContainsFunc(aspec.SecretRefs, func(x SecretRef) bool { return x.Ref == r.Ref && x.Key == r.Key }) {
+			extra = append(extra, "secret "+r.Ref)
+		}
+	}
+	for _, r := range spec.Resources {
+		if !slices.ContainsFunc(aspec.Resources, func(x Resource) bool {
+			return x.Name == r.Name && x.Phase == r.Phase && reflect.DeepEqual(x.Manifest, r.Manifest) && maps.Equal(x.Params, r.Params)
+		}) {
+			extra = append(extra, "resource "+r.Name)
+		}
+	}
+	var had []Lease
+	if wa != nil {
+		had = wa.spec.Leases
+	}
+	if spec.Workspace != nil {
+		for _, l := range spec.Workspace.Leases {
+			if !slices.ContainsFunc(had, func(x Lease) bool { return leaseEqual(x, l) }) {
+				extra = append(extra, "lease "+l.Name)
+			}
+		}
+	}
+	for _, n := range spec.Named {
+		if !slices.Contains(aspec.Named, n) {
+			extra = append(extra, "named mount "+n)
+		}
+	}
+	for _, r := range spec.Broker {
+		if !slices.Contains(aspec.Broker, r) {
+			extra = append(extra, "broker route "+r)
+		}
+	}
+	if len(extra) > 0 {
+		return fmt.Errorf("a move by %s, not the box's owner (%s), cannot give the new box what the old one does not have: %s: %w", who.ID, owner, strings.Join(extra, ", "), ErrDenied)
+	}
+	return nil
+}
 
 // movedGrantsKey carries a moved workspace's grants into the new box's
 // Acquire: they are handed over, not acquired, and a failed Acquire does
@@ -321,15 +415,23 @@ func (h *LocalHost) MoveWorkspace(ctx context.Context, from WorkspaceRef, spec S
 		return nil, rep, err
 	}
 	rep.References = refs
-	rep.Jobs = moveJobs(ctx, a, wa)
+	rep.Jobs, rep.JobsOver = moveJobs(ctx, a, wa)
 
-	// B, acquired as A's owner (the same owner-keyed caches, and B is
-	// theirs) with A's grants handed to its workspace. B outlives this
-	// call: handles end it, not ctx.
-	actx := context.WithoutCancel(ctx)
-	if a.owner != "" && who.ID != a.owner {
-		actx = WithIdentity(actx, Identity{ID: a.owner})
+	// B is acquired AS THE CALLER, its owner A's (moveOwnerFor: B is the
+	// owner's box, with the same owner-keyed caches and named mounts),
+	// with A's grants handed to its workspace. Every check of B's Acquire
+	// (OpAcquire, the Filter, the Ceiling, secret.use, host.resource) is
+	// the caller's, Sideways when the caller is not the owner: a mover
+	// granted box.move alone gets nothing of the owner's it could not ask
+	// for itself (security review 4, H2: B was acquired with the owner's
+	// identity, so a Sideways mover had the owner's secrets resolved into
+	// a box it held). And a Sideways move gives B nothing A did not have:
+	// no secret, resource, lease, named mount or broker route beyond A's.
+	// B outlives this call: handles end it, not ctx.
+	if err := sidewaysExtras(who, a.owner, aspec, wa, spec); err != nil {
+		return nil, rep, fmt.Errorf("isolation: move %s: %w", a.id, err)
 	}
+	actx := withMoveOwner(context.WithoutCancel(ctx), a.owner)
 	if wa != nil {
 		actx = withMovedGrants(actx, wa.spec.Name, wa.held)
 	}
@@ -435,6 +537,25 @@ func (h *LocalHost) MoveWorkspace(ctx context.Context, from WorkspaceRef, spec S
 	crep, rerr := h.release(ctx, a, opts.Release, "moved")
 	rep.Released = &crep
 	if rerr != nil {
+		// A's release failed after B took the tree (its Apply refused the
+		// changes, and release keeps a box whose changes did not come
+		// back). B is returned with the error either way, its manifests
+		// still the original push's, so B's release brings A's changes
+		// back (seen twice at worst, never lost). A is kept for the engine
+		// to retry, UNLESS it handed its workspace's grants to B: then A
+		// would run on beside B with B's lease binds mounted and the
+		// leases B's alone (security review 4), so it is released with
+		// Discard here, and Released is that release.
+		a.mu.Lock()
+		kept := !a.released
+		a.mu.Unlock()
+		if kept && wa != nil && len(wa.held.gs) > 0 {
+			drep, derr := h.release(context.WithoutCancel(ctx), a, ReleaseOptions{Discard: true}, "moved: its release failed and its leases are the new box's")
+			rep.Released = &drep
+			err := fmt.Errorf("isolation: move %s: moved to %s; releasing %s: %w; its workspace's leases are %s's, so it was released with Discard (its changes come back at %s's release)",
+				a.id, b.id, a.id, rerr, b.id, b.id)
+			return bx, rep, errors.Join(err, derr)
+		}
 		return bx, rep, fmt.Errorf("isolation: move %s: moved to %s; releasing %s: %w", a.id, b.id, a.id, rerr)
 	}
 	if opts.Release.Apply != nil && !opts.Release.Discard {
@@ -575,8 +696,18 @@ func (b *localBox) pushedHas(r TreeRef) bool {
 	return b.pushed[r]
 }
 
-// moveJobs is the jobs running in a (its own scope and the workspace's).
-func moveJobs(ctx context.Context, a *localBox, wa *hostWorkspace) []MovedJob {
+// moveJobs is the jobs running in a (its own scope and the workspace's),
+// at most maxMoveJobs, and how many more.
+func moveJobs(ctx context.Context, a *localBox, wa *hostWorkspace) ([]MovedJob, int) {
+	out, over := movedJobs(ctx, a, wa)
+	if len(out) > maxMoveJobs {
+		over += len(out) - maxMoveJobs
+		out = out[:maxMoveJobs:maxMoveJobs]
+	}
+	return out, over
+}
+
+func movedJobs(ctx context.Context, a *localBox, wa *hostWorkspace) ([]MovedJob, int) {
 	var out []MovedJob
 	if js, err := a.scope.Jobs(ctx); err == nil {
 		for _, j := range js {
@@ -594,7 +725,7 @@ func moveJobs(ctx context.Context, a *localBox, wa *hostWorkspace) []MovedJob {
 			}
 		}
 	}
-	return out
+	return out, 0
 }
 
 // noEntriesTar is a tar with no entries: its two zero blocks.
@@ -621,7 +752,10 @@ func (h *LocalHost) moveTrees(ctx context.Context, a, b *localBox, plan []moveTr
 			cancel()
 		}()
 	}
-	// Each pushed tree's state first: which of its entries the box wrote.
+	// Each pushed tree's state first: what changed since the push, for B's
+	// manifest (B's Changes). It is the box agent's word, and decides
+	// nothing about what is carried: every copied entry is judged by the
+	// never-allowed rules against the host's own record (copyTree).
 	states := map[string]treeState{}
 	for _, t := range plan {
 		if !t.pushed {
@@ -633,26 +767,16 @@ func (h *LocalHost) moveTrees(ctx context.Context, a, b *localBox, plan []moveTr
 		}
 		states[t.from.Dir] = st
 	}
-	// boxWritten: an entry under a pushed tree is the box's when it changed
-	// since the push (or is new); anything else under no push is the box's.
-	boxWritten := func(abs string) bool {
-		best := ""
-		for d := range states {
-			if underAny(abs, []string{d}) && len(d) > len(best) {
-				best = d
-			}
-		}
-		if best == "" {
-			return true
-		}
-		rel, _ := filepath.Rel(best, abs)
-		return slices.Contains(states[best].Changed, rel)
-	}
 	refuse := func(where TreeRef, path, why string) {
+		if len(rep.Refused) >= maxMoveRefused {
+			rep.RefusedOver++ // box-authored, and as many as the box likes
+			return
+		}
 		w := where
 		rep.Refused = append(rep.Refused, RefusedChange{Path: path, Why: why, Where: &w})
 		h.event(Event{Kind: "box.move-refused", Access: &Access{Box: a.id, Target: path}, Denied: why})
 	}
+	carried := map[string]pristineEntry{} // B's record: what matched A's
 	var moved []TreeRef
 	for _, t := range plan {
 		to := t.from
@@ -662,6 +786,9 @@ func (h *LocalHost) moveTrees(ctx context.Context, a, b *localBox, plan []moveTr
 		st := states[t.from.Dir]
 		imp := treeImportParams{Dir: to.Dir, Pushed: t.pushed, Changed: st.Changed}
 		for _, d := range st.Deleted {
+			if c := filepath.Clean(d); filepath.IsAbs(c) || c == ".." || strings.HasPrefix(c, "../") {
+				continue // not a path under the tree: the agent's, never B's manifest
+			}
 			if gitComponent(filepath.Clean(d)) {
 				refuse(t.from, d, "a deletion in a .git: box-written, never carried by a move")
 				continue
@@ -680,7 +807,7 @@ func (h *LocalHost) moveTrees(ctx context.Context, a, b *localBox, plan []moveTr
 				return nil, fmt.Errorf("isolation: move %s: %s in %s: %w", a.id, to.Dir, b.id, err)
 			}
 		} else {
-			res, sent, err := h.copyTree(ctx, a, b, t.from, imp, boxWritten, refuse)
+			res, sent, err := h.copyTree(ctx, a, b, t.from, imp, refuse, carried)
 			if err != nil {
 				return nil, err
 			}
@@ -694,8 +821,17 @@ func (h *LocalHost) moveTrees(ctx context.Context, a, b *localBox, plan []moveTr
 			moved = append(moved, to)
 		}
 	}
+	b.recordPushed(carried)
 	return moved, nil
 }
+
+// maxMoveRefused and maxMoveJobs cap MoveReport.Refused and Jobs: both are
+// box-authored (the box writes as many entries, and starts as many jobs,
+// as it likes), and a report is held and sent whole.
+const (
+	maxMoveRefused = 1000
+	maxMoveJobs    = 256
+)
 
 // moveImportHook, when set (tests only), sits between the host's filter
 // and the new box's import: what it returns is what B unpacks, while the
@@ -705,8 +841,13 @@ var moveImportHook func(io.Reader) io.Reader
 
 // copyTree streams from's files out of a, through the never-carried
 // filter, into b: what b read back, and what was sent.
+//
+// Every entry is judged by the never-allowed rules (moveNever), whatever
+// A's agent said changed: one they refuse is carried only when it is what
+// the host pushed at that path, unchanged (movepristine.go: A's record),
+// and then it is put in carried, as B's path, for B's record.
 func (h *LocalHost) copyTree(ctx context.Context, a, b *localBox, from TreeRef, imp treeImportParams,
-	boxWritten func(string) bool, refuse func(TreeRef, string, string)) (got, sent treeImportResult, err error) {
+	refuse func(TreeRef, string, string), carried map[string]pristineEntry) (got, sent treeImportResult, err error) {
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// first is the failure that came first, of the three stages: each
@@ -735,6 +876,10 @@ func (h *LocalHost) copyTree(ctx context.Context, a, b *localBox, from TreeRef, 
 		ew.CloseWithError(err)
 	}()
 	var d treeDigest
+	spoolDir := a.st.scratchDir
+	if spoolDir == "" {
+		spoolDir = h.scratchRoot
+	}
 	filtered := make(chan struct{})
 	go func() {
 		defer close(filtered)
@@ -748,16 +893,29 @@ func (h *LocalHost) copyTree(ctx context.Context, a, b *localBox, from TreeRef, 
 				if err != nil {
 					return err
 				}
-				if boxWritten(filepath.Join(from.Dir, filepath.Clean(hd.Name))) {
-					if why := moveNever(hd); why != "" {
+				var body io.Reader = tr
+				var sp *spooledBody
+				if why := moveNever(hd); why != "" {
+					e, ok := a.pristineFor(pristineKey(from.Dir, hd.Name))
+					if ok && hd.Typeflag == tar.TypeReg {
+						if sp, err = spoolBody(spoolDir, tr); err != nil {
+							return err
+						}
+						body = sp.reader()
+					}
+					if !ok || !pristineMatches(e, hd, sp) {
+						sp.close()
 						refuse(from, strings.TrimSuffix(hd.Name, "/"), why)
 						continue
 					}
+					carried[pristineKey(imp.Dir, hd.Name)] = e
 				}
-				if err := tw.WriteHeader(hd); err != nil {
-					return err
+				err = tw.WriteHeader(hd)
+				if err == nil {
+					err = d.addEntry(hd, io.TeeReader(body, tw))
 				}
-				if err := d.addEntry(hd, io.TeeReader(tr, tw)); err != nil {
+				sp.close()
+				if err != nil {
 					return err
 				}
 			}
@@ -1031,7 +1189,138 @@ func moveLoosenings(as, bs moveSide) ([]MoveLoosening, []limitChange, error) {
 			}
 		}
 	}
+
+	// What else the new box is given (security review 4, M1: none of
+	// these was compared, so a move could add a broker route, a published
+	// endpoint, an MCP server, an unbounded scratch or tmpfs, another
+	// cgroup parent, an orphan that never ends, or a reattach, unasked).
+	for _, r := range bs.spec.Broker {
+		if !slices.Contains(as.spec.Broker, r) {
+			add(DimNetwork, "broker:"+r, "", "allowed", OpMoveLoosen)
+		}
+	}
+	for _, x := range bs.spec.Expose {
+		if !slices.ContainsFunc(as.spec.Expose, func(y Publish) bool { return reflect.DeepEqual(x, y) }) {
+			add(DimNetwork, "expose:"+x.Name, "", "published", OpMoveLoosen)
+		}
+	}
+	for _, u := range bs.spec.Uses {
+		if !slices.ContainsFunc(as.spec.Uses, func(y Use) bool { return reflect.DeepEqual(u, y) }) {
+			add(DimNetwork, "use:"+u.Endpoint, "", "consumed", OpMoveLoosen)
+		}
+	}
+	for _, m := range bs.spec.MCP {
+		if !slices.ContainsFunc(as.spec.MCP, func(y MCPServer) bool { return reflect.DeepEqual(m, y) }) {
+			add(dimSpec, "mcp:"+m.Name, "", "configured", OpMoveLoosen)
+		}
+	}
+	bound := func(item string, a, b int64) {
+		if boundLooser(a, b) {
+			add(dimSpec, item, boundText(a), boundText(b), OpMoveLoosen)
+		}
+	}
+	bound("scratch_max", as.spec.ScratchMax, bs.spec.ScratchMax)
+	bound("tmpfs_max", as.spec.TmpfsMax, bs.spec.TmpfsMax)
+	bound("orphan", int64(as.spec.Orphan), int64(bs.spec.Orphan))
+	if bs.spec.Reattach && !as.spec.Reattach {
+		add(dimSpec, "reattach", "false", "true", OpMoveLoosen)
+	}
+	// Every other field: the allowlist (moveSpecFields) says which never
+	// loosens a box; any field not on it that differs is a loosening, so a
+	// field added to Spec is judged until it is classified
+	// (TestEveryMoveSpecFieldIsClassified).
+	av, bv := reflect.ValueOf(as.spec), reflect.ValueOf(bs.spec)
+	for i := 0; i < av.NumField(); i++ {
+		f := av.Type().Field(i)
+		switch moveSpecFields[f.Name] {
+		case fieldJudged, fieldNeutral, fieldInternal:
+			continue
+		}
+		if !f.IsExported() {
+			continue // unclassified and unreadable: the test fails it
+		}
+		if !reflect.DeepEqual(av.Field(i).Interface(), bv.Field(i).Interface()) {
+			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+			if name == "" {
+				name = f.Name
+			}
+			add(dimSpec, name, "", "changed", OpMoveLoosen)
+		}
+	}
 	return out, lc, nil
+}
+
+// dimSpec is the loosening dimension of a Spec field with no profile
+// dimension of its own (labels "move.spec.<item>").
+const dimSpec = "spec"
+
+// boundLooser: b is a looser bound than a, where 0 is the host's default
+// and negative is none. Equal is not, nor is anything under no bound; two
+// set bounds compare by size; anything else (a default against a set
+// bound, either way, or none where a had one) is, as the default is not
+// known to be either.
+func boundLooser(a, b int64) bool {
+	switch {
+	case a == b, a < 0:
+		return false
+	case a > 0 && b > 0:
+		return b > a
+	}
+	return true
+}
+
+func boundText(v int64) string {
+	switch {
+	case v < 0:
+		return "none"
+	case v == 0:
+		return "default"
+	}
+	return strconv.FormatInt(v, 10)
+}
+
+// The classes of moveSpecFields.
+const (
+	fieldJudged   = "judged"   // compared by moveLoosenings, with its own direction
+	fieldNeutral  = "neutral"  // never makes the box looser (each says why)
+	fieldInternal = "internal" // unexported: the host's own, set at the start
+	fieldChanged  = "changed"  // any change is a loosening (no direction known)
+)
+
+// moveSpecFields classifies every Spec field for a move. Neutral is an
+// ALLOWLIST: a field is on it only when no value of it loosens what the
+// box may do, or when B's Acquire decides it as it would for any box.
+// Every field not judged or neutral that differs is a loosening, asked as
+// OpMoveLoosen.
+var moveSpecFields = map[string]string{
+	// The kind and the pick's policy: the guarantees are compared.
+	"Kind":   fieldNeutral,
+	"Policy": fieldNeutral,
+	// File system, network, GPUs, limits, filter, profile: judged above.
+	"Tree": fieldJudged, "Mounts": fieldJudged, "Overlays": fieldJudged, "Hide": fieldJudged, "Named": fieldJudged,
+	"Network": fieldJudged, "Rules": fieldJudged, "HostPorts": fieldJudged, "Broker": fieldJudged,
+	"Expose": fieldJudged, "Uses": fieldJudged, "MCP": fieldJudged,
+	"GPUs": fieldJudged, "GPUProfiling": fieldJudged, "Limits": fieldJudged,
+	"ScratchMax": fieldJudged, "TmpfsMax": fieldJudged, "Orphan": fieldJudged, "Reattach": fieldJudged,
+	"Syscalls": fieldJudged, "Profile": fieldJudged,
+	// Another cgroup: no direction to compare.
+	"CgroupParent": fieldChanged, "Cgroup": fieldChanged,
+	// The box's own environment and its userland image: inside the walls.
+	"Env": fieldNeutral, "Image": fieldNeutral,
+	// The moved workspace, checked to be A's by MoveWorkspace.
+	"Workspace": fieldNeutral,
+	// Asked by B's Acquire as for any box (OpAcquire's TargetLabels,
+	// secret.use, host.resource), and held to A's for a Sideways mover
+	// (sidewaysExtras).
+	"Labels": fieldNeutral, "SecretRefs": fieldNeutral, "Resources": fieldNeutral,
+	// Exclusive cards hold more of the host, not more of the walls.
+	"GPUExclusive": fieldNeutral,
+	// Fleet placement (a LocalHost applies none, and takes Target "" only).
+	"Reuse": fieldNeutral, "After": fieldNeutral, "Target": fieldNeutral,
+	// Where the scratch lives (its size is ScratchMax's and TmpfsMax's).
+	"ScratchMedium": fieldNeutral,
+	// Set by the host at the start, never the caller's.
+	"gpu": fieldInternal, "extraNets": fieldInternal, "scratchRoot": fieldInternal, "hostTmp": fieldInternal,
 }
 
 // rulesTighten reports whether network rules b are a's or tighter: equal,

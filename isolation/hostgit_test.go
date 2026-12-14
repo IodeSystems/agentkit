@@ -112,10 +112,13 @@ func TestHostGitDoesNotInheritAVariableThatRedirectsGit(t *testing.T) {
 	t.Setenv("GIT_DIR", "/elsewhere/.git")
 	t.Setenv("GIT_CONFIG_KEY_0", "core.fsmonitor")
 	t.Setenv("GIT_CONFIG_VALUE_0", "touch /x")
+	// Review 4: another global or system config FILE, by environment.
+	t.Setenv("GIT_CONFIG_GLOBAL", "/box/tree/evil.gitconfig")
+	t.Setenv("GIT_CONFIG_SYSTEM", "/box/tree/evil.gitconfig")
 	t.Setenv("ISOLATION_HOSTGIT_KEEP", "1")
 	c := HostGit(context.Background(), "/repo", "status")
 	for _, kv := range c.Env {
-		for _, bad := range []string{"GIT_DIR=", "GIT_CONFIG_KEY_0=", "GIT_CONFIG_VALUE_0="} {
+		for _, bad := range []string{"GIT_DIR=", "GIT_CONFIG_KEY_0=", "GIT_CONFIG_VALUE_0=", "GIT_CONFIG_GLOBAL=", "GIT_CONFIG_SYSTEM="} {
 			if len(kv) >= len(bad) && kv[:len(bad)] == bad {
 				t.Errorf("HostGit inherited %s", kv)
 			}

@@ -30,18 +30,59 @@ func (h *LocalHost) brokerStart(spec Spec, kind Kind, start *Spec) error {
 	if h.cfg.Broker == nil {
 		return fmt.Errorf("isolation: Spec.Broker %v: this host has no egress broker (LocalHostConfig.Broker): %w", spec.Broker, ErrDenied)
 	}
-	switch kind {
-	case KindBwrap, KindDocker, KindLima:
-	default:
-		// No network namespace of its own: the listener would be the
-		// host's loopback, open to every process on the machine.
-		return fmt.Errorf("isolation: Spec.Broker: a %s box has no network namespace of its own for the broker's listener: %w", kind, ErrNotImplemented)
+	// The pick already left out a kind or network mode that cannot hold
+	// the listener (brokerRule); checked again here, on what starts.
+	if why := brokerNamespace(kind, spec); why != "" {
+		return fmt.Errorf("isolation: Spec.Broker: %s: %w", why, ErrNotImplemented)
 	}
 	if err := h.cfg.Broker.Check(spec.Broker); err != nil {
 		return err
 	}
 	start.Env = append(slices.Clone(start.Env), BrokerEnv+"="+h.cfg.Broker.URL())
 	return nil
+}
+
+// brokerNamespace is why a box of kind with spec has no network namespace
+// of its OWN for the broker's listener, "" when it has one. The listener is
+// 127.0.0.1:<port> in the box's namespace; where that namespace is shared,
+// so is the listener, and with it the box's routes and credential: every
+// process there could call them, recorded as the box's (security review 4,
+// H1: a NetFull bwrap box's listener was on the host's loopback, reached by
+// a host process and by another NetFull box, and a second NetFull broker
+// box failed with EADDRINUSE).
+//
+//   - host, landlock: no namespace of their own at all;
+//   - bwrap with NetFull: bwrap unshares the network only for none, and
+//     pasta makes one for egress and domain rules; full is the host's;
+//   - lima with NetFull: the same, in the guest: the guest's namespace,
+//     shared by the guest's other boxes and processes;
+//   - docker: always a namespace of its own (--network none or bridge,
+//     never host): every mode takes the broker.
+func brokerNamespace(kind Kind, spec Spec) string {
+	switch kind {
+	case KindDocker:
+		return ""
+	case KindBwrap, KindLima:
+		if netOf(spec) == NetFull {
+			return fmt.Sprintf("a %s box with network full shares its network namespace (the %s's), so the broker's listener would be open to every process there; use none or egress", kind, map[Kind]string{KindBwrap: "host", KindLima: "lima guest"}[kind])
+		}
+		return ""
+	}
+	return fmt.Sprintf("a %s box has no network namespace of its own for the broker's listener", kind)
+}
+
+// brokerRule makes a kind unavailable for a Spec.Broker it cannot hold
+// in a namespace of the box's own (brokerNamespace): Resolve and the pick
+// say why, and a Policy pick goes on to a kind that can.
+func brokerRule(p Probe, spec Spec) Probe {
+	if !p.Available || len(spec.Broker) == 0 {
+		return p
+	}
+	if why := brokerNamespace(p.Kind, spec); why != "" {
+		p.Available = false
+		p.Reason = "Spec.Broker: " + why
+	}
+	return p
 }
 
 // attachBroker makes b's binding and its in-box listener.

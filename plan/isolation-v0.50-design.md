@@ -2551,10 +2551,18 @@ docs/isolation-broker.md. Hunks elsewhere:
 **Mechanism.**
 - The box agent listens at 127.0.0.1:<port> in the box's own network namespace (`Scope.Expose`), and each
   connection is ferried over the box's agent link to that box's binding.
-- So identity comes from the transport (never a header), the broker is reachable in none, egress, domain rules and
-  full alike (lo is always accepted), and no other box or LAN host can reach it: there is no host listener at all.
-- bwrap is measured end to end; docker and lima take the same path but are not measured. host, landlock and
-  Command are refused.
+- So identity comes from the transport (never a header), the broker is reachable in every mode whose namespace is
+  the box's own (lo is always accepted), and no other box or LAN host can reach it: there is no host listener at all.
+- A box whose network namespace is SHARED cannot have one (security review 4, H1: a NetFull bwrap box's listener
+  was on the host's loopback, so a host process and another NetFull box called box A's route with its credential,
+  recorded as A's, and a second NetFull broker box failed EADDRINUSE). `brokerRule` (in forBox, so Resolve, the
+  pick and a Policy pick all see it) makes such a kind unavailable for a Spec.Broker, naming why
+  (`brokerNamespace`): host and landlock always; bwrap and lima with network full (the host's, the guest's).
+  docker is always a namespace of its own (none or bridge, never host). brokerStart checks it again on what starts.
+  The refusal is now `ErrUnavailable` (an UnavailableError from the pick), not `ErrNotImplemented`.
+- bwrap is measured end to end in none, egress and domain rules (TestOnlyItsOwnBoxReachesABrokerAndTheHostHasNoListener:
+  a box without the broker, a NetFull box and a host dial all fail to reach it; a second broker box in the same
+  mode starts); docker and lima take the same path but are not measured. Command is refused.
 - Acquire checks the route names, kind and broker before the box starts, sets `$ISOLATION_BROKER` on what starts,
   and attaches after the box is registered (a failure releases the box). Release closes the binding first.
 
@@ -2562,10 +2570,13 @@ docs/isolation-broker.md. Hunks elsewhere:
 - Requests: origin form only (absolute form, `*`, CONNECT and Upgrade refused; Host never read); the path by
   NormalizePath's rules (a copy, held to trust's by a test), the route name exact, the rest under a route path.
 - Headers: the box's credential, routing, hop-by-hop, override and Accept-Encoding headers are dropped, along with
-  every header the route adds. Authorize may set only the route's Headers (plus Trust-Permit on a Permit route,
+  every header the route adds. Review 4: any name with "_" is dropped (CGI, WSGI, Rack and nginx map it to the
+  same variable as the "-" spelling), and X-Original-Uri, X-Original-Method and X-Envoy-* join the list.
+- Paths, beyond trust's rules (review 4, broker only: trust.NormalizePath is unchanged): the path must be UTF-8,
+  its escapes well formed, and it must decode to UTF-8 with no control character (%00, %0a, an overlong form). Authorize may set only the route's Headers (plus Trust-Permit on a Permit route,
   where it is required).
-- Responses: Set-Cookie is dropped unless the route keeps it; headers and body are masked with the values
-  Authorize returned; an encoding the mask cannot read is refused; no redirect is followed.
+- Responses: Set-Cookie is dropped unless the route keeps it; header values, header NAMES (review 4, matched
+  lower-cased) and the body are masked with the values Authorize returned; an encoding the mask cannot read is refused; no redirect is followed.
 - Bounds: body caps (413; 502 or a cut response), a whole-call timeout, first-byte and per-read stall watchdogs,
   and per-box concurrency and token-bucket rate (429).
 - Records: an Event per call, refusals included, into the box's record and OnEvent.
@@ -2596,13 +2607,15 @@ hunks in host.go (Acquire takes handed grants), hostwire.go (host.move, the Appl
   apply, apply_timeout}`, answer `{open, report, error}`; A's Apply runs at the client through host.apply);
   `WorkspaceMover`; `OpMove = "box.move"`, `OpMoveLoosen = "box.move-loosen"`. `MoveReport{From, To, Workspace,
   Resolution, Trees []MovedTree{From, To, Pushed, Copied, Entries, Bytes, Digest}, References, Jobs []MovedJob,
-  Refused []RefusedChange, Loosened []MoveLoosening{Dimension, Item, From, To, Op}, Released *CleanupReport}`.
+  JobsOver, Refused []RefusedChange, RefusedOver, Loosened []MoveLoosening{Dimension, Item, From, To, Op}, Released
+  *CleanupReport}`. Jobs (at most 256) and Refused (at most 1000) are BOX-AUTHORED, capped, the rest counted in
+  JobsOver and RefusedOver (review 4); the box.move-refused events stop at the same cap.
   Workspace "" moves the box's own scope (its pushed trees).
 - **What moves.** As files: the workspace's Dir when it is in A's private scratch, and every pushed tree in A's
   scratch, each with its manifest (B's Changes reports what changed since the ORIGINAL push: changed paths left out
   of B's manifest, deleted ones put in as a stamp no file has). By reference: A's Tree (B gets the same one; another
   Tree is refused), a tree inside one of A's Mounts (B's Spec must mount the same Src at the same Dst, else refused),
-  named mounts and caches (B is acquired as A's owner, so owner-keyed caches are the same), and the workspace's lease
+  named mounts and caches (B's OWNER is A's, so owner-keyed caches and named mounts are the same), and the workspace's lease
   grants, HANDED to B's Acquire (their mounts B's binds), never released and re-acquired. Not implicitly: Env,
   SecretRefs, resources, profile grants (box-scoped): B's Acquire asks again. Empty directories ARE carried, as
   tar directory entries after the files, in the digest. A box-written one in a .git is refused like any .git
@@ -2615,7 +2628,11 @@ hunks in host.go (Acquire takes handed grants), hostwire.go (host.move, the Appl
   stopped (quiesce) while each tree streams A → host filter → B; B sums what landed read back from its disk and the
   host what it sent (sha256 per entry, sorted), unequal fails. Only then: B marks the trees pushed, A's workspace
   gives up its grants (refused if it ended meanwhile), A is released with MoveOptions.Release. Any failure before that: B's workspace gives the grants back to A
-  unreleased, B is released (Discard), A is as it was. A failed release of A returns B and the error.
+  unreleased, B is released (Discard), A is as it was. A failed release of A (its Apply refused, so release keeps
+  it) returns B and the error, B's manifests not rebased. Decided in review 4: if A's workspace handed lease grants
+  to B, A is then released with Discard (MoveReport.Released is that release): a kept A would run beside B with
+  B's lease binds mounted and the leases B's alone. A's changes come back at B's release. Without handed grants A is
+  kept for the engine to retry. Test: TestAFailedReleaseOfTheOldBoxNeverLeavesItBesideTheNewWithItsLeases.
 - **Each change reaches an Apply once** (decided 2026-12-13; before, A's changes came back at A's release AND
   again in B's, since B carried A's manifest). The caller picks with MoveOptions.Release:
   - Apply: A's release applies A's changes since the push, as any release does. Once it succeeded, B's manifests
@@ -2630,7 +2647,10 @@ hunks in host.go (Acquire takes handed grants), hostwire.go (host.move, the Appl
   - Test: TestAMoveAppliesEachChangeOnce (both modes; mutation: no rebase → a.txt, b.txt and gone.txt twice).
 - **Judged before B starts** (as built). B's Acquire calls the move's precheck (`movePrecheck`, in ctx) once the
   pick, the record and the GPU holds are known, before B's secrets are asked for, its resources made, or the
-  driver started.
+  driver started. A prestart resource's mounts re-pick B (they can narrow it: a mount of /tmp drops
+  fs.hide-host-data); the precheck runs again on the re-pick, before B's secrets are asked for (review 4; B's
+  secrets now come after its prestart resources, which a refusal destroys). Test:
+  TestAMoveIsJudgedAgainAfterAPrestartRepick (mutation: no second precheck → B starts).
   - Inputs: B's record, the pick's guarantees (less proc.syscalls and the dev.gpu ones, which the start measures;
     on both sides), the GPUs held, Spec.Limits, the effective filter, and the profile as it would resolve for B's id.
   - A refused loosening starts nothing: no cgroup, no process, no box.acquire.
@@ -2639,18 +2659,44 @@ hunks in host.go (Acquire takes handed grants), hostwire.go (host.move, the Appl
   - Tests: TestALooserBwrapMoveRefusedByPolicyNeverStartsABox (inotify on the cgroup parent: nothing made; no
     second box's events), and the proc driver's start count in TestALooserMove...
   - Mutation: precheck off → both fail.
+- **Who B's Acquire is** (review 4, H2). Before, B was acquired with `WithIdentity(a.owner)`, so a Sideways mover
+  granted box.move alone had OpAcquire, the Filter, the Ceiling, secret.use, host.resource, named mounts and broker
+  routes all checked as the owner, and held a box with the owner's secret in it. Now B's Acquire is the CALLER's
+  (IdentityFrom); only B's owner is A's (`withMoveOwner` / `boxOwnerFor`: localBox.owner, the owner-keyed caches and
+  named mount dirs, resTarget and secretTarget owners). So a mover that is not the owner is asked each Sideways
+  (OpAcquire carries `Owner` and `Sideways`). And a Sideways move gives B nothing A's record lacks: a SecretRef
+  (Ref+Key), a Resource, a lease, a named mount or a broker route beyond A's is refused before anything starts
+  (`sidewaysExtras`, ErrDenied, naming each). Tests: TestASidewaysMoversNewBoxIsAcquiredAsTheMoverNotTheOwner,
+  TestASidewaysMoveCannotGiveTheNewBoxWhatTheOldDidNotHave (the PoC's scenario).
 - **Policy.** A move is the box's owner op (Host.owns, "box.move"). B is judged against A before it starts (above) and on what each IS after
   start: a guarantee A had that B lacks, a looser network preset, a new host port, rules that are not A's with
   denies put in front, a new tree/mount/overlay/named mount, a hidden dir no longer hidden, a new GPU or profiling,
   a limit above A's current one (unset = unlimited), a syscall filter dropped, in observe, or allowing a call A's
-  denied, and §20's per-item diff (an item A's profile denies that B's allows or B has no profile). Each is asked
+  denied, and §20's per-item diff (an item A's profile denies that B's allows or B has no profile). Review 4 (M1):
+  a new broker route, published endpoint (Expose), consumed endpoint (Uses) or MCP server, a looser ScratchMax,
+  TmpfsMax or Orphan (none where A had a bound, a larger bound, or the default against a set one), Reattach turned
+  on, and a changed CgroupParent or Cgroup. Every other Spec field is on an ALLOWLIST of fields that never loosen
+  a box (`moveSpecFields`: Kind and Policy, the guarantees being compared; Env, Image; Workspace, checked to be A's;
+  Labels, SecretRefs and Resources, asked by B's Acquire; GPUExclusive; the fleet's Reuse, After, Target;
+  ScratchMedium) or judged above; any field off both lists that differs is a loosening (`spec.<json name>`,
+  OpMoveLoosen). TestEveryMoveSpecFieldIsClassified fails for a new Spec field until it is classified. Each is asked
   with its live op (liveOps: OpRaiseLimits with limits.<field> labels, OpSyscallsLoosen, OpSecretsLoosen) or
   OpMoveLoosen, once per op, Sideways, TargetLabels A's plus move.from, move.to and move.<dim>.<item> = "loosen" (A's
   own move.* labels dropped). The host's owner is never asked. A tighter move asks nothing.
-- **Never-allowed.** Every box-written entry (all of an unpushed tree; a pushed tree's changed and new ones) is
-  judged by applyNever (a .git entry, an absolute, escaping or into-.git link), and .git deletions are dropped: not
-  carried, in MoveReport.Refused with their tree and "box.move-refused" events. The engine's pushed entries the box
-  left alone are carried (an engine-pushed repository keeps its .git in B; B's release never reports them). A's
+- **Never-allowed.** EVERY copied entry is judged by applyNever (a .git entry, an absolute, escaping or into-.git
+  link), and .git deletions are dropped: not carried, in MoveReport.Refused with their tree and "box.move-refused"
+  events. An entry the rules refuse is carried only when it is what the HOST pushed there, unchanged: the host
+  keeps its own record of each pushed .git entry and link (movepristine.go: type, sha256 of the content or the
+  link target, the owner exec bit; at boxHandle and hostWorkspace PushTree, from a tee of the tar; at most 2^20
+  per box, nothing from a failed push), and compares the bytes A's box sends (a file over 1 MiB spooled to a temp
+  file in A's scratch root first). B's record is what matched. Before (review 4, M2) only the entries A's agent
+  listed as changed were judged, so a stale or lying agent passed a box-written hook or escaping link as pristine
+  (a second push into the same dir made the agent's manifest the whole dir). A's agent's Changed and Deleted lists
+  now only shape B's manifest; a Deleted path that is absolute or leaves the tree is dropped. Not carried by a
+  handover: a successor has no record, so its next move refuses (never launders) a pushed tree's .git. The engine's
+  pushed entries the box left alone are carried (an engine-pushed repository keeps its .git in B; B's release
+  never reports them). Tests: TestAMoveJudgesEveryEntryAgainstTheHostsRecordNotTheAgentsChangedList (mutations:
+  only Changed judged → all six pass to B; record not compared → three pass), TestAMoveJudgesALargePushedGitFileWhole. A's
   release still hands the box's own .git writes to the engine's Apply, under its ApplyOptions.
 - **Tests** (move_test.go): TestABwrapMoveCarriesTheWorkspaceIntoABoxWithItsOwnLimitsAndNetwork (files, a 300 KB
   blob's hash, a link, a pushed /tmp tree, B's memory.max and pids.max read from its cgroup, loopback-only network,
