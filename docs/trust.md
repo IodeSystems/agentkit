@@ -494,7 +494,14 @@ kind, replacing `GrantBytes`/`Granted` and `Admit`:
   its `trust_pub` file (default `/etc/trust/trust.pub`, the old trust.pub
   format) as ONE pin scoped `{"allow":[{"kind":"run"}]}`: runs, no other
   limit, exactly the power it has today, so nothing loosens. exec says so
-  on stderr, once per run, with the command that prints the new form. A
+  on stderr, with the command that prints the new form, ONCE PER HOST, not
+  once per run (each run's stderr goes back in its result): after the line
+  it makes `legacy-pin-noticed` (O_EXCL, 0600) next to the used record
+  (`/var/lib/trust/used`'s directory, under the used record's ownership
+  checks), and a run that finds it says nothing. In a directory that fails
+  those checks the marker is neither honoured nor written; a marker exec
+  cannot write leaves the notice on every run (no error). To see it again,
+  delete the marker. Moving to `keys` makes it moot; it can stay. A
   file with both `keys` and `trust_pub` is refused. Only that one field
   migrates; there is no other compatibility path.
 - **trustisolation**: `Options.Pins` (required, non-empty) replaces

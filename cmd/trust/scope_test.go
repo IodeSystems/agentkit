@@ -134,3 +134,83 @@ func TestExecRefusesAGrantByAKeyItDoesNotPin(t *testing.T) {
 		t.Fatalf("ran %d: %+v", tg.ran, o)
 	}
 }
+
+// The legacy notice is once per HOST: every run's stderr goes back in its
+// result, and the same line in each is noise. The first run says it and
+// leaves the marker next to the used record; the next run is silent.
+func TestTheLegacyNoticeIsPrintedOncePerHostNotOnEveryRun(t *testing.T) {
+	tg := newTarget(t)
+	tg.useLegacy(t)
+	errb := captureStderr(t)
+	if o := execGrant(tg.cfg, tg.approved(t), tg.deps()); o.State != "ok" {
+		t.Fatalf("first run: %+v", o)
+	}
+	if !strings.Contains(errb.String(), "legacy") {
+		t.Fatalf("the first legacy run says nothing: %q", errb.String())
+	}
+	marker := filepath.Join(filepath.Dir(tg.cfg.Used), legacyMarker)
+	if fi, err := os.Stat(marker); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("the marker: %v %v", fi, err)
+	}
+	errb.Reset()
+	if o := execGrant(tg.cfg, tg.approved(t), tg.deps()); o.State != "ok" || tg.ran != 2 {
+		t.Fatalf("second run: %+v", o)
+	}
+	if errb.Len() != 0 {
+		t.Fatalf("the second legacy run repeats the notice: %q", errb.String())
+	}
+}
+
+// A marker that cannot be written leaves the notice on every run (toward
+// telling the admin), and the run is not refused for it. A directory others
+// can write is not trusted to hold the marker: one planted there would
+// silence the notice.
+func TestAnUnwritableMarkerDirStillPrintsTheLegacyNotice(t *testing.T) {
+	tg := newTarget(t)
+	tg.useLegacy(t)
+	errb := captureStderr(t)
+	dir := filepath.Dir(tg.cfg.Used)
+	os.MkdirAll(dir, 0o700)
+	os.WriteFile(tg.cfg.Used, nil, 0o600)
+	if os.Geteuid() != 0 { // root writes through a 0500 directory
+		os.Chmod(dir, 0o500)
+		for range 2 {
+			errb.Reset()
+			sayLegacyOnce(tg.cfg)
+			if !strings.Contains(errb.String(), "legacy") {
+				t.Fatalf("a read-only marker dir: %q", errb.String())
+			}
+		}
+		os.Chmod(dir, 0o700)
+	}
+	// Others can write it, and a marker is there already: still said, and
+	// the run is refused by the used record's own check, not by the marker.
+	os.Chmod(dir, 0o777)
+	os.WriteFile(filepath.Join(dir, legacyMarker), nil, 0o600)
+	errb.Reset()
+	o := execGrant(tg.cfg, tg.approved(t), tg.deps())
+	if !strings.Contains(errb.String(), "legacy") {
+		t.Fatalf("a planted marker in a dir others can write silenced it: %q", errb.String())
+	}
+	if !strings.Contains(o.Error, "writable by others") || tg.ran != 0 {
+		t.Fatalf("the run: %+v", o)
+	}
+	os.Chmod(dir, 0o700)
+}
+
+// A config with "keys" never prints the notice, and leaves no marker.
+func TestAKeysConfigNeverPrintsTheLegacyNotice(t *testing.T) {
+	tg := newTarget(t)
+	errb := captureStderr(t)
+	for range 2 {
+		if o := execGrant(tg.cfg, tg.approved(t), tg.deps()); o.State != "ok" {
+			t.Fatalf("%+v", o)
+		}
+	}
+	if strings.Contains(errb.String(), "legacy") {
+		t.Fatalf("a keys config: %q", errb.String())
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(tg.cfg.Used), legacyMarker)); !os.IsNotExist(err) {
+		t.Fatalf("a keys config left a marker: %v", err)
+	}
+}
