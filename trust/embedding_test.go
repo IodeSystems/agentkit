@@ -335,7 +335,7 @@ func TestAClaimSaysNotYetClaimedOrGoneNotOneConflict(t *testing.T) {
 
 // 12. A token requester shows as what it is.
 func TestATokenRequesterIsLabelledByItsKind(t *testing.T) {
-	for via, want := range map[string]string{ViaSocket: "socket: carl", ViaSession: "session: carl", "": "proposer: carl", ViaProposer: "proposer: carl"} {
+	for via, want := range map[string]string{ViaSocket: "socket: carl", ViaSession: "session: carl", ViaProposer: "proposer: carl"} {
 		if l := tokenReq(t, via, "1000", "carl").Label(); l != want {
 			t.Errorf("via %q: %q, want %q", via, l, want)
 		}
@@ -354,6 +354,20 @@ func TestATokenRequesterWithAnUnknownOrIllCasedViaIsAnError(t *testing.T) {
 	forged := Requester{Kind: RequesterToken, ID: "token:t1", Name: "ci", Via: "Socket"}
 	if _, err := w.a.RequestRun(t.Context(), forged, LiftAsk{Host: "hz", RunAs: "deploy", Script: "true"}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("a hand-built requester with via Socket asked: %v", err)
+	}
+}
+
+// "" was the one via still taken silently (as "proposer"): an embedder
+// that forgot to set it labelled every caller a proposer token. It is
+// refused like a typo, by TokenRequester and at the ask.
+func TestATokenRequesterWithAnEmptyViaIsAnErrorNotAProposer(t *testing.T) {
+	if r, err := TokenRequester("", "t1", "ci"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("via \"\": %+v, %v", r, err)
+	}
+	w := newWorld(t)
+	forged := Requester{Kind: RequesterToken, ID: "token:t1", Name: "ci"}
+	if _, err := w.a.RequestRun(t.Context(), forged, LiftAsk{Host: "hz", RunAs: "deploy", Script: "true"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a hand-built requester with no via asked: %v", err)
 	}
 }
 

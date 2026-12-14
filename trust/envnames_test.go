@@ -17,6 +17,10 @@ var mustReserve = []string{
 	"LC_ALL", "TRUST_GRANT", "TRUST_SOCKET", "WEBSIGN_TOKEN", "SUDO_ASKPASS", "GLIBC_TUNABLES", "DYLD_INSERT_LIBRARIES",
 	"PYTHONHOME", "PYTHONINSPECT", "PYTHONUSERBASE", "PYTHONEXECUTABLE", "PERLLIB", "PERL5DB", "RUBYSHELL",
 	"PYTHONPLATLIBDIR", "PYTHONPYCACHEPREFIX", "PYTHONBREAKPOINT", "PYTHONWARNINGS", "PERL_USE_UNSAFE_INC", "RUBYPATH",
+	// round 3: ruby(1), RubyGems, Bundler (a family), the debug gem
+	"RUBYLIB_PREFIX", "RUBY_CRASH_REPORT", "IRBRC", "GEM_HOME", "GEM_PATH", "GEM_SPEC_CACHE", "GEMRC", "RUBYGEMS_GEMDEPS",
+	"BUNDLE_GEMFILE", "BUNDLE_PATH", "BUNDLE_BIN_PATH", "BUNDLE_APP_CONFIG", "BUNDLE_LOCAL__RACK", "BUNDLE_MIRROR__RUBYGEMS__ORG",
+	"BUNDLE_RUBYGEMS__PKG__GITHUB__COM", "BUNDLER_VERSION", "RUBY_DEBUG_INIT_SCRIPT", "RUBY_DEBUG_OPEN",
 }
 
 func TestARunCannotNameALoaderShellOrExecVariableAsASecret(t *testing.T) {
@@ -38,7 +42,8 @@ func TestARunCannotNameALoaderShellOrExecVariableAsASecret(t *testing.T) {
 // The interpreters are reserved by their loaders' exact names, not by a
 // PYTHON/PERL5/RUBY prefix that took ordinary secret names with them.
 func TestASecretNamedLikeAnInterpreterButNotItsLoaderIsAllowed(t *testing.T) {
-	for _, n := range []string{"RUBY_TOKEN", "PYTHON_PACKAGE_INDEX_TOKEN", "PERL5_CPAN_TOKEN", "PYTHONISTA_KEY", "RUBYGEMS_API_KEY"} {
+	for _, n := range []string{"RUBY_TOKEN", "PYTHON_PACKAGE_INDEX_TOKEN", "PERL5_CPAN_TOKEN", "PYTHONISTA_KEY", "RUBYGEMS_API_KEY",
+		"GEMFURY_TOKEN", "RUBY_GC_HEAP_INIT_SLOTS", "BUNDLED_TOKEN"} {
 		if err := CheckRunFields("echo", "h", "u", nil, []string{n}); err != nil {
 			t.Errorf("%s refused: %v", n, err)
 		}

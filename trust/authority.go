@@ -34,6 +34,14 @@ const (
 	// (wire §9): a box can use up its host's slots, which is denial of
 	// service only.
 	MaxWaitingPerHost = 8
+	// DefaultMaxWaitingOverall bounds the waiting runs, secrets, permits
+	// and grants of every requester together, when the Policy sets no
+	// overall limit (it is no OverallWaitingLimiter, or answers 0). Eight
+	// requesters' worth of MaxWaitingPerHost: more than one person reads
+	// down a queue, and a bound on what cheap requesters (a token per
+	// session) can make the Store hold. Enrollments are not counted: they
+	// have MaxPendingEnrolls.
+	DefaultMaxWaitingOverall = 64
 	// MaxPendingEnrolls bounds pending enroll and replace requests across
 	// ALL requesters: a key is free to make, so a per-key count would let
 	// N fresh keys file N requests.
@@ -76,6 +84,15 @@ func NewAuthority(h Hooks) (*Authority, error) {
 	}
 	if err := checkKey("NewAuthority", h.SigningPub, h.Keys.Signer()); err != nil {
 		return nil, err
+	}
+	// 0 is the default; a negative lifetime has no meaning a person would
+	// want (a request that never expires holds its slot for good, a Wait
+	// with no bound outlives every transport), and taking it as the
+	// default, as before, hid the embedder's mistake.
+	for name, d := range map[string]time.Duration{"PendingTTL": h.PendingTTL, "GrantTTL": h.GrantTTL, "MaxWait": h.MaxWait} {
+		if d < 0 {
+			return nil, fmt.Errorf("%w: NewAuthority: Hooks.%s is %v: 0 is the default, a negative is no lifetime", ErrInvalid, name, d)
+		}
 	}
 	a := &Authority{h: h, now: h.Clock, changed: map[string]*watchEntry{}}
 	if a.now == nil {
@@ -131,24 +148,41 @@ func (a *Authority) maxWait() time.Duration {
 	return MaxWait
 }
 
+// The waiting limits share one convention (hooks.go): 0 or no answer is
+// the package's default, a negative is no cap (noCap here), a positive is
+// the cap. 0 used to mean "none" for the overall limit and "default" for
+// the per-requester one, so a Policy that returned the zero value (a
+// struct field nobody set) silently switched the overall cap off.
+const noCap = -1
+
+// limitOr is n under that convention: def for 0, noCap for a negative.
+func limitOr(n, def int) int {
+	switch {
+	case n == 0:
+		return def
+	case n < 0:
+		return noCap
+	}
+	return n
+}
+
 // maxWaiting is who's limit on waiting requests: the Policy's, when it
-// is a WaitingLimiter and answers one, else MaxWaitingPerHost.
+// is a WaitingLimiter, else MaxWaitingPerHost; noCap for none.
 func (a *Authority) maxWaiting(ctx context.Context, who Requester) int {
 	if wl, ok := a.h.Policy.(WaitingLimiter); ok {
-		if n := wl.MaxWaiting(ctx, who); n > 0 {
-			return n
-		}
+		return limitOr(wl.MaxWaiting(ctx, who), MaxWaitingPerHost)
 	}
 	return MaxWaitingPerHost
 }
 
 // maxWaitingOverall is the limit on waiting requests from everyone: the
-// Policy's, when it is an OverallWaitingLimiter, else 0 (none).
+// Policy's, when it is an OverallWaitingLimiter, else
+// DefaultMaxWaitingOverall; noCap for none.
 func (a *Authority) maxWaitingOverall(ctx context.Context) int {
 	if wl, ok := a.h.Policy.(OverallWaitingLimiter); ok {
-		return max(wl.MaxWaitingOverall(ctx), 0)
+		return limitOr(wl.MaxWaitingOverall(ctx), DefaultMaxWaitingOverall)
 	}
-	return 0
+	return DefaultMaxWaitingOverall
 }
 
 // ── waking waiters ──
@@ -285,13 +319,28 @@ const DefaultRetention = 24 * time.Hour
 // in one Store.DeleteMany, so a Store does not grow forever. keep 0
 // deletes nothing.
 //
-// A resubmit chain (a request, its refinement, the refinement's
-// refinement: linked by resubmit_of) is deleted whole or not at all: only
-// once every request in it is final and past keep. Deleting by age alone
-// left a refinement whose resubmit_of named nothing: the person compares
-// the two, so a waiting refinement became unreviewable, and a final one
-// pointed into a hole. A chain with one live request keeps all of it,
-// however old the rest.
+// Resubmit chains (a request, its refinement, the refinement's
+// refinement: linked by resubmit_of). The rule: a request Sweep keeps on
+// its own (live, or final inside keep) also keeps its IMMEDIATE
+// predecessor, the one its resubmit_of names, and nothing older. That is
+// what a refinement's page needs: the person compares it with the request
+// it refines, not with the whole history. Every other old final request
+// goes, chain or not. Keeping the whole chain while any member was live
+// (the rule before) meant a requester who refined daily kept every
+// version forever.
+//
+// A predecessor kept only for its successor is itself final (a request
+// denied for refining), and its own resubmit_of may name a request this
+// sweep deletes. DeleteMany refuses to leave a kept request naming a
+// deleted one, so before it Sweep clears that link: one Store.Update (a
+// CAS that applies only while the request is final and still names the
+// same original) sets ResubmitOf "" and OriginalRemoved, which its View
+// shows as "original removed". Only a final request is ever re-pointed:
+// a live one's predecessor is always kept. If DeleteMany then refuses
+// (ErrConflict: a refinement of a swept request was filed since Sweep
+// listed), the cleared link stays cleared and the original stays until
+// the next sweep: the page says "original removed" a little early, never
+// shows a link into a hole.
 func (a *Authority) Sweep(ctx context.Context, keep time.Duration) error {
 	for _, st := range []State{StatePending, StateApproved, StateRunning} {
 		rs, err := a.h.Store.List(ctx, Filter{State: st})
@@ -312,45 +361,50 @@ func (a *Authority) Sweep(ctx context.Context, keep time.Duration) error {
 		return err
 	}
 	cut := a.now().Add(-keep)
-	// Union-find over resubmit_of: each chain gets one root, and a root
-	// is held when any member is not yet sweepable.
-	root := make(map[string]string, len(all))
-	var find func(string) string
-	find = func(id string) string {
-		for root[id] != id {
-			root[id] = root[root[id]]
-			id = root[id]
-		}
-		return id
-	}
-	for _, r := range all {
-		root[r.ID] = r.ID
-	}
-	for _, r := range all {
-		if _, ok := root[r.ResubmitOf]; ok && r.ResubmitOf != "" {
-			root[find(r.ID)] = find(r.ResubmitOf)
-		}
-	}
-	held := map[string]bool{}
-	for _, r := range all {
+	sweepable := func(r Request) bool {
 		end := r.Ended
 		if end.IsZero() {
 			end = r.Decided
 		}
-		if !r.State.Final() || end.IsZero() || !end.Before(cut) {
-			held[find(r.ID)] = true
+		return r.State.Final() && !end.IsZero() && end.Before(cut)
+	}
+	held := map[string]bool{}
+	for _, r := range all {
+		if !sweepable(r) {
+			held[r.ID] = true
+			if r.ResubmitOf != "" {
+				held[r.ResubmitOf] = true // its immediate predecessor
+			}
 		}
 	}
 	var gone []Request
 	var ids []string
+	goneID := map[string]bool{}
 	for _, r := range all {
-		if !held[find(r.ID)] {
+		if !held[r.ID] {
 			gone = append(gone, r)
 			ids = append(ids, r.ID)
+			goneID[r.ID] = true
 		}
 	}
 	if len(ids) == 0 {
 		return nil
+	}
+	for _, r := range all {
+		if !held[r.ID] || !goneID[r.ResubmitOf] {
+			continue
+		}
+		orig := r.ResubmitOf
+		err := a.h.Store.Update(ctx, r.ID, func(cur *Request) error {
+			if !cur.State.Final() || cur.ResubmitOf != orig {
+				return ErrConflict
+			}
+			cur.ResubmitOf, cur.OriginalRemoved = "", true
+			return nil
+		})
+		if err != nil {
+			return err // ErrConflict: it changed since the list; the next sweep sees it
+		}
 	}
 	if err := a.h.Store.DeleteMany(ctx, ids); err != nil {
 		return err // ErrConflict: a refinement filed since; the next sweep sees it
@@ -415,7 +469,7 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 	// A Requester built by hand, not by TokenRequester, is held to the
 	// same set of vias: the page labels the requester with it.
 	if who.Kind == RequesterToken {
-		if _, err := TokenRequester(who.Via, "", ""); err != nil {
+		if err := checkVia(who.Via); err != nil {
 			return r, false, fmt.Errorf("%w: requester via %q: use TokenRequester", ErrInvalid, who.Via)
 		}
 	}
@@ -476,10 +530,15 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 				if sameAsk(w, r) {
 					return errMerge{w.ID}
 				}
-				all++
+				// Enrollments have their own cap (MaxPendingEnrolls), and
+				// are not in the overall count: counted there, runs that
+				// filled the overall cap left a new host no way to enroll,
+				// though no enrollment was waiting at all.
 				isEnroll := w.Kind == KindEnroll || w.Kind == KindReplace
 				if isEnroll {
 					enrolls++
+				} else {
+					all++
 				}
 				if isEnroll && r.Enroll != nil && w.Enroll.Name == r.Enroll.Name {
 					return fmt.Errorf("%w: an enrollment of %s is waiting already", ErrConflict, r.Enroll.Name)
@@ -488,12 +547,12 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 					mine++
 				}
 			}
-			if mine >= limit {
+			if limit != noCap && mine >= limit {
 				return fmt.Errorf("%w: %d waiting from %s", ErrTooMany, mine, who.Label())
 			}
 			// Counted to the end of the loop, so a merge found later in
 			// pending still wins over this limit.
-			if overall > 0 && all >= overall {
+			if r.Enroll == nil && overall != noCap && all >= overall {
 				return fmt.Errorf("%w: %d waiting in all", ErrTooMany, all)
 			}
 			if r.Enroll != nil && enrolls >= MaxPendingEnrolls {
