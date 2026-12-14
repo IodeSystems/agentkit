@@ -878,12 +878,22 @@ func (x *BrokerBinding) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if rerr == io.EOF {
+		// An EOF is the end only while the call's ctx is live. Once a
+		// watchdog (stall, first byte, the route's timeout) or the box's
+		// going away has canceled it, the transport tears down the TLS
+		// conn: tls.Conn.Close sends close_notify BEFORE it closes the
+		// socket, an upstream that ends its response when its client goes
+		// (a handler returning on r.Context().Done()) writes the last chunk
+		// in that window, and the blocked Read takes it for a clean io.EOF.
+		// Trusting it handed the box a cut body as a whole one.
+		if rerr == io.EOF && context.Cause(ctx) == nil {
 			break
 		}
 		if rerr != nil {
 			if c := context.Cause(ctx); c == errBrokerStall {
 				call.Error = errBrokerStall.Error() + ": cut"
+			} else if c != nil && rerr == io.EOF {
+				call.Error = mask.String("upstream: " + c.Error() + ": cut")
 			} else {
 				call.Error = mask.String("upstream: " + rerr.Error())
 			}
