@@ -21,6 +21,23 @@ type fakeSigners struct {
 	err   error
 	out   []byte
 	seen  [][]byte
+	// The external path (productsign_signed_test.go): SignProduct answers
+	// ErrSignExternal, and Public is pubID (else keyID) and pub.
+	external bool
+	pubID    string
+	pub      []byte
+}
+
+func (f *fakeSigners) Public(_ context.Context, s SignSpec) (string, []byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pub == nil {
+		return "", nil, errors.New("no public key here")
+	}
+	if f.pubID != "" {
+		return f.pubID, f.pub, nil
+	}
+	return f.keyID, f.pub, nil
 }
 
 func (f *fakeSigners) Check(_ context.Context, s SignSpec) (string, error) {
@@ -36,6 +53,9 @@ func (f *fakeSigners) SignProduct(_ context.Context, s SignSpec, pre []byte) ([]
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.seen = append(f.seen, pre)
+	if f.external {
+		return nil, ErrSignExternal
+	}
 	if f.err != nil {
 		return nil, f.err
 	}

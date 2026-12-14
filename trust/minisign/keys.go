@@ -13,32 +13,33 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 
 	"golang.org/x/crypto/blake2b"
 	"golang.org/x/crypto/scrypt"
+
+	"github.com/iodesystems/agentkit/trust/internal/minisig"
 )
 
 // The two-byte tags of the formats.
 const (
-	algEd      = "Ed" // a key's algorithm; a legacy signature's
-	algED      = "ED" // a prehashed signature's
+	algEd      = minisig.AlgLegacy    // a key's algorithm; a legacy signature's
+	algED      = minisig.AlgPrehashed // a prehashed signature's
 	kdfScrypt  = "Sc"
 	kdfNone    = "\x00\x00"
 	chkBlake2b = "B2"
 )
 
 const (
-	untrustedPrefix = "untrusted comment: "
-	trustedPrefix   = "trusted comment: "
+	untrustedPrefix = minisig.UntrustedPrefix
+	trustedPrefix   = minisig.TrustedPrefix
 )
 
 // The comment bounds: the reference tool reads each line into a buffer
 // of 1024 bytes (untrusted) or 8192 bytes (trusted), prefix, newline and
 // terminator included, so a longer one is a file the tool cannot read.
 const (
-	MaxUntrustedComment = 1024 - len(untrustedPrefix) - 2
-	MaxTrustedComment   = 8192 - len(trustedPrefix) - 2
+	MaxUntrustedComment = minisig.MaxUntrustedComment
+	MaxTrustedComment   = minisig.MaxTrustedComment
 )
 
 const (
@@ -63,7 +64,7 @@ type KeyID [8]byte
 
 // String is the ID as the reference tool prints it: the little-endian
 // 64-bit number in upper-case hex, with no leading zeros ("%" PRIX64).
-func (id KeyID) String() string { return fmt.Sprintf("%X", binary.LittleEndian.Uint64(id[:])) }
+func (id KeyID) String() string { return minisig.KeyIDString(id) }
 
 // PublicKey is a minisign public key.
 type PublicKey struct {
@@ -341,58 +342,13 @@ func allZero(b []byte) bool {
 
 // ── shared parsing ──
 
-// splitLines is data's n lines: each ends in "\n" (the last one may
-// not), no "\r" anywhere, nothing after.
-func splitLines(data []byte, n int) ([]string, error) {
-	s := string(data)
-	if strings.ContainsRune(s, '\r') {
-		return nil, errors.New("a carriage return: lines end in \\n only")
-	}
-	s = strings.TrimSuffix(s, "\n")
-	lines := strings.Split(s, "\n")
-	if len(lines) != n {
-		return nil, fmt.Errorf("%d lines, want %d (nothing after the last)", len(lines), n)
-	}
-	return lines, nil
-}
+// The line helpers are the shared parser's (trust/internal/minisig): one
+// set of rules for every file this package reads, and for the signatures
+// agentkit/trust verifies itself.
+func splitLines(data []byte, n int) ([]string, error) { return minisig.SplitLines(data, n) }
 
-// comment is line's comment after prefix: at most max bytes, no control
-// character but a tab (the reference tool keeps comments as C strings: a
-// NUL would cut what it shows from what is signed).
-func comment(line, prefix string, max int) (string, error) {
-	c, ok := strings.CutPrefix(line, prefix)
-	if !ok {
-		return "", fmt.Errorf("the line does not begin %q", prefix)
-	}
-	if err := checkComment(c, max); err != nil {
-		return "", err
-	}
-	return c, nil
-}
+func comment(line, prefix string, max int) (string, error) { return minisig.Comment(line, prefix, max) }
 
-func checkComment(c string, max int) error {
-	if len(c) > max {
-		return fmt.Errorf("a comment of %d bytes: at most %d", len(c), max)
-	}
-	for i := 0; i < len(c); i++ {
-		if b := c[i]; (b < 0x20 && b != '\t') || b == 0x7f {
-			return fmt.Errorf("a control character (0x%02x) in a comment", b)
-		}
-	}
-	return nil
-}
+func checkComment(c string, max int) error { return minisig.CheckComment(c, max) }
 
-// decodeExact is line's canonical standard base64, n bytes exactly.
-func decodeExact(line string, n int) ([]byte, error) {
-	b, err := base64.StdEncoding.Strict().DecodeString(line)
-	if err != nil {
-		return nil, fmt.Errorf("base64: %v", err)
-	}
-	if len(b) != n {
-		return nil, fmt.Errorf("%d bytes, want %d", len(b), n)
-	}
-	// Strict refuses non-zero padding bits, so one value has one line;
-	// the newlines and carriage returns a decoder skips never get here
-	// (splitLines).
-	return b, nil
-}
+func decodeExact(line string, n int) ([]byte, error) { return minisig.DecodeExact(line, n) }
