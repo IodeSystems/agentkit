@@ -254,10 +254,13 @@ type ProfileOptions struct {
 	// TrustedProjects are content hashes (ProfileLayer.Hash) of project
 	// layers whose loosening the host honours.
 	TrustedProjects []string
-	// TrustProject, when set, is asked about each project layer's hash
-	// not in TrustedProjects (HostPolicy.TrustProject, with the deciding
-	// call's ctx bound): true trusts it too.
-	TrustProject func(hash string) bool
+	// TrustProject, when set, is asked about each project layer whose
+	// hash is not in TrustedProjects (HostPolicy.TrustProject, with the
+	// deciding call's ctx bound): true trusts it too.
+	TrustProject func(ProjectTrustAsk) bool
+	// Root is the box's project root as the host resolved it (Spec.Tree,
+	// cleaned, symlinks resolved on the host), passed to TrustProject.
+	Root string
 	// VerifyGrant checks a grant layer (its signature, its approver):
 	// nil honours none.
 	VerifyGrant func(g ProfileGrant, l ProfileLayer) error
@@ -407,7 +410,7 @@ func resolveProfile(ps *ProfileSpec, o ProfileOptions, execLayers []ProfileLayer
 		r := &refs[i]
 		if r.l.Source == SourceProject {
 			h := r.l.Hash()
-			r.trusted = trusted[h] || (o.TrustProject != nil && o.TrustProject(h))
+			r.trusted = trusted[h] || (o.TrustProject != nil && o.TrustProject(ProjectTrustAsk{Hash: h, Root: o.Root, Name: r.l.Name}))
 		}
 		if r.l.Source == SourceGrant {
 			r.invalid = grantInvalid(r.l, o)

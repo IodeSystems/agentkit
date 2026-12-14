@@ -653,53 +653,74 @@ func TestAProfiledGPUProfilingBoxsOwnPerfLayerIsNotUndoneAtEachExec(t *testing.T
 // HostPolicy.TrustedProjects was the only way to trust a project file, and
 // a LocalHost reads its policy once: a person's "trust this file" waited
 // for a restart. TrustProject is asked at each resolution with the hash
-// the host computed, so a trust granted after start is honoured at the
-// next Acquire; a hash in the static list stays trusted whatever it says.
-func TestATrustGrantedAfterStartTakesEffectAtTheNextAcquire(t *testing.T) {
+// the host computed and the tree root the host resolved, so a trust
+// granted after start is honoured at the next Acquire, a byte-identical
+// file in ANOTHER tree is not trusted by it, and a symlink to the trusted
+// tree is the same root; a hash in the static list stays trusted whatever
+// the callback says.
+func TestATrustGrantedAfterStartTakesEffectAtTheNextAcquireForThatTreeOnly(t *testing.T) {
 	proj := layer(SourceProject, "the e2e suite talks to the host's database", ProfileSet{Network: ProfileItems{Allow: []string{itemNetFull}}}, ProfileSet{})
 	proj.Name = ".dun/isolation.json" // the caller's name for it: never what trust is keyed on
+	repoA, repoB := t.TempDir(), t.TempDir()
+	linkA := filepath.Join(t.TempDir(), "a")
+	if err := os.Symlink(repoA, linkA); err != nil {
+		t.Fatal(err)
+	}
+	realA, _ := filepath.EvalSymlinks(repoA)
+	type key struct{ root, hash string }
 	var mu sync.Mutex
-	trusted := map[string]bool{}
-	var asked []string
+	trusted := map[key]bool{}
+	var asked []ProjectTrustAsk
 	var askedBy []string
 	h := declaredHost(t, LocalHostConfig{AgentPath: "/nonexistent/box-agent", Policy: HostPolicy{
-		TrustProject: func(ctx context.Context, hash string) bool {
+		TrustProject: func(ctx context.Context, q ProjectTrustAsk) bool {
 			mu.Lock()
 			defer mu.Unlock()
-			asked = append(asked, hash)
+			asked = append(asked, q)
 			askedBy = append(askedBy, IdentityFrom(ctx).ID)
-			return trusted[hash]
+			return trusted[key{q.Root, q.Hash}]
 		}}})
-	spec := Spec{Kind: KindBwrap, Network: NetFull, Limits: capped, Profile: &ProfileSpec{Name: ProfileBalanced, Layers: []ProfileLayer{proj}}}
+	specIn := func(tree string) Spec {
+		return Spec{Kind: KindBwrap, Network: NetFull, Limits: capped, Tree: tree, Profile: &ProfileSpec{Name: ProfileBalanced, Layers: []ProfileLayer{proj}}}
+	}
 	ctx := WithIdentity(t.Context(), Identity{ID: "session-a"})
 	var pe *ProfileRefusedError
-	if _, _, err := h.Acquire(ctx, spec); !errors.As(err, &pe) || !strings.Contains(err.Error(), "network") {
+	if _, err := h.Resolve(ctx, specIn(repoA)); !errors.As(err, &pe) || !strings.Contains(err.Error(), "network") {
 		t.Fatalf("before the trust: %v, want the profile's refusal of network full", err)
 	}
 	mu.Lock()
-	trusted[proj.Hash()] = true
+	trusted[key{realA, proj.Hash()}] = true
 	mu.Unlock()
-	b, _, err := h.Acquire(ctx, spec)
-	if errors.As(err, &pe) {
+	if _, err := h.Resolve(ctx, specIn(repoA)); errors.As(err, &pe) {
 		t.Fatalf("after the trust, with no restart: still refused: %v", err)
 	}
-	if b != nil {
-		h.Release(ctx, b.ID(), ReleaseOptions{Discard: true})
+	if _, err := h.Resolve(ctx, specIn(linkA)); errors.As(err, &pe) {
+		t.Errorf("a symlink to the trusted tree is another root: %v", err)
+	}
+	if _, err := h.Resolve(ctx, specIn(repoB)); !errors.As(err, &pe) {
+		t.Errorf("a byte-identical project file in another tree borrowed repo A's trust: %v", err)
 	}
 	mu.Lock()
-	defer mu.Unlock()
-	if len(asked) < 2 || slices.ContainsFunc(asked, func(s string) bool { return s != proj.Hash() }) {
-		t.Errorf("TrustProject was asked %v, want only the host-computed hash %s", asked, proj.Hash())
+	for _, q := range asked {
+		if q.Hash != proj.Hash() || q.Name != proj.Name || (q.Root != realA && q.Root != func() string { r, _ := filepath.EvalSymlinks(repoB); return r }()) {
+			t.Errorf("TrustProject was asked %+v, want the host-computed hash %s, the resolved root and the caller's name", q, proj.Hash())
+		}
 	}
 	if !slices.Contains(askedBy, "session-a") {
 		t.Errorf("TrustProject's ctx did not carry the caller: %v", askedBy)
 	}
+	n := len(asked)
+	mu.Unlock()
 
 	// Combined with the list: a listed hash is trusted and never asked.
-	n := len(asked)
-	pol := HostPolicy{TrustedProjects: []string{proj.Hash()}, TrustProject: func(context.Context, string) bool { asked = append(asked, "listed"); return false }}
+	pol := HostPolicy{TrustedProjects: []string{proj.Hash()}, TrustProject: func(context.Context, ProjectTrustAsk) bool {
+		mu.Lock()
+		asked = append(asked, ProjectTrustAsk{Name: "listed"})
+		mu.Unlock()
+		return false
+	}}
 	h2 := declaredHost(t, LocalHostConfig{AgentPath: "/nonexistent/box-agent", Policy: pol})
-	if _, err := h2.Resolve(ctx, spec); errors.As(err, &pe) {
+	if _, err := h2.Resolve(ctx, specIn(repoB)); errors.As(err, &pe) {
 		t.Errorf("a listed hash was untrusted by the callback: %v", err)
 	}
 	if len(asked) != n {

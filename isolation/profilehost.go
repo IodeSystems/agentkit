@@ -191,7 +191,8 @@ func (h *LocalHost) profileOptions(ctx context.Context, spec Spec, box string) P
 	o := ProfileOptions{TrustedProjects: pol.TrustedProjects, VerifyGrant: pol.VerifyGrant, Box: box, Labels: spec.Labels,
 		Mounts: pol.Mounts, ScratchMax: h.cfg.ScratchMax}
 	if pol.TrustProject != nil {
-		o.TrustProject = func(hash string) bool { return pol.TrustProject(ctx, hash) }
+		o.TrustProject = func(q ProjectTrustAsk) bool { return pol.TrustProject(ctx, q) }
+		o.Root = projectRoot(spec.Tree)
 	}
 	if spec.Profile != nil {
 		name, _, _ := strings.Cut(spec.Profile.Name, "@")
@@ -782,4 +783,22 @@ func (rh *RemoteHost) UpdateProfile(ctx context.Context, box string, u ProfileUp
 	in := rh.params(ctx)
 	in.ID, in.Profile = box, &u
 	return rh.call(ctx, "host.profile", in, nil)
+}
+
+// projectRoot is a Tree as this host resolves it, for ProjectTrustAsk.Root:
+// cleaned, made absolute, and with symlinks resolved, so trust keyed on a
+// root follows the directory, not a spelling of it. A Tree that does not
+// resolve (not there yet) keeps its cleaned absolute form.
+func projectRoot(tree string) string {
+	if tree == "" {
+		return ""
+	}
+	p, err := filepath.Abs(tree)
+	if err != nil {
+		return filepath.Clean(tree)
+	}
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	return p
 }

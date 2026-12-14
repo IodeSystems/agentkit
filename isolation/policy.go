@@ -83,14 +83,14 @@ type HostPolicy struct {
 	// TrustedProjects, so a person's "trust this file" takes effect at the
 	// next Acquire with no restart. The two are combined: a hash is trusted
 	// when the list has it OR the callback says so; the callback cannot
-	// untrust a listed hash. hash is the one the host computed
-	// (ProfileLayer.Hash) from the layer's whole content, never a name or
-	// path the caller sent (a project file is read from a box-writable
-	// tree; its name proves nothing, its content hash is what was
-	// reviewed). ctx is the deciding call's (IdentityFrom names who asked;
-	// a BoxInfo read is context.Background). Called on the deciding
-	// goroutine: keep it quick, and never call back into the host.
-	TrustProject func(ctx context.Context, hash string) bool
+	// untrust a listed hash. ctx is the deciding call's (IdentityFrom names
+	// who asked; a BoxInfo read is context.Background). Called on the
+	// deciding goroutine: keep it quick, and never call back into the host.
+	//
+	// Key trust on (Root, Hash), not Hash alone: a hash alone trusts a
+	// byte-identical file in ANY tree, including a hostile repo that
+	// copied a trusted one. See ProjectTrustAsk for what each field proves.
+	TrustProject func(ctx context.Context, q ProjectTrustAsk) bool
 	// VerifyGrant checks a grant layer (a trust approval: its signature,
 	// who approved it). nil: no grant is honoured.
 	VerifyGrant func(g ProfileGrant, l ProfileLayer) error
@@ -413,4 +413,23 @@ func resolveNamed(pol HostPolicy, owner string, spec Spec, create bool) (Spec, m
 		spec.Mounts = append(spec.Mounts, Mount{Src: dir, Dst: dst, RW: m.RW})
 	}
 	return spec, verified, nil
+}
+
+// ProjectTrustAsk is what HostPolicy.TrustProject is asked about one
+// project layer. Hash and Root are the host's own facts; Name is the
+// caller's label, shown to a person but never a key.
+type ProjectTrustAsk struct {
+	// Hash is ProfileLayer.Hash, computed by the host from the layer's
+	// whole content: what a person reviewed.
+	Hash string
+	// Root is the box's project root (Spec.Tree) as this host resolved
+	// it: cleaned, with symlinks resolved on the host, so two spellings
+	// of one tree are one root and a symlink cannot borrow another
+	// tree's trust. "" when the box has no Tree. The Spec's caller chose
+	// the tree; the host resolved where it really is.
+	Root string
+	// Name is the layer's Name as the caller sent it
+	// (".dun/isolation.json"): a label for the person, not proof of where
+	// the file came from (it is read from a box-writable tree).
+	Name string
 }
