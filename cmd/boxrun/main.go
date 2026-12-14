@@ -77,20 +77,23 @@ func (s *stringsFlag) String() string     { return strings.Join(*s, ",") }
 func (s *stringsFlag) Set(v string) error { *s = append(*s, v); return nil }
 
 type options struct {
-	slots    int
-	slotDir  string
-	cpus     int
-	mem      int64
-	pids     int64
-	weight   int64
-	net      string
-	host     bool
-	nest     bool
-	status   bool
-	tree     string
-	verbose  bool
-	extraEnv stringsFlag
-	ro, rw   stringsFlag
+	slots   int
+	slotDir string
+	cpus    int
+	mem     int64
+	pids    int64
+	weight  int64
+	net     string
+	host    bool
+	nest    bool
+	status  bool
+	tree    string
+	// warmCache is -warm-cache: "go" shares the host's GOCACHE read-write
+	// (a SharedRW named mount), "none" gives the box its own.
+	warmCache string
+	verbose   bool
+	extraEnv  stringsFlag
+	ro, rw    stringsFlag
 	// hostPorts are host loopback ports the box reaches (Spec.HostPorts).
 	hostPorts portsFlag
 	argv      []string
@@ -127,6 +130,7 @@ func parse(args []string, e env, stderr io.Writer) (options, error) {
 	}
 	fs.IntVar(&o.slots, "slots", defSlots, "machine-wide slots (env BOXRUN_SLOTS; default nproc/4)")
 	fs.StringVar(&o.slotDir, "slot-dir", defaultSlotDir(e.get), "directory of the slot files")
+	fs.StringVar(&o.warmCache, "warm-cache", "go", "go: share the host's GOCACHE read-write (the box loses cache.no-poison); none: the box's own, cold, in its /tmp. GOMODCACHE is shared read-only either way")
 	fs.IntVar(&o.cpus, "cpus", 4, "CPUs the command may use: cpu.max, GOMAXPROCS, go -p (0: no cap)")
 	mem := fs.String("mem", "8G", "memory.max of the box (bytes, or K/M/G/T; 0: none)")
 	fs.Int64Var(&o.pids, "pids", 4096, "pids.max of the box, threads included (0: none)")
@@ -159,6 +163,11 @@ func parse(args []string, e env, stderr io.Writer) (options, error) {
 	default:
 		return o, fmt.Errorf("-net %q: want none, egress or full", o.net)
 	}
+	switch o.warmCache {
+	case "go", "none":
+	default:
+		return o, fmt.Errorf("-warm-cache %q: want go or none", o.warmCache)
+	}
 	if len(o.hostPorts) > 0 {
 		// A host port is forwarded by egress networking only (pasta's
 		// loopback map): the narrowest way for a DB test to reach a host
@@ -187,9 +196,13 @@ func run(ctx context.Context, args []string, e env, cwd string, stdout, stderr i
 		fmt.Fprintln(stderr, "boxrun:", err)
 		return 2
 	}
-	slots := Slots{Dir: o.slotDir, N: o.slots}
+	slots := isolation.Slots{Dir: o.slotDir, N: o.slots, OnWait: func(hs []isolation.SlotHolder) {
+		// Once per wait, with the count it found: an agent reading a log
+		// wants one line that explains the pause, not one per tick.
+		fmt.Fprintf(stderr, "boxrun: waiting for a slot (%d running)\n", len(hs))
+	}}
 	if o.status {
-		if err := slots.check(); err != nil {
+		if err := slots.Check(); err != nil {
 			fmt.Fprintln(stderr, "boxrun:", err)
 			return 1
 		}
@@ -210,12 +223,18 @@ func run(ctx context.Context, args []string, e env, cwd string, stdout, stderr i
 	}
 	unboxed := o.host || o.nest
 	cmdEnv := boxEnv(e.all, extra, o.cpus, o.net == "none" && !unboxed)
+	if !unboxed && o.warmCache == "none" {
+		cmdEnv = coldCache(cmdEnv)
+	}
 	// Before the slot: a refusal should not wait its turn.
 	if !unboxed && makesBoxes(o.argv, cwd, cmdEnv) {
 		fmt.Fprintf(stderr, "%s (a tested package depends on %s; a box in a boxrun box cannot make a user namespace)\n", nestAdvice, isolationPkg)
 		return exitNeverRan
 	}
-	slot, err := slots.Acquire(Holder{PID: os.Getpid(), Cwd: cwd, Argv: o.argv, Start: time.Now()}, stderr, ctx.Done())
+	// The whole run holds the slot, cgroup and release included: boxrun
+	// takes it itself rather than through LocalHostConfig.Admission so
+	// that -host and -nest, which make no box, are under it too.
+	slot, err := slots.Acquire(ctx, isolation.SlotHolder{PID: os.Getpid(), Cwd: cwd, Argv: o.argv, Start: time.Now()})
 	if err != nil {
 		fmt.Fprintln(stderr, "boxrun:", err)
 		return exitNeverRan
@@ -278,6 +297,14 @@ func runBox(ctx context.Context, o options, cg *runCgroup, argv, cmdEnv []string
 		}
 	}
 	spec.Mounts = mounts(g, o.tree, ro, o.rw)
+	cfg.Policy.Mounts, spec.Named = goCaches(g, o.tree, o.warmCache)
+	if o.verbose {
+		if _, ok := cfg.Policy.Mounts["gocache"]; ok {
+			fmt.Fprintf(stderr, "boxrun: GOCACHE %s shared read-write (-warm-cache go): the box does not claim cache.no-poison\n", g.cache)
+		} else if o.warmCache == "none" {
+			fmt.Fprintf(stderr, "boxrun: GOCACHE is the box's own (%s), cold\n", boxGoCache)
+		}
+	}
 	h, err := isolation.NewLocalHost(cfg)
 	if err != nil {
 		fmt.Fprintln(stderr, "boxrun:", err)
@@ -435,10 +462,10 @@ func goDirs(cmdEnv []string, cwd string, stderr io.Writer, verbose bool) goPaths
 	return goPaths{bin: path, root: v.GOROOT, modCache: v.GOMODCACHE, cache: v.GOCACHE, mod: v.GOMOD}
 }
 
-// mounts are the box's binds: the Go directories (made first where a
-// fresh machine has none yet: a missing Src fails the box), then -ro and
-// -rw. A directory inside the tree is skipped: the tree is already
-// mounted read-write at its path.
+// mounts are the box's binds: GOROOT, then -ro and -rw (made first where a
+// fresh machine has none yet: a missing Src fails the box). A directory
+// inside the tree is skipped: the tree is already mounted read-write at
+// its path. The Go caches are named mounts (goCaches).
 func mounts(g goPaths, tree string, ro, rw []string) []isolation.Mount {
 	var out []isolation.Mount
 	add := func(p string, w bool) {
@@ -453,8 +480,6 @@ func mounts(g goPaths, tree string, ro, rw []string) []isolation.Mount {
 		out = append(out, isolation.Mount{Src: p, RW: w})
 	}
 	add(g.root, false)
-	add(g.modCache, false)
-	add(g.cache, true)
 	for _, p := range ro {
 		add(p, false)
 	}
@@ -462,6 +487,59 @@ func mounts(g goPaths, tree string, ro, rw []string) []isolation.Mount {
 		add(p, true)
 	}
 	return out
+}
+
+// boxGoCache is GOCACHE under -warm-cache none: in the box's own /tmp, so
+// it dies with the box.
+const boxGoCache = "/tmp/boxrun-gocache"
+
+// goCaches are the Go caches as the host owner's named mounts (boxrun is
+// the owner of its in-process LocalHost) and the names the box uses:
+//
+//   - gomodcache: GOMODCACHE, shared READ-ONLY. Safe to share: the module
+//     cache is content-addressed and every module is checked against
+//     go.sum (and the checksum DB) when it is first downloaded, and it is
+//     never edited in place, so a box cannot change what another build
+//     reads. A read-only bind keeps cache.no-poison. (A box that must
+//     download a module cannot write it: -net egress -- go mod download
+//     fills the host's cache only under -host.)
+//   - gocache (-warm-cache go): GOCACHE, the host's directory itself,
+//     read-write, SharedRW. This is the poisonable one: the build cache
+//     has no content verification, keys are hashes of inputs, and a box
+//     that writes an action entry for a key decides what every later
+//     build with that key links, the host's included. boxrun runs the
+//     user's own code, which they would run unboxed anyway, so the
+//     default is the warm cache, and the box says it does not claim
+//     cache.no-poison. -warm-cache none gives the box its own GOCACHE in
+//     its /tmp (coldCache): cold, slow, and unpoisonable.
+//
+// A cache inside the tree is the tree's already; a missing GOCACHE is
+// made (a fresh machine), a missing GOMODCACHE is skipped.
+func goCaches(g goPaths, tree, warm string) (map[string]isolation.NamedMount, []string) {
+	ms := map[string]isolation.NamedMount{}
+	var names []string
+	if p := g.modCache; p != "" && !within(p, tree) {
+		if fi, err := os.Stat(p); err == nil && fi.IsDir() {
+			ms["gomodcache"] = isolation.NamedMount{Src: p, Scope: isolation.ScopeShared}
+			names = append(names, "gomodcache")
+		}
+	}
+	if p := g.cache; warm == "go" && p != "" && !within(p, tree) {
+		if os.MkdirAll(p, 0o755) == nil {
+			ms["gocache"] = isolation.NamedMount{Src: p, Scope: isolation.ScopeShared, RW: true, SharedRW: true}
+			names = append(names, "gocache")
+		}
+	}
+	if len(ms) == 0 {
+		return nil, nil
+	}
+	return ms, names
+}
+
+// coldCache is env with GOCACHE pointed at the box's own /tmp.
+func coldCache(env []string) []string {
+	env = slices.DeleteFunc(slices.Clone(env), func(kv string) bool { return strings.HasPrefix(kv, "GOCACHE=") })
+	return append(env, "GOCACHE="+boxGoCache)
 }
 
 func within(p, dir string) bool {

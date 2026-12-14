@@ -62,6 +62,10 @@ func TestMain(m *testing.M) {
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		os.Exit(0)
 	}
+	if spec := os.Getenv(slotHoldEnv); spec != "" {
+		// A second process holding a slot (slots_test.go).
+		os.Exit(slotHoldMain(spec))
+	}
 	if len(os.Args) == 3 && os.Args[1] == "dnsask" {
 		// A box process asking its resolver (handover_drivers_test.go).
 		os.Exit(dnsAsk(os.Args[2]))

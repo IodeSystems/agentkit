@@ -21,7 +21,9 @@ package isolation
 //     the next one reads (box A plants a go-build action entry, box B
 //     links it). A Cache budget says outright that it is a cache. The
 //     Verified path below is the only way such a mount keeps the claim,
-//     and only as declared.
+//     and only as declared. A SharedRW named mount (the host's own
+//     directory, read-write in every box: gap 4's warm build cache) never
+//     keeps it, and its drop is worded in Narrowed, naming the mount.
 //   - fs.hide-host-data: NetFull is the host's network namespace, and so
 //     the host's ABSTRACT unix sockets (@/tmp/.X11-unix/X0, D-Bus's, any
 //     daemon's that binds one), which no mount hides: reachable from a
@@ -75,7 +77,7 @@ func forSpec(p Probe, spec Spec) Probe { return narrow(p, spec, nil) }
 // narrow is forSpec with the host owner's named mounts: verified maps the
 // index in spec.Mounts of every READ-WRITE named mount (resolved) to its
 // Verified statement, "" when it has none.
-func narrow(p Probe, spec Spec, verified map[int]string) Probe {
+func narrow(p Probe, spec Spec, verified map[int]namedRW) Probe {
 	drop := map[Guarantee]bool{}
 	// poisonBy is the Verified statements whose mounts drop
 	// cache.no-poison; unverified is set when any other mount does.
@@ -143,7 +145,7 @@ func narrow(p Probe, spec Spec, verified map[int]string) Probe {
 				drop[GFSWriteScoped] = true
 			}
 		}
-		_, named := verified[i] // a RW named mount: shared by the owner's boxes
+		nm, named := verified[i] // a RW named mount: shared by the owner's boxes
 		for _, c := range caches {
 			if under(src, c) || under(c, src) {
 				named = true
@@ -151,7 +153,15 @@ func narrow(p Probe, spec Spec, verified map[int]string) Probe {
 		}
 		if named {
 			drop[GCacheNoPoison] = true
-			if v := verified[i]; v != "" {
+			if nm.shared {
+				// The host's own directory, written by every box of every
+				// owner: no statement keeps the claim (checkNamedMount
+				// refuses Verified on one; this holds without that check).
+				unverified = true
+				if why[GCacheNoPoison] == "" {
+					why[GCacheNoPoison] = "the named mount " + nm.name + " is SharedRW: the host's directory, read-write in every box that names it (HostPolicy.Mounts[" + nm.name + "].SharedRW)"
+				}
+			} else if v := nm.verified; v != "" {
 				if !slices.Contains(poisonBy, v) {
 					poisonBy = append(poisonBy, v)
 				}

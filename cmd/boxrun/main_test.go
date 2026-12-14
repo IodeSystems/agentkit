@@ -14,8 +14,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -38,9 +38,9 @@ func TestMain(m *testing.M) {
 // and keeps it until its stdin closes (or it is killed).
 func holdMain(spec string) int {
 	dir, n, _ := strings.Cut(spec, ":")
-	slots := Slots{Dir: dir, N: atoi(n)}
-	slot, ok, err := slots.TryAcquire(Holder{PID: os.Getpid(), Cwd: "/holder/cwd", Argv: []string{"holder", "cmd"}, Start: time.Now()})
-	if err != nil || !ok {
+	slots := isolation.Slots{Dir: dir, N: atoi(n)}
+	slot, err := slots.TryAcquire(isolation.SlotHolder{PID: os.Getpid(), Cwd: "/holder/cwd", Argv: []string{"holder", "cmd"}, Start: time.Now()})
+	if err != nil {
 		os.Stdout.WriteString("none\n")
 		return 1
 	}
@@ -57,7 +57,7 @@ type holder struct {
 	stdin io.WriteCloser
 }
 
-func startHolder(t *testing.T, slots Slots) *holder {
+func startHolder(t *testing.T, slots isolation.Slots) *holder {
 	t.Helper()
 	self, err := os.Executable()
 	if err != nil {
@@ -85,69 +85,14 @@ func startHolder(t *testing.T, slots Slots) *holder {
 	return h
 }
 
-func TestASlotHeldByAnotherProcessIsNotTakenAndIsTakenOnceItsHolderLetsGo(t *testing.T) {
-	slots := Slots{Dir: slotDir(t), N: 1, Poll: time.Millisecond}
-	h := startHolder(t, slots)
-	if _, ok, err := slots.TryAcquire(Holder{PID: os.Getpid()}); err != nil || ok {
-		t.Fatalf("took the slot another process holds: ok=%v err=%v", ok, err)
-	}
-	got := make(chan *Slot, 1)
-	go func() {
-		s, err := slots.Acquire(Holder{PID: os.Getpid()}, io.Discard, nil)
-		if err != nil {
-			t.Error(err)
-		}
-		got <- s
-	}()
-	h.stdin.Close() // the holder exits normally, releasing its slot
-	if err := h.cmd.Wait(); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case s := <-got:
-		if s == nil || s.Index != 0 {
-			t.Fatalf("got slot %+v", s)
-		}
-		s.Release()
-	case <-time.After(30 * time.Second):
-		t.Fatal("the waiter never got the freed slot")
-	}
-}
-
-func TestADeadHolderFreesItsSlotWithNoCleanup(t *testing.T) {
-	slots := Slots{Dir: slotDir(t), N: 1}
-	h := startHolder(t, slots)
-	// SIGKILL: the holder runs no code at all, so only the kernel's drop
-	// of the flock with its last fd can free the slot.
-	if err := h.cmd.Process.Signal(syscall.SIGKILL); err != nil {
-		t.Fatal(err)
-	}
-	_ = h.cmd.Wait()
-	s, ok, err := slots.TryAcquire(Holder{PID: os.Getpid()})
-	if err != nil || !ok {
-		t.Fatalf("a killed holder's slot is still taken: ok=%v err=%v", ok, err)
-	}
-	s.Release()
-}
-
-func TestTheSecondSlotIsTakenWhenTheFirstIsHeld(t *testing.T) {
-	slots := Slots{Dir: slotDir(t), N: 2}
-	startHolder(t, slots)
-	s, ok, err := slots.TryAcquire(Holder{PID: os.Getpid()})
-	if err != nil || !ok || s.Index != 1 {
-		t.Fatalf("got %+v ok=%v err=%v, want slot 1", s, ok, err)
-	}
-	defer s.Release()
-	if _, ok, _ := slots.TryAcquire(Holder{}); ok {
-		t.Fatal("a third holder got a slot of a budget of 2")
-	}
-}
+// The slot budget's own tests are isolation's (slots_test.go); these are
+// boxrun's use of it.
 
 func TestStatusListsTheHoldersPidCwdCommandAndStartAndNotPastHolders(t *testing.T) {
-	slots := Slots{Dir: slotDir(t), N: 3}
+	slots := isolation.Slots{Dir: slotDir(t), N: 3}
 	h := startHolder(t, slots)
 	// A past holder's record stays in its file: it must not be listed.
-	past, _, err := slots.TryAcquire(Holder{PID: 999999, Cwd: "/past", Argv: []string{"gone"}, Start: time.Now()})
+	past, err := slots.TryAcquire(isolation.SlotHolder{PID: 999999, Cwd: "/past", Argv: []string{"gone"}, Start: time.Now()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,48 +115,63 @@ func TestStatusListsTheHoldersPidCwdCommandAndStartAndNotPastHolders(t *testing.
 	}
 }
 
-func TestAWaiterSaysItIsWaitingOnceNotEveryPoll(t *testing.T) {
-	var rounds atomic.Int32
-	enough := make(chan struct{})
-	slots := Slots{Dir: slotDir(t), N: 1, Poll: time.Millisecond}
-	slots.onTry = func() {
-		if rounds.Add(1) == 5 {
-			close(enough)
-		}
+// signalWriter is a writer that closes said at its first write holding
+// want.
+type signalWriter struct {
+	mu   sync.Mutex
+	buf  bytes.Buffer
+	want string
+	said chan struct{}
+	once sync.Once
+}
+
+func (w *signalWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf.Write(p)
+	if strings.Contains(w.buf.String(), w.want) {
+		w.once.Do(func() { close(w.said) })
 	}
-	h := startHolder(t, slots)
-	var msg bytes.Buffer
-	pr, pw := io.Pipe()
-	done := make(chan struct{})
-	go func() { _, _ = io.Copy(&msg, pr); close(done) }()
-	res := make(chan error, 1)
+	return len(p), nil
+}
+
+func (w *signalWriter) String() string { w.mu.Lock(); defer w.mu.Unlock(); return w.buf.String() }
+
+// A run with every slot held says so once, waits, and runs when the
+// holder (another process) lets go.
+func TestARunWaitsForTheSlotAnotherProcessHoldsAndSaysSoOnce(t *testing.T) {
+	e, _ := testEnv(t)
+	dir := slotDir(t)
+	h := startHolder(t, isolation.Slots{Dir: dir, N: 1})
+	errw := &signalWriter{want: "waiting for a slot", said: make(chan struct{})}
+	var out bytes.Buffer
+	code := make(chan int, 1)
 	go func() {
-		s, err := slots.Acquire(Holder{}, pw, nil)
-		s.Release()
-		pw.Close()
-		res <- err
+		code <- run(context.Background(), []string{"-slot-dir", dir, "-slots", "1", "-host", "--", "sh", "-c", "echo ran"}, e, t.TempDir(), &out, errw)
 	}()
-	<-enough // five rounds found the slot taken
+	<-errw.said
 	h.stdin.Close()
-	if err := <-res; err != nil {
-		t.Fatal(err)
+	if c := <-code; c != 0 {
+		t.Fatalf("exit %d: %s", c, errw.String())
 	}
-	<-done
-	if n := strings.Count(msg.String(), "waiting for a slot"); n != 1 {
-		t.Fatalf("said it was waiting %d times:\n%s", n, msg.String())
+	if out.String() != "ran\n" {
+		t.Fatalf("stdout %q", out.String())
 	}
-	if !strings.Contains(msg.String(), "(1 running)") {
-		t.Fatalf("the message does not count the holders: %q", msg.String())
+	if n := strings.Count(errw.String(), "waiting for a slot"); n != 1 || !strings.Contains(errw.String(), "(1 running)") {
+		t.Fatalf("said it was waiting %d times, or without the count:\n%s", n, errw.String())
 	}
 }
 
-func TestAWaiterGivesUpWhenItIsCanceled(t *testing.T) {
-	slots := Slots{Dir: slotDir(t), N: 1, Poll: time.Millisecond}
-	startHolder(t, slots)
-	stop := make(chan struct{})
-	close(stop)
-	if _, err := slots.Acquire(Holder{}, io.Discard, stop); err == nil {
-		t.Fatal("a canceled wait returned a slot")
+// A canceled run (a signal to boxrun) stops waiting and never runs.
+func TestARunWaitingForASlotGivesUpWhenCanceled(t *testing.T) {
+	e, _ := testEnv(t)
+	dir := slotDir(t)
+	startHolder(t, isolation.Slots{Dir: dir, N: 1})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var out, errb bytes.Buffer
+	if c := run(ctx, []string{"-slot-dir", dir, "-slots", "1", "-host", "--", "sh", "-c", "echo ran"}, e, t.TempDir(), &out, &errb); c != exitNeverRan || out.Len() != 0 {
+		t.Fatalf("exit %d, stdout %q: %s", c, out.String(), errb.String())
 	}
 }
 
@@ -692,35 +652,6 @@ func TestTheEnvAllowlistPassesGoVariablesByNameNotByPrefix(t *testing.T) {
 	}
 }
 
-// A slot dir another user made first (the temp-dir fallback), or one
-// others can write, is refused; a planted symlink slot file is never
-// followed (it was truncated).
-func TestTheSlotDirMustBePrivateAndSlotFilesAreNeverFollowed(t *testing.T) {
-	open := t.TempDir()
-	os.Chmod(open, 0o777)
-	if _, _, err := (Slots{Dir: open, N: 1}).TryAcquire(Holder{}); err == nil || !strings.Contains(err.Error(), "not 0700") {
-		t.Fatalf("a 0777 slot dir: %v", err)
-	}
-	if _, err := (Slots{Dir: open, N: 1}).Status(); err == nil {
-		t.Fatal("Status read an open slot dir")
-	}
-	dir := slotDir(t)
-	victim := filepath.Join(t.TempDir(), "precious")
-	os.WriteFile(victim, []byte("keep me"), 0o600)
-	os.Symlink(victim, filepath.Join(dir, "slot-0"))
-	if _, _, err := (Slots{Dir: dir, N: 1}).TryAcquire(Holder{PID: 1}); err == nil {
-		t.Fatal("a symlinked slot file was opened")
-	}
-	if b, _ := os.ReadFile(victim); string(b) != "keep me" {
-		t.Fatalf("the symlink's target was written: %q", b)
-	}
-	link := filepath.Join(t.TempDir(), "link")
-	os.Symlink(dir, link)
-	if _, _, err := (Slots{Dir: link, N: 1}).TryAcquire(Holder{}); err == nil {
-		t.Fatal("a symlinked slot dir was used")
-	}
-}
-
 // cgroupScript prints the command's own cgroup's cpu.max and pids.max and
 // its parent's cpu.weight (the run's directory).
 const cgroupScript = `rel=$(sed -n 's/^0:://p' /proc/self/cgroup); d=/sys/fs/cgroup$rel; cat "$d/cpu.max" "$d/pids.max" "$d/../cpu.weight"`
@@ -775,5 +706,81 @@ func TestAStaleRunsDirectoryIsFoundUnderEitherName(t *testing.T) {
 		if _, ok := runPid(name); ok {
 			t.Errorf("%s was taken for a run's", name)
 		}
+	}
+}
+
+// withGoCache is e with GOCACHE (and GOMODCACHE) at temp dirs: a test
+// never writes the user's real build cache.
+func withGoCache(t *testing.T, e env) (env, string, string) {
+	t.Helper()
+	cache, mod := t.TempDir(), t.TempDir()
+	e.all = append(slices.DeleteFunc(slices.Clone(e.all), func(kv string) bool {
+		return strings.HasPrefix(kv, "GOCACHE=") || strings.HasPrefix(kv, "GOMODCACHE=")
+	}), "GOCACHE="+cache, "GOMODCACHE="+mod)
+	get := e.get
+	e.get = func(k string) string {
+		switch k {
+		case "GOCACHE":
+			return cache
+		case "GOMODCACHE":
+			return mod
+		}
+		return get(k)
+	}
+	return e, cache, mod
+}
+
+// Gap 4: -warm-cache go shares the host's GOCACHE read-write through a
+// SharedRW named mount, so a box's compile lands where the host (and the
+// next box) reads it; GOMODCACHE is shared read-only. -warm-cache none
+// gives the box a GOCACHE of its own in its /tmp: nothing reaches the
+// host's.
+func TestWarmCacheGoSharesTheHostsGOCACHEAndNoneKeepsItTheBoxs(t *testing.T) {
+	needBox(t)
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("no go")
+	}
+	base, _ := testEnv(t)
+	script := `mkdir -p "$GOCACHE" && echo built > "$GOCACHE/probe" && echo "$GOCACHE" && if touch "$GOMODCACHE/w" 2>/dev/null; then echo modcache-writable; fi`
+	e, cache, mod := withGoCache(t, base)
+	var out, errb bytes.Buffer
+	code := run(context.Background(), []string{"-v", "--", "sh", "-c", script}, e, t.TempDir(), &out, &errb)
+	if code == exitNeverRan && strings.Contains(errb.String(), "no bwrap box here") {
+		t.Skip(errb.String())
+	}
+	if code != 0 {
+		t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, out.String(), errb.String())
+	}
+	if b, err := os.ReadFile(filepath.Join(cache, "probe")); err != nil || string(b) != "built\n" {
+		t.Fatalf("the box's write to GOCACHE did not reach the host's: %q %v", b, err)
+	}
+	if strings.Contains(out.String(), "modcache-writable") {
+		t.Fatalf("GOMODCACHE is writable in the box: %s", out.String())
+	}
+	if _, err := os.Stat(filepath.Join(mod, "w")); err == nil {
+		t.Fatal("the box wrote the host's GOMODCACHE")
+	}
+	if !strings.Contains(errb.String(), "does not claim cache.no-poison") {
+		t.Errorf("-v does not say the box gave up cache.no-poison:\n%s", errb.String())
+	}
+
+	e, cache, _ = withGoCache(t, base)
+	out.Reset()
+	errb.Reset()
+	if code := run(context.Background(), []string{"-warm-cache", "none", "--", "sh", "-c", script}, e, t.TempDir(), &out, &errb); code != 0 {
+		t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, out.String(), errb.String())
+	}
+	if !strings.HasPrefix(out.String(), boxGoCache+"\n") {
+		t.Errorf("-warm-cache none: the box's GOCACHE is %q, want %s", out.String(), boxGoCache)
+	}
+	if _, err := os.Stat(filepath.Join(cache, "probe")); err == nil {
+		t.Fatal("-warm-cache none: the box's write reached the host's GOCACHE")
+	}
+}
+
+func TestWarmCacheTakesGoOrNone(t *testing.T) {
+	var errb bytes.Buffer
+	if _, err := parse([]string{"-warm-cache", "rust", "--", "true"}, env{get: func(string) string { return "" }}, &errb); err == nil || !strings.Contains(err.Error(), "-warm-cache") {
+		t.Fatalf("got %v", err)
 	}
 }

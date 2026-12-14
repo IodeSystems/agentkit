@@ -30,7 +30,10 @@ output streams as it would, and boxrun exits with the command's code.
    `boxrun: waiting for a slot (k running)` and waits. A slot frees when its
    holder exits, however it exits: the kernel drops the lock (SIGKILL, OOM
    and a closed terminal included). Processes that pass a different N use
-   slots 0..N-1 of the same files.
+   slots 0..N-1 of the same files. The budget is isolation's
+   (`isolation.Slots`, the same files and rules: a host can put its own
+   `LocalHost` under it with `LocalHostConfig.Admission`); boxrun holds its
+   slot for the whole run, `-host` and `-nest` included.
 2. **Makes a cgroup.** `boxrun-<pid>`, beside its own cgroup (else in the
    user manager's `app.slice`), with `cpu.max` = `-cpus` (default 4) and
    `cpu.weight` = `-weight` (default 50, half the kernel's default). The
@@ -42,8 +45,10 @@ output streams as it would, and boxrun exits with the command's code.
    slot still applies.
 3. **Runs the command in a bwrap box** (`isolation.LocalHost`,
    `KindBwrap`): the current directory (or `-tree`) is the writable tree,
-   GOROOT and GOMODCACHE are bound read-only, GOCACHE read-write (a warm
-   build cache is the point), `/tmp` is the box's own, `$HOME` is empty but
+   GOROOT is bound read-only, GOMODCACHE is a shared read-only named mount,
+   and GOCACHE (with `-warm-cache go`, the default) is the host's own
+   directory, read-write, as a `SharedRW` named mount (see "The warm
+   cache"), `/tmp` is the box's own, `$HOME` is empty but
    for those binds. `-ro`/`-rw` add binds. The main module's local
    `replace` targets (`=> ../sibling`, `=> /abs/path`, read from `go env
    GOMOD` with `go mod edit -json`) are bound read-only at their own
@@ -76,6 +81,37 @@ boxrun could not run it (no box here, the box never started it, a missing
 replace target, a command that makes its own boxes without -nest); 2 for a
 usage error. SIGINT/SIGTERM: the command gets SIGTERM, then SIGKILL after
 3 s, and the box is released either way.
+
+## The warm cache (-warm-cache)
+
+`-warm-cache go` (the default) binds the host's GOCACHE into the box
+read-write: a compile in the box lands where the host and every later box
+read it, so `boxrun -- go test ./...` is as warm as `go test ./...`.
+`-warm-cache none` points GOCACHE at the box's own `/tmp`: every run starts
+cold and nothing it builds reaches the host's cache.
+
+The two Go caches are not alike:
+
+- **GOMODCACHE is safe to share, read-only.** It is content-addressed, each
+  module is checked against go.sum (and the checksum database) when it is
+  first downloaded, and it is never edited in place. A read-only bind cannot
+  change what another build reads, and the box keeps `cache.no-poison`.
+  It is read-only in the box with either setting (so `go mod download`
+  fills it only under `-host`).
+- **GOCACHE is the poisonable one.** The build cache has no content
+  verification: entries are keyed by a hash of their inputs, and whatever a
+  box writes under a key is what every later build with that key links, the
+  host's builds included. A shared read-write GOCACHE is a path from one
+  box's code into the host's binaries. boxrun runs your own code, which you
+  would otherwise run unboxed against the same cache, so the default trades
+  that for speed; the box says so by not claiming `cache.no-poison` (`-v`
+  prints it). Use `-warm-cache none` for code you do not trust.
+
+The mechanism is isolation's `NamedMount.SharedRW`: an opt-in only the host
+owner's `HostPolicy.Mounts` can make (boxrun is the owner of its in-process
+host), never a Spec path. Under an isolation profile it is the caches item
+`shared-rw`: open and loose allow it, balanced and stronger refuse it unless
+a layer allows it.
 
 ## No bwrap
 
@@ -142,8 +178,8 @@ About 0.5 s per run at load 150 (bwrap + pasta start, `go env`, release).
   isolation at all and is a plain `os/exec` with `CgroupFD`.
 - A named mount cannot be the user's existing build cache, shared and
   writable: shared RW is refused, and an owner-scoped one is a fresh
-  subdirectory (a cold cache). GOCACHE is a plain RW `Mount`, outside the
-  cache budget and trimmer.
+  subdirectory (a cold cache). DONE: `NamedMount.SharedRW`; boxrun's
+  GOCACHE is one (`-warm-cache`).
 - There is no nesting knob. `Spec` cannot ask for a box whose processes
   may make boxes of their own, and the bwrap probe does not say whether
   a box's processes could (on an AppArmor-restricted host none can, from
@@ -152,4 +188,6 @@ About 0.5 s per run at load 150 (bwrap + pasta start, `go env`, release).
   must nest. boxrun's `-nest` is unboxed until then.
 - There is no machine-wide admission across processes: a `LocalHost` is
   one process's, and `Health`'s pressure numbers are advice. The slot
-  budget is boxrun's own.
+  budget is boxrun's own. DONE: `isolation.Slots` and
+  `LocalHostConfig.Admission` / `CommandOptions.Admission`; boxrun uses
+  `isolation.Slots`.

@@ -165,6 +165,31 @@ func Command(ctx context.Context, spec Spec, ex ExecSpec, opts ...CommandOptions
 		return nil, err
 	}
 	spec.Kind = res.Kind
+	if err := opt.Admission.check(); err != nil {
+		return nil, fmt.Errorf("isolation: CommandOptions.Admission: %w", err)
+	}
+	hd := processHolder()
+	if len(ex.Argv) > 0 {
+		hd.Argv = ex.Argv
+	}
+	if ex.Dir != "" {
+		hd.Cwd = ex.Dir
+	}
+	hd.Kind = res.Kind
+	slot, err := opt.Admission.admit(ctx, hd)
+	if err != nil {
+		var ac *AtCapacityError
+		if errors.As(err, &ac) {
+			err = &UnavailableError{Kind: res.Kind, Err: ac}
+		}
+		return nil, err
+	}
+	keptSlot := false
+	defer func() {
+		if !keptSlot {
+			_ = slot.Release()
+		}
+	}()
 	// A bwrap one-shot's scratch is on disk: below the floor of its file
 	// system it is refused, statfs only (diskhost.go). The refusal is an
 	// environment gap like any other here, so it is an *UnavailableError
@@ -196,6 +221,17 @@ func Command(ctx context.Context, spec Spec, ex ExecSpec, opts ...CommandOptions
 	one.Provided = provided(fresh)
 	one.kind = res.Kind
 	wrapOneShot(one, runCtx, stop)
+	if slot != nil && opt.Admission.forBox() {
+		keptSlot = true
+		rel := one.Release
+		one.Release = func() (Usage, CleanupReport, error) {
+			defer slot.Release()
+			if rel == nil {
+				return Usage{}, CleanupReport{}, nil
+			}
+			return rel()
+		}
+	}
 	return one, nil
 }
 
@@ -338,6 +374,15 @@ func (o *OneShot) Run() (ExitStatus, error) {
 // the default, re-probes at every call, as before.
 type CommandOptions struct {
 	ProbeMaxAge time.Duration
+	// Admission takes a slot of a machine-wide budget (slots.go) after
+	// the pick and before the box is set up, the holder's record the
+	// ExecSpec's argv and dir. Hold box (the default): kept until
+	// OneShot.Release (the caller's, after Run); Hold start: freed when Command
+	// returns. A full budget waits (Wait, bounded by ctx) or is an
+	// *UnavailableError wrapping the *AtCapacityError, so it matches
+	// ErrUnavailable and ErrAtCapacity (with RetryAfter), as the disk
+	// floor's refusal does. nil: none.
+	Admission *Admission
 }
 
 // reusedProbe is one kind's kept box-start probe and when it was measured.
@@ -453,7 +498,7 @@ type Reprober interface {
 type hostRules struct {
 	floor    Policy
 	declared *Declaration
-	verified map[int]string
+	verified map[int]namedRW
 	// drivers are the host's own drivers, by kind, in place of the
 	// registered ones: a driver configured per host (its docker, by
 	// LocalHostConfig.Docker) probes and starts with that host's config.

@@ -155,6 +155,14 @@ type LocalHostConfig struct {
 	// Broker is the host's egress broker (broker.go, NewBroker): the
 	// routes a Spec.Broker names. nil: a Spec naming any is refused.
 	Broker *Broker
+	// Admission is opt-in admission control across processes (slots.go):
+	// every Acquire takes one of a machine-wide budget's slots, after its
+	// cheap checks and before the host does anything for it, and keeps it
+	// for the box's life (Hold box, the default) or only while it starts
+	// (Hold start). A full budget waits (Wait, bounded by the Acquire's
+	// ctx) or is an *AtCapacityError at once. The wait holds nothing of
+	// the host's: a handover is not kept waiting behind it. nil: none.
+	Admission *Admission
 }
 
 // DockerConfig configures the rootless docker driver (design §4,
@@ -419,6 +427,9 @@ func newLocalHost(cfg LocalHostConfig, ho *Handover) (*LocalHost, error) {
 	if err := checkHostPolicy(cfg.Policy); err != nil {
 		return nil, err
 	}
+	if err := cfg.Admission.check(); err != nil {
+		return nil, fmt.Errorf("isolation: LocalHostConfig.Admission: %w", err)
+	}
 	if err := checkRegistrations(cfg.Policy.Resources, cfg.StateDir); err != nil {
 		return nil, err
 	}
@@ -562,6 +573,9 @@ type localBox struct {
 	// diskHold is the box's use of budgeted caches, until its release
 	// (disk.go): a whole kind is never cleared under it.
 	diskHold *diskHold
+	// slot is the box's admission slot (LocalHostConfig.Admission, Hold
+	// box), until its release; nil: none.
+	slot *Slot
 	// takesRes: the box has a facts directory (boxTakesResources), so it
 	// can take a resource.
 	takesRes bool
@@ -725,6 +739,18 @@ func (h *LocalHost) acquireOnce(ctx context.Context, spec Spec) (_ Box, _ Resolu
 	if h.cfg.AgentPath == "" {
 		return nil, Resolution{}, errors.New("isolation: LocalHostConfig.AgentPath is not set")
 	}
+	// Admission (slots.go) before the host does anything for the box, and
+	// before the handover gate: a wait holds nothing of the host's.
+	slot, err := h.cfg.Admission.admit(ctx, processHolder())
+	if err != nil {
+		return nil, Resolution{}, err
+	}
+	keptSlot := false
+	defer func() {
+		if !keptSlot {
+			_ = slot.Release()
+		}
+	}()
 	done, herr := h.ho.enter()
 	if herr != nil {
 		return nil, Resolution{}, herr
@@ -958,6 +984,13 @@ func (h *LocalHost) acquireOnce(ctx context.Context, spec Spec) (_ Box, _ Resolu
 		mem: mem, diskScratch: diskScratchOf(res.Kind, start)}
 	b.sys.Store(hsys)
 	keptHold = true // the box's release lets it go
+	if slot != nil && h.cfg.Admission.forBox() {
+		hd := slot.Holder()
+		hd.Box, hd.Kind = id, res.Kind
+		_ = slot.Update(hd) // the record is for diagnosis: a failed write keeps the slot
+		b.slot = slot
+		keptSlot = true // the box's release frees it
+	}
 	if st.OnNetEvent != nil {
 		st.OnNetEvent(b.netEvent)
 	}
@@ -1369,6 +1402,7 @@ func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts 
 	}
 	r.rep, r.err, r.ran = rep, errors.Join(errs...), true
 	h.disk.unhold(b.diskHold) // its mounts are gone with it
+	_ = b.slot.Release()      // its admission slot, once nothing of it runs
 	h.gpus.free(b.id)         // its cards, once nothing of it runs
 	h.forget(b, r)
 	close(r.done)
