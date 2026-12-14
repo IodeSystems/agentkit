@@ -24,7 +24,7 @@ func TestAnApprovedGrantIsSignedForItsBoxUnderItsOwnDomain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b.ID != p.ID || b.Box != ctxBox.Box || b.For != ctxBox.For || len(b.Changes) != 1 || b.Changes[0].Approved != "acct" || !exp.Equal(g.Expires) {
+	if b.ID != p.ID || b.Host != HostRequester(w.h).ID || b.Box != ctxBox.Box || b.For != ctxBox.For || len(b.Changes) != 1 || b.Changes[0].Approved != "acct" || !exp.Equal(g.Expires) {
 		t.Fatalf("%+v %s", b, exp)
 	}
 	// Its signature is not a permit's or a run grant's, nor theirs its.
@@ -50,5 +50,28 @@ func TestAnApprovedGrantIsSignedForItsBoxUnderItsOwnDomain(t *testing.T) {
 	}
 	if _, err := SignProfileGrant(DomainSigner(k), b); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A profile grant names the host it was signed for: one trust key serves
+// several hosts, and a box id is that host's. A body with no host is not
+// a profile grant.
+func TestAProfileGrantWithNoHostIsRefused(t *testing.T) {
+	pub, k, _ := ed25519.GenerateKey(rand.Reader)
+	b := ProfileGrantBody{V: 1, Kind: "profile", ID: "g", Box: "inst/box-1", Changes: []Change{{Dimension: "d", Kind: Exact, Ask: "x", Approved: "x"}},
+		NotBefore: "2026-12-13T00:00:00Z", NotAfter: "2026-12-13T01:00:00Z"}
+	signed, err := SignProfileGrant(DomainSigner(k), b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ParseProfileGrant(pub, signed); err == nil || !strings.Contains(err.Error(), "no host") {
+		t.Fatalf("a grant naming no host: %v", err)
+	}
+	b.Host = "key:abc"
+	if signed, err = SignProfileGrant(DomainSigner(k), b); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := ParseProfileGrant(pub, signed); err != nil || got.Host != "key:abc" {
+		t.Fatalf("%+v %v", got, err)
 	}
 }

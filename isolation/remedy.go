@@ -3,6 +3,10 @@ package isolation
 // Remedies: a host that lacks something installable may fix itself, once,
 // and try again (HostPolicy.Remedy, opt-in).
 //
+// Only the host's owner asks one by default: the remedy is gated as
+// OpHostLift (Sideways for any other caller), so a caller the Authorizer
+// does not let change the host never files a root lift.
+//
 // When Resolve or Acquire fails because no kind the call may use is
 // available here (a *ProfileUnmetError naming kinds) or none delivers what
 // it requires (an *UnmetError, also inside a ProfileUnmetError's guarantee
@@ -23,6 +27,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 )
 
 // RemedyAsk is what a Remedy is asked to fix.
@@ -105,7 +110,19 @@ func (h *LocalHost) remedied(ctx context.Context, op string, err *error) bool {
 	if len(needs) == 0 {
 		return false
 	}
-	if rerr := rem(ctx, RemedyAsk{Op: op, Who: IdentityFrom(ctx), Distro: hostDistro(), Needs: needs, Err: *err}); rerr != nil {
+	// A lift changes the host as root and asks a person: it is the host
+	// owner's to ask for (OpHostLift, Sideways for anyone else), not any
+	// caller's whose call happened to fail.
+	who := IdentityFrom(ctx)
+	var toks []string
+	for _, n := range needs {
+		toks = append(toks, n.Missing...)
+	}
+	if aerr := authorize(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: OpHostLift,
+		Target: strings.Join(toks, " "), Sideways: !who.Owner}); aerr != nil {
+		return false
+	}
+	if rerr := rem(ctx, RemedyAsk{Op: op, Who: who, Distro: hostDistro(), Needs: needs, Err: *err}); rerr != nil {
 		*err = errors.Join(*err, rerr)
 		return false
 	}

@@ -36,8 +36,15 @@ type ProfileGrantBody struct {
 	Kind string `json:"kind"` // "profile"
 	// ID is the grant request's id: the grant's name in a layer.
 	ID string `json:"id"`
+	// Host is the requester the grant was asked by and signed for
+	// (Requester.ID: a host's securelink key id), so one trust key's
+	// grants for several hosts never read as one another's.
+	Host string `json:"host"`
 	// Box is the box the ask named (Context.Box): the grant's scope. A
-	// verifier refuses a grant for another box, and one with no box.
+	// verifier refuses a grant for another box, and one with no box. A box
+	// id must be unique for the grant's life, not only while the box runs:
+	// isolation names a box "<host instance>/<id>", since ids restart in
+	// every instance of a host.
 	Box string `json:"box"`
 	// For is the asker's statement of who it is for (Context.For).
 	For string `json:"for"`
@@ -101,8 +108,8 @@ func ParseProfileGrant(pub ed25519.PublicKey, signed string) (ProfileGrantBody, 
 	if b.V != 1 || b.Kind != "profile" {
 		return b, time.Time{}, fmt.Errorf("the profile grant is v%d %q, not a v1 profile grant", b.V, b.Kind)
 	}
-	if b.ID == "" || b.Box == "" || len(b.Changes) == 0 {
-		return b, time.Time{}, errors.New("the profile grant names no id, no box or no changes")
+	if b.ID == "" || b.Host == "" || b.Box == "" || len(b.Changes) == 0 {
+		return b, time.Time{}, errors.New("the profile grant names no id, no host, no box or no changes")
 	}
 	if _, err := time.Parse(time.RFC3339, b.NotBefore); err != nil {
 		return b, time.Time{}, errors.New("the profile grant's not_before is malformed")

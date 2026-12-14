@@ -22,7 +22,9 @@ package isolation
 //     hash of the approved diff), honoured only when the host's
 //     VerifyGrant accepts it, before it expires, on a box in its scope;
 //   - user: the person's own config (dun's ~/.config file);
-//   - project: a file in the repository the box works on. UNTRUSTED: its
+//   - project: a file in the repository the box works on, loaded with
+//     ProjectLayer (which forces this source: the file's own "source"
+//     field is never believed). UNTRUSTED: its
 //     loosening entries are ignored, and reported as ignored, unless the
 //     host trusts that file's content hash (HostPolicy.TrustedProjects,
 //     ProfileLayer.Hash). Its tightening entries always apply;
@@ -63,6 +65,32 @@ import (
 	"strings"
 	"time"
 )
+
+// ProjectLayer is a profile layer read from a file in the repository a
+// box works on (name: its path, as Explain shows it), with its Source
+// forced to project, whatever the file says. A layer's source is the
+// HOST's word, not the file's: a project file that claims "source":"user"
+// (or host, or grant) and is decoded straight into a ProfileLayer would
+// loosen the profile as the person's own config, with no trust asked.
+// Hosts MUST load project files with this (or set Source themselves).
+// A grant in the file is refused: a grant is trust's, carried by the
+// host, never read from a repository. Unknown fields are refused.
+func ProjectLayer(name string, data []byte) (ProfileLayer, error) {
+	var l ProfileLayer
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&l); err != nil {
+		return ProfileLayer{}, fmt.Errorf("isolation: project profile layer %s: %w", name, err)
+	}
+	if dec.More() {
+		return ProfileLayer{}, fmt.Errorf("isolation: project profile layer %s: more than one JSON value", name)
+	}
+	if l.Grant != nil {
+		return ProfileLayer{}, fmt.Errorf("isolation: project profile layer %s carries a grant: a grant is never a project file's", name)
+	}
+	l.Source, l.Name = SourceProject, name
+	return l, nil
+}
 
 // LayerSource is where a profile layer comes from.
 type LayerSource string
@@ -142,7 +170,8 @@ func (s ProfileSet) empty() bool {
 // one approved.
 type ProfileGrant struct {
 	ID string `json:"id"`
-	// Scope is the boxes it applies to: "box:<id>" (a live box) or
+	// Scope is the boxes it applies to: "box:<instance>/<id>" (a live box
+	// of one LocalHost instance, ProfileOptions.Instance) or
 	// "label:<key>=<value>" (a box with that label, at Acquire too).
 	Scope   string    `json:"scope"`
 	Expires time.Time `json:"expires"`
@@ -272,9 +301,14 @@ type ProfileOptions struct {
 	VerifyGrant func(g ProfileGrant, l ProfileLayer) error
 	// Now is the time grants are judged at (zero: time.Now).
 	Now time.Time
-	// Box and Labels are the box a grant's scope is matched against.
-	Box    string
-	Labels map[string]string
+	// Instance, Box and Labels are the box a grant's scope is matched
+	// against: a "box:" scope is "box:<Instance>/<Box>", so a grant for
+	// box-1 of one LocalHost instance is never another's box-1 (another
+	// host, or the same host restarted). With no Instance no "box:" grant
+	// is honoured.
+	Instance string
+	Box      string
+	Labels   map[string]string
 	// Mounts are the host's named mounts (the caches dimension reads
 	// whether a named mount is writable), ScratchMax its default scratch
 	// bound (0: none).
@@ -319,6 +353,13 @@ type profileState struct {
 	sysBy   map[string]string // "layer N" → the profile layer's label
 	layers  []layerRef
 	records []ProfileRecord
+	// specReason is Spec.Profile.Reason, for the Spec's own Syscalls
+	// layers (composeSyscalls' extra): a loosening past the preset is the
+	// spec layer's and needs it, as every other spec-field loosening does.
+	specReason string
+	// sysRefused are the spec layers' syscall loosenings refused for want
+	// of specReason: the Spec is refused with them (applyProfile).
+	sysRefused []ProfileRecord
 }
 
 // profileErr is a refusal of a malformed layer.
@@ -360,6 +401,23 @@ func orderLayers(ps *ProfileSpec, o ProfileOptions, execLayers []ProfileLayer) (
 	return out, nil
 }
 
+// unhonouredGrants refuses a grant layer that is not honoured now: at
+// Acquire (and Resolve) a grant is honoured or the Spec is refused, so no
+// grant the Acquire-time judgement ignored can loosen the box afterwards.
+func (st *profileState) unhonouredGrants() error {
+	for _, r := range st.layers {
+		if r.l.Source != SourceGrant || r.invalid == "" {
+			continue
+		}
+		where := r.label
+		if r.l.Name != "" {
+			where += " (" + r.l.Name + ")"
+		}
+		return fmt.Errorf("isolation: Spec.Profile layer %s is not honoured at Acquire: %s: %w", where, r.invalid, ErrDenied)
+	}
+	return nil
+}
+
 // grantInvalid is why grant layer l is not honoured, "" when it is.
 func grantInvalid(l ProfileLayer, o ProfileOptions) string {
 	g := l.Grant
@@ -385,7 +443,7 @@ func grantInvalid(l ProfileLayer, o ProfileOptions) string {
 
 func grantScopes(scope string, o ProfileOptions) bool {
 	if id, ok := strings.CutPrefix(scope, "box:"); ok {
-		return id != "" && id == o.Box
+		return o.Instance != "" && o.Box != "" && id == o.Instance+"/"+o.Box
 	}
 	if kv, ok := strings.CutPrefix(scope, "label:"); ok {
 		k, v, ok := strings.Cut(kv, "=")
@@ -818,6 +876,9 @@ func (st *profileState) composeSyscalls(extra []SyscallLayer, base string) error
 						st.sysIgnored(name, s.ref, cur, by, why)
 						continue
 					}
+					if st.specLoosenRefused(name, s.ref, cur, by) {
+						continue
+					}
 				} else if s.ref.invalid != "" {
 					st.sysIgnored(name, s.ref, cur, by, s.ref.invalid)
 					continue
@@ -877,6 +938,9 @@ func (st *profileState) composeSyscalls(extra []SyscallLayer, base string) error
 					st.sysIgnored(ru.Name, s.ref, was, wasBy, why)
 					continue
 				}
+				if st.specLoosenRefused(ru.Name, s.ref, was, wasBy) {
+					continue
+				}
 			} else if s.ref.invalid != "" {
 				st.sysIgnored(ru.Name, s.ref, was, wasBy, s.ref.invalid)
 				continue
@@ -909,6 +973,21 @@ func (st *profileState) composeSyscalls(extra []SyscallLayer, base string) error
 	}
 	st.sys, st.sysR = pol, r
 	return nil
+}
+
+// specLoosenRefused records a refusal and reports true when r is the
+// Spec's own Syscalls layer loosening name past what decided it, with no
+// Spec.Profile.Reason: "a reason is needed to loosen" holds for the
+// Spec's layers as for its Preset and Mode.
+func (st *profileState) specLoosenRefused(name string, r layerRef, cur sysVerdict, by string) bool {
+	if r.l.Source != SourceSpec || strings.TrimSpace(st.specReason) != "" {
+		return false
+	}
+	st.sysRefused = append(st.sysRefused, ProfileRecord{Dimension: DimSyscalls, Item: name, Verdict: "refused", Layer: st.sysLayer(by),
+		Source: string(sourcePreset), Kind: "preset", Was: cur.String(), Field: "Spec.Syscalls.Layers",
+		Reason: "a Spec.Syscalls layer (" + r.label + ") loosens the profile's filter, and a loosening needs Spec.Profile.Reason",
+		Fix:    "say why in Spec.Profile.Reason"})
+	return true
 }
 
 func (st *profileState) sysIgnored(name string, r layerRef, cur sysVerdict, by, why string) {

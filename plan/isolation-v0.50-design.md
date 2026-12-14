@@ -2434,6 +2434,22 @@ docs/isolation-profiles.md; revisions: docs/isolation-profiles-changelog.md.
 - **Not in it.** Fleet's sessionHost does not forward host.profile yet. A grant that reached the box through
   UpdateProfile or the Spec re-tightens at its Expires (a timer, §21; argument rules included); one that did not (a
   handover's successor) at the box's next exec.
+- **secreview-4 (2026-12-13).** A Spec's grant layers are judged at Acquire with the id the box gets there (minted
+  before the profile step), and the Acquire is refused if one is not honoured (`unhonouredGrants`): never ignored at
+  Acquire and honoured at the first exec. A "box:" scope is `box:<instance>/<id>` (`ProfileOptions.Instance`, the
+  LocalHost's random instance, carried by a handover); no instance, no box grant. secure/paranoid's
+  `rw-outside-tree` is judged on the mount's host Src (`under(real(Src), tree)`; it was `under(tree, dst)`, which
+  passed a writable `$HOME`). A Spec's own Syscalls layers loosening the filter need `Spec.Profile.Reason`
+  (`specLoosenRefused`), like a weaker Preset or observe. A fleet manager's resolved secrets are judged by the
+  member's profile at Acquire (`resolvedSecretUses` through the spec layer's `decideUses`). UpdateProfile asks
+  every op the update (or an approver's answer to an earlier op) loosens, not only the first answered one; a hidden
+  loosening (an allow under another layer's deny) is `loosen` in limits, secrets and syscalls (`layerLoosens`); an
+  expired grant's raised limits are lowered to the tight bounds at expiry (`expireLimitGrants`). `ProjectLayer`
+  loads a repository file as source project whatever it claims; Explain notes that a user layer is the host's
+  word. Apply: the profile drop refuses absolute or climbing entry names, a non-leading `..` in a link target, and a
+  climbing link below another link of the same changes (`applyNeverIn`); `ApplyChangesWith` walks every link it
+  wrote on the tree (`linkLeaves`: Lstat per component, in-tree links followed, 40 hops) and removes the ones that
+  leave or enter a `.git`.
 
 ## 21. Trust integration (as built; Carl, 2026-12-13: "Everything in v0.50")
 
@@ -2470,12 +2486,12 @@ profilelayer.go, host.go, trust/{types,sign,agent,authority}.go. Consumer doc: d
   path kinds are not produced.
   - Narrowing is checked twice: trust's Decide (ErrWidening), and `checkApproved` here on what was SIGNED (exactly
     the asked dimensions, kinds and asks, each Within), so a delegated trust that widened is refused.
-  - trust now signs a grant at its claim: `ProfileGrantBody{v, kind "profile", id, box, for, changes, not_before,
-    not_after}`, canonical JSON, over `DomainProfile = "trust profile v1\n"` (the third domain: DomainSigner's
+  - trust now signs a grant at its claim: `ProfileGrantBody{v, kind "profile", id, host, box, for, changes,
+    not_before, not_after}` (host: the requester's id, secreview-4; box: `<instance>/<id>`), canonical JSON, over `DomainProfile = "trust profile v1\n"` (the third domain: DomainSigner's
     default and the local agent's signer include it), signed form base64url(canon).base64url(sig) in
     `Grant.Signed`; `Grant.Expires` is the signed not_after (whole seconds). `ParseProfileGrant(pub, signed)`.
   - An approval becomes one layer per asked layer still non-empty after narrowing: Source grant, Name
-    `trust grant <id> #<i>`, the asked reason, the approved parts, `ProfileGrant{ID, Scope "box:<box>", Expires,
+    `trust grant <id> #<i>`, the asked reason, the approved parts, `ProfileGrant{ID, Scope "box:<instance>/<box>", Expires,
     Diff: DiffHash, Proof: Grant.Signed}`. `VerifyGrant` (each resolution) parses Proof with the pinned key and
     checks id, scope, expiry against the signed ones and the layer's DiffHash against the layer rebuilt from the
     signed changes at index i: an edited, widened, rescoped, re-expired or other-key grant is ignored (recorded).
@@ -2514,6 +2530,20 @@ profilelayer.go, host.go, trust/{types,sign,agent,authority}.go. Consumer doc: d
   grant, its domain against a permit's, another key, a changed byte. Mutation-checked: checkApproved's Within, the
   signature check, the singleflight, the root-row check, the box binding (verifier and ask), the Resolver's BoxOf,
   approvedWithin, the expiry timer, the rate limit.
+- **secreview-4 (2026-12-13).** Box ids restart per LocalHost instance, so a grant for host A's box-1 was honoured
+  on host B's box-1 under one trust key (or after a restart), and a new box's trust:// ask could merge with an old
+  same-named box's waiting one. Now: `Access.Instance` (the LocalHost wraps its Authorizer to set it on every
+  Access), `LocalHost.Instance()`; the glue asks with `Ctx.Box = <instance>/<box>` and refuses an Access with no
+  instance; `ProfileGrantBody.Host` (iodesystems/trust: a new signed field; `ParseProfileGrant` refuses a body
+  without it); `BoxIDFrom` is `<instance>/<box>` on a LocalHost; `isolation.WithBoxID` is exported and the fleet
+  Manager sets it (`<manager instance>/<member>/<box>` for an exec's refs, `<manager instance>/acquire-<random>` for
+  an Acquire's); `trust.Resolver` refuses an ask its BoxOf names no box for. An update whose every layer is a grant
+  honoured on its box is allowed without another ask (`allGranted`). Lifts: the Remedy is gated as `host.lift`
+  (`OpHostLift`, Sideways for a non-owner, so owner-only by default); a per-caller rate besides the host's
+  (`LiftOptions.CallerRate`, default 1/hour, the owner exempt); the shared request runs on
+  `context.WithoutCancel` of the filer's ctx, each asker waiting on its own; a non-owner's `*LiftFailedError` has
+  no stdout/stderr. Errors: a box agent's link decodes sentinels only (`peerConfig.hostErrs` is set by ServeHost
+  and RemoteHost; `*ConflictError` excepted).
 - **Not in it.** Decision.Err and the Pending answer do not cross a link: a RemoteHost caller of UpdateProfile gets
   the ErrDenied text, not a *GrantDeniedError (and Resubmitting is in-process ctx). The broker (Carl's (c)), the
   nested isolation-provider-trust module, and moving a workspace into a new box are their own items. The default

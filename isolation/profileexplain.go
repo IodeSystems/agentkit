@@ -27,6 +27,7 @@ package isolation
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"sort"
@@ -118,6 +119,10 @@ type ProfileExplanation struct {
 	Settings  []ProfileSetting `json:"settings"`
 	Records   []ProfileRecord  `json:"records"`
 	Truncated int              `json:"truncated,omitempty"`
+	// Notes are what the records cannot say: that a layer's source is the
+	// host's word (a project file is project only when the host loaded it
+	// with ProjectLayer).
+	Notes []string `json:"notes,omitempty"`
 }
 
 // JSON is e as canonical JSON (what a validator reads).
@@ -141,6 +146,9 @@ func (e ProfileExplanation) Text() string {
 	}
 	if e.Truncated > 0 {
 		fmt.Fprintf(&b, "- (%d more records cut)\n", e.Truncated)
+	}
+	for _, n := range e.Notes {
+		fmt.Fprintf(&b, "note: %s\n", n)
 	}
 	return b.String()
 }
@@ -236,14 +244,14 @@ func profileUses(spec Spec, def profileDef, o ProfileOptions) []profileUse {
 		if !m.RW {
 			continue
 		}
-		dst := m.Dst
-		if dst == "" {
-			dst = m.Src
-		}
-		if tree == "" || !under(tree, real(dst)) {
+		// Judged on the HOST side: what the box can write is the mount's
+		// Src, wherever its Dst puts it in the box. (The tree under the
+		// mount, the old test, let a writable mount of the tree's parent,
+		// $HOME, pass.)
+		src := real(m.Src)
+		if tree == "" || !under(src, tree) {
 			add(DimFilesystem, itemFSRWOutsideTree, fmt.Sprintf("Spec.Mounts[%d]", i))
 		}
-		src := real(m.Src)
 		for _, c := range caches {
 			if under(src, c) || under(c, src) {
 				add(DimCaches, itemCacheSharedRW, fmt.Sprintf("Spec.Mounts[%d]", i))
@@ -305,6 +313,50 @@ func profileUses(spec Spec, def profileDef, o ProfileOptions) []profileUse {
 		if r.File != "" {
 			add(DimSecrets, itemSecretFile, "Spec.SecretRefs["+r.File+"]")
 		}
+	}
+	return us
+}
+
+// decideUses is each use allowed (by the profile, or by the spec layer
+// when reason says why and the item is not locked: recorded, and the item
+// is the spec's from then on) or refused (the records returned).
+func (st *profileState) decideUses(uses []profileUse, reason string) []ProfileRecord {
+	var refused []ProfileRecord
+	for _, u := range uses {
+		d := st.items[u.dim][u.item]
+		if d.Verdict == verdictAllow {
+			continue
+		}
+		if d.Source == sourcePreset && !d.Lock && strings.TrimSpace(reason) != "" {
+			_, ent := st.def.itemOf(u.dim, u.item)
+			kind := "addition"
+			if ent != nil {
+				kind = "override"
+			}
+			st.records = append(st.records, ProfileRecord{Dimension: u.dim, Item: u.item, Verdict: verdictAllow, Layer: "spec", Source: string(SourceSpec),
+				Kind: kind, Reason: reason, Was: d.Verdict, WasBy: d.Layer, Field: u.field})
+			st.items[u.dim][u.item] = itemDecision{Verdict: verdictAllow, Layer: "spec", Source: SourceSpec, Kind: kind, Reason: reason, Lock: d.Lock}
+			continue
+		}
+		refused = append(refused, ProfileRecord{Dimension: u.dim, Item: u.item, Verdict: "refused", Layer: d.Layer, Source: string(d.Source),
+			Kind: d.Kind, Reason: d.Reason, Field: u.field})
+	}
+	return refused
+}
+
+// resolvedSecretUses are the secrets a fleet manager resolved for an
+// Acquire (WithResolvedSecrets) as the profile's uses: the member's
+// profile judges them as it judges the Spec's own SecretRefs, which the
+// manager took out of the Spec it sent.
+func resolvedSecretUses(env []string, files map[string]string) []profileUse {
+	var us []profileUse
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		us = append(us, profileUse{DimSecrets, itemSecretEnv, "manager-resolved secret " + k})
+	}
+	paths := slices.Sorted(maps.Keys(files))
+	for _, p := range paths {
+		us = append(us, profileUse{DimSecrets, itemSecretFile, "manager-resolved secret file " + p})
 	}
 	return us
 }
@@ -392,29 +444,13 @@ func applyProfile(spec Spec, o ProfileOptions) (*profileApplied, error) {
 			mode = SysEnforce
 		}
 	}
+	st.specReason = ps.Reason
 	if err := st.composeSyscalls(sysExtra, base); err != nil {
 		return nil, err
 	}
+	pa.refused = append(pa.refused, st.sysRefused...)
 	// Every other use: allowed, allowed by the spec layer, or refused.
-	for _, u := range profileUses(spec, def, o) {
-		d := st.items[u.dim][u.item]
-		if d.Verdict == verdictAllow {
-			continue
-		}
-		if d.Source == sourcePreset && !d.Lock && strings.TrimSpace(ps.Reason) != "" {
-			_, ent := def.itemOf(u.dim, u.item)
-			kind := "addition"
-			if ent != nil {
-				kind = "override"
-			}
-			st.records = append(st.records, ProfileRecord{Dimension: u.dim, Item: u.item, Verdict: verdictAllow, Layer: "spec", Source: string(SourceSpec),
-				Kind: kind, Reason: ps.Reason, Was: d.Verdict, WasBy: d.Layer, Field: u.field})
-			st.items[u.dim][u.item] = itemDecision{Verdict: verdictAllow, Layer: "spec", Source: SourceSpec, Kind: kind, Reason: ps.Reason, Lock: d.Lock}
-			continue
-		}
-		pa.refused = append(pa.refused, ProfileRecord{Dimension: u.dim, Item: u.item, Verdict: "refused", Layer: d.Layer, Source: string(d.Source),
-			Kind: d.Kind, Reason: d.Reason, Field: u.field})
-	}
+	pa.refused = append(pa.refused, st.decideUses(profileUses(spec, def, o), ps.Reason)...)
 	// The property items: a denial is a guarantee the box must have.
 	for _, dim := range []string{DimFilesystem, DimLimits} {
 		for item, g := range requiresOf[dim] {
@@ -573,6 +609,18 @@ func (pa *profileApplied) explain(asked []ProfileAsk) ProfileExplanation {
 	e.Records, e.Truncated = boundRecords(recs)
 	if e.Records == nil {
 		e.Records = []ProfileRecord{}
+	}
+	for _, r := range st.layers {
+		if r.l.Source == SourceUser {
+			name := ""
+			if r.l.Name != "" {
+				name = " (" + r.l.Name + ")"
+			}
+			e.Notes = append(e.Notes, fmt.Sprintf("%s%s is judged as the person's own (source user) because the host said so: "+
+				"a file from the repository is a project layer only when loaded with isolation.ProjectLayer, which ignores the file's own \"source\"",
+				r.label, name))
+			break
+		}
 	}
 	return e
 }

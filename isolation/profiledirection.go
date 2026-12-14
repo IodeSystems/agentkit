@@ -18,7 +18,10 @@ package isolation
 // syscalls the call's name (its base verdict or any of its argument
 // rules: loosen when one of them allowed what was denied). A dimension is
 // "loosen" when any item loosens, else "tighten" when any changes, else
-// "same". The box's own labels under "profile." are dropped from that
+// "same". An item a new layer allows that the box's profile denied is
+// "loosen" even when another layer's deny hides it from the net result
+// (layerLoosens): when that deny goes, the allow decides. The box's own
+// labels under "profile." are dropped from that
 // Access first: they are the acquirer's words and must not pre-answer
 // the direction. So a host Policy can allow box.profile to a session
 // when no label says loosen.
@@ -85,6 +88,44 @@ func profileChanges(old, nw *profileApplied) profileDelta {
 		d[DimSyscalls][n] = dir
 	}
 	return d
+}
+
+// layerLoosens marks in d every item one of layers allows that old (the
+// box's profile before the update) denies, as a loosening, whatever the
+// net result: the direction is each layer's, not only the sum's. An
+// allow hidden by another layer's deny is still a loosening the box now
+// carries: when that deny goes (a grant's pin expires, a host layer
+// changes), the allow decides, and nobody was asked about it. A rule that
+// allows is a loosening of its call the same way. The live dimensions
+// only (limits, secrets, syscalls): the others are fixed at Acquire, and
+// an update that changes one is refused on the net result.
+func layerLoosens(d profileDelta, old *profileApplied, layers []ProfileLayer) {
+	for _, l := range layers {
+		for _, set := range []ProfileSet{l.Override, l.Add} {
+			for _, dim := range []string{DimLimits, DimSecrets} {
+				it := set.items(dim)
+				if it == nil {
+					continue
+				}
+				for _, item := range it.Allow {
+					if old.st.items[dim][item].Verdict != verdictAllow {
+						d[dim][item] = dirLoosen
+					}
+				}
+			}
+			sys := set.Syscalls
+			for _, n := range sys.Allow {
+				if v, _, _ := old.st.sysR.decisionOf(n); v.denies() {
+					d[DimSyscalls][n] = dirLoosen
+				}
+			}
+			for _, ru := range sys.Rules {
+				if ru.Action == SysAllow {
+					d[DimSyscalls][ru.Name] = dirLoosen
+				}
+			}
+		}
+	}
 }
 
 // syscallChanges is each call whose decision differs between two filters,

@@ -38,8 +38,11 @@ func applied(t *testing.T, w *world, o Options) (*Integration, *isolation.LocalH
 	return in, cfg
 }
 
+// testInstance is the LocalHost instance the tests' boxes are on.
+const testInstance = "inst-a"
+
 func loosenAccess(box string, layers ...isolation.ProfileLayer) isolation.Access {
-	return isolation.Access{Who: isolation.Identity{ID: "session-a"}, Op: isolation.OpSyscallsLoosen, Box: box, Target: box, Owner: "session-a",
+	return isolation.Access{Who: isolation.Identity{ID: "session-a"}, Op: isolation.OpSyscallsLoosen, Instance: testInstance, Box: box, Target: box, Owner: "session-a",
 		Sideways: true, Profile: &isolation.ProfileUpdate{Layers: layers}}
 }
 
@@ -72,7 +75,7 @@ func TestALoosenIsAskedOfTrustAndTheNarrowedApprovalIsExactlyTheGrantLayer(t *te
 	allow.Approved = "acct"
 	dec, r := ask(t, w, in, cfg, t.Context(), a, trust.Decision{Verdict: trust.Approve, Narrowed: []trust.Change{allow,
 		{Dimension: "ttl", Kind: trust.Duration, Ask: "1h0m0s", Approved: "10m"}}})
-	if r.Kind != trust.KindGrant || r.Ctx.Box != "box-1" || r.Ctx.For != "session-a" || r.Ctx.Name != "agentkit host agent on hz" {
+	if r.Kind != trust.KindGrant || r.Ctx.Box != testInstance+"/box-1" || r.Ctx.For != "session-a" || r.Ctx.Name != "agentkit host agent on hz" {
 		t.Fatalf("the request: %+v", r)
 	}
 	if dec.Verdict != isolation.Allow || len(dec.Layers) != 1 {
@@ -80,7 +83,7 @@ func TestALoosenIsAskedOfTrustAndTheNarrowedApprovalIsExactlyTheGrantLayer(t *te
 	}
 	l := dec.Layers[0]
 	g := l.Grant
-	if l.Source != isolation.SourceGrant || g == nil || g.ID != r.ID || g.Scope != "box:box-1" || g.Diff != l.DiffHash() || g.Proof == "" {
+	if l.Source != isolation.SourceGrant || g == nil || g.ID != r.ID || g.Scope != "box:"+testInstance+"/box-1" || g.Diff != l.DiffHash() || g.Proof == "" {
 		t.Fatalf("the grant layer: %+v %+v", l, g)
 	}
 	if !slices.Equal(l.Override.Syscalls.Allow, []string{"acct"}) || l.Reason != "the build swaps and accounts" {
@@ -200,11 +203,16 @@ func approvedLayer(t *testing.T, w *world, in *Integration, cfg *isolation.Local
 }
 
 // honoured explains box's profile with l and reports whether l's swapon
-// allow decides it.
+// allow decides it. box is "<instance>/<id>"; with no instance named, it
+// is judged with none (as a host that names none would).
 func honoured(t *testing.T, in *Integration, box string, l isolation.ProfileLayer) (bool, string) {
 	t.Helper()
+	inst, id, ok := strings.Cut(box, "/")
+	if !ok {
+		inst, id = "", box
+	}
 	spec := isolation.Spec{Profile: &isolation.ProfileSpec{Name: isolation.ProfileLoose, Layers: []isolation.ProfileLayer{l}}}
-	ex, err := isolation.ExplainProfile(spec, isolation.ProfileOptions{VerifyGrant: in.VerifyGrant, Box: box}, isolation.ProfileAsk{Dimension: isolation.DimSyscalls, Item: "swapon"})
+	ex, err := isolation.ExplainProfile(spec, isolation.ProfileOptions{VerifyGrant: in.VerifyGrant, Instance: inst, Box: id}, isolation.ProfileAsk{Dimension: isolation.DimSyscalls, Item: "swapon"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +232,7 @@ func TestABadGrantSignatureIsDropped(t *testing.T) {
 	w := newWorld(t)
 	in, cfg := applied(t, w, Options{})
 	l := approvedLayer(t, w, in, cfg, "box-1")
-	if ok, why := honoured(t, in, "box-1", l); !ok {
+	if ok, why := honoured(t, in, testInstance+"/box-1", l); !ok {
 		t.Fatalf("the approved layer is not honoured on its box: %s", why)
 	}
 	// One flipped bit of the signature.
@@ -238,21 +246,21 @@ func TestABadGrantSignatureIsDropped(t *testing.T) {
 	}
 	g.Proof = string(sig)
 	bad.Grant = &g
-	if ok, why := honoured(t, in, "box-1", bad); ok || !strings.Contains(why, "signature") {
+	if ok, why := honoured(t, in, testInstance+"/box-1", bad); ok || !strings.Contains(why, "signature") {
 		t.Fatalf("a bad signature is honoured (%v): %s", ok, why)
 	}
 	// Another key's signature over the same body.
 	w2 := newWorld(t)
 	in2, cfg2 := applied(t, w2, Options{})
 	other := approvedLayer(t, w2, in2, cfg2, "box-1")
-	if ok, _ := honoured(t, in, "box-1", other); ok {
+	if ok, _ := honoured(t, in, testInstance+"/box-1", other); ok {
 		t.Fatal("a grant signed by another trust key is honoured")
 	}
 	// A proof stripped.
 	g = *l.Grant
 	g.Proof = ""
 	bad.Grant = &g
-	if ok, _ := honoured(t, in, "box-1", bad); ok {
+	if ok, _ := honoured(t, in, testInstance+"/box-1", bad); ok {
 		t.Fatal("a grant with no proof is honoured")
 	}
 	// A layer widened after approval, its Diff recomputed to match.
@@ -261,7 +269,7 @@ func TestABadGrantSignatureIsDropped(t *testing.T) {
 	g = *l.Grant
 	g.Diff = wide.DiffHash()
 	wide.Grant = &g
-	if ok, why := honoured(t, in, "box-1", wide); ok || !strings.Contains(why, "not what grant") {
+	if ok, why := honoured(t, in, testInstance+"/box-1", wide); ok || !strings.Contains(why, "not what grant") {
 		t.Fatalf("a widened layer is honoured (%v): %s", ok, why)
 	}
 }
@@ -270,15 +278,15 @@ func TestAGrantIsScopedToItsBox(t *testing.T) {
 	w := newWorld(t)
 	in, cfg := applied(t, w, Options{})
 	l := approvedLayer(t, w, in, cfg, "box-1")
-	if ok, _ := honoured(t, in, "box-2", l); ok {
+	if ok, _ := honoured(t, in, testInstance+"/box-2", l); ok {
 		t.Fatal("box-1's grant is honoured on box-2")
 	}
 	// Rescoped by hand: the signature binds box-1.
 	g := *l.Grant
-	g.Scope = "box:box-2"
+	g.Scope = "box:" + testInstance + "/box-2"
 	moved := l
 	moved.Grant = &g
-	if ok, why := honoured(t, in, "box-2", moved); ok || !strings.Contains(why, "box-1") {
+	if ok, why := honoured(t, in, testInstance+"/box-2", moved); ok || !strings.Contains(why, testInstance+"/box-1") {
 		t.Fatalf("a rescoped grant is honoured (%v): %s", ok, why)
 	}
 	// And the expiry is the signed one.
@@ -286,13 +294,13 @@ func TestAGrantIsScopedToItsBox(t *testing.T) {
 	g.Expires = g.Expires.Add(24 * time.Hour)
 	longer := l
 	longer.Grant = &g
-	if ok, _ := honoured(t, in, "box-1", longer); ok {
+	if ok, _ := honoured(t, in, testInstance+"/box-1", longer); ok {
 		t.Fatal("a grant whose expiry was moved is honoured")
 	}
 	// The host's own answer for another box is refused at the ask: trust
 	// signed box-1, the call is box-2's.
 	f := &fakeTrust{grants: func(q trust.GrantAsk) (trust.Grant, error) {
-		q.Ctx.Box = "box-1"
+		q.Ctx.Box = testInstance + "/box-1"
 		return grantVia(t, w, q, nil)
 	}}
 	in3, err := New(f, Options{TrustKey: w.key})
@@ -305,7 +313,7 @@ func TestAGrantIsScopedToItsBox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := cfg3.Decisions.Await(t.Context(), dec.ID); d.Verdict != isolation.Deny || !strings.Contains(d.Reason, "for box box-1") {
+	if d := cfg3.Decisions.Await(t.Context(), dec.ID); d.Verdict != isolation.Deny || !strings.Contains(d.Reason, "for box "+testInstance+"/box-1") {
 		t.Fatalf("a grant signed for box-1 answers box-2: %+v", d)
 	}
 }
@@ -355,5 +363,72 @@ func TestTheDiffRoundTripsAndLongListsChunk(t *testing.T) {
 	cs = append(cs, trust.Change{Dimension: "L0.override.net.domains#0", Kind: trust.Subset, Ask: "x", Approved: "x"})
 	if _, err := approvedLayers(cs); err == nil {
 		t.Fatal("an unknown dimension is taken")
+	}
+}
+
+// A grant for box-1 of one host instance is not honoured on another
+// instance's box-1: box ids restart at box-1 in every LocalHost (another
+// host on the same trust key, or this one restarted), so the scope and the
+// signed box name the instance.
+func TestAGrantForBox1IsNotHonouredOnAnotherInstancesBox1(t *testing.T) {
+	w := newWorld(t)
+	in, cfg := applied(t, w, Options{})
+	l := approvedLayer(t, w, in, cfg, "box-1")
+	if ok, why := honoured(t, in, testInstance+"/box-1", l); !ok {
+		t.Fatalf("not honoured on its own box: %s", why)
+	}
+	if ok, _ := honoured(t, in, "inst-b/box-1", l); ok {
+		t.Fatal("inst-a's box-1 grant is honoured on inst-b's box-1")
+	}
+	if ok, _ := honoured(t, in, "box-1", l); ok {
+		t.Fatal("a grant is honoured where no instance is named")
+	}
+	// The signed body names the instance's box and the host that asked.
+	body, _, err := trust.ParseProfileGrant(w.key, l.Grant.Proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body.Box != testInstance+"/box-1" || body.Host == "" {
+		t.Fatalf("the signed body: box %q host %q", body.Box, body.Host)
+	}
+	// An Access with no instance is not asked at all.
+	a := loosenAccess("box-1", loosen())
+	a.Instance = ""
+	if dec, err := in.Authorize(t.Context(), a); err != nil || dec.Verdict != isolation.Deny {
+		t.Fatalf("a loosening with no instance: %+v %v", dec, err)
+	}
+}
+
+// A new instance's box-3 asking trust:// while an old instance's box-3 has
+// the same ask waiting is two requests, never one merged approval.
+func TestANewInstancesAskDoesNotMergeWithAnOldSameNamedBoxs(t *testing.T) {
+	w := newWorld(t)
+	in, err := New(w.t, Options{TrustKey: w.key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := in.Resolver(nil)
+	out := make(chan error, 2)
+	for _, box := range []string{"old/box-3", "new/box-3"} {
+		ctx := isolation.WithBoxID(t.Context(), box)
+		go func() { _, err := r.Resolve(ctx, "trust://GITHUB/token"); out <- err }()
+	}
+	a, b := w.note(t), w.note(t)
+	if a.ID == b.ID || a.Ctx.Box == b.Ctx.Box {
+		t.Fatalf("two boxes' asks are one request: %s %q / %s %q", a.ID, a.Ctx.Box, b.ID, b.Ctx.Box)
+	}
+	for _, q := range []trust.Request{a, b} {
+		if err := w.a.Decide(t.Context(), q.ID, trust.Decision{Verdict: trust.Approve}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := <-out; err != nil {
+			t.Fatal(err)
+		}
+	}
+	// An ask that names no box is refused, not asked as the host's.
+	if _, err := r.Resolve(t.Context(), "trust://GITHUB/token"); err == nil {
+		t.Fatal("an ask naming no box was asked")
 	}
 }

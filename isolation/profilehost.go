@@ -192,7 +192,7 @@ func (pa *profileApplied) unmetErr(err error) error {
 // for ctx's call (HostPolicy.TrustProject is asked with it).
 func (h *LocalHost) profileOptions(ctx context.Context, spec Spec, box string) ProfileOptions {
 	pol := h.cfg.Policy
-	o := ProfileOptions{TrustedProjects: pol.TrustedProjects, VerifyGrant: pol.VerifyGrant, Box: box, Labels: spec.Labels,
+	o := ProfileOptions{TrustedProjects: pol.TrustedProjects, VerifyGrant: pol.VerifyGrant, Instance: h.instance, Box: box, Labels: spec.Labels,
 		Mounts: pol.Mounts, ScratchMax: h.cfg.ScratchMax}
 	if pol.TrustProject != nil {
 		o.TrustProject = func(q ProjectTrustAsk) bool { return pol.TrustProject(ctx, q) }
@@ -210,15 +210,26 @@ func (h *LocalHost) profileOptions(ctx context.Context, spec Spec, box string) P
 
 // applySpecProfile is Resolve's and Acquire's profile step on spec (the
 // box's record) and bound (what starts: named mounts as binds): nil, nil
-// when spec names none, else both rewritten and the pick's rules.
-func (h *LocalHost) applySpecProfile(ctx context.Context, spec, bound Spec, hr *hostRules) (Spec, Spec, *profileApplied, error) {
+// when spec names none, else both rewritten and the pick's rules. box is
+// the id Acquire gives the box ("" for Resolve): the Spec's grant layers
+// are judged with it, and one not honoured is refused here. Honouring it
+// later, under the box's id at its first exec, would loosen a box past
+// what Acquire judged (a grant for another instance's box-N, say).
+func (h *LocalHost) applySpecProfile(ctx context.Context, spec, bound Spec, hr *hostRules, box string) (Spec, Spec, *profileApplied, error) {
 	if spec.Profile == nil {
 		return spec, bound, nil, nil
 	}
-	pa, err := applyProfile(spec, h.profileOptions(ctx, spec, ""))
+	pa, err := applyProfile(spec, h.profileOptions(ctx, spec, box))
 	if err != nil {
 		return Spec{}, Spec{}, nil, err
 	}
+	if err := pa.st.unhonouredGrants(); err != nil {
+		return Spec{}, Spec{}, nil, err
+	}
+	// The values a fleet manager resolved for this Acquire are the box's
+	// secrets too: judged here, on the member, as the Spec's own refs are.
+	fenv, ffiles := resolvedSecretsFrom(ctx)
+	pa.refused = append(pa.refused, pa.st.decideUses(resolvedSecretUses(fenv, ffiles), spec.Profile.Reason)...)
 	if len(pa.refused) > 0 {
 		return Spec{}, Spec{}, nil, &ProfileRefusedError{Profile: pa.st.stamp, Records: pa.st.finish(pa.refused)}
 	}
@@ -643,13 +654,23 @@ func profileApply(apply func(TreeRef, io.Reader, []string) error, spool string, 
 			w := where
 			*refused = append(*refused, RefusedChange{Path: path, Why: why, Where: &w})
 		}
-		f, err := os.CreateTemp(spool, ".profile-changes-*.tar")
+		// Two passes over a spool: the first learns the changeset's links
+		// (a link's target is judged against the others it could compose
+		// with), the second writes what is kept.
+		all, err := os.CreateTemp(spool, ".profile-changes-in-*.tar")
 		if err != nil {
 			return err
 		}
-		defer os.Remove(f.Name())
-		defer f.Close()
-		tr, tw := tar.NewReader(in), tar.NewWriter(f)
+		defer os.Remove(all.Name())
+		defer all.Close()
+		if _, err := io.Copy(all, in); err != nil {
+			return err
+		}
+		links := map[string]bool{}
+		if _, err := all.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		tr := tar.NewReader(all)
 		for {
 			h, err := tr.Next()
 			if err == io.EOF {
@@ -658,7 +679,29 @@ func profileApply(apply func(TreeRef, io.Reader, []string) error, spool string, 
 			if err != nil {
 				return err
 			}
-			if why := applyNever(h); why != "" {
+			if h.Typeflag == tar.TypeSymlink {
+				links[entryRel(h.Name)] = true
+			}
+		}
+		if _, err := all.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		f, err := os.CreateTemp(spool, ".profile-changes-*.tar")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(f.Name())
+		defer f.Close()
+		tr, tw := tar.NewReader(all), tar.NewWriter(f)
+		for {
+			h, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			if why := applyNeverIn(h, links); why != "" {
 				drop(h.Name, why)
 				continue
 			}
@@ -688,9 +731,40 @@ func profileApply(apply func(TreeRef, io.Reader, []string) error, spool string, 
 }
 
 // applyNever is why tar entry h is never applied from a profiled box, ""
-// when it may be.
-func applyNever(h *tar.Header) string {
-	rel := filepath.Clean(strings.TrimPrefix(h.Name, "./"))
+// when it may be: applyNeverIn with no changeset to judge it against.
+func applyNever(h *tar.Header) string { return applyNeverIn(h, nil) }
+
+// entryRel is a tar entry's name as a tree-relative path.
+func entryRel(name string) string {
+	return filepath.Clean(strings.TrimPrefix(filepath.FromSlash(name), "./"))
+}
+
+// applyNeverIn is why tar entry h is never applied from a profiled box,
+// "" when it may be. links are the changeset's symlinks (entryRel). There
+// is no tree here (the engine's ApplyChangesWith walks the written tree
+// itself), so a link is judged on its text, conservatively:
+//
+//   - an absolute entry name, or one that climbs out, is refused (an
+//     engine that strips the leading slash would write "/a/l" as a/l, past
+//     a check that judged it at /a);
+//   - a link target's ".." may only lead it: "../../x" climbs lexically
+//     from the link's own directory, "a/../x" climbs out of wherever a
+//     resolves to, which is not what the text says (s -> "." makes
+//     "../s/../x" climb past the tree);
+//   - a symlink that climbs, below a directory that is itself a link of
+//     this changeset, is refused: the climb starts where that link points,
+//     not where its name is (d -> "." and d/e/l -> "../../x").
+//
+// A downward path through the changeset's other links composes safely:
+// each of them is judged here the same way, so each stays in the tree.
+func applyNeverIn(h *tar.Header, links map[string]bool) string {
+	if filepath.IsAbs(filepath.FromSlash(h.Name)) {
+		return "an entry with an absolute name (" + h.Name + "): never allowed under a profile"
+	}
+	rel := entryRel(h.Name)
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "an entry outside the tree (" + h.Name + "): never allowed under a profile"
+	}
 	if gitComponent(rel) {
 		return "an entry in a .git: never allowed under a profile"
 	}
@@ -698,6 +772,18 @@ func applyNever(h *tar.Header) string {
 		t := h.Linkname
 		if filepath.IsAbs(t) {
 			return "a link to an absolute path (" + t + "): never allowed under a profile"
+		}
+		parts := strings.Split(filepath.ToSlash(t), "/")
+		lead := 0
+		for lead < len(parts) && (parts[lead] == ".." || parts[lead] == "." || parts[lead] == "") {
+			if parts[lead] == ".." {
+				lead++
+				continue
+			}
+			parts = append(parts[:lead], parts[lead+1:]...)
+		}
+		if slices.Contains(parts[lead:], "..") {
+			return "a link whose target climbs after a name (" + t + "): never allowed under a profile"
 		}
 		to := filepath.Join(filepath.Dir(rel), t)
 		if h.Typeflag == tar.TypeLink {
@@ -708,6 +794,13 @@ func applyNever(h *tar.Header) string {
 		}
 		if gitComponent(to) {
 			return "a link into a .git (" + t + "): never allowed under a profile"
+		}
+		if h.Typeflag == tar.TypeSymlink && lead > 0 {
+			for d := filepath.Dir(rel); d != "." && d != string(filepath.Separator); d = filepath.Dir(d) {
+				if links[d] {
+					return "a link that climbs (" + t + ") below " + d + ", a link of the same changes: never allowed under a profile"
+				}
+			}
 		}
 	}
 	return ""
@@ -813,8 +906,21 @@ func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpda
 	}
 	applied := u.Layers
 	if !who.Owner {
-		for _, op := range j.ops {
-			asked := u
+		// Every op the update loosens is asked, each with the update as it
+		// stands: an approver's answer (Decision.Layers) replaces it, and
+		// the ops that answer still loosens and were not asked yet are
+		// asked next, of the answer. An answer to one op is never the
+		// others' approval (a Policy that answers raise-limits by rule
+		// would otherwise have let the syscalls loosening through unasked).
+		done := map[string]bool{}
+		for {
+			i := slices.IndexFunc(j.ops, func(op string) bool { return !done[op] })
+			if i < 0 {
+				break
+			}
+			op := j.ops[i]
+			done[op] = true
+			asked := ProfileUpdate{Layers: applied}
 			dec, err := authorizeDecision(ctx, h.cfg.Authorizer, h.cfg.Decisions, Access{Who: who, Link: linkFrom(ctx), Via: viaFrom(ctx), Op: op,
 				Box: b.id, Target: b.id, Owner: b.owner, Sideways: true, TargetLabels: labels, TargetProvided: b.provided(), Profile: &asked})
 			if err != nil {
@@ -824,7 +930,7 @@ func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpda
 				continue
 			}
 			// The approver's answer to the whole update: judged again, and
-			// taken only if it is no wider than the ask.
+			// taken only if it is no wider than what it answered.
 			nj, err := h.judgeProfileUpdate(ctx, b, old, dec.Layers)
 			if err == nil {
 				err = nj.bad
@@ -837,7 +943,6 @@ func (h *LocalHost) UpdateProfile(ctx context.Context, box string, u ProfileUpda
 			}
 			j, applied = nj, dec.Layers
 			labels = j.changes.labels(boxLabels)
-			break
 		}
 	}
 	if len(j.delta) > 0 {
@@ -899,6 +1004,7 @@ func (h *LocalHost) judgeProfileUpdate(ctx context.Context, b *localBox, old *pr
 		return profileJudged{}, fmt.Errorf("isolation: box %s: an update changes layers only, never the profile (%s, not %s)", b.id, old.st.stamp, nw.st.stamp)
 	}
 	j := profileJudged{nw: nw, changes: profileChanges(old, nw)}
+	layerLoosens(j.changes, old, layers)
 	for _, dim := range fixedDims {
 		for _, it := range profileItems[dim] {
 			if j.bad == nil && j.changes[dim][it] != "" {
@@ -1018,10 +1124,13 @@ func (b *localBox) armGrantExpiry(at time.Time) {
 // profile inside the lock is what makes it race-safe: an update that
 // lands a new grant either finished before (and is in what is read) or
 // waits for this. A released box is left alone (its timer is not
-// stopped: it finds the box gone). The other live dimensions need no
-// action: secrets are checked at each exec and limits at each SetLimits
-// against the profile as it is then. A "box.grant-expired" event says
-// what was undone (Denied: why it could not be).
+// stopped: it finds the box gone). Limits a grant let a SetLimits raise
+// past the profile's tight bounds are lowered back to them, as the owner
+// (expireLimitGrants): a SetLimits never unsets a field, so the bounds
+// are the only limits a live grant can have raised. Secrets need no
+// action: they are checked at each exec against the profile as it is
+// then. A "box.grant-expired" event says what was undone (Denied: why it
+// could not be).
 func (b *localBox) grantExpired(at time.Time) {
 	h := b.h
 	if h.box(b.id) != b {
@@ -1045,7 +1154,41 @@ func (b *localBox) grantExpired(at time.Time) {
 	if err := b.expireSyscallGrantsLocked(ctx, pa); err != nil {
 		ev.Denied = err.Error()
 	}
+	if err := b.expireLimitGrants(ctx, pa); err != nil {
+		ev.Denied = strings.TrimPrefix(ev.Denied+"; "+err.Error(), "; ")
+	}
 	h.event(ev)
+}
+
+// lowerToProfile is cur lowered to what pa's limits dimension takes (its
+// tight bounds, when it denies over-tight), and whether that changes it.
+func lowerToProfile(pa *profileApplied, cur Limits) (Limits, bool) {
+	t := pa.st.def.Tight
+	if pa.st.items[DimLimits][itemLimOverTight].Verdict != verdictDeny {
+		return cur, false
+	}
+	low, changed := cur, false
+	if t.MemoryMax > 0 && low.MemoryMax > t.MemoryMax {
+		low.MemoryMax, changed = t.MemoryMax, true
+		if low.MemoryHigh > low.MemoryMax {
+			low.MemoryHigh = low.MemoryMax
+		}
+	}
+	if t.Pids > 0 && low.Pids > t.Pids {
+		low.Pids, changed = t.Pids, true
+	}
+	return low, changed
+}
+
+// expireLimitGrants lowers the box's limits back under pa (the profile
+// resolved now, an expired grant no longer in it), as the box's owner,
+// through SetLimits (recorded as box.setlimits).
+func (b *localBox) expireLimitGrants(ctx context.Context, pa *profileApplied) error {
+	low, changed := lowerToProfile(pa, b.curLimits())
+	if !changed {
+		return nil
+	}
+	return b.setLimits(WithIdentity(ctx, Identity{ID: b.owner, Owner: true}), low)
 }
 
 // profileHost is a Host that updates a live box's profile.

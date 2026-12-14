@@ -179,7 +179,7 @@ func TestASpecNamingNoProfileIsUnchanged(t *testing.T) {
 		t.Fatalf("a profileless spec was profiled: %+v %v", pa, err)
 	}
 	h := declaredHost(t, LocalHostConfig{})
-	out, bound, prof, err := h.applySpecProfile(t.Context(), spec, spec, &hostRules{})
+	out, bound, prof, err := h.applySpecProfile(t.Context(), spec, spec, &hostRules{}, "")
 	if err != nil || prof != nil || out.Network != NetFull || out.Syscalls != nil || out.Policy != nil || bound.Policy != nil {
 		t.Errorf("rewritten: %+v %+v %v", out, prof, err)
 	}

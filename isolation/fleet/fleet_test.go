@@ -625,12 +625,14 @@ type staticSecrets struct {
 	mu    sync.Mutex
 	vals  map[string]string
 	asked []string
+	boxes []string // isolation.BoxIDFrom of each Resolve
 }
 
-func (s *staticSecrets) Resolve(_ context.Context, ref string) (map[string]string, error) {
+func (s *staticSecrets) Resolve(ctx context.Context, ref string) (map[string]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.asked = append(s.asked, ref)
+	s.boxes = append(s.boxes, isolation.BoxIDFrom(ctx))
 	v, ok := s.vals[ref]
 	if !ok {
 		return nil, errors.New("no such secret")
@@ -679,6 +681,21 @@ func TestSecretRefsAreSplitBetweenManagerAndMember(t *testing.T) {
 	}
 	if got := mem.seen(); !slices.Equal(got, []string{"op://mem/d", "op://mem/b"}) {
 		t.Errorf("the member resolved %v", got)
+	}
+	// Every resolve names its box (a trust:// ask would otherwise merge
+	// with any other box's): the Acquire's a box minted for it, the exec's
+	// the box, both under the Manager's instance.
+	mgr.mu.Lock()
+	boxes := slices.Clone(mgr.boxes)
+	mgr.mu.Unlock()
+	if len(boxes) != 2 || boxes[0] == "" || boxes[0] == boxes[1] || !strings.HasSuffix(boxes[1], "/"+b.ID()) {
+		t.Errorf("the manager's resolves named boxes %q (box %s)", boxes, b.ID())
+	}
+	mem.mu.Lock()
+	mboxes := slices.Clone(mem.boxes)
+	mem.mu.Unlock()
+	if len(mboxes) != 2 || mboxes[0] == "" || mboxes[1] == "" {
+		t.Errorf("the member's resolves named boxes %q", mboxes)
 	}
 }
 

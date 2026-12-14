@@ -76,10 +76,10 @@ call. The wrong part is refused, and the error names the preset's decision and t
 | Source | Who | Rules |
 |---|---|---|
 | `host` | `HostPolicy.Profiles[name]` | The ceiling: its denials hold against every other source. It may also loosen the profile, its locks included. |
-| `grant` | A trust approval, in `Spec.Profile.Layers` or an update | Honoured only when `HostPolicy.VerifyGrant` accepts it, the box is in its `Scope`, the grant is before `Expires`, and `Diff` equals the layer's `DiffHash()`. |
+| `grant` | A trust approval, in `Spec.Profile.Layers` or an update | Honoured only when `HostPolicy.VerifyGrant` accepts it, the box is in its `Scope`, the grant is before `Expires`, and `Diff` equals the layer's `DiffHash()`. A box scope is `box:<instance>/<id>` (`ProfileOptions.Instance`, `LocalHost.Instance()`): box ids restart in every host instance. A grant layer in a Spec is judged at Acquire with the id the box gets there; one not honoured then refuses the Acquire. |
 | `user` | The person's config | Trusted. |
-| `project` | A file in the repository | **Untrusted.** Its loosening is ignored, and reported as ignored with its content hash, unless the host trusts that hash: it is in `HostPolicy.TrustedProjects` (`ProfileLayer.Hash()`), or `HostPolicy.TrustProject(ctx, ProjectTrustAsk{Hash, Root, Name})` returns true. The callback is asked at each resolution, so a trust granted after the host started applies at the next Acquire; it only adds to the list, never removes a listed hash. `Hash` is the one the host computed and `Root` the box's `Spec.Tree` as the host resolved it (symlinks resolved): key trust on (Root, Hash), since a hash alone also trusts a byte-identical copy in a hostile repo. `Name` is the caller's label, never a key. Its tightening always applies. |
-| `spec` | Automatic | When a Spec field (`Network`, `GPUProfiling`, a `SecretRef`'s `Env`, a weaker `Syscalls`, `observe`) asks for something the profile denies, this layer allows it if `Spec.Profile.Reason` is set. Otherwise the Spec is refused. |
+| `project` | A file in the repository, loaded with `isolation.ProjectLayer(name, data)` | **Untrusted.** A layer's source is the host's word, never the file's: `ProjectLayer` forces `project` whatever the file's own `"source"` says (and refuses a grant in it). A host that decodes a repository file straight into a `ProfileLayer` lets it claim `user`; Explain notes, for any `user` layer, that its source is the host's word. Its loosening is ignored, and reported as ignored with its content hash, unless the host trusts that hash: it is in `HostPolicy.TrustedProjects` (`ProfileLayer.Hash()`), or `HostPolicy.TrustProject(ctx, ProjectTrustAsk{Hash, Root, Name})` returns true. The callback is asked at each resolution, so a trust granted after the host started applies at the next Acquire; it only adds to the list, never removes a listed hash. `Hash` is the one the host computed and `Root` the box's `Spec.Tree` as the host resolved it (symlinks resolved): key trust on (Root, Hash), since a hash alone also trusts a byte-identical copy in a hostile repo. `Name` is the caller's label, never a key. Its tightening always applies. |
+| `spec` | Automatic | When a Spec field (`Network`, `GPUProfiling`, a `SecretRef`'s `Env`, a weaker `Syscalls`, `observe`, a `Spec.Syscalls` layer that allows a call or rule the profile's filter denies, a secret a fleet manager resolved for the Acquire) asks for something the profile denies, this layer allows it if `Spec.Profile.Reason` is set. Otherwise the Spec is refused. |
 | `exec` | `ExecSpec.Profile` | Tightens only, and only syscalls and secrets. |
 
 The rules do not depend on layer order:
@@ -105,7 +105,10 @@ The rules do not depend on layer order:
   dimension, item, reason, missing tokens, records, and a typed cause in `Err`), so `errors.As` and `errors.Is` give
   a remote caller the same answers as an in-process one. So do `*UnavailableError` (with its `Err`),
   `*UnmetError`, `*AtCapacityError`, `*RefusedChangesError`, `*HostPolicyError`, `*GPUBusyError`,
-  `*HostUnavailableError`, `*ConflictError` and `*BootstrapError`.
+  `*HostUnavailableError`, `*ConflictError` and `*BootstrapError`. Only a host peer's: on a box agent's link (a
+  `Connect`ed scope) an error frame is box-authored, its text included, so a typed error from it decodes as the
+  one sentinel its type matches (`*ProfileRefusedError` as `ErrDenied`), never as the type; `*ConflictError` (the
+  box's own file changed under an Edit) is the one exception.
 - **Explained.** `ExplainProfile(spec, opts, asks...)` runs without a host. `LocalHost.ExplainBox(ctx, id, asks...)`
   explains a live box. The result is one `ProfileRecord` per decision or refusal:
   - the dimension, the item and the verdict;
@@ -131,9 +134,16 @@ The rules do not depend on layer order:
   - An exec whose argv contains one of its own secret values (6 bytes or longer) is refused.
   - A grant that has expired since the box started is dropped: its syscall loosening is undone before the exec
     runs (if its timer has not already done so at the expiry).
-- **SetLimits** keeps paranoid's tight bounds.
+- **SetLimits** keeps paranoid's tight bounds. A grant that let a SetLimits raise past them is undone at its
+  expiry: the limits are lowered back to the bounds then, as the owner (`box.setlimits`, in the
+  `box.grant-expired` event's Denied when it cannot be).
 - **Release** drops `.git` entries, links out of the tree or into a `.git`, and `.git` deletions before your Apply
-  sees them, whatever your `ApplyOptions` say. The dropped entries are not lost silently: they come with each tree's
+  sees them, whatever your `ApplyOptions` say. It has no tree to walk, so links are judged on their text, and
+  strictly: an entry with an absolute or climbing name, a link target whose `..` does not lead it (`a/../x`), and a
+  symlink that climbs below a directory that is a link of the same changes are dropped too. `ApplyChangesWith`
+  then walks every link it wrote on the tree itself, one component at a time with Lstat, following links in the
+  tree (up to 40), and removes the ones that resolve out of the tree, into a `.git`, through an absolute link, or
+  climb past a missing name (`s -> .` and `bin/app -> ../s/../x` are each in the tree as text). The dropped entries are not lost silently: they come with each tree's
   changes (`RefusedOf(reader)`), so an Apply that calls `ApplyChangesWith` reports them to its `OnRefused`, or
   returns them as a `*RefusedChangesError` (which keeps the box, as any Apply error does). They are also listed in
   `CleanupReport.Refused`, each with its tree. A remote caller gets exactly the same, over the link.
@@ -147,7 +157,8 @@ The rules do not depend on layer order:
     (`Access.Profile`), which is where a trust grant can approve it (isolation/trustisolation, docs/trust.md). An
     Allow may answer with other layers (`Decision.Layers`: a narrowed approval as grant layers); the host takes them
     only when they allow nothing the update did not ask (an item, a call, or an argument rule on one) and every
-    grant among them is honoured.
+    grant among them is honoured. Such an answer is not every op's: each op the (answered) update still loosens is
+    asked in turn, of the answer.
   - A tightening needs only the box.
   - An update changes layers only. It never changes the profile's name or revision.
 
@@ -161,8 +172,11 @@ dimension moves. `TargetLabels` has the box's labels, plus:
 | `profile.<dim>` | `tighten`, `loosen` or `same`, for every dimension (kinds, network, filesystem, caches, syscalls, limits, accept, gpus, secrets) |
 | `profile.<dim>.<item>` | `tighten` or `loosen`, for each item that changes. For syscalls the item is the call's name, and covers its argument rules too. |
 
-A dimension is `loosen` when any of its items loosens. An errno change between two denials is a `tighten`. The box's
-own labels under `profile.` are dropped first, so whoever acquired the box cannot answer the question in advance.
+A dimension is `loosen` when any of its items loosens. An errno change between two denials is a `tighten`. The
+direction is each layer's, not only the net result's: in limits, secrets and syscalls, an item a new layer allows
+that the box's profile denied is `loosen` even when another layer's deny hides it (when that deny goes, a grant's
+pin expiring, the allow decides), and its op is asked. The box's own labels under `profile.` are dropped first, so
+whoever acquired the box cannot answer the question in advance.
 
 A caller sideways to the box is asked `box.sideways` first, before anything is resolved, as before. The per-dimension
 ops (`OpSyscallsLoosen`, `OpRaiseLimits`, `OpSecretsLoosen`) are still asked after `box.profile`, so allowing
@@ -215,7 +229,12 @@ Some table cells were ambiguous for a driver. For each, the stricter reading was
   against that host's own probes. A fleet member resolves the profile itself.
 - **secure's "no writable shared mounts outside the tree"** is enforced in two dimensions. Filesystem denies any
   writable mount outside the tree, and caches denies a writable named mount, so a writable named cache needs both
-  allowed.
+  allowed. "Outside the tree" is judged on the mount's host side (`Src`, symlinks resolved), wherever its `Dst`
+  puts it: a writable mount of the tree's parent, or of a host directory placed under the tree, is refused; one of a
+  directory inside the tree is not. (Before secreview-4 it was judged as "the tree is under the mount", which let a
+  writable `$HOME` through.)
+- **A fleet manager's resolved secrets** (its `At: manager` refs, sent as values) are judged by the member's
+  profile at Acquire as the Spec's own `SecretRefs` are: paranoid refuses them.
 - **"read-only tree, writes via apply"** means `Spec.Tree` (bound read-write) is denied. Push the tree into the box
   instead; its changes come back through Release's Apply, under the never-negotiable rules.
 - **`Spec.Cgroup`** (a cgroup owned by someone else) cannot meet a required cap, so it is refused under balanced and

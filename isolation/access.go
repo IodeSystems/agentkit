@@ -78,7 +78,14 @@ type Access struct {
 	TargetLabels map[string]string `json:"target_labels,omitempty"`
 	Op           string            `json:"op"` // the wire method, or one of the Op* below
 	Box          string            `json:"box,omitempty"`
-	Workspace    string            `json:"workspace,omitempty"`
+	// Instance is the LocalHost instance that answers the call
+	// (LocalHost.Instance): a box id ("box-3") is unique only within one
+	// instance (a restarted host, or another host, numbers from box-1
+	// again), so anything that binds to a box beyond this call (a grant's
+	// scope, a person's approval, a trust ask) binds to Instance+"/"+Box.
+	// LocalHost sets it on every Access its Authorizer sees; "" elsewhere.
+	Instance  string `json:"instance,omitempty"`
+	Workspace string `json:"workspace,omitempty"`
 	// Target is the path, address, job, endpoint or server the call names.
 	Target string `json:"target,omitempty"`
 	// Owner is who owns the target (the box's or endpoint's owner id).
@@ -151,6 +158,13 @@ const (
 	// (Target the member), and of the member's Ceiling (Target the
 	// version; TargetLabels from, to, os, arch, mode, allow_downgrade).
 	OpUpgrade = "host.upgrade"
+	// OpHostLift: a Resolve or Acquire that failed for want of something
+	// this machine could install asking HostPolicy.Remedy (a root lift) to
+	// fix it, Target the missing tokens (space-separated). Sideways for
+	// every caller but the host's owner: owner-only with no Authorizer, so
+	// a caller that may not change the host never pages a person for a
+	// root install, nor spends the owner's lift budget.
+	OpHostLift = "host.lift"
 	// OpSyscallsLoosen: a layer or mode change that loosens a live box's
 	// system-call filter (Host.UpdateSyscalls; Box and Target the box).
 	// The owner is never asked; anyone else is Sideways, so it fails

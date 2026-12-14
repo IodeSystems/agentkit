@@ -3,6 +3,7 @@ package trust
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -70,5 +71,21 @@ func TestTheResolverNamesTheBoxFromTheCtxSoTwoBoxesAsksNeverMerge(t *testing.T) 
 		if err := <-errs; err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// With BoxOf set, a Resolve it names no box for is refused: asked as
+// Ctx.Box it would merge with every other unnamed ask for the ref (the
+// fleet manager's path did, secreview-4 M7).
+func TestTheResolverRefusesAnAskBoxOfNamesNoBoxFor(t *testing.T) {
+	w := newWorld(t)
+	r := &Resolver{Trust: w.a.Host(w.h), Ctx: ctxBox, BoxOf: func(ctx context.Context) string { s, _ := ctx.Value(boxKey{}).(string); return s }}
+	if _, err := r.Resolve(t.Context(), "trust://GITHUB/token"); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "names no box") {
+		t.Fatalf("an ask naming no box: %v", err)
+	}
+	select {
+	case n := <-w.notes:
+		t.Fatalf("the person was asked: %+v", n)
+	default:
 	}
 }

@@ -41,6 +41,7 @@ package fleet
 
 import (
 	"context"
+	crand "crypto/rand"
 	"errors"
 	"fmt"
 	"maps"
@@ -634,7 +635,10 @@ func (m *Manager) Acquire(ctx context.Context, spec isolation.Spec) (isolation.B
 			return nil, isolation.Resolution{}, err
 		}
 	}
-	env, files, err := isolation.ResolveSecretRefs(ctx, m.cfg.Secrets, mgr)
+	// The box has no id yet: its asks name one minted for this Acquire, so
+	// they never merge with another box's (trust.Resolver refuses an ask
+	// that names no box).
+	env, files, err := isolation.ResolveSecretRefs(isolation.WithBoxID(ctx, m.instance+"/acquire-"+crand.Text()[:16]), m.cfg.Secrets, mgr)
 	if err != nil {
 		return nil, isolation.Resolution{}, err
 	}

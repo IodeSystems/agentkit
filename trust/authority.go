@@ -1092,9 +1092,9 @@ func (a *Authority) AskGrant(ctx context.Context, who Requester, q GrantAsk, req
 			changes = append(changes, c)
 		}
 	}
-	// Signed at the claim, as a permit is: the box, who it is for, what
-	// was approved and the window, under DomainProfile.
-	b := ProfileGrantBody{V: 1, Kind: "profile", ID: r.ID, Box: r.Ctx.Box, For: r.Ctx.For, Changes: changes,
+	// Signed at the claim, as a permit is: the host that asked, the box,
+	// who it is for, what was approved and the window, under DomainProfile.
+	b := ProfileGrantBody{V: 1, Kind: "profile", ID: r.ID, Host: r.Requester.ID, Box: r.Ctx.Box, For: r.Ctx.For, Changes: changes,
 		NotBefore: r.Decided.UTC().Format(time.RFC3339), NotAfter: r.Decided.Add(exp).UTC().Format(time.RFC3339)}
 	if err := checkKey("a profile grant", a.h.SigningPub, a.h.Keys.Signer()); err != nil {
 		return Grant{}, Pending{}, err

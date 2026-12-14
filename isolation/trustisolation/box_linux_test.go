@@ -130,7 +130,7 @@ func TestALiveBoxGetsExactlyTheNarrowedGrantLayerAndLosesItAtExpiry(t *testing.T
 		done <- h.UpdateProfile(isolation.WithIdentity(context.Background(), session), b.ID(), isolation.ProfileUpdate{Layers: []isolation.ProfileLayer{loosen()}})
 	}()
 	r := w.note(t)
-	if r.Kind != trust.KindGrant || r.Ctx.Box != b.ID() || r.Ctx.For != session.ID {
+	if r.Kind != trust.KindGrant || r.Ctx.Box != h.Instance()+"/"+b.ID() || r.Ctx.For != session.ID {
 		t.Fatalf("the ask: %+v", r)
 	}
 	var allow trust.Change
@@ -153,7 +153,7 @@ func TestALiveBoxGetsExactlyTheNarrowedGrantLayerAndLosesItAtExpiry(t *testing.T
 	}
 	ls := info.Spec.Profile.Layers
 	if len(ls) != 1 || ls[0].Source != isolation.SourceGrant || ls[0].Grant == nil || ls[0].Grant.ID != r.ID ||
-		!slices.Equal(ls[0].Override.Syscalls.Allow, []string{"acct"}) || ls[0].Grant.Scope != "box:"+b.ID() {
+		!slices.Equal(ls[0].Override.Syscalls.Allow, []string{"acct"}) || ls[0].Grant.Scope != "box:"+h.Instance()+"/"+b.ID() {
 		t.Fatalf("the box's layers are not exactly the narrowed grant: %+v", ls)
 	}
 	if v, src := verdictOf(t, h, b.ID(), "acct"); v != "allow" || src != string(isolation.SourceGrant) {
@@ -207,7 +207,7 @@ func TestTrustRefsResolvePerBoxAndTwoBoxesAsksNeverMerge(t *testing.T) {
 			t.Fatalf("the exec did not get its secret: %q", out.String())
 		}
 	}
-	if asked[0].ID == asked[1].ID || asked[0].Ctx.Box != b1.ID() || asked[1].Ctx.Box != b2.ID() || asked[0].Ref != "GITHUB/token" {
+	if asked[0].ID == asked[1].ID || asked[0].Ctx.Box != h.Instance()+"/"+b1.ID() || asked[1].Ctx.Box != h.Instance()+"/"+b2.ID() || asked[0].Ref != "GITHUB/token" {
 		t.Fatalf("the asks: %+v / %+v", asked[0].Ctx, asked[1].Ctx)
 	}
 }

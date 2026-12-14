@@ -309,15 +309,23 @@ func SecretRefsAuthorized(ctx context.Context) bool { return secretsGated(ctx) }
 // boxIDKey names the box a SecretResolver resolves for.
 type boxIDKey struct{}
 
-func withBoxID(ctx context.Context, id string) context.Context {
+// WithBoxID is ctx naming the box whose SecretRefs are resolved on it
+// (BoxIDFrom). id must be unique for as long as an ask may wait: LocalHost
+// names "<instance>/<box id>" (box ids restart per instance), a fleet
+// Manager "<manager instance>/<member>/<box id>", or for an Acquire's refs
+// before the box has an id, one minted per Acquire. A Host that resolves
+// a box's refs itself sets it; a resolver that asks a person refuses an
+// ask with none.
+func WithBoxID(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, boxIDKey{}, id)
 }
 
 // BoxIDFrom is the box whose SecretRefs the host is resolving, on the ctx
-// a SecretResolver's Resolve gets ("" elsewhere). A resolver that asks a
-// person (trust.Resolver, BoxOf: isolation.BoxIDFrom) names the box from
-// it, so two boxes' asks for one ref are two asks, never merged into one
-// approval.
+// a SecretResolver's Resolve gets ("" elsewhere): "<instance>/<box id>"
+// on a LocalHost. A resolver that asks a person (trust.Resolver, BoxOf:
+// isolation.BoxIDFrom) names the box from it, so two boxes' asks for one
+// ref are two asks, never merged into one approval, and a new instance's
+// box-3 never merges with an old instance's box-3.
 func BoxIDFrom(ctx context.Context) string {
 	id, _ := ctx.Value(boxIDKey{}).(string)
 	return id
@@ -416,7 +424,7 @@ func (h *LocalHost) execSecrets(ctx context.Context, t secretTarget, ex ExecSpec
 	if err := h.authorizeSecretRefs(ctx, t, ex.SecretRefs); err != nil {
 		return ExecSpec{}, err
 	}
-	env, files, err := ResolveSecretRefs(withBoxID(ctx, t.box), h.cfg.Secrets, ex.SecretRefs)
+	env, files, err := ResolveSecretRefs(WithBoxID(ctx, h.boxKey(t.box)), h.cfg.Secrets, ex.SecretRefs)
 	if err != nil {
 		return ExecSpec{}, err
 	}
@@ -508,7 +516,7 @@ func (h *LocalHost) boxSecrets(ctx context.Context, id string, spec Spec) ([]str
 	if err := h.authorizeSecretRefs(ctx, t, spec.SecretRefs); err != nil {
 		return nil, nil, err
 	}
-	env, files, err := ResolveSecretRefs(withBoxID(ctx, id), h.cfg.Secrets, spec.SecretRefs)
+	env, files, err := ResolveSecretRefs(WithBoxID(ctx, h.boxKey(id)), h.cfg.Secrets, spec.SecretRefs)
 	if err != nil {
 		return nil, nil, err
 	}

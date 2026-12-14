@@ -187,7 +187,9 @@ func ServeHost(rw io.ReadWriteCloser, link Identity, h Host, cfg ServeHostConfig
 			return nil, fmt.Errorf("ServeHostConfig.Link: %w", err)
 		}
 	}
-	p := acceptPeer(rw, "host", link, handler, newPeerConfig(cfg.Link))
+	pc := newPeerConfig(cfg.Link)
+	pc.hostErrs = true // a host peer: its typed errors are decoded
+	p := acceptPeer(rw, "host", link, handler, pc)
 	go func() {
 		<-p.Done()
 		s.mu.Lock()
@@ -732,7 +734,9 @@ func (rh *RemoteHost) connect(ctx context.Context) (*Peer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return dialPeer(ctx, rw, rh.handle, newPeerConfig(rh.opts.Link))
+	pc := newPeerConfig(rh.opts.Link)
+	pc.hostErrs = true // a host peer: its typed errors are decoded
+	return dialPeer(ctx, rw, rh.handle, pc)
 }
 
 // handle serves the host's callbacks: an exposure's connection, an Apply.

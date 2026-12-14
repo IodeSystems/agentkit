@@ -60,8 +60,9 @@ func TestSentinelsAndTypedErrorsSurviveTheLink(t *testing.T) {
 	if err := c.Call(t.Context(), "deny", nil, nil); !errors.Is(err, ErrDenied) {
 		t.Errorf("deny: %v", err)
 	}
+	// A box link decodes a typed error as its sentinel only.
 	var ue *UnavailableError
-	if err := c.Call(t.Context(), "una", nil, nil); !errors.As(err, &ue) || ue.Reason != "r" {
+	if err := c.Call(t.Context(), "una", nil, nil); errors.As(err, &ue) || !errors.Is(err, ErrUnavailable) {
 		t.Errorf("una: %v", err)
 	}
 	var ce *ConflictError
@@ -305,5 +306,31 @@ func TestACloseThatBeatsTheCallNamingItsStreamIsNotLost(t *testing.T) {
 				t.Fatalf("got %v, want the sender's error %q", err, c.want)
 			}
 		})
+	}
+}
+
+// A box agent writes its own error frames: a typed error it sends (a
+// *ProfileRefusedError with records, an *UnmetError naming tokens) is
+// decoded as the sentinel its type matches, never as the host's typed
+// word. A host peer's (ServeHost, RemoteHost) typed errors are decoded.
+func TestTypedErrorsAreDecodedOnlyFromAHostPeer(t *testing.T) {
+	forged := &ProfileRefusedError{Profile: ProfileStamp{Name: "paranoid"}, Records: []ProfileRecord{{Dimension: "kinds", Item: "x", Sentence: "s"}}}
+	h := func(context.Context, *Peer, string, json.RawMessage) (any, error) { return nil, forged }
+	c, _ := pair(t, h)
+	var pr *ProfileRefusedError
+	if err := c.Call(t.Context(), "x", nil, nil); errors.As(err, &pr) || !errors.Is(err, ErrDenied) {
+		t.Errorf("a box link's typed error: %v (typed %v)", err, pr != nil)
+	}
+	a, b := net.Pipe()
+	hc := newPeerConfig(LinkOptions{})
+	hc.hostErrs = true
+	srv := acceptPeer(b, "host", Identity{}, h, newPeerConfig(LinkOptions{}))
+	cl, err := dialPeer(t.Context(), a, nil, hc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cl.Close(); srv.Close() })
+	if err := cl.Call(t.Context(), "x", nil, nil); !errors.As(err, &pr) || len(pr.Records) != 1 {
+		t.Errorf("a host peer's typed error: %v", err)
 	}
 }
