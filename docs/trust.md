@@ -139,7 +139,8 @@ type SignAsk struct {
 - **The artifact is named by its hash.** The file never travels: a
   prehashed minisign signature signs exactly its BLAKE2b-512.
 - **The key is behind a hook.** `Hooks.Signers` (`ProductSigners`:
-  `Check` at the ask, `SignProduct(spec, prehash)` at approval) holds the
+  `Check` at the ask, `SignProduct(spec, prehash)` at approval,
+  `Public(spec) (keyID, pub, err)` for `Signed`) holds the
   product keys, in the process that holds the Authority: a key file, a
   vault, a split key. The box that asks never holds one. Nil: every sign
   ask is `ErrForbidden`. `Agent.Signers` is the same for the local agent.
@@ -155,12 +156,41 @@ type SignAsk struct {
 - **Never standing, never narrowed.** A signature outlives every request
   here, so each one reaches a person (a policy file's standing `sign` rule
   is refused at load); there is nothing to narrow.
-- **Approval signs.** `SignProduct` runs inside `Decide`, outside the
-  Store's lock (it may wait on the person: a split key's second round).
-  `Check` runs again first: a key rotated since the ask is `ErrConflict`
-  naming both IDs, not used. A signer that fails leaves the request
-  pending. The signature is kept on the request (it is public) and
+- **Approval signs, on one of two paths**, chosen per product by the
+  signer. A whole key: `SignProduct` runs inside `Decide`, outside the
+  Store's lock. `Check` runs again first: a key rotated since the ask is
+  `ErrConflict` naming both IDs, not used. A signer that fails leaves the
+  request pending. The signature is kept on the request (it is public) and
   claimed once, within the claim window.
+- **An external signer's ceremony is the approval** (a split key, FROST:
+  the person's device holds a share, and the web page runs both signing
+  rounds, the prehash then signature | comment). Its `SignProduct` answers
+  `ErrSignExternal`, so `Decide(Approve)` is refused, naming `Signed`, and
+  the request stays pending; a Deny or Resubmit is still `Decide`'s. The
+  embedder runs its rounds over as many HTTP calls as it likes, then:
+
+  ```go
+  err := a.Signed(ctx, id, trust.Decision{Verdict: trust.Approve, By: "carl", Fresh: true}, minisigFile)
+  ```
+
+  `Signed` is `Decide`'s approval exactly (By and Reason checks, `Fresh`
+  when the policy needs it, decide-once through the same CAS
+  `Store.Update`, the deadline) plus a check of the file, BEFORE anything
+  is recorded: `Check` and `Public` must still name the ask's key ID (a
+  rotation is `ErrConflict`), then the file is parsed strictly (four
+  lines, nothing after; the one parser, `trust/internal/minisig`, which the
+  nested module uses too) and must be a prehashed (`ED`) signature (a
+  legacy `Ed` one is refused) by that key ID, Ed25519 over the ask's
+  64-byte prehash, with a global signature over signature | trusted
+  comment, and the ask's trusted comment byte for byte. This is the
+  standard library only: the prehash is already in the ask, so no BLAKE2b.
+  Any failure is `ErrBadSignature` and the request stays pending: the
+  ceremony can run again. The key ID is minisign's form (the
+  little-endian ID in upper-case hex, as `minisign` prints it). `Signed`
+  also works for a whole-key product (any product with a `Public` key).
+  Over the local agent's socket it is `sign.signed` (`SignedParams{ID,
+  Reason, Signature, Code}`), owner only, beside `agent.decide`; the TOTP
+  `Code` makes it `Fresh`.
 - **The format is a nested module.** BLAKE2b and scrypt are not in the
   standard library, and this module takes no dependency, so minisign
   lives in `github.com/iodesystems/agentkit/trust/minisign` (its own

@@ -449,3 +449,137 @@ func TestTheLocalAgentSignsWithTheProductsItIsGiven(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// external is Products whose every product is signed by the embedder's
+// ceremony: SignProduct answers trust.ErrSignExternal.
+type external struct{ *minisign.Products }
+
+func (external) SignProduct(context.Context, trust.SignSpec, []byte) ([]byte, error) {
+	return nil, trust.ErrSignExternal
+}
+
+func TestSignedAcceptsTheReferenceToolsPrehashedSignature(t *testing.T) {
+	// The reference tool (minisign 0.12) made prehashed.minisig over
+	// message.txt with plain.key: Authority.Signed, which verifies with the
+	// standard library only, must accept the tool's own file.
+	rd := func(n string) []byte {
+		b, err := os.ReadFile(filepath.Join("testdata", n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	sk, err := minisign.ParseSecretKeyFile(rd("plain.key"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, sig := rd("message.txt"), rd("prehashed.minisig")
+	parsed, err := minisign.ParseSignature(sig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps, err := minisign.NewProducts(minisign.Product{Name: "dun", Key: sk, Comments: []string{".*"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := newWorld(t, func(h *trust.Hooks) { h.Signers = external{ps} })
+	q := askFor(msg, parsed.TrustedComment)
+	ch := ask(t.Context(), w.a.Host(w.host), q)
+	r := w.note(t)
+	if err := w.a.Decide(t.Context(), r.ID, trust.Decision{Verdict: trust.Approve}); !errors.Is(err, trust.ErrSignExternal) {
+		t.Fatalf("Decide(Approve) on an external product: %v", err)
+	}
+	legacy := rd("legacy.minisig")
+	if err := w.a.Signed(t.Context(), r.ID, trust.Decision{Verdict: trust.Approve}, legacy); !errors.Is(err, trust.ErrBadSignature) {
+		t.Fatalf("the tool's legacy signature: %v", err)
+	}
+	if err := w.a.Signed(t.Context(), r.ID, trust.Decision{Verdict: trust.Approve, By: "ceremony"}, sig); err != nil {
+		t.Fatal(err)
+	}
+	a := wait(t, ch)
+	if a.err != nil {
+		t.Fatal(a.err)
+	}
+	if _, err := minisign.VerifyProductSignature(sk.Public(), a.sig); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := minisign.Verify(sk.Public(), msg, a.sig.Signature); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTheLocalAgentTakesACeremonysSignatureOverSignSigned(t *testing.T) {
+	dir := sockDir(t)
+	vpath, sock := filepath.Join(dir, "vault"), filepath.Join(dir, "run", "a.sock")
+	seed := trust.NewTOTPSeed()
+	v, err := trust.CreateVault(vpath, []byte("pass"), 1000, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.Update(func(d *trust.VaultData) error { d.TOTP = &trust.TOTPState{Seed: seed}; return nil })
+	v.Close()
+	dun := mustKey(t)
+	ps, _ := minisign.NewProducts(minisign.Product{Name: "dun", Key: dun})
+	notes := make(chan trust.View, 4)
+	ag := &trust.Agent{VaultPath: vpath, Signers: external{ps}, OnNotify: func(v trust.View) { notes <- v }}
+	ln, err := ag.Listen(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { ag.Serve(ctx, ln, time.Hour); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	pin, _ := ag.LinkKey()
+	me, _ := securelink.GenerateKeypair()
+	c, err := trust.Dial(t.Context(), "unix://"+sock, me, trust.TrustKeys{X25519: pin}, trust.DialOptions{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.Call(t.Context(), trust.MAgentUnlock, trust.UnlockParams{Passphrase: "pass", Code: trust.TOTPCode(seed, time.Now())}, nil); err != nil {
+		t.Fatal(err)
+	}
+	q := askFor(artifact, "dun v0.50.0 by ceremony")
+	ch := ask(t.Context(), c, q)
+	var nv trust.View
+	select {
+	case nv = <-notes:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the agent showed no one")
+	}
+	if err := c.Call(t.Context(), trust.MAgentDecide, trust.DecideParams{ID: nv.ID, Verdict: trust.Approve}, nil); !errors.Is(err, trust.ErrSignExternal) {
+		t.Fatalf("agent.decide approving an external product: %v", err)
+	}
+	pre := minisign.Prehash(artifact)
+	bad, _ := dun.SignPrehashed(pre[:], "", "dun v0.50.0 something else")
+	if err := c.Call(t.Context(), trust.MSignSigned, trust.SignedParams{ID: nv.ID, Signature: bad}, nil); !errors.Is(err, trust.ErrBadSignature) {
+		t.Fatalf("sign.signed with another comment: %v", err)
+	}
+	good, _ := dun.SignPrehashed(pre[:], "", q.Comment)
+	var after trust.View
+	if err := c.Call(t.Context(), trust.MSignSigned, trust.SignedParams{ID: nv.ID, Signature: good}, &after); err != nil {
+		t.Fatal(err)
+	}
+	if after.State != trust.StateApproved {
+		t.Fatalf("after sign.signed: %s", after.State)
+	}
+	a := wait(t, ch)
+	if a.err != nil {
+		t.Fatal(a.err)
+	}
+	if _, err := minisign.Verify(dun.Public(), artifact, a.sig.Signature); err != nil {
+		t.Fatal(err)
+	}
+	// A peer that is not the owner never reaches it (owner only, as
+	// agent.decide): here a fresh, unenrolled key, refused as unknown.
+	stranger, _ := securelink.GenerateKeypair()
+	sc, err := trust.Dial(t.Context(), "unix://"+sock, stranger, trust.TrustKeys{X25519: pin}, trust.DialOptions{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	if err := sc.Call(t.Context(), trust.MSignSigned, trust.SignedParams{ID: nv.ID, Signature: good}, nil); !errors.Is(err, trust.ErrUnknown) && !errors.Is(err, trust.ErrForbidden) {
+		t.Fatalf("sign.signed from a stranger: %v", err)
+	}
+}

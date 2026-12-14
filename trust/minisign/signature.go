@@ -13,6 +13,8 @@ import (
 	"io"
 
 	"golang.org/x/crypto/blake2b"
+
+	"github.com/iodesystems/agentkit/trust/internal/minisig"
 )
 
 // Algorithm is a signature's two-byte tag.
@@ -27,7 +29,7 @@ const (
 	Legacy Algorithm = algEd
 )
 
-const sigLen = 2 + 8 + ed25519.SignatureSize
+const sigLen = minisig.SigLen
 
 // DefaultUntrustedComment is the reference tool's.
 const DefaultUntrustedComment = "signature from minisign secret key"
@@ -58,34 +60,16 @@ func (s Signature) Encode() []byte {
 // (a final newline optional, no carriage return), canonical base64 of
 // the exact lengths, a known algorithm, and bounded comments with no
 // control character but a tab. It does not verify anything: Verify does.
+// The parser is agentkit/trust's own (trust/internal/minisig), so a
+// signature this package accepts is one trust.Authority.Signed parses
+// the same way.
 func ParseSignature(data []byte) (Signature, error) {
-	var s Signature
-	lines, err := splitLines(data, 4)
+	p, err := minisig.Parse(data)
 	if err != nil {
-		return s, fmt.Errorf("%w: signature file: %v", ErrFormat, err)
+		return Signature{}, fmt.Errorf("%w: %v", ErrFormat, err)
 	}
-	if s.UntrustedComment, err = comment(lines[0], untrustedPrefix, MaxUntrustedComment); err != nil {
-		return s, fmt.Errorf("%w: signature file: %v", ErrFormat, err)
-	}
-	b, err := decodeExact(lines[1], sigLen)
-	if err != nil {
-		return s, fmt.Errorf("%w: signature: %v", ErrFormat, err)
-	}
-	s.Algorithm = Algorithm(b[:2])
-	if s.Algorithm != Prehashed && s.Algorithm != Legacy {
-		return s, fmt.Errorf("%w: signature algorithm %q: %q or %q", ErrFormat, b[:2], Prehashed, Legacy)
-	}
-	copy(s.KeyID[:], b[2:10])
-	copy(s.Signature[:], b[10:])
-	if s.TrustedComment, err = comment(lines[2], trustedPrefix, MaxTrustedComment); err != nil {
-		return s, fmt.Errorf("%w: signature file: %v", ErrFormat, err)
-	}
-	g, err := decodeExact(lines[3], ed25519.SignatureSize)
-	if err != nil {
-		return s, fmt.Errorf("%w: global signature: %v", ErrFormat, err)
-	}
-	copy(s.GlobalSignature[:], g)
-	return s, nil
+	return Signature{Algorithm: Algorithm(p.Alg), KeyID: p.KeyID, Signature: p.Signature,
+		UntrustedComment: p.Untrusted, TrustedComment: p.Trusted, GlobalSignature: p.Global}, nil
 }
 
 // Prehash is the BLAKE2b-512 of message: what a prehashed signature
@@ -145,9 +129,7 @@ func (s *SecretKey) sign(alg Algorithm, msg []byte, untrusted, trusted string) (
 
 // globalMessage is what the global signature signs: the signature, then
 // the trusted comment.
-func globalMessage(s Signature) []byte {
-	return append(bytes.Clone(s.Signature[:]), s.TrustedComment...)
-}
+func globalMessage(s Signature) []byte { return minisig.GlobalMessage(s.Signature, s.TrustedComment) }
 
 // Verify checks a signature file over message with pub, either
 // algorithm, and returns it (its TrustedComment is what to show).

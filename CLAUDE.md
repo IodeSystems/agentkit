@@ -59,10 +59,16 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  (vault + passphrase/TOTP unlock, a SO_PEERCRED-gated unix socket),
                  Dial over securelink. Run grants and permits signed by Ed25519
                  (trust-vectors.json from iodesystems/trust's code), Resolver for
-                 isolation's trust:// refs. stdlib + securelink only.
+                 isolation's trust:// refs. stdlib + securelink only. Product signing:
+                 SignProduct in Decide (whole key), or Authority.Signed (an embedder's
+                 ceremony's .minisig, verified by stdlib Ed25519 over the ask's prehash;
+                 SignProduct answers ErrSignExternal; wire `sign.signed`, owner only).
+trust/internal/minisig/  the ONE strict .minisig/key-line parser (stdlib), used by trust
+                 (Signed) and by trust/minisign across the module line (internal is by path).
 trust/minisign/  NESTED MODULE (own go.mod; the one place x/crypto is allowed: blake2b +
                  scrypt, Carl 2026-12-13): minisign key/signature files compatible with the
-                 reference tool (testdata made by minisign 0.12, committed), strict Verify,
+                 reference tool (testdata made by minisign 0.12, committed), strict Verify
+                 (parsing is trust/internal/minisig's),
                  Products (a trust.ProductSigners: Hooks.Signers / Agent.Signers), and
                  cmd/trust-sign. Requires the root via `replace => ../..`; the root never
                  imports it. Test it from its own directory.
