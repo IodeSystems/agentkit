@@ -252,7 +252,7 @@ func TestTheCLIUnlocksEnrollsAsksDecidesAndExecRunsTheGrantOnce(t *testing.T) {
 	}
 	// identity prints both keys; the fingerprint is the link key's.
 	_, out, _ = w.as(t, "owner.key", "", "identity")
-	if !strings.Contains(out, "ed25519 ed25519:") || !strings.Contains(out, "fingerprint ") {
+	if !strings.Contains(out, "ed25519 ed25519:") || !strings.Contains(out, "\ngrant ed25519:") || !strings.Contains(out, "fingerprint ") {
 		t.Fatal(out)
 	}
 }

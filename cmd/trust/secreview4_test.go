@@ -60,7 +60,7 @@ func TestExecRefusesAScriptWithAHiddenCharacterEvenUnderAValidGrant(t *testing.T
 			t.Fatal(err)
 		}
 		g.ScriptSHA256 = trust.ScriptSHA256(script)
-		canon, sig, err := trust.SignRunGrant(tg.a.Hooks().Keys.Signer(), g)
+		canon, sig, err := trust.SignRunGrant(tg.a.Hooks().Keys.GrantSigner(), g)
 		if err != nil {
 			t.Fatal(err)
 		}

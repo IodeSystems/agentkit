@@ -332,10 +332,16 @@ type Request struct {
 	// narrowed by the decision); the ask fields above never change.
 	Granted []Change `json:"granted,omitempty"`
 
-	// run lifecycle
+	// run lifecycle. GrantCanon is the canonical RunGrant: while pending,
+	// the bytes the last GrantBytes call drafted (unsigned; an external
+	// signer signs them); once approved, the grant signed (GrantSig), the
+	// bytes the target receives. GrantFrom and GrantNonce are the drafted
+	// window start and nonce, fixed at the first draft (grantsign.go).
 	GrantCanon   []byte    `json:"grant,omitempty"`
 	GrantSig     []byte    `json:"grant_sig,omitempty"`
 	GrantExpires time.Time `json:"grant_expires,omitzero"`
+	GrantFrom    time.Time `json:"grant_from,omitzero"`
+	GrantNonce   string    `json:"grant_nonce,omitempty"`
 	RunnerID     string    `json:"runner_id,omitempty"`
 	Claimed      time.Time `json:"claimed,omitzero"`
 	ClaimedBy    string    `json:"claimed_by,omitempty"`

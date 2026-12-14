@@ -36,6 +36,11 @@ type Hooks struct {
 	// Authority refuses (at NewAuthority and before every signature) a
 	// Signer that is another key, naming both key IDs.
 	SigningPub ed25519.PublicKey
+	// GrantPub is optional: SigningPub for the run-grant key (Keys.
+	// GrantSigner), which targets pin as trust.pub. Set, a GrantSigner
+	// that is another key is refused at NewAuthority and before every
+	// grant is signed or a Granted signature is checked.
+	GrantPub ed25519.PublicKey
 	// PendingTTL is how long a request waits for a person (0: PendingTTL).
 	// These three are lifetimes: 0 is the package's default, and a
 	// negative is refused by NewAuthority (ErrInvalid), as no lifetime is
@@ -153,14 +158,33 @@ type KindWaitingLimiter interface {
 	MaxWaitingForKind(ctx context.Context, k Kind) int
 }
 
-// Keys holds trust's two keys. Neither private half need leave it.
+// Keys holds trust's keys: the link key and two signing keys. No private
+// half need leave it, and the run-grant key need not be here at all.
+//
+// The two signing keys are DIFFERENT keys, on purpose (NewAuthority
+// refuses one public key in both roles). A run grant is what `trust
+// exec` runs as root on a target; a permit or a profile grant is what a
+// standing policy hands out with no person. Were they one key, whoever
+// holds the server (and so the permit key, which standing approvals
+// need) could sign a root grant. Split, a target pins only the grant
+// key (trust.pub), and that key can live where the server cannot use it
+// alone: a FROST split whose second share is the person's device
+// (ExternalGrantSigner, Authority.Granted).
 type Keys interface {
 	// X25519 is trust's securelink identity: the static key clients pin.
 	X25519() securelink.Identity
-	// Signer signs grants and permits: Sign(rand, Domain‖canon,
-	// crypto.Hash(0)), Ed25519 pure. Its Public() is what targets pin as
-	// trust.pub. A split key later signs the same message.
+	// Signer signs permits and profile grants: Sign(rand, Domain‖canon,
+	// crypto.Hash(0)), Ed25519 pure. Server-held: a standing approval
+	// signs with it, with no person. It never signs a run grant (wrap it
+	// in DomainSigner(k, DomainPermit, DomainProfile)).
 	Signer() crypto.Signer
+	// GrantSigner signs run grants: Sign(rand, DomainGrant‖canon,
+	// crypto.Hash(0)). Its Public() is what targets pin as trust.pub, and
+	// must not be Signer's. It may be EXTERNAL: a signer whose Sign
+	// answers ErrGrantExternal (ExternalGrantSigner: only the public key
+	// is here), and then every approval of a run is Authority.Granted,
+	// with a signature the embedder's ceremony made over GrantBytes.
+	GrantSigner() crypto.Signer
 }
 
 // HostRecord is an enrolled host: its securelink static key and the names

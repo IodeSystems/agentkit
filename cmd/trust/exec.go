@@ -86,7 +86,10 @@ type ExecConfig struct {
 	URL string `json:"url"`
 	// TrustLink is trust's pinned X25519 link key (hex, `trust identity`).
 	TrustLink string `json:"trust_link"`
-	// TrustPub is the pinned trust signing key (`trust pubkey`).
+	// TrustPub is the pinned run-grant key (`trust pubkey`): trust's
+	// Keys.GrantSigner, NOT its permit key (`trust identity` prints
+	// both). exec checks every grant against it and nothing else, so a
+	// grant the permit key signed is refused.
 	TrustPub string `json:"trust_pub,omitempty"`
 	// Used records the grants run here, one line each.
 	Used string `json:"used,omitempty"`
@@ -651,7 +654,7 @@ func execGrant(cfg ExecConfig, id string, d execDeps) execOutcome {
 	if err != nil {
 		return fail("the host key: %v (trust exec --init makes it)", err)
 	}
-	pin := trust.TrustKeys{Ed25519: pub}
+	pin := trust.TrustKeys{Grant: pub}
 	copy(pin.X25519[:], link)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+time.Minute)
 	defer cancel()

@@ -247,7 +247,7 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 	}
 	switch method {
 	case mTrustKeys:
-		return KeysInfo{Ed25519: a.SigningKey(), X25519: a.LinkKey()}, nil
+		return KeysInfo{Ed25519: a.SigningKey(), Grant: a.GrantKey(), X25519: a.LinkKey()}, nil
 	case mSecretAsk:
 		q, err := decode[askParams[SecretAsk]](raw)
 		if err != nil {

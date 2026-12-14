@@ -22,11 +22,13 @@ import (
 	"github.com/iodesystems/agentkit/securelink"
 )
 
-// TrustKeys is what a client pins: trust's link key, and its signing key
-// (nil: not checked; trust exec pins trust.pub itself).
+// TrustKeys is what a client pins: trust's link key, its permit and
+// profile-grant key (Ed25519), and its run-grant key (Grant: trust.pub,
+// which trust exec pins). A nil key is not checked.
 type TrustKeys struct {
 	X25519  [32]byte
 	Ed25519 ed25519.PublicKey
+	Grant   ed25519.PublicKey
 }
 
 // DialOptions configures Dial.
@@ -147,15 +149,19 @@ func (c *Client) connect(ctx context.Context) (*clientLink, error) {
 		return nil, fmt.Errorf("trust: the handshake with %s failed (not the pinned trust key, or this key is not enrolled): %w", c.url, err)
 	}
 	l := newClientLink(t)
-	if c.pin.Ed25519 != nil {
+	if c.pin.Ed25519 != nil || c.pin.Grant != nil {
 		var k KeysInfo
 		if err := l.call(cctx, mTrustKeys, struct{}{}, &k); err != nil {
 			l.close()
 			return nil, err
 		}
-		if !ed25519.PublicKey(k.Ed25519).Equal(c.pin.Ed25519) {
+		if c.pin.Ed25519 != nil && !ed25519.PublicKey(k.Ed25519).Equal(c.pin.Ed25519) {
 			l.close()
-			return nil, fmt.Errorf("%w: trust signs with another key than the pinned one", ErrForbidden)
+			return nil, fmt.Errorf("%w: trust signs permits with another key than the pinned one", ErrForbidden)
+		}
+		if c.pin.Grant != nil && !ed25519.PublicKey(k.Grant).Equal(c.pin.Grant) {
+			l.close()
+			return nil, fmt.Errorf("%w: trust signs run grants with another key than the pinned one (trust.pub: re-pin it with `trust pubkey`)", ErrForbidden)
 		}
 	}
 	c.link = l

@@ -226,7 +226,7 @@ func (a *app) keysOf(o linkOpts, vault string) (trust.KeysInfo, error) {
 			return trust.KeysInfo{}, err
 		}
 		defer v.Close()
-		return trust.KeysInfo{Ed25519: v.Signer().Public().(ed25519.PublicKey), X25519: v.LinkKey().PublicKey()}, nil
+		return trust.KeysInfo{Ed25519: v.Signer().Public().(ed25519.PublicKey), Grant: v.GrantSigner().Public().(ed25519.PublicKey), X25519: v.LinkKey().PublicKey()}, nil
 	}
 	c, err := a.link(o)
 	if err != nil {
@@ -237,7 +237,7 @@ func (a *app) keysOf(o linkOpts, vault string) (trust.KeysInfo, error) {
 }
 
 func pubkeyCmd() *command {
-	return &command{name: "pubkey", short: "print the trust public key, to pin on targets as /etc/trust/trust.pub",
+	return &command{name: "pubkey", short: "print trust's run-grant public key, to pin on targets as /etc/trust/trust.pub",
 		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
 			var o linkOpts
 			var vault string
@@ -256,15 +256,25 @@ func pubkeyCmd() *command {
 				if err != nil {
 					return err
 				}
-				fmt.Fprint(a.stdout, trust.PubText(k.Ed25519))
+				// The RUN-GRANT key: what trust exec checks grants
+				// against. Never the permit key, which the server holds.
+				if len(k.Grant) == 0 {
+					return errors.New("trust names no run-grant key (an older trust): nothing to pin")
+				}
+				fmt.Fprint(a.stdout, trust.PubText(k.Grant))
 				return nil
 			}
 		}}
 }
 
+// printIdentity prints trust's keys: "ed25519" is the permit and
+// profile-grant key, "grant" the run-grant key (trust.pub on targets).
 func (a *app) printIdentity(k trust.KeysInfo) {
-	fmt.Fprintf(a.stdout, "ed25519 %s %s\nx25519 %s\nfingerprint %s\n", trust.KeyID(k.Ed25519), base64.StdEncoding.EncodeToString(k.Ed25519),
-		hex.EncodeToString(k.X25519[:]), securelink.Fingerprint(k.X25519[:]))
+	fmt.Fprintf(a.stdout, "ed25519 %s %s\n", trust.KeyID(k.Ed25519), base64.StdEncoding.EncodeToString(k.Ed25519))
+	if len(k.Grant) > 0 {
+		fmt.Fprintf(a.stdout, "grant %s %s\n", trust.KeyID(k.Grant), base64.StdEncoding.EncodeToString(k.Grant))
+	}
+	fmt.Fprintf(a.stdout, "x25519 %s\nfingerprint %s\n", hex.EncodeToString(k.X25519[:]), securelink.Fingerprint(k.X25519[:]))
 }
 
 func initCmd() *command {
@@ -295,7 +305,7 @@ func initCmd() *command {
 				}
 				defer v.Close()
 				fmt.Fprintf(a.stderr, "vault %s\n", vault)
-				a.printIdentity(trust.KeysInfo{Ed25519: v.Signer().Public().(ed25519.PublicKey), X25519: v.LinkKey().PublicKey()})
+				a.printIdentity(trust.KeysInfo{Ed25519: v.Signer().Public().(ed25519.PublicKey), Grant: v.GrantSigner().Public().(ed25519.PublicKey), X25519: v.LinkKey().PublicKey()})
 				fmt.Fprintln(a.stderr, "next: trust serve, trust unlock, trust totp enroll")
 				return nil
 			}

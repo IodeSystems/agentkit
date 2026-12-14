@@ -308,12 +308,24 @@ type SignAsk struct {
 
 ## Signing
 
-trust's Ed25519 key signs exactly three things, each under a fixed domain
-prefix: run grants (`"trust grant v1\n"`), permits (`"trust permit
-v1\n"`) and profile grants (`"trust profile v1\n"`, an approved
-GrantAsk: see isolation below). `DomainSigner` refuses anything else, and the authority checks its
-Signer is still the configured trust key before every signature, naming
-both key IDs when it is not. A grant is canonical JSON; a parser re-encodes
+trust has two Ed25519 signing keys, and they are different keys
+(`NewAuthority` refuses one public key in both roles, `ErrInvalid`):
+
+- `Keys.Signer()` signs permits (`"trust permit v1\n"`) and profile grants
+  (`"trust profile v1\n"`, an approved GrantAsk: see isolation below). It
+  is server-held: a standing approval signs with it, with no person.
+  `Hooks.SigningPub` pins it; `Authority.SigningKey`, `KeysInfo.Ed25519`.
+- `Keys.GrantSigner()` signs run grants (`"trust grant v1\n"`): what
+  `trust exec` runs as root. Targets pin ONLY this key, as trust.pub.
+  `Hooks.GrantPub` pins it; `Authority.GrantKey`, `KeysInfo.Grant`, and
+  `trust pubkey` prints it (`trust identity` prints both, `grant` its
+  line). It may be EXTERNAL (below), so that whoever holds the server
+  cannot sign a root grant.
+
+Wrap each in `DomainSigner(k, DomainPermit, DomainProfile)` and
+`DomainSigner(k, DomainGrant)`: a key so wrapped refuses any other
+message, and the authority checks each key is still the pinned one before
+every signature, naming both key IDs when it is not. A grant is canonical JSON; a parser re-encodes
 it and refuses one that does not reproduce byte for byte.
 
 A permit's path is checked at issue and at the service (`NormalizePath`),
@@ -324,6 +336,91 @@ prefix permit cannot be walked out of by decoding or dot resolution. It
 does not decode other escapes (the service compares the raw path) and
 says nothing about case: a router that matches paths case-insensitively
 must not grant by prefix.
+
+### The external run-grant signer
+
+Carl's requirement (2026-12-13): **trust's server must not be able to
+grant root.** iodesystems/trust splits the run-grant key with FROST, as it
+does product keys: the server holds share 1, Carl's device share 2 behind
+a passkey tap, share 3 is a backup; the public key is an ordinary Ed25519
+key, so targets and `ParseRunGrant` do not change. agentkit's side
+(trust/grantsign.go), shaped like `Signed` for products:
+
+- **The key.** `Keys.GrantSigner()` returns `trust.ExternalGrantSigner(pub)`:
+  only the public key; its `Sign` answers `ErrGrantExternal`, and it says
+  so (`GrantExternal() bool`, which `DomainSigner` passes through; a signer
+  of the embedder's own that answers `ErrGrantExternal` should have it too).
+- **The bytes exist before the approval.** `Authority.GrantBytes(ctx, id,
+  d Decision) ([]byte, error)` is the canonical `RunGrant` approving run
+  `id` with `d` would sign: id, script_sha256, host, run_as, args, secrets,
+  not_before, not_after, nonce. The window start and the nonce are fixed
+  on the request at the FIRST call (`Request.GrantFrom`, `GrantNonce`), not
+  at filing: a request waits up to `PendingTTL` (30m) for a person and a
+  grant's window is `GrantTTL` (10m), so a window fixed at filing would have
+  closed before a late approval, or would have to be 40 minutes wide for
+  every run. Every later call derives the same bytes for the same
+  Decision; the window moves to now only once it has closed for that
+  Decision (a signature over a closed window is worth nothing), and the
+  nonce never moves. The returned bytes are stored as `Request.GrantCanon`
+  and shown as `View.GrantDraft` while pending (unsigned). They are the
+  bytes the approval stores and the bytes exec receives in
+  `RunClaim.Grant`: nothing is re-encoded after signing. It is the
+  approver's call, as `Get` is: no requester check.
+- **Narrowing.** A run asks one narrowable dimension, `ttl` (Duration,
+  its ask `GrantTTL` at filing; `View.Asked`): the approver may shorten
+  the grant's window. The canon is a pure function of the request, the
+  stored window start and nonce, and the Decision's narrowing, so a
+  narrowed Decision has its own bytes: the page calls `GrantBytes` with
+  the narrowed Decision, the device signs those, and `Granted` with the
+  same narrowed Decision accepts them (another Decision's bytes are
+  `ErrGrantStale`). Every draft of one request carries the same grant id,
+  so however many a device signs, exec's used record runs one at most.
+- **The approval.** `Authority.Granted(ctx, id, d Decision, canon, sig
+  []byte) error`: d must be an Approve. Before anything is recorded,
+  `canon` must be exactly this request's grant for `d` with its window
+  still open (else `ErrGrantStale`: fetch `GrantBytes` again), and `sig`
+  must verify, stdlib Ed25519 over `DomainGrant‖canon` (what
+  `SignRunGrant` signs), with the GrantSigner's public key and
+  `Hooks.GrantPub` when set (else `ErrBadSignature`; a 64-byte signature
+  only). Then it is `Decide`'s approval exactly: By and Reason checks,
+  `Fresh` when the policy needs it, decide-once (a second is
+  `ErrConflict`), the deadline, expiry settled inside, and the approval
+  and the grant (`GrantCanon`, `GrantSig`, `GrantExpires` = not_after)
+  stored in ONE CAS `Store.Update`. Any refusal leaves the request
+  pending. `Granted` works for any grant key, external or not.
+- **Decide.** `Decide(Approve)` on a run under an external grant key is
+  refused with `ErrGrantExternal` (its message names `Granted`), and the
+  request stays pending. Deny and Resubmit still go through `Decide`. A
+  standing approval of a run is not taken under an external key (the run
+  waits for a person, as no standing policy signs a product); a standing
+  Deny still applies. With a whole grant key, `Decide` signs the drafted
+  bytes (`GrantBytes`'s, if one was shown, so the person approves what
+  they saw), or drafts them at the approval.
+- **On the wire.** The local agent's socket serves `run.grant_bytes`
+  (`GrantBytesParams{ID, Narrowed}` -> `GrantBytesResult{Grant}`) and
+  `run.granted` (`GrantedParams{ID, Reason, Narrowed, Grant, Signature,
+  Code}`), owner only, beside `sign.signed`; error kinds `grant_external`
+  and `grant_stale` (409), `bad_signature` (400).
+
+What iodesystems/trust implements: `Keys.GrantSigner()` =
+`ExternalGrantSigner(the FROST group key)`, `Keys.Signer()` a different,
+server-held key (permits and profile grants; standing approvals need it);
+on the approval page, `GrantBytes(ctx, id, decision)` (base64 to the
+device, which should parse and show the grant, not only sign it), two
+FROST rounds over `"trust grant v1\n" ‖ canon` (Ed25519 pure, no
+prehash), then `Granted(ctx, id, decision, canon, sig)` with the SAME
+decision; `Decide` for Deny and Resubmit. Its hosts re-pin trust.pub to
+the group key (`trust pubkey`).
+
+The local agent's vault holds both keys (`VaultData.GrantSeed`): a vault
+from before the split gets a grant key on its next open, derived from its
+signing seed (so two processes migrating one vault agree), and saved.
+**Every host that pinned the old trust.pub must be re-pinned**: `trust
+pubkey > /etc/trust/trust.pub` on each (its exec refuses runs until then,
+"trust signs run grants with another key than the pinned one"). Within the
+vault tier both keys are in one file under one passphrase, so the split
+buys separation of roles there, not protection from the vault's holder;
+the external key is what takes root away from a server.
 
 ## Runs and `trust exec`
 
@@ -341,7 +438,7 @@ line:
   root's, not writable by others unless sticky. A root 0600 key in a
   directory another user can write is theirs to swap;
 - the claim and the report go over a securelink link (`url`, pinned by
-  `trust_link` and `trust_pub`), as the host's own key (`host_key`, made by
+  `trust_link` and `trust_pub`, the run-grant key), as the host's own key (`host_key`, made by
   `trust exec --init` with O_EXCL);
 - the grant's signature, ID, script sha256, host, time window and run_as
   are checked; the claim's secret NAMES must be the grant's exactly (a
@@ -401,7 +498,7 @@ the claim carries none: the cut-over path, to be deleted after.
 
 ## The local agent and the vault
 
-The vault is one file: secrets, trust's Ed25519 signing key, trust's X25519
+The vault is one file: secrets, trust's two Ed25519 signing keys (permits and profile grants; run grants), trust's X25519
 link key, the TOTP seed and the enrolled hosts. AES-256-GCM under a key from
 the passphrase by PBKDF2-SHA256 (600 000 iterations by default, stored with
 the salt and bound into the ciphertext, so a lowered count does not
@@ -449,8 +546,16 @@ file.
 - A host: claims only runs for names it answers to, once, with its own key,
   and only it reports their results (a token per claim).
 - trust itself (or whoever holds its link): can refuse, delay or lie about a
-  request's state; cannot make exec run a script that trust's key did not
-  sign for this host, run a grant twice, or add an environment variable.
+  request's state; cannot make exec run a script that the run-grant key
+  did not sign for this host, run a grant twice, or add an environment
+  variable. With an EXTERNAL grant key (a FROST split whose second share
+  is the person's device), whoever holds the server, its Store and its
+  permit key cannot grant root at all: exec pins only the grant key, the
+  permit key never signs a grant (`DomainSigner`, and exec refuses one it
+  did), and the server's share alone signs nothing. What it can still do
+  is show the device other bytes than the request's: the device must
+  parse the canon it signs and show the person its host, run_as, script
+  hash and window.
 - A same-uid local process: reaches the socket, but nothing past the
   handshake without an enrolled key; with the owner's client key it is the
   owner (that key is the user's, 0600).
@@ -461,6 +566,10 @@ file.
 
 What an embedder (iodesystems/trust is the first) can rely on and set:
 
+- **Two signing keys**, `Keys.Signer()` (permits, profile grants) and
+  `Keys.GrantSigner()` (run grants, trust.pub), different keys; the grant
+  key may be external (`ExternalGrantSigner`, `GrantBytes`, `Granted`: "The
+  external run-grant signer" above).
 - **No hook runs under the Store's lock.** Decide reads the request,
   runs every hook it needs (Policy.NeedsFresh, the Signer, Hosts for an
   enrollment) outside `Store.Update`, then applies the result in an
@@ -644,7 +753,7 @@ trust unlock | lock
 trust totp enroll               an otpauth:// URI, then a code to confirm
 trust secret set|get|list|rm NAME
 trust pending | decide ID approve|deny|resubmit [--reason] [--fresh] [--narrow D=V]
-trust identity | pubkey         trust's keys; trust.pub for targets
+trust identity | pubkey         trust's keys; trust.pub (the run-grant key) for targets
 trust enroll --name H           ask to enroll this client's key as host H
 trust request run ... | status ID | wait ID [--approved]
 trust exec ID | exec --init     on the target, as root

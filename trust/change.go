@@ -136,10 +136,15 @@ func applyNarrowing(asked, narrowed []Change) []Change {
 }
 
 // asked is what a request asks, as Changes: the dimensions a decision may
-// narrow. A secret, a run and an enrollment have none: they are approved
-// as asked or not at all.
+// narrow. A run has one, its grant's window ("ttl", from GrantTTL at
+// filing; none for a run filed before it had one). A secret and an
+// enrollment have none: they are approved as asked or not at all.
 func (r Request) asked() []Change {
 	switch r.Kind {
+	case KindRun:
+		if r.TTL > 0 {
+			return []Change{{Dimension: "ttl", Kind: Duration, Ask: r.TTL.String()}}
+		}
 	case KindPermit:
 		return []Change{
 			{Dimension: "permit.path", Kind: Prefix, Ask: r.Path},
