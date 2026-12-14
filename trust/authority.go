@@ -980,7 +980,19 @@ func (a *Authority) AskGrant(ctx context.Context, who Requester, q GrantAsk, req
 			changes = append(changes, c)
 		}
 	}
-	return Grant{Request: r.ID, Changes: changes, Expires: r.Decided.Add(exp)}, Pending{}, nil
+	// Signed at the claim, as a permit is: the box, who it is for, what
+	// was approved and the window, under DomainProfile.
+	b := ProfileGrantBody{V: 1, Kind: "profile", ID: r.ID, Box: r.Ctx.Box, For: r.Ctx.For, Changes: changes,
+		NotBefore: r.Decided.UTC().Format(time.RFC3339), NotAfter: r.Decided.Add(exp).UTC().Format(time.RFC3339)}
+	if err := checkKey("a profile grant", a.h.SigningPub, a.h.Keys.Signer()); err != nil {
+		return Grant{}, Pending{}, err
+	}
+	signed, err := SignProfileGrant(a.h.Keys.Signer(), b)
+	if err != nil {
+		return Grant{}, Pending{}, fmt.Errorf("trust: signing the profile grant: %w", err)
+	}
+	expires, _ := time.Parse(time.RFC3339, b.NotAfter)
+	return Grant{Request: r.ID, Changes: changes, Expires: expires, Signed: signed}, Pending{}, nil
 }
 
 // ── runs ──

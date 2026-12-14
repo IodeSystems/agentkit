@@ -122,7 +122,7 @@ The rules do not depend on layer order:
   - Its secrets are checked against the box's secrets dimension.
   - An exec whose argv contains one of its own secret values (6 bytes or longer) is refused.
   - A grant that has expired since the box started is dropped: its syscall loosening is undone before the exec
-    runs.
+    runs (if its timer has not already done so at the expiry).
 - **SetLimits** keeps paranoid's tight bounds.
 - **Release** drops `.git` entries, links out of the tree or into a `.git`, and `.git` deletions before your Apply
   sees them, whatever your `ApplyOptions` say. The dropped entries are not lost silently: they come with each tree's
@@ -135,8 +135,10 @@ The rules do not depend on layer order:
   - A syscalls change goes through `UpdateSyscalls`: a loosening is `OpSyscallsLoosen`, and the new filter is
     measured.
   - Loosening limits is `OpRaiseLimits`, and loosening secrets is `OpSecretsLoosen`.
-  - The host owner's own call passes. Anyone else's call is Sideways to the Authorizer, which is where a trust
-    grant can approve it.
+  - The host owner's own call passes. Anyone else's call is Sideways to the Authorizer, asked with the update
+    (`Access.Profile`), which is where a trust grant can approve it (isolation/trustisolation, docs/trust.md). An
+    Allow may answer with other layers (`Decision.Layers`: a narrowed approval as grant layers); the host takes them
+    only when they allow nothing the update did not ask and every grant among them is honoured.
   - A tightening needs only the box.
 
 ## Safe readings
@@ -176,4 +178,6 @@ Some table cells were ambiguous for a driver. For each, the stricter reading was
 
 - The fleet's session host does not yet forward `host.profile`.
 - When a grant expires, its syscall argument rules are not undone: only its calls by name are.
-- An expired grant is dropped at the box's next exec, not at the moment it expires.
+- A grant that reached a box through `UpdateProfile` or the Spec is dropped at its `Expires` (a timer tightens the
+  box's filter then, event `box.grant-expired`); one that reached it another way (a handover's successor) at the
+  box's next exec.

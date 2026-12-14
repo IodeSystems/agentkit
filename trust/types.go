@@ -123,11 +123,15 @@ type Permit struct {
 }
 
 // Grant is an approved profile delta: Changes is what was approved
-// (narrowed, maybe), valid until Expires.
+// (narrowed, maybe), valid until Expires (whole seconds: the signed
+// not_after). Signed is the same approval signed by trust's key
+// (SignProfileGrant: box, for, changes, the window), what a host checks
+// a grant layer by (ParseProfileGrant).
 type Grant struct {
 	Request string    `json:"request"`
 	Changes []Change  `json:"changes"`
 	Expires time.Time `json:"expires"`
+	Signed  string    `json:"signed,omitempty"`
 }
 
 // LiftResult is what the target reported, already masked there.
@@ -192,7 +196,10 @@ var (
 const (
 	DomainGrant  = "trust grant v1\n"
 	DomainPermit = "trust permit v1\n"
-	DomainHost   = "trust host v1"
+	// DomainProfile is a profile grant's (profilegrant.go): an approved
+	// GrantAsk, carried by a host as a profile layer.
+	DomainProfile = "trust profile v1\n"
+	DomainHost    = "trust host v1"
 )
 
 // Verdict is a decision's answer.

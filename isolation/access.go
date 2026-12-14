@@ -103,6 +103,14 @@ type Access struct {
 	TargetProvided *Provided `json:"target_provided,omitempty"`
 	// Params are an OpHostResource's caller params (design §4b).
 	Params map[string]string `json:"params,omitempty"`
+	// Profile is the update a loosening UpdateProfile asks (OpRaiseLimits,
+	// OpSecretsLoosen, OpSyscallsLoosen from a profile update): the layers
+	// as the caller sent them, so an approver sees what it approves and
+	// may answer with less (Decision.Layers).
+	Profile *ProfileUpdate `json:"profile,omitempty"`
+	// Syscalls is the update a loosening UpdateSyscalls asks
+	// (OpSyscallsLoosen), for the same reason (Decision.Syscalls).
+	Syscalls *SyscallUpdate `json:"syscalls,omitempty"`
 }
 
 // Claim is a fleet manager's word about its caller (Access.Claimed).
@@ -188,6 +196,32 @@ type Decision struct {
 	Reason  string  `json:"reason,omitempty"`
 	// ID names a Pending decision.
 	ID string `json:"id,omitempty"`
+	// Layers, on an Allow of a call that carries Access.Profile, is the
+	// approver's answer to the WHOLE update: these layers are appended in
+	// place of the asked ones (a person who approved less than was asked,
+	// a grant layer that carries the approval). The host judges them as an
+	// update again and refuses them unless they loosen no item, and allow
+	// no system call, that the asked update did not (an approver may
+	// narrow, never widen), and unless every grant layer among them is
+	// honoured (HostPolicy.VerifyGrant). No op is asked again: the
+	// approver saw the whole update. nil: the update as asked.
+	Layers []ProfileLayer `json:"layers,omitempty"`
+	// Syscalls, on an Allow of a call that carries Access.Syscalls, is the
+	// update applied in place of the asked one, checked the same way: it
+	// allows no call the asked update did not. nil: as asked.
+	Syscalls *SyscallUpdate `json:"syscalls,omitempty"`
+	// Until, on an Allow of an UpdateSyscalls loosening, is when the
+	// approval ends: the host denies again, as the box's owner, every call
+	// the update allowed that the box's filter allowed not before it, at
+	// that time, under the box's syscall lock. Zero: for the box's life.
+	// (A profile update's approval carries its expiry in its grant
+	// layers: ProfileGrant.Expires.)
+	Until time.Time `json:"until,omitzero"`
+	// Err, on a Deny, is the implementor's typed cause: the host's
+	// refusal wraps it beside ErrDenied, so a caller can errors.As it (a
+	// "refine and resubmit" with what to refine). In process only: it
+	// does not cross a link.
+	Err error `json:"-"`
 }
 
 // Authorizer is the ONE decision hook: configuration and behaviour
@@ -252,26 +286,37 @@ func (d *Decisions) Decide(id string, dec Decision) {
 // authorize asks az (nil: the fail-closed default) and resolves a Pending
 // through ds. The error wraps ErrDenied with the reason.
 func authorize(ctx context.Context, az Authorizer, ds *Decisions, a Access) error {
+	_, err := authorizeDecision(ctx, az, ds, a)
+	return err
+}
+
+// authorizeDecision is authorize, and the Allow it decided on (its Layers,
+// Syscalls, Until), for the calls that honour an approver's answer. With
+// no Authorizer, an allowed call's Decision is the zero Allow.
+func authorizeDecision(ctx context.Context, az Authorizer, ds *Decisions, a Access) (Decision, error) {
 	if az == nil {
 		if a.Sideways {
-			return fmt.Errorf("%w: %s on %s: no authorizer is configured, and it crosses an owner boundary", ErrDenied, a.Op, a.Target)
+			return Decision{}, fmt.Errorf("%w: %s on %s: no authorizer is configured, and it crosses an owner boundary", ErrDenied, a.Op, a.Target)
 		}
-		return nil
+		return Decision{Verdict: Allow}, nil
 	}
 	dec, err := az(ctx, a)
 	if err != nil {
-		return fmt.Errorf("%w: %s: %v", ErrDenied, a.Op, err)
+		return Decision{}, fmt.Errorf("%w: %s: %v", ErrDenied, a.Op, err)
 	}
 	if dec.Verdict == Pending {
 		if ds == nil {
-			return fmt.Errorf("%w: %s: pending with no Decisions to wait on", ErrDenied, a.Op)
+			return Decision{}, fmt.Errorf("%w: %s: pending with no Decisions to wait on", ErrDenied, a.Op)
 		}
 		dec = ds.Await(ctx, dec.ID)
 	}
 	if dec.Verdict != Allow {
-		return fmt.Errorf("%w: %s on %s: %s", ErrDenied, a.Op, a.Target, dec.Reason)
+		if dec.Err != nil {
+			return Decision{}, fmt.Errorf("%w: %s on %s: %w", ErrDenied, a.Op, a.Target, dec.Err)
+		}
+		return Decision{}, fmt.Errorf("%w: %s on %s: %s", ErrDenied, a.Op, a.Target, dec.Reason)
 	}
-	return nil
+	return dec, nil
 }
 
 // peek is authorize's verdict without waiting on a Pending, for a call
@@ -310,7 +355,11 @@ type Event struct {
 	// "host.taint-cleared", "resource.usage" (and the other resource.*
 	// events, resource.go: ResourceNotice), "secret.use",
 	// "mcp.auth-needed" and "mcp.auth-done" (MCPAuth), "net.dns-deny"
-	// (DNS: a name the box's resolver refused, rate-limited per name).
+	// (DNS: a name the box's resolver refused, rate-limited per name),
+	// "box.grant-expired" (a profile grant layer's Expires: the box's
+	// filter tightened again; Denied when it could not be) and
+	// "box.syscalls-expired" (an UpdateSyscalls approval's Decision.Until:
+	// Target the calls denied again).
 	Kind   string  `json:"kind"`
 	Access *Access `json:"access,omitempty"`
 	Denied string  `json:"denied,omitempty"`

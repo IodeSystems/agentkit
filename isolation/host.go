@@ -580,7 +580,7 @@ type localBox struct {
 	seen atomic.Int64
 }
 
-func (h *LocalHost) Resolve(ctx context.Context, spec Spec) (Resolution, error) {
+func (h *LocalHost) resolveOnce(ctx context.Context, spec Spec) (Resolution, error) {
 	if err := unbuiltSpec(spec); err != nil {
 		return Resolution{}, err
 	}
@@ -696,8 +696,9 @@ func cloneForFilter(s Spec) Spec {
 	return s
 }
 
-// Acquire starts a box and returns its first handle.
-func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution, err error) {
+// acquireOnce is one Acquire (remedy.go: Acquire retries it once after
+// a remedy).
+func (h *LocalHost) acquireOnce(ctx context.Context, spec Spec) (_ Box, _ Resolution, err error) {
 	if err := unbuiltSpec(spec); err != nil {
 		return nil, Resolution{}, err
 	}
@@ -970,6 +971,13 @@ func (h *LocalHost) Acquire(ctx context.Context, spec Spec) (_ Box, _ Resolution
 		res.Profile = prof.resolved
 		st := prof.st.stamp
 		acq.Profile = &st
+		// A grant the Spec carries ends at its Expires, not only at the
+		// box's next exec (profilehost.go: grantExpired).
+		for _, l := range spec.Profile.Layers {
+			if l.Source == SourceGrant && l.Grant != nil {
+				b.armGrantExpiry(l.Grant.Expires)
+			}
+		}
 	}
 	h.event(acq)
 	// The runtime resources, in Spec order, before the box is handed out
