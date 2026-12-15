@@ -509,9 +509,9 @@ Each fails closed (refused, `ErrNotImplemented`, or no claim made).
   `DomainProposal` is a fourth (docs/trust.md "Signing", and the vault's `DomainSigner`).
 - docs/trust.md "The local agent's defaults" names `VaultData.Seed`. The field is `VaultData.SigningSeed`
   (trust/vault.go).
-- README.md lists neither isolation, securelink, trust nor boxrun, and shows `openai-claude-api-shim v0.5.0` in
-  `go list -m all`; go.mod requires v0.7.0.
-- plan/plan.md "Current state (2026-11-11)" is a month stale (it names v0.46.0) and has no v0.50/isolation entry.
+- FIXED (2026-12-15): README.md lists isolation, securelink, trust, trust/minisign, trustisolation, boxrun,
+  cmd/trust and the box agent, and its `go list -m all` shows the shim at v0.7.0 with the nested-module exception.
+- FIXED (2026-12-15): plan/plan.md "Current state" is rewritten for v0.50; the stale items moved to plan/done.md.
 - Merge commit messages that name APIs since replaced: ab5c7d4 (`GrantBytes`, `Granted`) and b336c9a
   (`Keys.ProposalSigner`, `Admit`, `ErrProposalExternal`) were superseded by 5860dfc (scoped keys, `Draft`/`ApproveSigned`). 1a040f1's
   "142 rows: 109 fixed, 20 accepted, 12 deferred, 1 to fix" is older than the ledger, which now reads 143/111/20/12/0.
