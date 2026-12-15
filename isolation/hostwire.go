@@ -108,10 +108,11 @@ type ServeHostConfig struct {
 	// owned as that caller, never as the manager. The manager decided the
 	// call already (its Authorizer); the member's own Host still sees the
 	// real caller for OpSecretUse, owner-scoped keys and its record. A
-	// host.acquire's via may carry the box's manager-resolved secret
-	// values (WithResolvedSecrets). Default false. Honoured only on an
-	// OWNER link authenticated by a securelink static key (Identity.Kind
-	// SecureKey: the member's pinned manager key, fleet.Member), so a unix
+	// host.acquire's via (and a host.move's, for its new box) may carry
+	// the box's manager-resolved secret values (WithResolvedSecrets).
+	// Default false. Honoured only on an OWNER link authenticated by a
+	// securelink static key (Identity.Kind SecureKey: the member's pinned
+	// manager key, fleet.Member), so a unix
 	// owner link (a local client that runs as the person) cannot name
 	// someone else unless ForwardedAnyLink says it may. A via on any other
 	// link is refused, not ignored. Every call on a link that may forward
@@ -536,7 +537,13 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 		}
 		return out, nil
 	case "host.move":
-		return s.move(ctx, hctx, p, who, in)
+		// The new box's manager-resolved secrets come as host.acquire's do
+		// (a fleet Manager's move: fleet/profilemove.go).
+		mctx := hctx
+		if via != nil && (len(via.Secrets) > 0 || len(via.SecretFiles) > 0) {
+			mctx = WithResolvedSecrets(hctx, via.Secrets, via.SecretFiles)
+		}
+		return s.move(ctx, mctx, p, who, in)
 	case "host.resources":
 		ih, ok := s.h.(ResourceInventoryHost)
 		if !ok {

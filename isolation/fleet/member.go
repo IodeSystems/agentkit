@@ -181,7 +181,16 @@ type MemberConfig struct {
 // it. Set it on the member's LocalHost and nowhere else: on a host any
 // other link reaches it is no gate at all. MemberConfig.Ceiling is the
 // member's own cap on top of it.
-func ManagerDecides(context.Context, isolation.Access) (isolation.Decision, error) {
+//
+// One exception: during a forwarded host.profile or host.move, the asks
+// only the member's host can word (a profile update's direction, a
+// loosening's owner op, a move's loosenings: relayedOps) are relayed to
+// the Manager, which decides them with the fleet's Authorizer as the
+// forwarded call's caller, after the member's Ceiling (profilemove.go).
+func ManagerDecides(ctx context.Context, a isolation.Access) (isolation.Decision, error) {
+	if r, ok := relayed(ctx, a); ok {
+		return r(ctx, a)
+	}
 	return isolation.Decision{Verdict: isolation.Allow, Reason: "decided by the fleet manager"}, nil
 }
 

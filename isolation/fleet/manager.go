@@ -214,6 +214,10 @@ type member struct {
 	// gpus is the cards this Manager's boxes (and placements in flight)
 	// hold on the member (gpu.go).
 	gpus map[*gpuRes]bool
+	// relays is the forwarded host.profile and host.move calls in flight
+	// to the member, by its box id: the asks it may relay
+	// (profilemove.go).
+	relays map[string][]*relayCall
 }
 
 type placed struct {
@@ -621,6 +625,12 @@ func (m *Manager) serveMember(s *securelink.Session, stream io.ReadWriteCloser, 
 				return nil, fmt.Errorf("fleet: this session is no longer the manager's: %w", isolation.ErrClosed)
 			}
 			return struct{}{}, nil
+		},
+		"member.authorize": func(ctx context.Context, raw json.RawMessage) (any, error) {
+			if !isClosed(enrolled) {
+				return nil, fmt.Errorf("fleet: member.authorize before member.hello: %w", isolation.ErrDenied)
+			}
+			return m.relayAt(ctx, mb, raw)
 		},
 		"member.upgrade-told": func(ctx context.Context, raw json.RawMessage) (any, error) {
 			if !isClosed(enrolled) {

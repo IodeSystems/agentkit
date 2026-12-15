@@ -183,13 +183,13 @@ Each is in `plan/v0.50-findings.md` as deferred. None leaves a guarantee claimed
 closed (refused, `ErrNotImplemented`, or a claim not made), and where a user is exposed meanwhile the caveat is in
 docs/isolation-security.md.
 
-### ⏸ Fleet: forward `host.profile` and `host.move`; moves between hosts
-- **what:** the fleet's sessionHost and Manager implement neither `UpdateProfile` nor `MoveWorkspace`, so both
-  answer `ErrNotImplemented` for a fleet box (design §20 "Not in it", §22 "Open"). A move between two hosts (two
-  members) is not built either (both boxes on one LocalHost), and a pushed tree inside a named mount is copied, not
+### ⏸ Fleet: moves between hosts
+- **what:** a fleet box's move is forwarded to its member and placed there (isolation/fleet/profilemove.go); a
+  move between two members (the tree carried over the network into a box on another member) is not built, and a
+  Spec.Target elsewhere is refused (`ErrNotImplemented`). A pushed tree inside a named mount is copied, not
   referenced (the plan does not know the mount's path).
-- **resume condition:** a consumer (dun, aw4) updates a profile or moves a workspace on a box it got from a fleet
-  Manager.
+- **resume condition:** a consumer (dun, aw4) needs to move a workspace onto another fleet member (a bigger
+  machine, a GPU one).
 
 ### ⏸ The typed grant denial across a link
 - **what:** `Decision.Err` (a `*trustisolation.GrantDeniedError`: Resubmit, Request) and `Resubmitting(ctx)` are

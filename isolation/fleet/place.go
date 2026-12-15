@@ -623,27 +623,11 @@ func (m *Manager) Acquire(ctx context.Context, spec isolation.Spec) (isolation.B
 	if err := checkSpec(spec); err != nil {
 		return nil, isolation.Resolution{}, err
 	}
-	who, link := isolation.IdentityFrom(ctx), isolation.LinkFrom(ctx)
-	asked := spec.Redacted()
-	if err := authorize(ctx, m.cfg.Authorizer, m.cfg.Decisions, isolation.Access{Who: who, Link: link, Op: isolation.OpAcquire,
-		Policy: spec.Policy, TargetLabels: spec.Labels, Spec: &asked}); err != nil {
-		return nil, isolation.Resolution{}, err
-	}
-	mgr, mem := isolation.SplitSecretRefs(spec.SecretRefs)
-	for _, r := range spec.SecretRefs {
-		if err := authorize(ctx, m.cfg.Authorizer, m.cfg.Decisions, isolation.Access{Who: who, Link: link, Op: isolation.OpSecretUse,
-			Target: r.Ref, Owner: who.ID, TargetLabels: spec.Labels}); err != nil {
-			return nil, isolation.Resolution{}, err
-		}
-	}
-	// The box has no id yet: its asks name one minted for this Acquire, so
-	// they never merge with another box's (trust.Resolver refuses an ask
-	// that names no box).
-	env, files, err := isolation.ResolveSecretRefs(isolation.WithBoxID(ctx, m.instance+"/acquire-"+crand.Text()[:16]), m.cfg.Secrets, mgr)
+	who := isolation.IdentityFrom(ctx)
+	spec, env, files, err := m.acquireAsk(ctx, spec, "acquire")
 	if err != nil {
 		return nil, isolation.Resolution{}, err
 	}
-	spec.SecretRefs = mem
 
 	var c *candidate
 	var waitingOn string
@@ -745,6 +729,36 @@ place:
 	res.Guarantees = c.res.Guarantees
 	res.Delivered = c.res.Delivered
 	return &fleetBox{Box: b, m: m, pb: pb}, res, nil
+}
+
+// acquireAsk is a new box's asks of the fleet's Authorizer (OpAcquire
+// with the Spec, OpSecretUse for each SecretRef) and its manager refs
+// resolved here: the Spec to send on (member refs only, as refs) and the
+// values for WithResolvedSecrets. Acquire's, and a move's new box's
+// (profilemove.go). why names the box's asks ("acquire", "move").
+func (m *Manager) acquireAsk(ctx context.Context, spec isolation.Spec, why string) (isolation.Spec, []string, map[string]string, error) {
+	who, link := isolation.IdentityFrom(ctx), isolation.LinkFrom(ctx)
+	asked := spec.Redacted()
+	if err := authorize(ctx, m.cfg.Authorizer, m.cfg.Decisions, isolation.Access{Who: who, Link: link, Op: isolation.OpAcquire,
+		Policy: spec.Policy, TargetLabels: spec.Labels, Spec: &asked}); err != nil {
+		return spec, nil, nil, err
+	}
+	mgr, mem := isolation.SplitSecretRefs(spec.SecretRefs)
+	for _, r := range spec.SecretRefs {
+		if err := authorize(ctx, m.cfg.Authorizer, m.cfg.Decisions, isolation.Access{Who: who, Link: link, Op: isolation.OpSecretUse,
+			Target: r.Ref, Owner: who.ID, TargetLabels: spec.Labels}); err != nil {
+			return spec, nil, nil, err
+		}
+	}
+	// The box has no id yet: its asks name one minted for this call, so
+	// they never merge with another box's (trust.Resolver refuses an ask
+	// that names no box).
+	env, files, err := isolation.ResolveSecretRefs(isolation.WithBoxID(ctx, m.instance+"/"+why+"-"+crand.Text()[:16]), m.cfg.Secrets, mgr)
+	if err != nil {
+		return spec, nil, nil, err
+	}
+	spec.SecretRefs = mem
+	return spec, env, files, nil
 }
 
 type acquired struct {
@@ -1323,26 +1337,33 @@ func (m *Manager) scaler() {
 // authorize is isolation's: nil fails closed (exactly the Sideways calls
 // are denied), a Pending waits on ds, anything but Allow is ErrDenied.
 func authorize(ctx context.Context, az isolation.Authorizer, ds *isolation.Decisions, a isolation.Access) error {
+	_, err := authorizeDecision(ctx, az, ds, a)
+	return err
+}
+
+// authorizeDecision is authorize, and the Allow it decided on (its
+// Layers, Syscalls, Until), for an ask a member relays (profilemove.go).
+func authorizeDecision(ctx context.Context, az isolation.Authorizer, ds *isolation.Decisions, a isolation.Access) (isolation.Decision, error) {
 	if az == nil {
 		if a.Sideways {
-			return fmt.Errorf("%w: %s on %s: no authorizer is configured, and it crosses an owner boundary", isolation.ErrDenied, a.Op, a.Target)
+			return isolation.Decision{}, fmt.Errorf("%w: %s on %s: no authorizer is configured, and it crosses an owner boundary", isolation.ErrDenied, a.Op, a.Target)
 		}
-		return nil
+		return isolation.Decision{Verdict: isolation.Allow}, nil
 	}
 	dec, err := az(ctx, a)
 	if err != nil {
-		return fmt.Errorf("%w: %s: %v", isolation.ErrDenied, a.Op, err)
+		return isolation.Decision{}, fmt.Errorf("%w: %s: %v", isolation.ErrDenied, a.Op, err)
 	}
 	if dec.Verdict == isolation.Pending {
 		if ds == nil {
-			return fmt.Errorf("%w: %s: pending with no Decisions to wait on", isolation.ErrDenied, a.Op)
+			return isolation.Decision{}, fmt.Errorf("%w: %s: pending with no Decisions to wait on", isolation.ErrDenied, a.Op)
 		}
 		dec = ds.Await(ctx, dec.ID)
 	}
 	if dec.Verdict != isolation.Allow {
-		return fmt.Errorf("%w: %s on %s: %s", isolation.ErrDenied, a.Op, a.Target, dec.Reason)
+		return isolation.Decision{}, fmt.Errorf("%w: %s on %s: %s", isolation.ErrDenied, a.Op, a.Target, dec.Reason)
 	}
-	return nil
+	return dec, nil
 }
 
 // peek is authorize's verdict without waiting on a Pending, for a listing.

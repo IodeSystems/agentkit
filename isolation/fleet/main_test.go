@@ -457,6 +457,24 @@ func (h testHost) Acquire(ctx context.Context, spec isolation.Spec) (isolation.B
 	return b, res, err
 }
 
+// MoveWorkspace is the faked kind's move: the new box is a KindHost one,
+// as Acquire's, and the old box's release report is the fake's.
+func (h testHost) MoveWorkspace(ctx context.Context, from isolation.WorkspaceRef, spec isolation.Spec, opts isolation.MoveOptions) (isolation.Box, isolation.MoveReport, error) {
+	if h.o.fake != "" && spec.Kind == h.o.fake {
+		spec.Kind, spec.Policy = isolation.KindHost, nil
+		spec.Env = testEnv
+	}
+	b, rep, err := h.LocalHost.MoveWorkspace(ctx, from, spec, opts)
+	if b != nil && h.o.wrap != nil {
+		b = h.o.wrap(b)
+	}
+	if rep.Released != nil {
+		r := h.o.report(*rep.Released)
+		rep.Released = &r
+	}
+	return b, rep, err
+}
+
 func (h testHost) Release(ctx context.Context, id string, opts isolation.ReleaseOptions) (isolation.CleanupReport, error) {
 	rep, err := h.LocalHost.Release(ctx, id, opts)
 	if rep.Box != "" {
