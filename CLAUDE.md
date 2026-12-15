@@ -68,6 +68,9 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  SignProduct in Decide (whole key), or Authority.Signed (an embedder's
                  ceremony's .minisig, verified by stdlib Ed25519 over the ask's prehash;
                  SignProduct answers ErrSignExternal; wire `sign.signed`, owner only).
+                 Key rotation (keylist.go, rotation.go): a signed versioned KeyList (DomainKeys, scope kind
+                 `keys` that * never covers) a verifier's KeyRing accepts by Pins.Accept, delivered with run
+                 claims, behind a two-phase guard (ErrRotation) fed by the hosts' PinReports.
                  SCOPED keys (scope.go, docs/trust.md "Keys and their scopes"):
                  Keys.Signing() is []SigningKey{Signer, Scope}; trust signs with the
                  narrowest server-held key covering the ask, else an ExternalSigner via

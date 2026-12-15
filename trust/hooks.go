@@ -76,6 +76,20 @@ type Hooks struct {
 	// nil, every sign ask is refused (ErrForbidden), never half-served.
 	// The nested module trust/minisign implements it.
 	Signers ProductSigners
+	// Rotation keeps the published key list, each host's reported pins
+	// and the signing keys trust last started with (rotation.go). nil:
+	// NewMemRotation, lost at a restart, and with it the guard's memory of
+	// the hosts: an embedder that rotates keys keeps it durable.
+	Rotation RotationStore
+	// RotationWindow is how recently a host must have claimed for the
+	// rotation guard to wait for it (0: DefaultRotationWindow, 30 days;
+	// negative: refused).
+	RotationWindow time.Duration
+	// RotationOverride, non-empty, is break-glass at start: the reason
+	// NewAuthority starts with signing keys the guard refuses (hosts that
+	// claimed recently do not pin what the change needs). Audited
+	// (rotation.override, naming the hosts). Unset it once started.
+	RotationOverride string
 }
 
 // The waiting limits (WaitingLimiter, OverallWaitingLimiter,

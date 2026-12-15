@@ -35,7 +35,10 @@ func KeyID(pub ed25519.PublicKey) string {
 
 // DomainSigner wraps s so that it signs only messages that begin with one
 // of domains (default: DomainGrant, DomainPermit, DomainProfile and
-// DomainProposal).
+// DomainProposal). DomainKeys is never a default: a key list replaces
+// every host's pins, so a key signs one only when it is wrapped naming
+// DomainKeys outright (an external device key, as a rule), and a key
+// wrapped by default refuses a key list's bytes.
 func DomainSigner(s crypto.Signer, domains ...string) crypto.Signer {
 	if len(domains) == 0 {
 		domains = []string{DomainGrant, DomainPermit, DomainProfile, DomainProposal}

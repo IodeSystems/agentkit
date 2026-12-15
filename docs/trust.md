@@ -343,7 +343,13 @@ A RULE names a `kind` and, optionally, limits for that kind:
 | `permit` | `aud` (normalised, exact), `methods` (exact), `paths`, `max_ttl` | aud and method are listed; the permit's path is within one entry (an entry ending in `/` is a prefix, else exact; a prefix permit is within only a prefix entry it starts with) | aud listed, method listed, the permit's path overlaps an entry (either is within the other) |
 | `profile` | `dimensions` (dimension patterns), `max_ttl` | EVERY change's dimension matches one | ANY change's dimension matches |
 | `proposal` | `requesters` (Requester.ID globs), `names` (globs) | the requester and the action's name each match one | requester matches, name matches |
-| `*` | none | every object of every kind above | every object |
+| `keys` | none | every key list ("Rotating keys") | every key list |
+| `*` | none | every object of run, permit, profile, proposal: NEVER a key list | every object, key lists too |
+
+`keys` is the one kind `*` does not cover: an allow rule must name it
+(`{"kind":"keys"}`), so no "everything" pin written before key lists, and no
+default scope, gains the power to replace a host's pins. A deny `*` still
+denies it (deny wins). It belongs on an external device key.
 
 - **Absent is any; an empty list is none.** `"secrets": []` in an allow rule
   covers only runs with no secrets. In a deny rule an empty list is refused
@@ -472,9 +478,13 @@ kind, replacing `GrantBytes`/`Granted` and `Admit`:
 
 - `trust.keys` answers `KeysInfo{X25519, Keys: []KeyInfo{ID, Pub, Scope,
   External}}`: every signing key and the scope trust gives it.
-- A client pins `TrustKeys{X25519, Keys Pins}`. `Dial` refuses when a pinned
-  key is not among trust's (an early, clear failure: the enforcement is the
-  verifier's own check of each object). `ClaimProposal` verifies by
+- A client pins `TrustKeys{X25519, Keys Pins}`, or `TrustKeys{X25519, Ring
+  *KeyRing}` (its bootstrap pins and the newest key list it accepted:
+  "Rotating keys"). `Dial` refuses when trust holds NONE of the pinned keys
+  (an early, clear failure: the enforcement is the verifier's own check of
+  each object). It used to refuse when any one was missing; mid-rotation a
+  host still pins a key trust has retired, and refusing that link would
+  keep it from the claim that delivers the list without it. `ClaimProposal` verifies by
   `TrustKeys.Keys` (`ErrNoProposalPin` when empty); in process, by
   `Authority.Pins`.
 - The pin file format, shared by exec.json and `trust pubkey`:
@@ -537,7 +547,7 @@ external:
 | trust.key | server | `{"allow":[{"kind":"run"}],"deny":[{"kind":"run","run_as":["root"]}]}` |
 | permit.key | server | `{"allow":[{"kind":"permit"},{"kind":"profile"}],"deny":[{"kind":"profile","dimensions":["*.*.secrets.*","*.*.syscalls.*","mode"]}]}` |
 | proposal.key | server | `{"allow":[{"kind":"proposal","names":["environments.*"]}]}` |
-| FROST group key | external (device) | `{"allow":[{"kind":"*"}]}` |
+| FROST group key | external (device) | `{"allow":[{"kind":"*"},{"kind":"keys"}]}` |
 
 Then a root run, a secrets or syscalls loosening, or an action outside the
 server's proposal names is covered only by the device key, so it reaches
@@ -558,6 +568,157 @@ keys it should honour, each with its own scope.
 - **Clients:** `TrustKeys{X25519, Keys}` in place of `Ed25519`/`Grant`/
   `Proposal`; trustisolation's `Options.Pins` in place of `TrustKey`.
 
+### Rotating keys
+
+Before key lists, a rotation was a hand edit of every host's exec.json
+`keys` and every consumer's `TrustKeys.Keys`. Now the pins are one signed,
+versioned object, and a host picks up a new one at its next claim.
+
+**The list** (`trust/keylist.go`), canonical JSON, fields in this order:
+
+```json
+{"v":1,"kind":"keys","version":3,
+ "keys":[{"pub":"<base64>","scope":{...},"not_after":"2027-01-31T00:00:00Z"}, ...],
+ "issued_at":"2026-12-15T21:00:00Z","key":"ed25519:<16 hex>"}
+```
+
+signed under `DomainKeys` (`"trust keys v1\n"`; no domain is a prefix of
+another) by the key `key` names. `ParseKeyList` is strict: no unknown field,
+the keys sorted by key id, each scope canonical, times RFC 3339 UTC in whole
+seconds, `version` 1..2^53-1, 1..64 keys, no key id twice, and at least one
+key whose scope may sign `keys` (a list with none could never be replaced:
+the next rotation would be a hand edit again); the bytes must be its
+canonical encoding exactly. `not_after` is optional per key (a hand-placed
+pin in exec.json may carry it too).
+
+**A verifier accepts a list** (`Pins.Accept(canon, sig, after, now)`, held by
+a `KeyRing`) only when:
+
+- the signer is a key of its CURRENT effective pins whose pin lets it sign
+  `keys` (`ErrNotPinned`, `ErrOutOfScope`): never a scope the list states;
+- the bytes parse strictly (above);
+- its version is above the one held (`ErrRollback`: an old list replayed to
+  bring back a retired key; a DIFFERENT list under the version held is
+  refused the same way, the list held sent again is no change).
+
+Its effective pins are then the list's keys, REPLACING the hand-placed
+bootstrap pins (exec.json `keys`, or the legacy `trust_pub`), less every key
+past its `not_after`, dropped at use time (`Pins.At(now)`): an expired key
+verifies nothing and signs no next list. The bootstrap is where the first
+list's signer comes from, and nothing after. A ring's stored list is read
+back strictly but its signature is NOT re-checked (the key that signed it may
+be one only an earlier list held); the stored copy is as trusted as the
+bootstrap pins beside it (root's, on a target).
+
+**Delivery.** trust serves the newest list on the wire (`trust.keylist`,
+any enrolled host, with its pin report) and hands it out with every run
+claim (`RunClaim.KeyList`). `trust exec` accepts it, if newer, BEFORE it
+verifies the claim's grant, so a grant signed by a key the list adds runs in
+the same claim; it stores the list first (`key_list`, default
+`/etc/trust/keylist.json` beside the host key: a temporary file in the same
+directory, fsynced, renamed, the directory fsynced; only in a directory that
+is root's and not writable by others all the way up, the used record's
+checks), and a list it cannot keep is not honoured (it says so on stderr and
+checks the grant by the pins it had). A list file that fails those checks is
+an error, never "no list". A `Client` with `TrustKeys.Ring` reports the
+ring's pins with every run claim and report and `trust.keylist` call;
+`Client.RefreshKeys` fetches and accepts. trustisolation takes
+`Options.Keys` (a ring) in place of `Options.Pins` and checks every grant by
+`Keys.Pins(Now())`.
+
+**Publishing** (`trust/rotation.go`), the owner's:
+
+- `Authority.KeyListDraft(ctx, keys Pins) (Draft, error)`: `Draft{Kind:
+  "keys", Key, Domain: DomainKeys, Canon}`, the next version (one above the
+  published list, 1 with none), issued now, naming a key of trust's that may
+  sign `keys` and, once a list is published, whose pin in that list may too
+  (what the hosts on it check). None: `ErrNoKey`. The ceremony signs
+  `Domain‖Canon`.
+- `Authority.SignKeyList(ctx, canon)`: a server-held keys key signs it
+  (`ErrExternal` for an external one).
+- `Authority.PublishKeyList(ctx, canon, sig, Override) (KeyList, error)`:
+  checked as a host on the current list would (`Pins.Accept` by that list's
+  keys, or with no list by trust's own `Pins`), then by the rotation guard
+  (below), then stored by one compare-and-swap (`RotationStore.PutKeyList`;
+  `ErrRollback` when the version is not above the stored one). Audited
+  `keylist.published` (`Event.Kind` `keys`).
+- Wire, owner only: `trust.keylist.draft {keys}` → Draft,
+  `trust.keylist.publish {list, signature?, override?}` → `{version}` (no
+  signature: trust signs with the server-held key the draft names),
+  `trust.keylist.status` → `KeyStatus`. Errors `rollback`, `rotation` (409).
+- `Hooks.Rotation RotationStore` keeps the list, each host's reported pins
+  and the signing keys trust last started with (nil: `NewMemRotation`, lost
+  at a restart, and with it the guard's memory: an embedder that rotates
+  keeps it where it keeps requests).
+
+**The two-phase guard.** iodesystems/trust's lockout (2026-12-14): trust
+started a new external root key and, at the same restart, denied root to the
+old key; hz pinned only the old key, so the first grant the new key signed
+(the re-pin itself) was "not pinned", and no root run reached hz until
+break-glass. One phase is a lockout. So every claim reports the host's
+effective pins (`PinReport{Version, Hash, Keys: [{ID, Kinds}]}`: the list
+version it holds, 0 for its bootstrap; `PinsHash` of its effective pins;
+each key and the kinds its pin there may sign), on `run.claim`, again on
+`run.report` (after a list the claim delivered), and on `trust.keylist`.
+trust records it per host name (`Authority.ReportPins`; an embedder serving
+its own claim calls it), and every claim records the host's claim time. A
+host is RECENT when it claimed or reported within `Hooks.RotationWindow`
+(default 30 days). The Authority refuses (`ErrRotation`, naming each host
+not ready and what it lacks):
+
+- **`PublishKeyList` of a list that drops a key of the current list, or
+  changes its scope or `not_after`**, while a recent host that pins some key
+  for a kind the changed key could sign does not already pin, for that
+  kind, every OTHER key of the new list that may sign it. A key the new
+  list ADDS is on no host yet, so add-and-drop in one list is refused: the
+  addition goes alone first. A list that only adds keys always goes
+  through. And every recent host that takes lists at all (pins some key for
+  `keys`) must pin the new list's signer for `keys`, or the list could never
+  reach it.
+- **`NewAuthority` with signing keys that differ from the last start's**
+  (`RotationStore.Signing`): a key trust now holds that it did not ("switch
+  signing to a new key") must be pinned by every recent host that pins some
+  key for a kind the new key may sign; a key removed or whose scope changed
+  needs every recent host that pinned some key for one of its kinds to pin
+  every other current key that may sign that kind. A refused start records
+  nothing.
+- A recent host that claimed with NO report (an exec from before key lists,
+  a vouched claim of the cut-over) has pins trust cannot see: it blocks
+  every narrowing, none of the additions.
+
+Break-glass is an override, audited `rotation.override` (the reason, who,
+and the hosts left behind): `Override{Reason, By}` on `PublishKeyList`
+(`trust keys publish --override REASON`), and `Hooks.RotationOverride` (a
+reason) at start; unset it once started.
+
+**The procedure.**
+
+1. Give trust the new key (if trust signs with it: a restart that only ADDS
+   the key to `Keys.Signing` needs hosts that pin it, so publish first and
+   restart after, or add it with a scope no host's kinds need yet).
+2. (a) Publish a list that ADDS the new key, signed by a key the hosts'
+   current pins let sign `keys` (`trust keys draft --keys new.json`, the
+   device signs the draft's `message`, `trust keys publish --draft D --sig S`).
+   If the new key is to sign later lists, give it `keys` in this list.
+3. (b) Wait until `trust keys status` shows every recent host on that
+   version (their next claim; a host that claims rarely can be nudged with a
+   no-op run, or waited out by the window).
+4. (c) Then narrow or drop the old key: a list without it (signed by a key
+   the hosts now pin for `keys`), and/or a restart of trust with it narrowed
+   or gone, or with signing switched to the new key. The guard refuses (c)
+   while (b) is not done.
+
+**FROST reshare.** A FROST device key re-shares its secret among new shares
+with the public key UNCHANGED: no pin changes anywhere, so no list is
+needed and no host notices. Rotate by key list only when the public key
+changes (a new device group, a leaked server key, a scope change).
+
+**On a host:** `trust keys show [--config exec.json] [--json]` prints the
+effective pins (key id, key, scope, `until` for an expiring key), their hash,
+and the accepted version (or which bootstrap pins are in force); expired
+keys are listed as not honoured. `trust pubkey --kind keys` prints trust's
+keys that may sign lists.
+
 ### The threat model, per scope
 
 Whoever holds a key can sign exactly what the verifiers' pins allow for that
@@ -569,7 +730,15 @@ bounded by every pin of it, not by the server it was stolen from). So:
 - an external key's scope is what only the ceremony (the person's device)
   can sign; a pin that gives a server-held key the same power undoes it;
 - the domains still separate the kinds at the signature, so a key pinned
-  for runs only cannot have a permit read as a grant, nor the reverse.
+  for runs only cannot have a permit read as a grant, nor the reverse;
+- a key pinned for `keys` is every host's whole trust: whoever holds it can
+  publish a list pinning a key of their own with any scope, and every host
+  that claims takes it. It belongs on the external device, never a
+  server-held key; a host whose pins give `keys` to a server-held key has
+  made the server's holder its root. Rollback is the host's own memory (the
+  version), so a stolen OLD list cannot restore a retired key; a list
+  signed by a retired keys key is refused once that key has left the pins
+  (or passed its `not_after`). Expiry is checked by the host's clock.
 
 ## Signing
 
@@ -577,8 +746,10 @@ The keys, their scopes and who checks them are "Keys and their scopes"
 above. What every signature has in common:
 
 - Each kind is signed under its own domain (`"trust grant v1\n"`,
-  `"trust permit v1\n"`, `"trust profile v1\n"`, `"trust proposal v1\n"`),
-  whatever the key's scope. Wrap a key in `DomainSigner(k, domains...)` for
+  `"trust permit v1\n"`, `"trust profile v1\n"`, `"trust proposal v1\n"`,
+  and a key list's `"trust keys v1\n"`), whatever the key's scope.
+  `DomainSigner`'s default is the first four: a key signs key lists only
+  when it is wrapped naming `DomainKeys` outright. Wrap a key in `DomainSigner(k, domains...)` for
   the kinds its scope names (the vault does: `DomainSigner(run key,
   DomainGrant)`, `DomainSigner(signing key, DomainPermit, DomainProfile,
   DomainProposal)`): a key so wrapped refuses any other message.
@@ -672,7 +843,8 @@ server's own keys may not sign (a root run, say). agentkit's side
 What iodesystems/trust implements: `Keys.Signing()` = its server keys,
 scoped (trust.key, permit.key, proposal.key: "iodesystems/trust's keys,
 mapped" above), and the FROST group key as `ExternalSigner(group key)`
-with scope `{"allow":[{"kind":"*"}]}`; on the approval page, when
+with scope `{"allow":[{"kind":"*"},{"kind":"keys"}]}` (`keys` so it can sign
+key lists: "Rotating keys"); on the approval page, when
 `Decide` answers `ErrExternal`, `Draft(ctx, id, decision)` (base64 to the
 device, which should parse and show the object, not only sign it), two
 FROST rounds over `Domain ‖ canon` (Ed25519 pure, no prehash), then
@@ -865,6 +1037,10 @@ line:
   `trust_link` and `keys`, the signing keys this target honours with their
   scopes), as the host's own key (`host_key`, made by
   `trust exec --init` with O_EXCL);
+- the pins are exec.json's REPLACED by the newest key list it accepted
+  (`key_list`, default `/etc/trust/keylist.json`): a claim's newer list is
+  accepted and stored BEFORE the grant is checked, and the claim and report
+  carry the host's pin report ("Rotating keys");
 - the grant's signature, ID, script sha256, host, time window and run_as
   are checked; the claim's secret NAMES must be the grant's exactly (a
   server cannot add `LD_PRELOAD`);
@@ -1048,6 +1224,28 @@ ledger of every review finding is `plan/v0.50-findings.md`.
   by its id (once: the used record), and sees its masked output. The grant
   binds the host, user, script and window, not which local user starts it.
   Name one user (the deploy account) in the line, not a group.
+- **The rotation guard trusts what hosts report, and knows only them.** A
+  host's `PinReport` is its own word (a guard against the operator's
+  mistake: a host that lies about its pins locks out itself), and a
+  verifier that never claims or calls `trust.keylist` (a permit service, a
+  trustisolation host that only reads grants) is invisible to it: such a
+  consumer must take lists itself (`Client.RefreshKeys`) and be rotated with
+  care. With the default in-memory `RotationStore` a restart forgets every
+  report and the last start's keys, so the first start after it checks
+  nothing. trustisolation does not refresh its ring by itself (the host
+  calls `RefreshKeys`, at start and on `ErrNotPinned`).
+- **Lists are global.** One list for every host: a host's own narrowing of
+  a pin (exec.json's "narrow each scope to what this host should run") is
+  replaced by the list's scope; express per-host limits in the list's
+  scopes (`hosts` in a run rule).
+- **The local agent cannot sign key lists.** Its vault keys never have
+  `keys` (by design), and it has no way to hold an external key yet; key
+  lists are for an embedder with a device key (iodesystems/trust).
+- **Only the newest list is served.** A host several versions behind
+  accepts it only if its current pins still let the newest list's signer
+  sign `keys`; the publish guard checks that for every recent host, but a
+  host idle past the window can come back to a chain it cannot follow, and
+  needs a hand re-pin.
 - **A grant denial's type stays in the process.** `*trustisolation.GrantDeniedError`
   (`Resubmit`, `Request`) and `Resubmitting(ctx)` are in-process: a
   `RemoteHost` caller of `UpdateProfile` or `UpdateSyscalls` gets the
@@ -1272,7 +1470,12 @@ trust unlock | lock
 trust totp enroll               an otpauth:// URI, then a code to confirm
 trust secret set|get|list|rm NAME
 trust pending | decide ID approve|deny|resubmit [--reason] [--fresh] [--narrow D=V]
-trust identity | pubkey [--kind K]  trust's keys and scopes; the pin file for targets (default: run)
+trust identity | pubkey [--kind K]  trust's keys and scopes; the pin file for targets (default: run; keys: the list signers)
+trust keys draft --keys F [-o D]   the owner: the next key list, for the keys key to sign (its "message")
+trust keys publish --draft D [--sig S] [--override REASON] [--by WHO]
+                                the owner: publish it (no --sig: trust's server-held key signs)
+trust keys status [--json]      the owner: the list served, each host's reported version (* recent)
+trust keys show [--config F] [--json]  on a host: the effective pins, the accepted version
 trust enroll --name H           ask to enroll this client's key as host H
 trust request run ... [--wait [--keep]] | status ID | wait ID [--approved]
 trust withdraw ID               take back your own request (pending, or approved and unclaimed)

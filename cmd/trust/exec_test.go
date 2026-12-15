@@ -71,16 +71,28 @@ func (s secretMap) Get(_ context.Context, ref string, _ trust.Requester, _ strin
 	return map[string]string{ref: v}, time.Time{}, nil
 }
 
-// authClaimer is trust's side, in-process, as host h.
+// authClaimer is trust's side, in-process, as host h; with ring, each
+// claim and report carries its pin report, as a Client's does.
 type authClaimer struct {
-	a *trust.Authority
-	h trust.HostRecord
+	a    *trust.Authority
+	h    trust.HostRecord
+	ring *trust.KeyRing
+}
+
+func (c authClaimer) report(ctx context.Context) {
+	if c.ring != nil {
+		if err := c.a.ReportPins(ctx, c.h, c.ring.Report(time.Now())); err != nil {
+			panic(err)
+		}
+	}
 }
 
 func (c authClaimer) ClaimRun(ctx context.Context, id string) (trust.RunClaim, error) {
+	c.report(ctx)
 	return c.a.ClaimRun(ctx, c.h, id)
 }
 func (c authClaimer) ReportRun(ctx context.Context, id, token string, res trust.LiftResult) error {
+	c.report(ctx)
 	return c.a.ReportRun(ctx, c.h, id, token, res)
 }
 
@@ -140,8 +152,8 @@ func (tg *target) useLegacy(t *testing.T) {
 
 func (tg *target) deps() execDeps {
 	return execDeps{
-		dial: func(context.Context, ExecConfig, securelink.Identity, trust.TrustKeys) (claimer, error) {
-			return tamper{authClaimer{tg.a, tg.h}, tg.claim}, nil
+		dial: func(_ context.Context, _ ExecConfig, _ securelink.Identity, pin trust.TrustKeys) (claimer, error) {
+			return tamper{authClaimer{tg.a, tg.h, pin.Ring}, tg.claim}, nil
 		},
 		lookup: user.Lookup,
 		now:    time.Now,

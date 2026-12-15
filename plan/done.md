@@ -8,6 +8,38 @@
 > kept as written. Slice-level "Not done (icebox)" / "Known limits" notes stay inside
 > their entries below.
 
+### ✅ Key rotation by a signed key list, in two phases (2026-12-15)
+- Carl scheduled it for 2026-12-15, after v0.50 (not on the release branch). docs/trust.md "Rotating keys".
+- `trust/keylist.go`: `KeyList` (`{v,kind "keys",version,keys,issued_at,key}`, canonical, strict `ParseKeyList`) signed under `DomainKeys` ("trust keys v1\n"); scope kind `keys` (never covered by `*`; not in any default scope or DomainSigner default); `Pin.NotAfter` + `Pins.At(now)`; `Pins.Accept(canon, sig, after, now)` (signer pinned for keys, strict, version > held: `ErrRollback`); `KeyRing` (bootstrap + accepted list, persist-before-take); `PinReport`/`PinsHash`.
+- `trust/rotation.go`: `RotationStore` (`Hooks.Rotation`, `NewMemRotation`), `Authority.KeyListDraft`/`SignKeyList`/`PublishKeyList(ctx, canon, sig, Override)`/`KeyStatus`/`ReportPins`; `RunClaim.KeyList`; wire `trust.keylist`, `trust.keylist.draft|publish|status` (owner); run.claim/run.report carry `pins`. The guard (`ErrRotation`): a list that narrows/drops a key, and a start whose signing keys changed (`Hooks.RotationOverride`, `Hooks.RotationWindow`), wait for every recent host to pin the replacement; overrides audited `rotation.override`.
+- exec: bootstrap pins REPLACED by the accepted list (`key_list`, /etc/trust/keylist.json, atomic, root dir checks); the claim's list is taken BEFORE the grant is checked. `Dial` refuses only a trust holding none of the pins. trustisolation `Options.Keys`. CLI `trust keys draft|publish|status|show`, `trust pubkey --kind keys`.
+- Tests mutation-checked: trust/keylist_test.go, trust/rotation_test.go, cmd/trust/keylist_test.go (the hz lockout reproduced and prevented), isolation/trustisolation/keyring_test.go.
+- The icebox entry, as it was:
+
+> ## Key rotation by a signed key list
+>
+> Hosts pin a VERSIONED key list (keys, scopes, optional per-key expiry). A host
+> accepts a new list only if a key it already pins signed it, and only a key whose
+> scope has a new `keys` permission (the device key; never the server's). The
+> version is monotonic, so an older list can't be replayed to bring back a retired
+> key. Hosts pick the list up at their next claim. Rotation: sign a list that adds
+> the new key, switch trust to it, sign a list that drops the old one. A FROST
+> device key re-shares with its public key unchanged, so no host changes. The first
+> list is still placed by hand. Today rotation is a hand edit of every host's
+> exec.json `keys` (and every consumer's TrustKeys).
+>
+> **Two phases, never one (iodesystems/trust's lockout, 2026-12-14).** trust
+> started a new external root key and, at the same restart, denied root to the old
+> key; hz still pinned only the old key, so the first device-signed grant (the
+> re-pin itself) was "not pinned" and no root run could reach hz without
+> break-glass. So: (a) hosts pin old + new first, while the old key can still
+> grant (the re-pin is the old key's last signature); (b) only then narrow or drop
+> the old key. Tooling: claims report the host's pins hash, and the Authority
+> refuses (or warns at start) to narrow a key whose replacement no host has yet
+> claimed under; the signed key list above is phase (a) by construction.
+>
+> **Resume:** scheduled by Carl for Tuesday night, 2026-12-15, after v0.50.
+
 ### ✅ `ShaperPolicy.FoldKeepPct` — a fold keeps the newest entries up to a band (2026-11-18)
 - dun-bf: a real fold took 281k → 8.75k (folds everything older than the fixed PreserveLast* tail). Carl approved dun's proposal with review changes. `foldKeep` keeps the largest newest suffix whose prompt (prefix + SummaryCap(SummaryMaxTokens) + pinned + suffix, no LOD) fits FoldKeepPct% of target; pristine tail is the minimum; widened by `keepCallsWithResults`; falls back when the widened suffix overshoots or nothing new would fold. 0 = today's fold exactly.
 - `CompactionInfo.KeptCount`, `KeptTokens`, `TokensAfterFull` added; `TokensAfter` unchanged (still what the next build sends). dun sets 55; dun's simulation 295k → 148k (53%).

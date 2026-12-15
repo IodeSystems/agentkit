@@ -188,6 +188,14 @@ var (
 	ErrNotYet  = errors.New("trust: not claimable yet")        // 425
 	ErrClaimed = errors.New("trust: claimed already")          // 409
 	ErrGone    = errors.New("trust: finished, denied or gone") // 410
+	// ErrRollback is a key list whose version is not above the one held
+	// (an old list replayed to bring back a retired key), or a second,
+	// different list under the version held (keylist.go).
+	ErrRollback = errors.New("trust: a key list no newer than the one held") // 409
+	// ErrRotation is the two-phase guard's refusal (rotation.go): a step
+	// that would leave a host that claimed recently unable to verify what
+	// trust signs next. Its text names the hosts.
+	ErrRotation = errors.New("trust: a key rotation step hosts are not ready for") // 409
 )
 
 // Domain constants: what each signature is over begins with one, so a
@@ -204,7 +212,11 @@ const (
 	// DomainProposal is an admission's (proposal.go): an approved
 	// ProposalAsk's exact action, signed by the key its canon names (keys.go).
 	DomainProposal = "trust proposal v1\n"
-	DomainHost     = "trust host v1"
+	// DomainKeys is a key list's (keylist.go): the verifiers' pins, signed
+	// by a key their current pins let sign keys. No domain is a prefix of
+	// another (TestNoDomainIsAPrefixOfAnother).
+	DomainKeys = "trust keys v1\n"
+	DomainHost = "trust host v1"
 )
 
 // Verdict is a decision's answer.
@@ -239,6 +251,10 @@ const (
 	// admission of the action and its args (the key its canon names); the
 	// requester claims it once, runs it, and reports the result.
 	KindProposal Kind = "proposal"
+	// KindKeys is a key list (keylist.go). It is never a request: it is the
+	// Draft of one (Authority.KeyListDraft) and the Kind of the Audit's
+	// rotation events (keylist.published, rotation.override).
+	KindKeys Kind = "keys"
 )
 
 // State is where a request is. The run states and their names are trust's

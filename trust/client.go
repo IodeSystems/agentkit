@@ -27,11 +27,18 @@ import (
 // it honours with the scope it honours each for (Keys: exec.json's keys,
 // a proposal consumer's pin). Every object the client verifies (a permit
 // trust sends, an admission, a run grant in exec) must be signed by one
-// of Keys and within that key's scope here. Dial refuses a trust that no
-// longer holds a pinned key.
+// of Keys and within that key's scope here. Dial refuses a trust that
+// holds none of the pinned keys.
 type TrustKeys struct {
 	X25519 [32]byte
 	Keys   Pins
+	// Ring, when set, is the client's key state (keylist.go) and REPLACES
+	// Keys: the effective pins are Ring.Pins(now) at each use, the run
+	// claim and its report carry Ring.Report (the rotation guard's input),
+	// and RefreshKeys accepts trust's newest list into it. A RunClaim's
+	// KeyList is the caller's to accept (trust exec does, before it
+	// verifies the grant).
+	Ring *KeyRing
 }
 
 // DialOptions configures Dial.
@@ -75,6 +82,9 @@ func Dial(ctx context.Context, rawURL string, me securelink.Identity, pin TrustK
 	}
 	if pin.X25519 == ([32]byte{}) {
 		return nil, errors.New("trust: Dial needs trust's pinned X25519 key")
+	}
+	if pin.Ring != nil && len(pin.Keys) > 0 {
+		return nil, errors.New("trust: Dial: TrustKeys has both Keys and Ring: the ring's bootstrap pins are its Keys")
 	}
 	c := &Client{url: rawURL, me: me, pin: pin, opts: opts}
 	if _, err := c.connect(ctx); err != nil {
@@ -155,19 +165,24 @@ func (c *Client) connect(ctx context.Context) (*clientLink, error) {
 		return nil, fmt.Errorf("trust: the handshake with %s failed (not the pinned trust key, or this key is not enrolled): %w", c.url, err)
 	}
 	l := newClientLink(t)
-	if len(c.pin.Keys) > 0 {
+	if pins := c.pins(); len(pins) > 0 {
 		var k KeysInfo
 		if err := l.call(cctx, mTrustKeys, struct{}{}, &k); err != nil {
 			l.close()
 			return nil, err
 		}
 		// An early, clear failure only: what enforces a pin is the
-		// verifier's own check of each object (scope.go).
-		for _, p := range c.pin.Keys {
-			if !slices.ContainsFunc(k.Keys, func(i KeyInfo) bool { return ed25519.PublicKey(i.Pub).Equal(p.Pub) }) {
-				l.close()
-				return nil, fmt.Errorf("%w: trust no longer holds pinned key %s (re-pin with `trust pubkey`)", ErrForbidden, KeyID(p.Pub))
-			}
+		// verifier's own check of each object (scope.go). It refuses a
+		// trust that holds NONE of the pinned keys (a re-keyed or a
+		// different trust), not one that dropped some: mid-rotation a host
+		// still pins a key trust has retired, and refusing that link would
+		// keep it from the claim that delivers the list without it.
+		held := slices.ContainsFunc(pins, func(p Pin) bool {
+			return slices.ContainsFunc(k.Keys, func(i KeyInfo) bool { return ed25519.PublicKey(i.Pub).Equal(p.Pub) })
+		})
+		if !held {
+			l.close()
+			return nil, fmt.Errorf("%w: trust holds none of the pinned keys (%s; re-pin with `trust pubkey`)", ErrForbidden, keyIDs(pins))
 		}
 	}
 	c.link = l
@@ -321,15 +336,79 @@ func (c *Client) Wait(ctx context.Context, id string, from State, within time.Du
 	return v, c.Call(ctx, mRequestWait, idParams{ID: id, From: from, WithinMS: within.Milliseconds()}, &v)
 }
 
-// ClaimRun is trust exec's claim of an approved run.
-func (c *Client) ClaimRun(ctx context.Context, id string) (RunClaim, error) {
-	var r RunClaim
-	return r, c.Call(ctx, mRunClaim, idParams{ID: id}, &r)
+// pins is the client's effective pins now: Ring's, else Keys.
+func (c *Client) pins() Pins {
+	if c.pin.Ring != nil {
+		return c.pin.Ring.Pins(time.Now())
+	}
+	return c.pin.Keys
 }
 
-// ReportRun is trust exec's result.
+// report is the pin report a claim carries: Ring's (nil without one).
+func (c *Client) report() *PinReport {
+	if c.pin.Ring == nil {
+		return nil
+	}
+	r := c.pin.Ring.Report(time.Now())
+	return &r
+}
+
+// ClaimRun is trust exec's claim of an approved run, carrying the ring's
+// pin report. The claim's KeyList is the caller's to accept.
+func (c *Client) ClaimRun(ctx context.Context, id string) (RunClaim, error) {
+	var r RunClaim
+	return r, c.Call(ctx, mRunClaim, idParams{ID: id, Pins: c.report()}, &r)
+}
+
+// ReportRun is trust exec's result, carrying the ring's pin report as it
+// is after the claim (a list accepted in it).
 func (c *Client) ReportRun(ctx context.Context, id, token string, res LiftResult) error {
-	return c.Call(ctx, mRunReport, reportParams{ID: id, Token: token, Result: res}, nil)
+	return c.Call(ctx, mRunReport, reportParams{ID: id, Token: token, Result: res, Pins: c.report()}, nil)
+}
+
+// KeyList is trust's newest key list (false: none published), reporting
+// the ring's pins.
+func (c *Client) KeyList(ctx context.Context) (SignedKeyList, bool, error) {
+	var r keyListResult
+	if err := c.Call(ctx, mKeyList, keyListParams{Pins: c.report()}, &r); err != nil || r.List == nil {
+		return SignedKeyList{}, false, err
+	}
+	return *r.List, true, nil
+}
+
+// RefreshKeys fetches trust's newest list and accepts it into the ring
+// (KeyRing.Accept: true when it was newer). A consumer that verifies
+// between claims (trustisolation, a permit service) calls it at start and
+// on an ErrNotPinned.
+func (c *Client) RefreshKeys(ctx context.Context) (bool, error) {
+	if c.pin.Ring == nil {
+		return false, errors.New("trust: RefreshKeys needs TrustKeys.Ring")
+	}
+	s, ok, err := c.KeyList(ctx)
+	if err != nil || !ok {
+		return false, err
+	}
+	return c.pin.Ring.Accept(s, time.Now())
+}
+
+// KeyListDraft is Authority.KeyListDraft over the link (owner only).
+func (c *Client) KeyListDraft(ctx context.Context, keys Pins) (Draft, error) {
+	var d Draft
+	return d, c.Call(ctx, mKeyListDraft, keyDraftParams{Keys: keys}, &d)
+}
+
+// PublishKeyList is Authority.PublishKeyList over the link (owner only).
+// An empty sig asks trust to sign with the server-held key the draft
+// names (SignKeyList).
+func (c *Client) PublishKeyList(ctx context.Context, canon, sig []byte, ov Override) (uint64, error) {
+	var r publishResult
+	return r.Version, c.Call(ctx, mKeyListPublish, publishParams{List: canon, Signature: sig, Override: ov}, &r)
+}
+
+// KeyStatus is Authority.KeyStatus over the link (owner only).
+func (c *Client) KeyStatus(ctx context.Context) (KeyStatus, error) {
+	var s KeyStatus
+	return s, c.Call(ctx, mKeyListStatus, struct{}{}, &s)
 }
 
 // Enroll asks to enroll this client's key as host name (or, with

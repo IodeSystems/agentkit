@@ -56,6 +56,7 @@ var errKinds = []struct {
 	{ErrLockedOut, "locked_out", 429}, {ErrBadPassphrase, "bad_passphrase", 401},
 	{ErrBadSignature, "bad_signature", 400}, {ErrSignExternal, "sign_external", 409}, {ErrKeyRotated, "key_rotated", 409},
 	{ErrExternal, "external", 409}, {ErrDraftStale, "draft_stale", 409}, {ErrNoKey, "no_key", 409}, {ErrTooLate, "too_late", 409},
+	{ErrRollback, "rollback", 409}, {ErrRotation, "rotation", 409},
 }
 
 func toRPCError(err error) *rpcError {
@@ -197,7 +198,40 @@ const (
 	mHostEnroll      = "host.enroll"
 	mTrustKeys       = "trust.keys"
 	mRequestList     = "request.list"
+	// Key lists (keylist.go, rotation.go): the newest list for any
+	// enrolled host (with its pin report); the owner's draft, publish and
+	// status.
+	mKeyList        = "trust.keylist"
+	mKeyListDraft   = "trust.keylist.draft"
+	mKeyListPublish = "trust.keylist.publish"
+	mKeyListStatus  = "trust.keylist.status"
 )
+
+// keyListParams is trust.keylist's: the caller's pins, when it reports.
+type keyListParams struct {
+	Pins *PinReport `json:"pins,omitempty"`
+}
+
+// keyListResult is trust.keylist's answer: the newest list (none: absent).
+type keyListResult struct {
+	List *SignedKeyList `json:"list,omitempty"`
+}
+
+type keyDraftParams struct {
+	Keys Pins `json:"keys"`
+}
+
+// publishParams is trust.keylist.publish's: the drafted canon and its
+// signature (empty: trust signs it with the server-held key it names).
+type publishParams struct {
+	List      []byte   `json:"list"`
+	Signature []byte   `json:"signature,omitempty"`
+	Override  Override `json:"override,omitzero"`
+}
+
+type publishResult struct {
+	Version uint64 `json:"version"`
+}
 
 type askParams[T any] struct {
 	Ask     T      `json:"ask"`
@@ -213,12 +247,16 @@ type idParams struct {
 	ID       string `json:"id"`
 	From     State  `json:"from,omitempty"`
 	WithinMS int64  `json:"within_ms,omitempty"`
+	// Pins is a run claim's pin report (rotation.go), when the host sends one.
+	Pins *PinReport `json:"pins,omitempty"`
 }
 
 type reportParams struct {
 	ID     string     `json:"id"`
 	Token  string     `json:"token"`
 	Result LiftResult `json:"result"`
+	// Pins is the host's pins after the claim (a list it accepted in it).
+	Pins *PinReport `json:"pins,omitempty"`
 }
 
 type enrollParams struct {
