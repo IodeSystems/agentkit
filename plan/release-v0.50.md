@@ -503,11 +503,11 @@ Each fails closed (refused, `ErrNotImplemented`, or no claim made).
 
 ## Docs vs code: fix before tagging
 
-- CLAUDE.md layout calls `secretmask/` a "THIN placeholder ... the real package replaces it whole". It IS the real
+- FIXED (b1fc4e8): CLAUDE.md layout calls `secretmask/` a "THIN placeholder ... the real package replaces it whole". It IS the real
   package (519 lines, the 7b0261c merge "dropped the placeholder for the real one").
-- CLAUDE.md's trust mechanic says the signing key signs "only under DomainGrant/DomainPermit/DomainProfile".
+- FIXED (b1fc4e8): CLAUDE.md's trust mechanic says the signing key signs "only under DomainGrant/DomainPermit/DomainProfile".
   `DomainProposal` is a fourth (docs/trust.md "Signing", and the vault's `DomainSigner`).
-- docs/trust.md "The local agent's defaults" names `VaultData.Seed`. The field is `VaultData.SigningSeed`
+- FIXED (b1fc4e8): docs/trust.md "The local agent's defaults" names `VaultData.Seed`. The field is `VaultData.SigningSeed`
   (trust/vault.go).
 - FIXED (2026-12-15): README.md lists isolation, securelink, trust, trust/minisign, trustisolation, boxrun,
   cmd/trust and the box agent, and its `go list -m all` shows the shim at v0.7.0 with the nested-module exception.
@@ -515,7 +515,7 @@ Each fails closed (refused, `ErrNotImplemented`, or no claim made).
 - Merge commit messages that name APIs since replaced: ab5c7d4 (`GrantBytes`, `Granted`) and b336c9a
   (`Keys.ProposalSigner`, `Admit`, `ErrProposalExternal`) were superseded by 5860dfc (scoped keys, `Draft`/`ApproveSigned`). 1a040f1's
   "142 rows: 109 fixed, 20 accepted, 12 deferred, 1 to fix" is older than the ledger, which now reads 143/111/20/12/0.
-- Design §10c (`isolation-provider-aws`, a nested module) and §11's "Wave 4: I, §10c ... Then the RC" are not
+- FIXED (b1fc4e8): Design §10c (`isolation-provider-aws`, a nested module) and §11's "Wave 4: I, §10c ... Then the RC" are not
   built, and are in neither the findings ledger nor the icebox. Decide whether v0.50 ships without it, and if so,
   add an icebox entry. `WorkspaceSpec.Parent` (design §12 open item 8, `ErrNotImplemented`) and `KindSeatbelt` (a
   stub) are not in the icebox either.
