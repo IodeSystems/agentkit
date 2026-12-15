@@ -140,6 +140,10 @@ var wireTypes = []wireType{
 	typedErr[RefusedChangesError]("refused_changes", ErrDenied, nil),
 	typedErr[HostPolicyError]("host_policy", ErrDenied, func(e *HostPolicyError) *error { return &e.Err }),
 	typedErr[GPUBusyError]("gpu_busy", ErrBusy, nil),
+	// An Authorizer's refine-and-resubmit (approvaldenied.go): found
+	// under the implementor's own type (trustisolation's
+	// GrantDeniedError unwraps to it) by the Unwrap walk.
+	typedErr[ApprovalDeniedError]("approval_denied", ErrDenied, func(e *ApprovalDeniedError) *error { return &e.Err }),
 	typedErr[mcpmgr.HostUnavailableError]("host_unavailable", mcpmgr.ErrHostUnavailable, func(e *mcpmgr.HostUnavailableError) *error { return &e.Err }),
 }
 

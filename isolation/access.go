@@ -238,8 +238,9 @@ type Decision struct {
 	Until time.Time `json:"until,omitzero"`
 	// Err, on a Deny, is the implementor's typed cause: the host's
 	// refusal wraps it beside ErrDenied, so a caller can errors.As it (a
-	// "refine and resubmit" with what to refine). In process only: it
-	// does not cross a link.
+	// "refine and resubmit" with what to refine). Only an
+	// *ApprovalDeniedError in it (it, or a type that unwraps to it)
+	// crosses a host link typed; any other cause is its text there.
 	Err error `json:"-"`
 }
 

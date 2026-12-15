@@ -310,9 +310,10 @@ deferred (`plan/icebox.md`).
   Two v0.50 gaps: no profile judges `Spec.Broker` (a `network: broker` item
   waits for the profiles' next revision, since v0.50's hashes are frozen),
   so a paranoid box can be given a route: the host's route table and its
-  Authorizer's `box.acquire` decide which boxes get which routes. And docker
-  and lima boxes take the broker by the same path as bwrap, but no test has
-  measured it there yet (docs/isolation-broker.md's kind table).
+  Authorizer's `box.acquire` decide which boxes get which routes. And lima
+  boxes take the broker by the same path as bwrap and docker, but its test
+  (`broker_lima_test.go`) has not been run on a real instance yet; docker
+  is measured (docs/isolation-broker.md's kind table).
 - **Moving a workspace** (`MoveWorkspace`, design §22). B's Acquire is the
   caller's: a mover who is not the box's owner is asked every op of it
   (acquire, secrets, resources) Sideways, and may not give B a secret,

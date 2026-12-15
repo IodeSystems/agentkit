@@ -295,6 +295,10 @@ type hostParams struct {
 	List    *ListOptions `json:"list,omitempty"`
 	// Via is a fleet manager's forwarded caller (ServeHostConfig.Forwarded).
 	Via *forwardedCall `json:"via,omitempty"`
+	// ResubmitOf is the caller's Resubmitting(ctx): the denied request
+	// this call refines, set on the served ctx (approvaldenied.go). A
+	// claim the Authorizer checks, not a capability.
+	ResubmitOf string `json:"resubmit_of,omitempty"`
 	// The box.resource-* calls' (resourcehost.go): the resource's name, the
 	// caller's params, a release's force, an acquire's TTL and NoWait, an
 	// extension.
@@ -387,6 +391,9 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 	hctx := withLink(WithIdentity(ctx, who), link)
 	if s.forwarding() {
 		hctx = withVia(hctx, s.link)
+	}
+	if in.ResubmitOf != "" {
+		hctx = Resubmitting(hctx, in.ResubmitOf)
 	}
 	switch method {
 	case "host.drain":
@@ -870,7 +877,7 @@ func (h hostParams) setList(l *ListOptions) hostParams { h.List = l; return h }
 // params is a host call's envelope for ctx: its session and, forwarding,
 // its caller.
 func (rh *RemoteHost) params(ctx context.Context) hostParams {
-	return hostParams{As: rh.as(ctx), Via: rh.via(ctx)}
+	return hostParams{As: rh.as(ctx), Via: rh.via(ctx), ResubmitOf: ResubmitOf(ctx)}
 }
 
 // Drain asks the host to take no new box (host.drain: the owner's; a fleet

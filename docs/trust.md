@@ -1048,11 +1048,6 @@ ledger of every review finding is `plan/v0.50-findings.md`.
   by its id (once: the used record), and sees its masked output. The grant
   binds the host, user, script and window, not which local user starts it.
   Name one user (the deploy account) in the line, not a group.
-- **A grant denial's type stays in the process.** `*trustisolation.GrantDeniedError`
-  (`Resubmit`, `Request`) and `Resubmitting(ctx)` are in-process: a
-  `RemoteHost` caller of `UpdateProfile` or `UpdateSyscalls` gets the
-  `ErrDenied` text, and refines by a new call, not by a resubmission of the
-  same request. It fails closed (`plan/icebox.md`).
 
 ## Embedding the Authority
 
@@ -1231,8 +1226,18 @@ h, err := isolation.NewLocalHost(cfg)
   update whose every layer is already a grant honoured on that box is
   allowed without a second ask (isolation asks each op an update loosens). At its expiry the box is tightened
   again, then and there (a timer under the box's syscall lock). A denial
-  is a `*trustisolation.GrantDeniedError` (`Resubmit`, `Request`):
-  refine and call again with `trustisolation.Resubmitting(ctx, Request)`.
+  is a `*trustisolation.GrantDeniedError` (`Resubmit`, `Request`), which
+  is an `*isolation.ApprovalDeniedError` (embedded, and what it unwraps
+  to): refine and call again with `isolation.Resubmitting(ctx, Request)`.
+  Over a host link (`RemoteHost`, `ServeHost`) a caller of `UpdateProfile`
+  or `UpdateSyscalls` gets the `*isolation.ApprovalDeniedError` typed (Op,
+  Box, Request, Resubmit, Reason; the `*trust.Denied` cause as text, `Asked`
+  not at all), and `Resubmitting` on its ctx is sent as the call's
+  `resubmit_of`; a box agent's link never decodes one (ErrDenied and its
+  text). The id is a claim: trustisolation honours it only for a denial
+  with Resubmit it recorded for the same box and caller (the last 1024, in
+  this process), else the update is denied before trust is asked, so one
+  caller cannot thread its ask into another's refinement chain.
   For is the call's authenticated identity (Access.Who), never a claim.
   An ask's ttl is capped by `Hooks.MaxGrantTTL` (0: 24h,
   `DefaultMaxGrantTTL`; negative: none), refused before a person sees it.

@@ -191,20 +191,13 @@ docs/isolation-security.md.
 - **resume condition:** a consumer (dun, aw4) updates a profile or moves a workspace on a box it got from a fleet
   Manager.
 
-### ⏸ The typed grant denial across a link
-- **what:** `Decision.Err` (a `*trustisolation.GrantDeniedError`: Resubmit, Request) and `Resubmitting(ctx)` are
-  in-process; a `RemoteHost` caller gets the `ErrDenied` text (design §21 "Not in it"). Carry the request id and
-  Resubmit in the wire error and a resubmission field in the call.
-- **resume condition:** a remote caller (dun's daemon over a link) needs to refine and resubmit a denied loosening
-  rather than file a new one.
-
 ### ⏸ Broker follow-ups
 - **what:** `network: broker` as a profile item and `net.broker` as a guarantee (v0.50's profile hashes are frozen,
-  so the next revision); a test that measures the broker in docker and lima boxes (the kind table says "not
-  measured"); per-route rate limits; routes from `HostPolicy` (the host owner's file) as well as
+  so the next revision); a lima run of `broker_lima_test.go` (written, behind the real-instance switch, not run:
+  no lima where it was written; docker is measured by `broker_docker_test.go`); per-route rate limits; routes from `HostPolicy` (the host owner's file) as well as
   `LocalHostConfig.Broker` (docs/isolation-broker.md "Follow-ups").
-- **resume condition:** the next profile revision (for the item); a consumer runs a broker route in docker or lima
-  (for the measurement, before that consumer relies on it); a host owner asks to configure routes in the policy
+- **resume condition:** the next profile revision (for the item); the next Mac run with a real lima instance, or
+  a consumer runs a broker route in lima (for the measurement, before that consumer relies on it); a host owner asks to configure routes in the policy
   file.
 
 ### ⏸ paranoid on Linux, and paranoid's file secrets

@@ -28,6 +28,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/iodesystems/agentkit/isolation"
@@ -73,6 +74,11 @@ type Integration struct {
 	o      Options
 	ds     *isolation.Decisions
 	lifter *Lifter
+
+	mu sync.Mutex
+	// denied is refinable's record: request id → box and caller.
+	denied      map[string]string
+	deniedOrder []string
 }
 
 // New is an Integration over t (any tier: an Authority's Host, a Dial).
@@ -163,34 +169,59 @@ func (in *Integration) askCtx(box string, who isolation.Identity) trust.Context 
 	return c
 }
 
-// resubmitKey carries the id of a denied grant request the caller refines.
-type resubmitKey struct{}
+// maxRefinable bounds the denials kept for Resubmitting's check: the
+// oldest is forgotten first, and refining it is then refused (ask anew).
+const maxRefinable = 1024
 
-// Resubmitting is ctx for an update that refines the grant request id (a
-// *GrantDeniedError's Request, denied with Resubmit): the next ask names
-// it as trust's resubmit_of, so the person sees what changed.
-func Resubmitting(ctx context.Context, id string) context.Context {
-	return context.WithValue(ctx, resubmitKey{}, id)
+// refinable records a denial with Resubmit as this box's and caller's, so
+// a refinement (isolation.ResubmitOf: a caller's claim, over a link as
+// well as in process) names a request of its own: trust checks only that
+// the request is the host's, and every box's asks are the host's.
+func (in *Integration) refinable(id, box, who string) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if in.denied == nil {
+		in.denied = map[string]string{}
+	}
+	if _, ok := in.denied[id]; !ok {
+		in.deniedOrder = append(in.deniedOrder, id)
+	}
+	in.denied[id] = box + "\x00" + who
+	for len(in.deniedOrder) > maxRefinable {
+		delete(in.denied, in.deniedOrder[0])
+		in.deniedOrder = in.deniedOrder[1:]
+	}
 }
 
-func resubmitOf(ctx context.Context) string {
-	id, _ := ctx.Value(resubmitKey{}).(string)
-	return id
+// resubmitOf is the request ctx's call refines (isolation.Resubmitting),
+// checked: a denial with Resubmit this Integration recorded for the same
+// box and caller. Not kept across a restart: refining one denied before
+// it is refused.
+func (in *Integration) resubmitOf(ctx context.Context, box, who string) (string, error) {
+	id := isolation.ResubmitOf(ctx)
+	if id == "" {
+		return "", nil
+	}
+	in.mu.Lock()
+	owner, ok := in.denied[id]
+	in.mu.Unlock()
+	if !ok || owner != box+"\x00"+who {
+		return "", fmt.Errorf("trustisolation: resubmit of %s: not a denial for refining of this box and caller (this host instance's): ask without Resubmitting", id)
+	}
+	return id, nil
 }
 
 // GrantDeniedError is a loosening trust refused: Resubmit says the person
 // asked to refine it (Reason says how) and ask again, with
-// Resubmitting(ctx, Request). It wraps the *trust.Denied, and the host's
-// refusal wraps it beside isolation.ErrDenied.
+// isolation.Resubmitting(ctx, Request). It is an
+// *isolation.ApprovalDeniedError (embedded, and what it unwraps to), whose
+// Err is the *trust.Denied; that part crosses a host link typed, Asked
+// stays in the process. The host's refusal wraps it beside
+// isolation.ErrDenied.
 type GrantDeniedError struct {
-	Op       string
-	Box      string
-	Request  string
-	Resubmit bool
-	Reason   string
+	isolation.ApprovalDeniedError
 	// Asked is what was asked, as trust saw it.
 	Asked []trust.Change
-	Err   error
 }
 
 func (e *GrantDeniedError) Error() string {
@@ -205,4 +236,6 @@ func (e *GrantDeniedError) Error() string {
 	return s
 }
 
-func (e *GrantDeniedError) Unwrap() error { return e.Err }
+// Unwrap is the embedded *isolation.ApprovalDeniedError (and through it
+// the *trust.Denied).
+func (e *GrantDeniedError) Unwrap() error { return &e.ApprovalDeniedError }
