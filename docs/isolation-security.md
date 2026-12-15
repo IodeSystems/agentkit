@@ -332,8 +332,13 @@ deferred (`plan/icebox.md`).
   entry reaches the host only through B's release's Apply, which judges it
   again (and `ApplyChangesWith` walks it on the tree, with the links already
   there). The digest that proves a copy landed whole sums each entry's type,
-  name and content, not its mode bits. A move is a LocalHost's: the fleet's session host does not forward
-  `host.move` (nor `host.profile`), and answers `ErrNotImplemented`.
+  name and content, not its mode bits. Through a fleet Manager, a move (and a
+  profile update) is forwarded to the member that holds the box and judged
+  there; its loosenings are asked of the fleet's Authorizer, as the caller,
+  relayed from the member while the call is in flight (a member host with an
+  Authorizer of its own, not `fleet.ManagerDecides`, decides them itself). The
+  new box stays on that member: a move between members is not built, and a
+  `Spec.Target` elsewhere is refused (`ErrNotImplemented`).
 
 ## Masking
 

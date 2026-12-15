@@ -163,6 +163,14 @@ The rules do not depend on layer order:
     asked in turn, of the answer.
   - A tightening needs only the box.
   - An update changes layers only. It never changes the profile's name or revision.
+  - **On a fleet box** (`fleet.Manager.UpdateProfile`, or `host.profile` to a served Manager) the update is
+    forwarded to the member that holds the box, and the member's host judges it as above: the direction, the
+    fixed dimensions and the profile's refusals are the member's (`*ProfileRefusedError` comes back typed). The
+    asks that need the direction (`box.profile` with its labels, and each loosening's op) go to the member's
+    Ceiling and then back to the Manager, which decides them with the fleet's Authorizer as the caller (a
+    caller sideways to the box is asked `box.sideways` at the Manager first). With no fleet Authorizer, only
+    the fleet's owner loosens. A member host with its own Authorizer (not `fleet.ManagerDecides`) decides them
+    itself. `MoveWorkspace` on a fleet box works the same way, on the box's member only.
 
 ### Which way an update moves the box
 
@@ -261,8 +269,8 @@ Some table cells were ambiguous for a driver. For each, the stricter reading was
 
 ## Not built yet
 
-- The fleet's session host does not yet forward `host.profile` (nor `host.move`): it answers `ErrNotImplemented`,
-  so a fleet box's profile update or move is refused, never made without its checks.
+- A move between two fleet members. A fleet box's move goes to the member that holds it, and the new box is
+  placed there; a `Spec.Target` naming another member or a pool is refused (`ErrNotImplemented`).
 - A grant that reached a box through `UpdateProfile` or the Spec is dropped at its `Expires` (a timer tightens the
   box's filter then, its argument rules included, event `box.grant-expired`), and so is one on a box a keep-boxes
   handover's successor adopted: the successor arms each grant layer's timer again (an overdue one at once). The

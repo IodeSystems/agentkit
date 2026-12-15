@@ -1411,6 +1411,43 @@ type Event struct { // member.enroll|refuse|drain|taint|preempt|terminate, pool.
     before pinging the old session and holds it until decided; a second claimant meanwhile is refused at once
     (ErrDenied), its member redials, and then meets the winner, which answers the ping.
 
+- As built (host.profile and host.move through the fleet, 2026-12-15; profilemove.go, profilemove_test.go; the
+  icebox's "Fleet: forward host.profile and host.move"):
+  - **Forwarded to the box's member.** `Manager.UpdateProfile` and `Manager.MoveWorkspace` (so a served Manager
+    answers host.profile and host.move) forward to the member that holds the box, as the caller; the member's
+    `sessionHost` serves them for its session's boxes only (`mine`), its Ceiling asked `host.profile`, or
+    `box.move` and the new box's `acquire` (as Acquire), before the member's host judges the call
+    (LocalHost.UpdateProfile / MoveWorkspace). Typed errors (`*ProfileRefusedError`, `*ProfileUnmetError`)
+    cross both links as from any host peer.
+  - **The fleet's asks.** A caller sideways to the box is asked OpSideways at the Manager before anything is
+    forwarded (profile: only then; move: `box.move` always, the owner op, as Open/Release ask theirs), and a
+    move's new box is asked as an Acquire's (OpAcquire with its Spec, OpSecretUse per ref; manager refs
+    resolved at the Manager and sent with host.move's via, as host.acquire's: hostwire.go now honours a
+    host.move's via secrets).
+  - **The loosenings are RELAYED (member.authorize).** Only the member's host knows a profile update's
+    direction and what a move loosens, and its Authorizer (ManagerDecides) allows whatever the Manager
+    forwarded, so before this they would have been nobody's to decide. During a forwarded host.profile or
+    host.move the session puts a relay in the call's ctx; ManagerDecides, asked `box.profile` (with its
+    direction labels), OpRaiseLimits, OpSecretsLoosen, OpSyscallsLoosen or OpMoveLoosen, asks the member's
+    Ceiling and then the Manager (`member.authorize {from, access}` → a Decision), which decides it with
+    `Config.Authorizer` as the forwarded call's caller. The Manager answers only while a forwarded call on
+    that box is in flight to that member (`member.relays`), as the caller IT recorded (two callers in
+    flight on one box: Deny), with its own box labels (only `profile.*`, `limits.*`, `move.*` come from
+    the member), its own box id, owner and Instance, and every owner op Sideways (`box.profile`: Sideways
+    only for a caller sideways to the box). So with no fleet Authorizer a non-owner's loosening is refused,
+    as on a LocalHost with none. An approver's `Decision.Layers` crosses back and is judged at the member
+    as any narrowed answer is; a Pending is waited on at the Manager. A member host with its own Authorizer
+    (not ManagerDecides) decides these itself.
+  - **A move stays on its member.** The new box is placed on the old one's member, checked and reserved as
+    an Acquire's (`checkLocked`, `useLocked`, GPUs) with the old box's slot counted free (the Manager's `used`
+    and the member's `Slots`: a 1-slot member moves); a `Spec.Target` naming another member or a pool is
+    refused, `ErrNotImplemented`. The old box ends with the move's release report (its after-policy, as at
+    a Release, through `releasing`/`endRep`); the new one is placed under the old one's owner. A move between
+    members is not built.
+  - Mutation-checked (each fails its test, reverted): the relay in ManagerDecides; the sideways ask before
+    host.profile; `box.move` at the Manager; the member's and the Manager's slot given to the new box; the
+    Target refusal; owner ops relayed Sideways; the old box ended from the report; host.move's via secrets.
+
 ### 10c. isolation-provider-aws (nested module, opt-in; Carl OK'd the SDK)
 
 - `github.com/iodesystems/agentkit/isolation-provider-aws`, its own `go.mod` (aws-sdk-go-v2: autoscaling, ec2,
@@ -2487,8 +2524,9 @@ docs/isolation-profiles.md; revisions: docs/isolation-profiles-changelog.md.
   limits.cgroup required; "this host only" holds by resolving at the host agent that starts the box (a fleet member
   resolves against its own probes); secure denies writable named mounts in both filesystem and caches;
   `Spec.Cgroup` cannot meet a required cap.
-- **Not in it.** Fleet's sessionHost does not forward host.profile yet. A grant that reached the box through
-  UpdateProfile or the Spec re-tightens at its Expires (a timer, §21; argument rules included), and so does one on
+- **Fleet.** A fleet box's UpdateProfile is forwarded to its member and judged there, its loosenings asked of the
+  fleet's Authorizer (relayed; §10b, profilemove.go). It answered ErrNotImplemented before.
+- **Not in it.** A grant that reached the box through UpdateProfile or the Spec re-tightens at its Expires (a timer, §21; argument rules included), and so does one on
   a box a keep-boxes handover's successor adopted: the successor arms each grant layer's timer again (an overdue
   one at once), and the box's next exec is the backstop. The reconcile and the exec-time expiry now carry the mode
   too: a box observing where its profile enforces is moved back to enforce (`syscallDelta`, §18).
@@ -2831,6 +2869,7 @@ hunks in host.go (Acquire takes handed grants), hostwire.go (host.move, the Appl
     Before, a refused import could surface as the export's "context canceled" (seen under load in
     TestAFailedMoveLeavesTheOldBoxAsItWas). That test now copies a 32 MiB file after the refused entry, to widen
     the window.
-- **Open.** The fleet's sessionHost does not forward host.move; a move between two hosts (fleet members) is not
-  built (both boxes on one LocalHost); a named mount's path is not known to the plan, so a pushed tree inside one is
-  copied rather than referenced.
+- **Open.** A move between two hosts (fleet members) is not built (both boxes on one LocalHost): the fleet
+  forwards host.move to the box's member and places the new box there, and refuses a Spec.Target elsewhere
+  (`ErrNotImplemented`; §10b, profilemove.go). A named mount's path is not known to the plan, so a pushed tree
+  inside one is copied rather than referenced.
