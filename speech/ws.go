@@ -95,9 +95,25 @@ type wsConn struct {
 	br   io.Reader
 	wmu  sync.Mutex // serialises writes
 
+	// closeCh is the ONE record that the connection is closed: closed
+	// (under closeOnce) before the net.Conn is, read by isClosed. It
+	// replaced a plain bool that closeConn wrote while readFrame (the
+	// read loop's goroutine) and writeFrame (under wmu, which closeConn
+	// does not hold) read it: a data race. A closed channel is safe to
+	// observe from any goroutine, and because it closes BEFORE
+	// conn.Close, a read that fails from that teardown sees it.
 	closeOnce sync.Once
 	closeCh   chan struct{}
-	closed    bool
+}
+
+// isClosed reports whether closeConn has run. Safe from any goroutine.
+func (c *wsConn) isClosed() bool {
+	select {
+	case <-c.closeCh:
+		return true
+	default:
+		return false
+	}
 }
 
 // readFrame reads one frame from the connection. Control frames
@@ -106,7 +122,7 @@ type wsConn struct {
 func (c *wsConn) readFrame() (*frame, error) {
 	var hdr [2]byte
 	if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
-		if c.closed {
+		if c.isClosed() {
 			return nil, ErrNotConnected
 		}
 		if errors.Is(err, io.EOF) {
@@ -171,7 +187,7 @@ func (c *wsConn) writeFrame(op byte, payload []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 
-	if c.closed {
+	if c.isClosed() {
 		return ErrNotConnected
 	}
 
@@ -225,7 +241,6 @@ func (c *wsConn) sendControl(op byte, payload []byte) error {
 // underlying network connection. Safe to call multiple times.
 func (c *wsConn) closeConn() {
 	c.closeOnce.Do(func() {
-		c.closed = true
 		close(c.closeCh)
 		c.conn.Close()
 	})
