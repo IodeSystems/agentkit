@@ -1361,6 +1361,12 @@ func authorizeDecision(ctx context.Context, az isolation.Authorizer, ds *isolati
 		dec = ds.Await(ctx, dec.ID)
 	}
 	if dec.Verdict != isolation.Allow {
+		if dec.Err != nil {
+			// The implementor's typed cause, kept as isolation's
+			// authorize keeps it (an *ApprovalDeniedError crosses a link
+			// typed).
+			return isolation.Decision{}, fmt.Errorf("%w: %s on %s: %w", isolation.ErrDenied, a.Op, a.Target, dec.Err)
+		}
 		return isolation.Decision{}, fmt.Errorf("%w: %s on %s: %s", isolation.ErrDenied, a.Op, a.Target, dec.Reason)
 	}
 	return dec, nil
