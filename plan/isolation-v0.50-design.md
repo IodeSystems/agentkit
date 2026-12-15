@@ -1448,6 +1448,27 @@ type Event struct { // member.enroll|refuse|drain|taint|preempt|terminate, pool.
     host.profile; `box.move` at the Manager; the member's and the Manager's slot given to the new box; the
     Target refusal; owner ops relayed Sideways; the old box ended from the report; host.move's via secrets.
 
+- As built (host.syscalls through the fleet, 2026-12-15; syscalls.go, syscalls_test.go; findings N25):
+  - **Forwarded to the box's member.** `Manager.UpdateSyscalls` (so a served Manager answers host.syscalls;
+    before, it had none and answered ErrNotImplemented) forwards to the member that holds the box, as the
+    caller, after the fleet's OpSideways for a caller sideways to the box (as UpdateProfile). The member's
+    `sessionHost` asks its Ceiling `host.syscalls` or OpSyscallsLoosen (with the update, `Access.Syscalls`),
+    then its host judges the update (LocalHost.UpdateSyscalls).
+  - **The loosening is relayed**, as a profile update's: OpSyscallsLoosen was already a relayed op, but
+    sessionHost.UpdateSyscalls did not put the relay in the call's ctx, so the member's ManagerDecides allowed
+    it. The relay skips the Ceiling for an op the session asked it already in that call (`relaying`'s
+    `ceiled`), so a Ceiling that asks a person asks once. `Decision.Syscalls` and `Decision.Until` cross back
+    and are judged at the member.
+  - **A fleet approver's typed denial crosses the relay.** `member.authorize` answers a `relayResp`: the
+    Decision and, on a Deny, the `*isolation.ApprovalDeniedError` found under the fleet Authorizer's
+    `Decision.Err` (`Denied`, its fields; its own cause does not cross), which the member puts back as
+    Decision.Err, so the caller of a forwarded UpdateSyscalls (or UpdateProfile, or MoveWorkspace) errors.As
+    it in process and over a link to a served Manager. The fleet's `authorizeDecision` now wraps a Deny's
+    Decision.Err (%w) as isolation's does, for every fleet ask; before, only its Reason was kept.
+  - Mutation-checked (each fails its test, reverted): no forward; no relay in sessionHost; no sideways ask; no
+    relayBegin; `Denied` not sent; not put back as Decision.Err; the fleet's Decision.Err dropped; the
+    Ceiling asked again in the relay.
+
 ### 10c. isolation-provider-aws (nested module, opt-in; Carl OK'd the SDK)
 
 - `github.com/iodesystems/agentkit/isolation-provider-aws`, its own `go.mod` (aws-sdk-go-v2: autoscaling, ec2,
@@ -2306,10 +2327,12 @@ agent.go, workspaces.go, serve.go, host.go, dnsbox.go, command.go, handover.go, 
   seatbelt and Command one-shots refuse a policy: no box agent stands between their processes and the host.
 - **Change after Acquire.** The policy is fixed at Acquire. Per exec, `ExecSpec.Syscalls` may only tighten:
   the box checks each layer mechanically and refuses a loosening one with ErrDenied. A live box's policy changes
-  through `UpdateSyscalls` (wire "host.syscalls", fleet sessionHost).
+  through `UpdateSyscalls` (wire "host.syscalls", fleet sessionHost and `fleet.Manager.UpdateSyscalls`).
   - A tightening update needs only the box's gate.
   - A loosening one (or enforce → observe) is OpSyscallsLoosen: the host owner passes, anyone else is Sideways
     to the Authorizer, and on a fleet member the Ceiling is asked first (as OpSyscallsLoosen or host.syscalls).
+    Through a fleet Manager the update is forwarded to the box's member and judged there; its loosening is
+    relayed back to the fleet's Authorizer as the caller, Sideways (§10b, syscalls.go).
   - The update is re-measured. A box that claims proc.syscalls keeps the claim, or the update is refused and
     undone in the box.
   - It applies to execs started after it, and running processes keep theirs.

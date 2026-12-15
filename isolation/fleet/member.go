@@ -182,9 +182,10 @@ type MemberConfig struct {
 // other link reaches it is no gate at all. MemberConfig.Ceiling is the
 // member's own cap on top of it.
 //
-// One exception: during a forwarded host.profile or host.move, the asks
-// only the member's host can word (a profile update's direction, a
-// loosening's owner op, a move's loosenings: relayedOps) are relayed to
+// One exception: during a forwarded host.profile, host.move or
+// host.syscalls, the asks only the member's host can word (a profile
+// update's direction, a loosening's owner op, a move's loosenings:
+// relayedOps) are relayed to
 // the Manager, which decides them with the fleet's Authorizer as the
 // forwarded call's caller, after the member's Ceiling (profilemove.go).
 func ManagerDecides(ctx context.Context, a isolation.Access) (isolation.Decision, error) {

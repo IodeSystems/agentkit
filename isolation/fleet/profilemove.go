@@ -11,8 +11,9 @@ package fleet
 // about a loosening before forwarding (it would be asked blind), and the
 // member's Authorizer (ManagerDecides) allows whatever the Manager forwards.
 // Between the two, the loosening ops would be nobody's. They are RELAYED:
-// while a forwarded host.profile or host.move runs, the member's session
-// puts a relay in the call's ctx, and ManagerDecides, asked one of the
+// while a forwarded host.profile or host.move (or host.syscalls,
+// syscalls.go) runs, the member's session puts a relay in the call's ctx,
+// and ManagerDecides, asked one of the
 // relayed ops (relayedOps: box.profile with its direction labels, and the
 // owner ops a loosening is asked as: OpRaiseLimits, OpSecretsLoosen,
 // OpSyscallsLoosen, OpMoveLoosen), asks the member's Ceiling and then the
@@ -45,6 +46,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/iodesystems/agentkit/isolation"
@@ -52,7 +54,7 @@ import (
 )
 
 // relayedOps are the asks ManagerDecides relays to the Manager during a
-// forwarded host.profile or host.move.
+// forwarded host.profile, host.move or host.syscalls (syscalls.go).
 var relayedOps = map[string]bool{
 	"box.profile":              true,
 	isolation.OpRaiseLimits:    true,
@@ -82,21 +84,38 @@ type relayReq struct {
 
 // ---- the member's side ----------------------------------------------
 
+// relayResp is member.authorize's answer: the Decision, and a Deny's
+// *ApprovalDeniedError (Decision.Err does not cross JSON), so the caller
+// of the forwarded call can errors.As the fleet approver's "refine and
+// resubmit" as from a LocalHost's own Authorizer.
+type relayResp struct {
+	isolation.Decision
+	Denied *isolation.ApprovalDeniedError `json:"denied,omitempty"`
+}
+
 // relaying is ctx with the session's relay for the forwarded call on box
-// from: a relayed ask goes to the Ceiling, then to the Manager.
-func (h sessionHost) relaying(ctx context.Context, from string) context.Context {
+// from: a relayed ask goes to the Ceiling, then to the Manager. ceiled is
+// the ops the session asked its Ceiling already for this call (with the
+// call's detail): the relay does not ask those again.
+func (h sessionHost) relaying(ctx context.Context, from string, ceiled ...string) context.Context {
 	return context.WithValue(ctx, relayKey{}, relayFunc(func(ctx context.Context, a isolation.Access) (isolation.Decision, error) {
-		if err := h.ceil(ctx, a); err != nil {
-			return isolation.Decision{Verdict: isolation.Deny, Reason: err.Error()}, nil
+		if !slices.Contains(ceiled, a.Op) {
+			if err := h.ceil(ctx, a); err != nil {
+				return isolation.Decision{Verdict: isolation.Deny, Reason: err.Error()}, nil
+			}
 		}
-		var dec isolation.Decision
-		if err := h.ms.peer.Call(ctx, "member.authorize", relayReq{From: from, Access: a}, &dec); err != nil {
+		var resp relayResp
+		if err := h.ms.peer.Call(ctx, "member.authorize", relayReq{From: from, Access: a}, &resp); err != nil {
 			return isolation.Decision{}, fmt.Errorf("the fleet manager: %w", err)
 		}
+		dec := resp.Decision
 		if dec.Verdict == isolation.Pending {
 			// The Manager waits on its own Decisions: a Pending that
 			// crossed is not one this host can wait on.
 			return isolation.Decision{Verdict: isolation.Deny, Reason: "the fleet manager answered pending"}, nil
+		}
+		if dec.Verdict != isolation.Allow && resp.Denied != nil {
+			dec.Err = resp.Denied
 		}
 		return dec, nil
 	}))
@@ -227,14 +246,14 @@ func isDirection(k string) bool {
 
 // relayAt is member.authorize from mb: the ask decided by the fleet's
 // Authorizer as the caller of the forwarded call it was asked in.
-func (m *Manager) relayAt(ctx context.Context, mb *member, raw json.RawMessage) (isolation.Decision, error) {
+func (m *Manager) relayAt(ctx context.Context, mb *member, raw json.RawMessage) (relayResp, error) {
 	var in relayReq
 	if err := json.Unmarshal(raw, &in); err != nil {
-		return isolation.Decision{}, err
+		return relayResp{}, err
 	}
 	a := in.Access
 	if !relayedOps[a.Op] {
-		return isolation.Decision{}, fmt.Errorf("fleet: member.authorize: %s is not an op a member relays: %w", a.Op, isolation.ErrDenied)
+		return relayResp{}, fmt.Errorf("fleet: member.authorize: %s is not an op a member relays: %w", a.Op, isolation.ErrDenied)
 	}
 	m.mu.Lock()
 	rs := mb.relays[in.From]
@@ -242,13 +261,13 @@ func (m *Manager) relayAt(ctx context.Context, mb *member, raw json.RawMessage) 
 	for _, r := range rs {
 		if rc != nil && (r.who != rc.who || r.link != rc.link) {
 			m.mu.Unlock()
-			return isolation.Decision{Verdict: isolation.Deny, Reason: "two callers' forwarded calls are in flight on the box: the ask is not one caller's"}, nil
+			return relayResp{Decision: isolation.Decision{Verdict: isolation.Deny, Reason: "two callers' forwarded calls are in flight on the box: the ask is not one caller's"}}, nil
 		}
 		rc = r
 	}
 	m.mu.Unlock()
 	if rc == nil {
-		return isolation.Decision{}, fmt.Errorf("fleet: member.authorize: no forwarded call on box %s is in flight to member %s: %w", in.From, mb.id, isolation.ErrDenied)
+		return relayResp{}, fmt.Errorf("fleet: member.authorize: no forwarded call on box %s is in flight to member %s: %w", in.From, mb.id, isolation.ErrDenied)
 	}
 	pb := rc.pb
 	labels := map[string]string{}
@@ -278,9 +297,13 @@ func (m *Manager) relayAt(ctx context.Context, mb *member, raw json.RawMessage) 
 		TargetProvided: a.TargetProvided, Profile: a.Profile, Syscalls: a.Syscalls}
 	dec, err := authorizeDecision(ctx, m.cfg.Authorizer, m.cfg.Decisions, ask)
 	if err != nil {
-		return isolation.Decision{Verdict: isolation.Deny, Reason: "the fleet manager: " + err.Error()}, nil
+		// The approver's typed denial (a refine-and-resubmit) goes back
+		// with its fields, to reach the forwarded call's caller typed.
+		var ad *isolation.ApprovalDeniedError
+		errors.As(err, &ad)
+		return relayResp{Decision: isolation.Decision{Verdict: isolation.Deny, Reason: "the fleet manager: " + err.Error()}, Denied: ad}, nil
 	}
-	return isolation.Decision{Verdict: isolation.Allow, Reason: dec.Reason, Layers: dec.Layers, Syscalls: dec.Syscalls, Until: dec.Until}, nil
+	return relayResp{Decision: isolation.Decision{Verdict: isolation.Allow, Reason: dec.Reason, Layers: dec.Layers, Syscalls: dec.Syscalls, Until: dec.Until}}, nil
 }
 
 // UpdateProfile is host.profile on a fleet box: forwarded to its member as

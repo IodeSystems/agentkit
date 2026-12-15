@@ -214,9 +214,9 @@ type member struct {
 	// gpus is the cards this Manager's boxes (and placements in flight)
 	// hold on the member (gpu.go).
 	gpus map[*gpuRes]bool
-	// relays is the forwarded host.profile and host.move calls in flight
-	// to the member, by its box id: the asks it may relay
-	// (profilemove.go).
+	// relays is the forwarded host.profile, host.move and host.syscalls
+	// calls in flight to the member, by its box id: the asks it may
+	// relay (profilemove.go).
 	relays map[string][]*relayCall
 }
 

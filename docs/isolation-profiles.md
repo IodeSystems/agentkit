@@ -170,7 +170,9 @@ The rules do not depend on layer order:
     Ceiling and then back to the Manager, which decides them with the fleet's Authorizer as the caller (a
     caller sideways to the box is asked `box.sideways` at the Manager first). With no fleet Authorizer, only
     the fleet's owner loosens. A member host with its own Authorizer (not `fleet.ManagerDecides`) decides them
-    itself. `MoveWorkspace` on a fleet box works the same way, on the box's member only.
+    itself. `MoveWorkspace` on a fleet box works the same way, on the box's member only, and so does
+    `UpdateSyscalls` (`host.syscalls`): its loosening is `box.syscalls-loosen` at the fleet's Authorizer. A
+    fleet approver's `*isolation.ApprovalDeniedError` reaches the caller typed.
 
 ### Which way an update moves the box
 
