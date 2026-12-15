@@ -776,7 +776,7 @@ func (h *LocalHost) moveTrees(ctx context.Context, a, b *localBox, plan []moveTr
 		rep.Refused = append(rep.Refused, RefusedChange{Path: path, Why: why, Where: &w})
 		h.event(Event{Kind: "box.move-refused", Access: &Access{Box: a.id, Target: path}, Denied: why})
 	}
-	carried := map[string]pristineEntry{} // B's record: what matched A's
+	carried := map[pristineKey]pristineEntry{} // B's record: what matched A's
 	var moved []TreeRef
 	for _, t := range plan {
 		to := t.from
@@ -847,7 +847,7 @@ var moveImportHook func(io.Reader) io.Reader
 // the host pushed at that path, unchanged (movepristine.go: A's record),
 // and then it is put in carried, as B's path, for B's record.
 func (h *LocalHost) copyTree(ctx context.Context, a, b *localBox, from TreeRef, imp treeImportParams,
-	refuse func(TreeRef, string, string), carried map[string]pristineEntry) (got, sent treeImportResult, err error) {
+	refuse func(TreeRef, string, string), carried map[pristineKey]pristineEntry) (got, sent treeImportResult, err error) {
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// first is the failure that came first, of the three stages: each
@@ -896,7 +896,7 @@ func (h *LocalHost) copyTree(ctx context.Context, a, b *localBox, from TreeRef, 
 				var body io.Reader = tr
 				var sp *spooledBody
 				if why := moveNever(hd); why != "" {
-					e, ok := a.pristineFor(pristineKey(from.Dir, hd.Name))
+					e, ok := a.pristineFor(pristineKeyOf(from.Dir, hd.Name))
 					if ok && hd.Typeflag == tar.TypeReg {
 						if sp, err = spoolBody(spoolDir, tr); err != nil {
 							return err
@@ -908,7 +908,7 @@ func (h *LocalHost) copyTree(ctx context.Context, a, b *localBox, from TreeRef, 
 						refuse(from, strings.TrimSuffix(hd.Name, "/"), why)
 						continue
 					}
-					carried[pristineKey(imp.Dir, hd.Name)] = e
+					carried[pristineKeyOf(imp.Dir, hd.Name)] = e
 				}
 				err = tw.WriteHeader(hd)
 				if err == nil {

@@ -118,7 +118,8 @@ deferred (`plan/icebox.md`).
   successor sets its timers again, an overdue one at once. A predecessor that
   carried no expiries, whose live policy is looser than the Spec's, may have
   dropped one: the box is adopted with its policy unknown and refuses updates.
-  A grant layer's expiry timer is set again by the successor too.
+  A grant layer's expiry timer is set again by the successor too. A box's
+  release stops both kinds of timer (boxtimers.go).
 - **An approver's answer** (`Decision.Syscalls`) is refused when it allows a
   call the ask did not, by name OR by an argument rule, or switches to observe
   where the ask kept enforce (secreview-4 H7: it was compared by name only, so
@@ -256,12 +257,16 @@ deferred (`plan/icebox.md`).
 - **Budgets** (ScratchMax, cache budgets) count a box's bytes whatever mode,
   name or mtime it gives them; `MinAge` still keeps an entry the box keeps
   touching.
-- **Admission slots are a process's** (`isolation.Slots`, design §6a): a slot
-  is an flock held by the process that acquired the box, so a box handed over
-  to a successor (keep-boxes upgrade) runs on outside the budget, and the
-  successor (or any other process on the Slots dir) can start as many more
-  boxes as were handed over. Drain the host instead of a keep-boxes handover
-  where the budget must hold exactly.
+- **Admission slots across a keep-boxes handover** (`isolation.Slots`, design
+  §6a): a slot is an flock, which belongs to the open file, and the box's slot
+  descriptor is dup'd across the exec with its links, so the successor holds
+  the same lock with no gap (`BoxHandover.Slot`). A box that came with no slot
+  (a predecessor without Admission, or another Dir or N) takes one in the
+  successor; when the budget is full it is adopted anyway, on an over slot
+  (`<Dir>/over-<i>`, event `box.admission-over`), and counted: every acquire
+  needs one more free slot than there are over slots held, so new acquires
+  wait until the whole use is under N. The budget can be exceeded only by
+  such an adoption, never by a new acquire.
 - **Fleet members' `probed` claims are self-reported**: measured by the
   member's own agent, on the member. The manager has the member's word (and an
   Attestor's, where enrollment has one), not a measurement of its own.
@@ -315,9 +320,10 @@ deferred (`plan/icebox.md`).
   the owner's box. What A's box wrote into a `.git`, and its escaping links,
   are never carried; an entry the rules refuse goes to B only when it is
   byte for byte what the host pushed (the host's own record, never the box
-  agent's word). After a handover that record is gone, so the next move
-  refuses a pushed tree's `.git` rather than carry it (push the tree again
-  after a handover, or move before one). `MoveReport.Jobs` and `Refused` are
+  agent's word). A keep-boxes handover carries that record
+  (`BoxHandover.Pristine`: hashes only, 64 bytes an entry, at most 131072 per
+  box); past the cap, or a carry that does not parse, the successor's move
+  refuses what it lacks (never launders it). `MoveReport.Jobs` and `Refused` are
   box-authored (capped at 256 and 1000). A moved entry is judged by the
   never-allowed rules one entry at a time, without the changeset rule a
   profiled Apply has (a climbing link below another link of the same

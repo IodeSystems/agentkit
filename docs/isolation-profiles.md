@@ -264,5 +264,4 @@ Some table cells were ambiguous for a driver. For each, the stricter reading was
 - A grant that reached a box through `UpdateProfile` or the Spec is dropped at its `Expires` (a timer tightens the
   box's filter then, its argument rules included, event `box.grant-expired`), and so is one on a box a keep-boxes
   handover's successor adopted: the successor arms each grant layer's timer again (an overdue one at once). The
-  box's next exec is the backstop for either. The timers are not stopped when the box is released (one that
-  fires finds the box gone).
+  box's next exec is the backstop for either. A box's release stops its timers (boxtimers.go).

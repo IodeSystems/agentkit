@@ -1133,7 +1133,7 @@ func (b *localBox) armGrantExpiry(at time.Time) {
 	if d < 0 {
 		d = 0
 	}
-	b.h.clk.AfterFunc(d, func() { b.grantExpired(at) })
+	b.afterFunc(d, func() { b.grantExpired(at) })
 }
 
 // grantExpired is a grant's expiry on a live box, at its time rather than
@@ -1143,8 +1143,8 @@ func (b *localBox) armGrantExpiry(at time.Time) {
 // owner, exactly as an exec's expireSyscallGrants does. Reading the
 // profile inside the lock is what makes it race-safe: an update that
 // lands a new grant either finished before (and is in what is read) or
-// waits for this. A released box is left alone (its timer is not
-// stopped: it finds the box gone). Limits a grant let a SetLimits raise
+// waits for this. A released box is left alone (its release stopped the
+// timer, boxtimers.go; one already running finds the box gone). Limits a grant let a SetLimits raise
 // past the profile's tight bounds are lowered back to them, as the owner
 // (expireLimitGrants): a SetLimits never unsets a field, so the bounds
 // are the only limits a live grant can have raised. Secrets need no

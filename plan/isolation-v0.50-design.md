@@ -889,7 +889,16 @@ taken after Acquire's cheap checks and BEFORE the handover gate (a wait holds no
 (default) keeps it to the box's release (Release, main exit, orphan, Close: next to the disk unhold), `start` only
 until Acquire/Command returns; Wait false is an immediate AtCapacityError (Command: an UnavailableError wrapping
 it). The holder record (pid, cwd, argv, start, box, kind) is for Status/OnWait. A box handed over to a successor
-process runs on outside the budget. Tests: slots_test.go.
+keeps its slot: the slot's fd is dup'd across the exec (`BoxHandover.Slot`: dir, index, holder, fd), and an flock is
+the open file description's, so the lock is held with no gap; the successor checks it is the same file (SameFile
+against its own Admission's slot path) and takes it again (a no-op on its own description). A box with no slot
+carried (no Admission before, another Dir/N) takes one at adoption, never waiting; the budget full, it is adopted
+anyway on an OVER slot (`<Dir>/over-<i>`, `SlotHolder.Over`, `box.admission-over`): an upgrade never fails a running
+box for admission. Over slots are counted: `try` holds k+1 free slots at once (k = over slots held) before it keeps
+one, so a new acquire waits until slots used + over < N; holding them (not probing) keeps two racing acquirers from
+filling past N. Status lists over slots after the N. Tests: slots_test.go,
+TestAnAdoptedBoxHoldsItsAdmissionSlotInTheSuccessor (mutation: the fd not dup'd → adopted on an over slot),
+TestABoxAdoptedOverAFullBudgetIsCountedSoNewAcquiresWait (mutation: over not counted → an acquire succeeds).
 
 ## 7. Guarantee provenance (dun + aw4)
 
@@ -2091,7 +2100,8 @@ boxagent.go, access.go, cmd/box-agent.
   `handoverPrep` (the resolver's reader frozen FIRST: its sink calls `box.record` on the link), link quiesce +
   freeze, resources frozen (TTL timers and the sampler stopped, each lease written as `resCarry` with its
   absolute `expires`), the driver's record + fds, then GPUs, resources and workspaces in BoxHandover
-  (`gpus`, `resources`, `workspaces`). Every exec'd leader (bwrap, the docker attach CLI, limactl) is an
+  (`gpus`, `resources`, `workspaces`), the move push record (`pristine`, §22) and the admission slot's fd
+  (`slot`, §6a). Every exec'd leader (bwrap, the docker attach CLI, limactl) is an
   `ownedLeader` whose lock the handover holds to the exec: the zombie is not reaped, the pid not reused.
   - bwrap: record {pid, scratch, cgroup (+adopted), events, control, net, recorded procs, killed, stderr tail,
     files}; fds by role: stderr, lock (the scratch dir's flock: without it the successor's disk sweep removes
@@ -2615,7 +2625,9 @@ profilelayer.go, host.go, trust/{types,sign,agent,authority}.go. Consumer doc: d
   the ErrDenied text, not a *GrantDeniedError (and Resubmitting is in-process ctx). The broker (Carl's (c)), the
   nested isolation-provider-trust module, and moving a workspace into a new box are their own items. The default
   InstallSteps rows are `sudo apt-get install -y …` (they said `sudo apt install` without `-y`, which asks and
-  aborts under `trust exec`, stdin /dev/null). The timers are not stopped at release (they find the box gone).
+  aborts under `trust exec`, stdin /dev/null). A box's release stops its expiry timers, approval ends and grant
+  layers both (boxtimers.go: each timer in the box's set until it fires or the release stops it; one armed after
+  the release is stopped at once): TestNoExpiryTimerOfAReleasedBoxIsLeftToFire.
 
 Trust's design (iodesystems/trust's agentkit draft; plan/trust-api-draft.md) is §21: §20 is isolation profiles,
 which it builds on (its grant layer is §20's `SourceGrant`).
@@ -2789,8 +2801,11 @@ hunks in host.go (Acquire takes handed grants), hostwire.go (host.move, the Appl
   file in A's scratch root first). B's record is what matched. Before (review 4, M2) only the entries A's agent
   listed as changed were judged, so a stale or lying agent passed a box-written hook or escaping link as pristine
   (a second push into the same dir made the agent's manifest the whole dir). A's agent's Changed and Deleted lists
-  now only shape B's manifest; a Deleted path that is absolute or leaves the tree is dropped. Not carried by a
-  handover: a successor has no record, so its next move refuses (never launders) a pushed tree's .git. The engine's
+  now only shape B's manifest; a Deleted path that is absolute or leaves the tree is dropped. The record is hashes
+  only (key sha256(path), value sha256(type, exec bit, content sum)); a keep-boxes handover carries it
+  (`BoxHandover.Pristine`, the 64-byte pairs sorted by key, at most 2^17 per box; past it, or a carry that is not
+  whole pairs, the successor's move refuses what it lacks, never launders it):
+  TestAMoveAfterAHandoverCarriesThePushedGitEntries (mutation: not adopted → HEAD and the link refused). The engine's
   pushed entries the box left alone are carried (an engine-pushed repository keeps its .git in B; B's release
   never reports them). Tests: TestAMoveJudgesEveryEntryAgainstTheHostsRecordNotTheAgentsChangedList (mutations:
   only Changed judged → all six pass to B; record not compared → three pass), TestAMoveJudgesALargePushedGitFileWhole. A's

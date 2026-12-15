@@ -34,6 +34,23 @@ package isolation
 // another user planted as a symlink is followed and TRUNCATED by the next
 // holder's record: any file of the victim's, emptied (boxrun had that).
 //
+// A box a LocalHost adopts in a keep-boxes handover (handover.go) keeps
+// the slot it held: the slot's descriptor is dup'd across the exec like
+// the box's own, and an flock belongs to the open file description, so
+// the lock is held from the predecessor's acquire to the successor's
+// release with no gap a waiter could take. Where no slot came with the
+// box (a predecessor without Admission, or with another Dir or N) the
+// successor takes one, and when the budget is full the box is adopted
+// anyway: an upgrade never fails a running box for admission. It then
+// holds an OVER slot, <Dir>/over-<i> (flock'd the same way, released the
+// same way, listed by Status with Over), and every acquire counts the
+// over slots held: it takes a slot only when it finds one more free than
+// there are over slots held, so the over-budget box is counted and new
+// acquires wait until the whole use, over slots included, is under N.
+// The free ones are counted by HOLDING them (k+1 flocks at once, the
+// extras let go at once): two acquirers that each only looked could both
+// see the same free slot and fill the budget past N.
+//
 // Waiting polls (Slots.Poll) rather than blocking in flock on one file: a
 // blocking flock waits for ONE slot, and the slot that frees first is any
 // of N. The poll costs N non-blocking flock calls per tick, and a tick is
@@ -66,6 +83,9 @@ type SlotHolder struct {
 	// it is made (Admission with AdmitForBox).
 	Box  string `json:"box,omitempty"`
 	Kind Kind   `json:"kind,omitempty"`
+	// Over: the slot is an over slot (over-<Slot>), held by a box adopted
+	// in a handover while the budget was full (see the top of slots.go).
+	Over bool `json:"over,omitempty"`
 	// Gone is Status's: the recorded PID is not running, yet the slot is
 	// held, so the lock is held by a process that inherited the
 	// description (a fork that did not exec). Never written.
@@ -112,9 +132,11 @@ func DefaultSlotsDir(name string) string {
 // Slot is one held slot. Release unlocks it; so does the process's death.
 type Slot struct {
 	Index int
-	mu    sync.Mutex
-	f     *os.File
-	h     SlotHolder
+	// Over: an over slot (over-<Index>), outside the N; see slots.go.
+	Over bool
+	mu   sync.Mutex
+	f    *os.File
+	h    SlotHolder
 }
 
 // Release frees the slot (nil-safe, idempotent). The record is left in the
@@ -144,9 +166,19 @@ func (s *Slot) Update(h SlotHolder) error {
 	if s.f == nil {
 		return errors.New("isolation: slot released")
 	}
-	h.Slot = s.Index
+	h.Slot, h.Over = s.Index, s.Over
 	s.h = h
 	return writeSlotHolder(s.f, h)
+}
+
+// file is the slot's open file (nil once released): a handover dups it.
+func (s *Slot) file() *os.File {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.f
 }
 
 // Holder is the record the slot holds now.
@@ -157,6 +189,12 @@ func (s *Slot) Holder() SlotHolder {
 }
 
 func (s Slots) path(i int) string { return filepath.Join(s.Dir, "slot-"+strconv.Itoa(i)) }
+
+func (s Slots) overPath(i int) string { return filepath.Join(s.Dir, "over-"+strconv.Itoa(i)) }
+
+// maxOver bounds the over slots tried: one per box adopted over a full
+// budget at once.
+const maxOver = 4096
 
 func (s Slots) poll() time.Duration {
 	if s.Poll > 0 {
@@ -244,8 +282,54 @@ func (s Slots) full() *AtCapacityError {
 	if len(pids) > 0 {
 		who = " (pids " + strings.Join(pids, ", ") + ")"
 	}
-	return &AtCapacityError{Name: "slots:" + s.Dir, RetryAfter: s.poll(),
-		Reason: fmt.Sprintf("all %d slots in %s are held%s", s.N, s.Dir, who)}
+	over := 0
+	for _, h := range hs {
+		if h.Over {
+			over++
+		}
+	}
+	why := fmt.Sprintf("all %d slots in %s are held%s", s.N, s.Dir, who)
+	if over > 0 {
+		why = fmt.Sprintf("the %d slots in %s are used, %d of them by boxes adopted over the budget%s", s.N, s.Dir, over, who)
+	}
+	return &AtCapacityError{Name: "slots:" + s.Dir, RetryAfter: s.poll(), Reason: why}
+}
+
+// overHeld is the number of over slots held now (a shared lock on one
+// would block).
+func (s Slots) overHeld() (int, error) {
+	ents, err := os.ReadDir(s.Dir)
+	if err != nil {
+		return 0, fmt.Errorf("isolation: slots: %w", err)
+	}
+	n := 0
+	for _, e := range ents {
+		if _, ok := overIndex(e.Name()); !ok {
+			continue
+		}
+		f, err := openSlot(filepath.Join(s.Dir, e.Name()), os.O_RDONLY)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		if syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB) != nil {
+			n++
+		}
+		f.Close()
+	}
+	return n, nil
+}
+
+// overIndex is i of a file named over-<i>.
+func overIndex(name string) (int, bool) {
+	v, ok := strings.CutPrefix(name, "over-")
+	if !ok {
+		return 0, false
+	}
+	i, err := strconv.Atoi(v)
+	return i, err == nil && i >= 0 && strconv.Itoa(i) == v
 }
 
 func (s Slots) try(h SlotHolder) (*Slot, bool, error) {
@@ -258,7 +342,20 @@ func (s Slots) try(h SlotHolder) (*Slot, bool, error) {
 	if h.Start.IsZero() {
 		h.Start = time.Now()
 	}
-	for i := 0; i < s.N; i++ {
+	// Every over slot held is a slot of the N in use: one more free than
+	// them is needed, counted by holding them (the top of slots.go).
+	over, err := s.overHeld()
+	if err != nil {
+		return nil, false, err
+	}
+	var got []*os.File
+	idx := -1
+	defer func() {
+		for _, f := range got {
+			f.Close()
+		}
+	}()
+	for i := 0; i < s.N && len(got) <= over; i++ {
 		f, err := openSlot(s.path(i), os.O_RDWR|os.O_CREATE)
 		if err != nil {
 			return nil, false, err
@@ -270,14 +367,86 @@ func (s Slots) try(h SlotHolder) (*Slot, bool, error) {
 			}
 			return nil, false, fmt.Errorf("isolation: lock %s: %w", s.path(i), err)
 		}
-		h.Slot = i
+		if idx < 0 {
+			idx = i
+		}
+		got = append(got, f)
+	}
+	if len(got) <= over {
+		return nil, false, nil // the deferred close lets every one go
+	}
+	f := got[0]
+	got = got[1:] // the extras: let go
+	h.Slot, h.Over = idx, false
+	if err := writeSlotHolder(f, h); err != nil {
+		f.Close()
+		return nil, false, err
+	}
+	return &Slot{Index: idx, f: f, h: h}, true, nil
+}
+
+// acquireOver takes the first free over slot: a box adopted while the
+// budget is full (never waits, never refuses for the budget).
+func (s Slots) acquireOver(h SlotHolder) (*Slot, error) {
+	if err := s.Check(); err != nil {
+		return nil, err
+	}
+	if h.PID == 0 {
+		h.PID = os.Getpid()
+	}
+	if h.Start.IsZero() {
+		h.Start = time.Now()
+	}
+	for i := 0; i < maxOver; i++ {
+		f, err := openSlot(s.overPath(i), os.O_RDWR|os.O_CREATE)
+		if err != nil {
+			return nil, err
+		}
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			f.Close()
+			if errors.Is(err, syscall.EWOULDBLOCK) {
+				continue
+			}
+			return nil, fmt.Errorf("isolation: lock %s: %w", s.overPath(i), err)
+		}
+		h.Slot, h.Over = i, true
 		if err := writeSlotHolder(f, h); err != nil {
 			f.Close()
-			return nil, false, err
+			return nil, err
 		}
-		return &Slot{Index: i, f: f, h: h}, true, nil
+		return &Slot{Index: i, Over: true, f: f, h: h}, nil
 	}
-	return nil, false, nil
+	return nil, fmt.Errorf("isolation: slots: all %d over slots in %s are held", maxOver, s.Dir)
+}
+
+// adopt is a slot a handover carried (its file f, as dup'd across the
+// exec, and where the predecessor held it), if it is one of s's: the same
+// file as s's slot of that index (or over slot), with its lock still this
+// description's. nil otherwise (another Dir or N): the caller lets f go.
+func (s Slots) adopt(f *os.File, dir string, index int, over bool, h SlotHolder) *Slot {
+	if filepath.Clean(dir) != filepath.Clean(s.Dir) || index < 0 || (!over && index >= s.N) || s.Check() != nil {
+		return nil
+	}
+	p := s.path(index)
+	if over {
+		p = s.overPath(index)
+	}
+	want, err := os.Lstat(p)
+	if err != nil {
+		return nil
+	}
+	got, err := f.Stat()
+	if err != nil || !got.Mode().IsRegular() || !os.SameFile(want, got) {
+		return nil
+	}
+	// The lock is this description's: taking it again is a no-op, and
+	// it would block only if another description held it.
+	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		return nil
+	}
+	h.Slot, h.Over = index, over
+	_ = writeSlotHolder(f, h) // for diagnosis: a failed write keeps the slot
+	return &Slot{Index: index, Over: over, f: f, h: h}
 }
 
 // Acquire takes a slot, waiting for one while all are held, until ctx is
@@ -317,7 +486,8 @@ func (s Slots) Acquire(ctx context.Context, h SlotHolder) (*Slot, error) {
 	}
 }
 
-// Status is the slots held now, each with its holder's record. A slot is
+// Status is the slots held now, each with its holder's record, then the
+// over slots held (Over set). A slot is
 // held when a shared lock on it would block; its record is then read. A
 // slot whose record cannot be parsed (its holder is between lock and
 // write) is listed with its index only. A missing Dir is no holder.
@@ -348,6 +518,37 @@ func (s Slots) Status() ([]SlotHolder, error) {
 			h.Slot = i
 		}
 		f.Close()
+		if h.PID > 0 && errors.Is(syscall.Kill(h.PID, 0), syscall.ESRCH) {
+			h.Gone = true
+		}
+		out = append(out, h)
+	}
+	ents, err := os.ReadDir(s.Dir)
+	if err != nil {
+		return out, err
+	}
+	for _, e := range ents {
+		i, ok := overIndex(e.Name())
+		if !ok {
+			continue
+		}
+		f, err := openSlot(s.overPath(i), os.O_RDONLY)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return out, err
+		}
+		if syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB) == nil {
+			f.Close()
+			continue
+		}
+		h := SlotHolder{}
+		if line, rerr := bufio.NewReader(f).ReadString('\n'); rerr == nil || line != "" {
+			_ = json.Unmarshal([]byte(line), &h)
+		}
+		f.Close()
+		h.Slot, h.Over = i, true
 		if h.PID > 0 && errors.Is(syscall.Kill(h.PID, 0), syscall.ESRCH) {
 			h.Gone = true
 		}
@@ -388,9 +589,11 @@ const (
 // LocalHost.Acquire (LocalHostConfig.Admission) and Command
 // (CommandOptions.Admission). nil: none.
 //
-// A box handed over to a successor process (an upgrade, handover.go)
-// runs on outside the budget: its slot was the old process's description
-// and is dropped with it. A successor does not take one again.
+// A box handed over to a successor process (a keep-boxes upgrade,
+// handover.go) keeps its slot: the slot's descriptor rides the exec. A
+// box that came with none, under a successor whose Admission holds slots
+// for boxes, takes one, or an over slot when the budget is full: adopted
+// anyway, and counted, so new acquires wait (the top of slots.go).
 type Admission struct {
 	Slots Slots
 	Hold  AdmissionHold
