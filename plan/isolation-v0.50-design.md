@@ -2561,8 +2561,9 @@ profilelayer.go, host.go, trust/{types,sign,agent,authority}.go. Consumer doc: d
     Diff: DiffHash, Proof: Grant.Signed}`. `VerifyGrant` (each resolution) parses Proof with the pinned key and
     checks id, scope, expiry against the signed ones and the layer's DiffHash against the layer rebuilt from the
     signed changes at index i: an edited, widened, rescoped, re-expired or other-key grant is ignored (recorded).
-  - A denial is a Deny with `Err: *GrantDeniedError{Op, Box, Request, Resubmit, Reason, Asked, Err: *trust.Denied}`;
-    the caller refines and retries with `trustisolation.Resubmitting(ctx, Request)` (trust's resubmit_of).
+  - A denial is a Deny with `Err: *GrantDeniedError{ApprovalDeniedError{Op, Box, Request, Resubmit, Reason, Err:
+    *trust.Denied}, Asked}`; the caller refines and retries with `isolation.Resubmitting(ctx, Request)` (trust's
+    resubmit_of), honoured only for a Resubmit denial recorded for the same box and caller.
   - **Expiry, at the time.** A grant layer that lands by UpdateProfile, or that a Spec carries at Acquire, arms a
     timer (host clock) at Expires + 10 ms (`grantExpired`): under the box's syscall lock it resolves the profile
     NOW and denies again every call the filter allows that it denies (the exec path's `expireSyscallGrants`, made
@@ -2611,8 +2612,11 @@ profilelayer.go, host.go, trust/{types,sign,agent,authority}.go. Consumer doc: d
   `context.WithoutCancel` of the filer's ctx, each asker waiting on its own; a non-owner's `*LiftFailedError` has
   no stdout/stderr. Errors: a box agent's link decodes sentinels only (`peerConfig.hostErrs` is set by ServeHost
   and RemoteHost; `*ConflictError` excepted).
-- **Not in it.** Decision.Err and the Pending answer do not cross a link: a RemoteHost caller of UpdateProfile gets
-  the ErrDenied text, not a *GrantDeniedError (and Resubmitting is in-process ctx). The broker (Carl's (c)), the
+- **Across a link** (after v0.50's RC): `*isolation.ApprovalDeniedError` is a wire type (approvaldenied.go,
+  wireerr.go), found under GrantDeniedError by the Unwrap walk (no import, no registration), decoded from host
+  peers only; `Resubmitting` rides as `hostParams.ResubmitOf` and is set again on the served ctx. Any other
+  Decision.Err is its text there.
+- **Not in it.** The Pending answer does not cross a link. The broker (Carl's (c)), the
   nested isolation-provider-trust module, and moving a workspace into a new box are their own items. The default
   InstallSteps rows are `sudo apt-get install -y …` (they said `sudo apt install` without `-y`, which asks and
   aborts under `trust exec`, stdin /dev/null). The timers are not stopped at release (they find the box gone).

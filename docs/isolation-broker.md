@@ -118,6 +118,10 @@ agent link to the host agent, which hands it to that box's
   `TestOnlyItsOwnBoxReachesABrokerAndTheHostHasNoListener` checks, in none,
   egress and domain rules, that a box without the broker, a NetFull box and
   a dial from the host all fail, and that a second broker box starts.
+  `TestADockerBoxReachesItsBrokerRouteAndNoOtherBoxOrTheHostDoes` checks the
+  same for docker, and under full that another box on the bridge, which
+  reaches a listener of the broker box's own there (the control), does not
+  reach the broker at the box's bridge address.
 - **Alternatives, and why not.**
   - A host loopback port that only one box's nft rules allow would need a
     rule per box, would not exist under NetFull, and would identify the box
@@ -130,8 +134,8 @@ agent link to the host agent, which hands it to that box's
 | Kind  | v0.50 |
 |-------|-------|
 | bwrap | none, egress, domain rules: supported, measured end to end (`broker_bwrap_test.go`). full: refused (`ErrUnavailable`): the host's namespace |
-| docker-rootless | every mode, by the same path (the agent in the container's namespace); not measured by a test yet. Only `$ISOLATION_BROKER` names it: no `/etc/hosts` entry |
-| lima  | none, egress: supported by the same path (the guest's bwrap box, its agent over the lima link); not measured. full: refused: the guest's namespace |
+| docker-rootless | every mode, by the same path (the agent in the container's namespace); measured end to end in none, full and (with a NetHelper) egress (`broker_docker_test.go`: the box's route answers; a box without the broker, a full box at the broker box's bridge address, and the host reach no listener; only the box's calls are recorded as its). Only `$ISOLATION_BROKER` names it: no `/etc/hosts` entry |
+| lima  | none, egress: supported by the same path (the guest's bwrap box, its agent over the lima link). The test is written (`broker_lima_test.go`, behind the real-instance switch `ISOLATION_LIMA_INSTANCE`/`_AGENT`/`_MOUNT`) but not yet run: no lima where it was written; the Mac run measures it. full: refused: the guest's namespace |
 | host, landlock | refused (`ErrUnavailable`, from the pick): no namespace of their own, so the listener would be the host's loopback |
 | `Command` (one-shot) | refused: no box agent |
 
@@ -193,7 +197,8 @@ that id, and `ExposeNext` carries the link's last exposure number, so a later
   hashes are frozen, so a `network: broker` item belongs to the next
   revision. Under a profile, `Spec.Broker` is not gated beyond the host's
   route table.
-- **Measured docker and lima runs.**
+- **A measured lima run.** `broker_lima_test.go` is written; it runs on a
+  Mac with a real instance (docker is measured: `broker_docker_test.go`).
 - **Per-route rate limits.**
 - **Routes from the HostPolicy** (and so from the host owner's file) as well
   as from `LocalHostConfig.Broker`.

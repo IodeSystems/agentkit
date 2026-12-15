@@ -25,7 +25,10 @@ package trustisolation
 //     place of the asked ones, after its own check that they loosen
 //     nothing the ask did not, and that each is honoured (VerifyGrant).
 //  4. A denial is a Deny whose Err is a *GrantDeniedError (Resubmit, the
-//     request id to name with Resubmitting).
+//     request id to name with isolation.Resubmitting), which is an
+//     *isolation.ApprovalDeniedError, so it crosses a host link typed. A
+//     resubmission names a denial of the same box and caller, or it is
+//     refused before trust is asked (resubmitOf).
 //
 // VerifyGrant, at every resolution of the box's profile (each exec, each
 // BoxInfo, Explain): the signature by a key of Options.Pins, the grant
@@ -118,13 +121,21 @@ func (in *Integration) grant(ctx context.Context, a isolation.Access, asked []tr
 	deny := func(err error) isolation.Decision {
 		return isolation.Decision{Verdict: isolation.Deny, Reason: err.Error(), Err: err}
 	}
-	q := trust.GrantAsk{Diff: asked, Expiry: in.o.GrantExpiry, Reason: askReason(a), ResubmitOf: resubmitOf(ctx),
+	of, err := in.resubmitOf(ctx, boxKey(a), a.Who.ID)
+	if err != nil {
+		return deny(err)
+	}
+	q := trust.GrantAsk{Diff: asked, Expiry: in.o.GrantExpiry, Reason: askReason(a), ResubmitOf: of,
 		Ctx: in.askCtx(boxKey(a), a.Who), OnPending: in.o.OnPending}
 	g, err := in.t.Grant(ctx, q)
 	if err != nil {
 		var d *trust.Denied
 		if errors.As(err, &d) {
-			return deny(&GrantDeniedError{Op: a.Op, Box: a.Box, Request: d.Request, Resubmit: d.Resubmit, Reason: d.Reason, Asked: asked, Err: err})
+			if d.Resubmit {
+				in.refinable(d.Request, boxKey(a), a.Who.ID)
+			}
+			return deny(&GrantDeniedError{ApprovalDeniedError: isolation.ApprovalDeniedError{Op: a.Op, Box: a.Box, Request: d.Request,
+				Resubmit: d.Resubmit, Reason: d.Reason, Err: err}, Asked: asked})
 		}
 		return deny(fmt.Errorf("trustisolation: %s on box %s: %w", a.Op, a.Box, err))
 	}

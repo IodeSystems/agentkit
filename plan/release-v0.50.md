@@ -385,9 +385,10 @@ Each fails closed (refused, `ErrNotImplemented`, or no claim made).
   `keys` and every consumer's TrustKeys.
 - **Fleet forwarding of `host.profile` and `host.move`, and moves between hosts**: when a consumer updates a
   profile or moves a workspace on a fleet box.
-- **The typed grant denial across a link** (`GrantDeniedError`, `Resubmitting`): when a remote caller needs to
-  refine and resubmit a denied loosening.
-- **Broker follow-ups** (a `network: broker` profile item and `net.broker` guarantee, a docker/lima measurement,
+- ~~**The typed grant denial across a link**~~: done after the RC (`*isolation.ApprovalDeniedError`,
+  `isolation.Resubmitting`; findings N2).
+- **Broker follow-ups** (a `network: broker` profile item and `net.broker` guarantee, a lima measurement (docker is
+  measured; the lima test is written and waits for the Mac run),
   per-route rates, routes in HostPolicy): at the next profile revision; when a consumer runs a route in docker or
   lima; when an owner asks for routes in the policy file.
 - **paranoid on Linux, and paranoid's file secrets**: when a Linux VM kind exists or a consumer asks; for files,

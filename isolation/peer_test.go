@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -321,6 +322,16 @@ func TestTypedErrorsAreDecodedOnlyFromAHostPeer(t *testing.T) {
 	if err := c.Call(t.Context(), "x", nil, nil); errors.As(err, &pr) || !errors.Is(err, ErrDenied) {
 		t.Errorf("a box link's typed error: %v (typed %v)", err, pr != nil)
 	}
+	// A box forging a refine-and-resubmit (a request id a caller would
+	// name in Resubmitting) is ErrDenied and text only.
+	fake := &ApprovalDeniedError{Op: OpSyscallsLoosen, Box: "box-1", Request: "req-forged", Resubmit: true}
+	cd, _ := pair(t, func(context.Context, *Peer, string, json.RawMessage) (any, error) {
+		return nil, fmt.Errorf("x: %w", fake)
+	})
+	var ad *ApprovalDeniedError
+	if err := cd.Call(t.Context(), "x", nil, nil); errors.As(err, &ad) || !errors.Is(err, ErrDenied) {
+		t.Errorf("a box link's approval denial: %v (typed %v)", err, ad != nil)
+	}
 	a, b := net.Pipe()
 	hc := newPeerConfig(LinkOptions{})
 	hc.hostErrs = true
@@ -332,5 +343,18 @@ func TestTypedErrorsAreDecodedOnlyFromAHostPeer(t *testing.T) {
 	t.Cleanup(func() { cl.Close(); srv.Close() })
 	if err := cl.Call(t.Context(), "x", nil, nil); !errors.As(err, &pr) || len(pr.Records) != 1 {
 		t.Errorf("a host peer's typed error: %v", err)
+	}
+	// The same approval denial from a host peer is typed.
+	a, b = net.Pipe()
+	srv2 := acceptPeer(b, "host", Identity{}, func(context.Context, *Peer, string, json.RawMessage) (any, error) {
+		return nil, fmt.Errorf("x: %w", fake)
+	}, newPeerConfig(LinkOptions{}))
+	cl2, err := dialPeer(t.Context(), a, nil, hc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cl2.Close(); srv2.Close() })
+	if err := cl2.Call(t.Context(), "x", nil, nil); !errors.As(err, &ad) || ad.Request != "req-forged" || !ad.Resubmit {
+		t.Errorf("a host peer's approval denial: %v", err)
 	}
 }

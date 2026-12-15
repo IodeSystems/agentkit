@@ -181,7 +181,7 @@ func TestADenialWithResubmitIsATypedErrorTheCallerRefinesFrom(t *testing.T) {
 	// Refined, it names the request it refines.
 	l := loosen()
 	l.Override.Syscalls.Allow = []string{"acct"}
-	dec, second := ask(t, w, in, cfg, Resubmitting(t.Context(), gd.Request), loosenAccess("box-1", l), trust.Decision{Verdict: trust.Approve})
+	dec, second := ask(t, w, in, cfg, isolation.Resubmitting(t.Context(), gd.Request), loosenAccess("box-1", l), trust.Decision{Verdict: trust.Approve})
 	if second.ResubmitOf != first.ID || dec.Verdict != isolation.Allow {
 		t.Fatalf("the resubmission: %+v, %+v", second, dec)
 	}
@@ -430,5 +430,38 @@ func TestANewInstancesAskDoesNotMergeWithAnOldSameNamedBoxs(t *testing.T) {
 	// An ask that names no box is refused, not asked as the host's.
 	if _, err := r.Resolve(t.Context(), "trust://GITHUB/token"); err == nil {
 		t.Fatal("an ask naming no box was asked")
+	}
+}
+
+// A resubmission's id is the caller's claim, and trust checks only that
+// the request is the host's: every box's asks are. Naming another box's
+// (or another caller's) denial is refused before trust is asked, so one
+// caller cannot thread its ask into another's refinement chain.
+func TestAResubmissionNamingAnotherBoxsOrCallersDenialIsRefused(t *testing.T) {
+	w := newWorld(t)
+	in, cfg := applied(t, w, Options{})
+	dec, first := ask(t, w, in, cfg, t.Context(), loosenAccess("box-1", loosen()), trust.Decision{Verdict: trust.Resubmit, Reason: "acct only"})
+	if dec.Verdict != isolation.Deny {
+		t.Fatalf("%+v", dec)
+	}
+	other := loosenAccess("box-1", loosen())
+	other.Who = isolation.Identity{ID: "session-b"}
+	for name, a := range map[string]isolation.Access{"another box": loosenAccess("box-2", loosen()), "another caller": other} {
+		// Bounded: had trust been asked, nobody answers it.
+		ctx, cancel := context.WithTimeout(isolation.Resubmitting(t.Context(), first.ID), 10*time.Second)
+		defer cancel()
+		d, err := in.Authorize(ctx, a)
+		if err != nil || d.Verdict != isolation.Pending {
+			t.Fatalf("%s: %+v %v", name, d, err)
+		}
+		got := cfg.Decisions.Await(ctx, d.ID)
+		if got.Verdict != isolation.Deny || !strings.Contains(got.Reason, "not a denial for refining") {
+			t.Fatalf("%s: %+v", name, got)
+		}
+	}
+	select {
+	case r := <-w.notes:
+		t.Fatalf("trust was asked: %+v", r)
+	default:
 	}
 }

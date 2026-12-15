@@ -57,6 +57,11 @@ func TestTypedHostErrorsKeepTheirTypeAndFieldsOverTheLink(t *testing.T) {
 		"wrapped":                fmt.Errorf("acquire: %w", &ProfileRefusedError{Profile: stamp, Records: recs}),
 		"wrapped_plus":           fmt.Errorf("%w: %w", ErrDraining, &AtCapacityError{Name: "n"}),
 		"sentinels":              fmt.Errorf("%w and %w", ErrDirty, ErrBusy),
+		// The host's refusal of an Authorizer's refine-and-resubmit, its
+		// cause an implementor's type that unwraps to the wire type (as
+		// trustisolation's GrantDeniedError does).
+		"approval_denied": fmt.Errorf("%w: box.profile on box-1: %w", ErrDenied, &implDenied{ApprovalDeniedError{Op: OpSyscallsLoosen,
+			Box: "box-1", Request: "req-1", Resubmit: true, Reason: "acct only", Err: errors.New("trust: denied")}}),
 	}
 	for name, want := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -84,6 +89,7 @@ func TestTypedHostErrorsKeepTheirTypeAndFieldsOverTheLink(t *testing.T) {
 			sameAs[HostPolicyError](t, want, got)
 			sameAs[GPUBusyError](t, want, got)
 			sameAs[mcpmgr.HostUnavailableError](t, want, got)
+			sameAs[ApprovalDeniedError](t, want, got)
 		})
 	}
 	// Resolve's path is the same codec; one check that it is used.
@@ -92,6 +98,48 @@ func TestTypedHostErrorsKeepTheirTypeAndFieldsOverTheLink(t *testing.T) {
 	if _, err := rh.Resolve(t.Context(), Spec{}); !errors.As(err, &pe) || !reflect.DeepEqual(pe.Records, recs) {
 		t.Errorf("Resolve: %v", err)
 	}
+}
+
+// implDenied is an Authorizer implementor's own denial type, which this
+// package cannot name: it embeds the wire type and unwraps to it.
+type implDenied struct{ ApprovalDeniedError }
+
+func (e *implDenied) Error() string { return "impl: " + e.ApprovalDeniedError.Error() }
+func (e *implDenied) Unwrap() error { return &e.ApprovalDeniedError }
+
+// A refine-and-resubmit denial over a RemoteHost: the caller gets the
+// request id and Resubmit typed, and Resubmitting on its ctx reaches the
+// served call's ctx, where the Authorizer reads it.
+func TestAnApprovalDenialCrossesAHostLinkTypedAndItsResubmissionComesBack(t *testing.T) {
+	var gotOf string
+	h := profileErrHost{fn: func(ctx context.Context) error {
+		gotOf = ResubmitOf(ctx)
+		return fmt.Errorf("%w: on box-1: %w", ErrDenied, &implDenied{ApprovalDeniedError{Op: OpSyscallsLoosen, Box: "box-1",
+			Request: "req-1", Resubmit: true, Reason: "acct only"}})
+	}}
+	rh := servedOver(t, h, otherLink, ServeHostConfig{})
+	err := rh.UpdateProfile(t.Context(), "box-1", ProfileUpdate{})
+	var ad *ApprovalDeniedError
+	if !errors.As(err, &ad) || !ad.Resubmit || ad.Request != "req-1" || ad.Reason != "acct only" || ad.Box != "box-1" || !errors.Is(err, ErrDenied) {
+		t.Fatalf("the denial over the link: %v (%+v)", err, ad)
+	}
+	if gotOf != "" {
+		t.Fatalf("a call with no Resubmitting arrived refining %q", gotOf)
+	}
+	_ = rh.UpdateProfile(Resubmitting(t.Context(), ad.Request), "box-1", ProfileUpdate{})
+	if gotOf != "req-1" {
+		t.Fatalf("the resubmission arrived refining %q, want req-1", gotOf)
+	}
+}
+
+// profileErrHost is a Host whose UpdateProfile is fn.
+type profileErrHost struct {
+	Host
+	fn func(context.Context) error
+}
+
+func (h profileErrHost) UpdateProfile(ctx context.Context, _ string, _ ProfileUpdate) error {
+	return h.fn(ctx)
 }
 
 // sameAs checks errors.As(*T) finds the same on both sides: found or not,

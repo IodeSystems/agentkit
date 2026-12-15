@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"slices"
 	"strings"
@@ -267,5 +269,55 @@ func TestTheHostRefusesAnApproversAnswerWiderThanTheAsk(t *testing.T) {
 	info, _ := b.Info(t.Context())
 	if len(info.Spec.Profile.Layers) != 0 {
 		t.Fatalf("the refused answer reached the box: %+v", info.Spec.Profile.Layers)
+	}
+}
+
+// A GrantDeniedError stayed in the process: a RemoteHost caller of
+// UpdateProfile got the ErrDenied sentence, with no request id to refine,
+// and no way to name it. Over a host link now the denial is an
+// *isolation.ApprovalDeniedError with the request and Resubmit, and
+// isolation.Resubmitting on the caller's ctx reaches trust as resubmit_of.
+func TestARemoteCallerGetsTheGrantDenialTypedAndResubmitsOverTheLink(t *testing.T) {
+	w := newWorld(t)
+	h, _ := boxHost(t, w, Options{})
+	rh, err := isolation.NewRemoteHost(t.Context(), func(context.Context) (io.ReadWriteCloser, error) {
+		srv, cl := net.Pipe()
+		isolation.ServeHost(srv, session, h, isolation.ServeHostConfig{})
+		return cl, nil
+	}, isolation.RemoteHostOptions{NoRedial: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rh.Close() })
+	b, _, err := rh.Acquire(t.Context(), isolation.Spec{Kind: isolation.KindBwrap, Env: []string{"PATH=/usr/bin:/bin"},
+		Network: isolation.NetNone, Profile: &isolation.ProfileSpec{Name: isolation.ProfileLoose}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	update := func(ctx context.Context, l isolation.ProfileLayer) chan error {
+		done := make(chan error, 1)
+		go func() {
+			done <- rh.UpdateProfile(ctx, b.ID(), isolation.ProfileUpdate{Layers: []isolation.ProfileLayer{l}})
+		}()
+		return done
+	}
+	done := update(t.Context(), loosen())
+	first := w.decide(t, trust.Decision{Verdict: trust.Resubmit, Reason: "acct only, not swapon"})
+	err = <-done
+	var ad *isolation.ApprovalDeniedError
+	if !errors.As(err, &ad) || !ad.Resubmit || ad.Request != first.ID || ad.Reason != "acct only, not swapon" || ad.Box != b.ID() ||
+		!errors.Is(err, isolation.ErrDenied) {
+		t.Fatalf("the remote denial: %v (typed %+v)", err, ad)
+	}
+	var gd *GrantDeniedError
+	if errors.As(err, &gd) {
+		t.Fatal("the implementor's own type crossed the link")
+	}
+	l := loosen()
+	l.Override.Syscalls.Allow = []string{"acct"}
+	done = update(isolation.Resubmitting(t.Context(), ad.Request), l)
+	second := w.decide(t, trust.Decision{Verdict: trust.Approve})
+	if err := <-done; err != nil || second.ResubmitOf != first.ID {
+		t.Fatalf("the resubmission over the link: %v, resubmit_of %q, want %q", err, second.ResubmitOf, first.ID)
 	}
 }
