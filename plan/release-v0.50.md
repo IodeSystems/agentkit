@@ -363,7 +363,8 @@ The caveats live in `docs/isolation-security.md` "Known gaps / allowances" (plus
 - `objects/` in a box-written `.git` is box-written input to the host's git (a parser surface).
 - A `label:` grant applies to any host's box with that label, under a host's own VerifyGrant (N14).
   trustisolation never signs or honours one.
-- Admission slots belong to a process: a handed-over box runs outside the budget (N10).
+- A box adopted in a keep-boxes handover keeps its admission slot; one that came with none while the budget is
+  full is adopted over it, counted, so new acquires wait (N10).
 - Fleet members' `probed` claims are self-reported (R1P-L1).
 - A move's digest sums content, not mode bits (R4-L17), and a move judges entries without the changeset rule
   (N12).
@@ -392,10 +393,6 @@ Each fails closed (refused, `ErrNotImplemented`, or no claim made).
   lima; when an owner asks for routes in the policy file.
 - **paranoid on Linux, and paranoid's file secrets**: when a Linux VM kind exists or a consumer asks; for files,
   when a consumer needs a secret in a paranoid box.
-- **Stop the expiry timers at release**: when held timers show in a host's memory, or at the next change to either
-  file.
-- **Carry a move's push record across a handover**: when a consumer moves a pushed tree with a `.git` after an
-  upgrade.
 - **A client drop through a fleet Manager**: when a consumer serves a Manager through ServeHost and relies on a
   drop killing jobs.
 - **`SecretRef.Broker`**: when a consumer wants a route's credential named by a SecretRef.

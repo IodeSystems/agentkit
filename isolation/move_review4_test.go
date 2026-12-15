@@ -314,10 +314,10 @@ func TestAPushRecorderKeepsOnlyWhatTheRulesRefuseAndNothingOfAFailedPush(t *test
 		t.Fatal(err)
 	}
 	m := rec.done(false)
-	if _, ok := m["/w/.git/config"]; !ok || len(m) != 2 {
+	if _, ok := m[pristineKeyOf("/w", ".git/config")]; !ok || len(m) != 2 {
 		t.Errorf("record %v, want .git/config and the link only", m)
 	}
-	if _, ok := m["/w/l"]; !ok {
+	if _, ok := m[pristineKeyOf("/w", "l")]; !ok {
 		t.Errorf("no link in %v", m)
 	}
 	rec, tee = newPushRecorder("/w", tarOf(t, map[string]string{".git/config": "x"}, nil))

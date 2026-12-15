@@ -708,7 +708,7 @@ func (b *localBox) armSysExpiry(at time.Time) {
 	if d < 0 {
 		d = 0
 	}
-	b.h.clk.AfterFunc(d, func() {
+	b.afterFunc(d, func() {
 		h := b.h
 		if h.box(b.id) != b {
 			return

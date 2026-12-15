@@ -579,8 +579,8 @@ type localBox struct {
 	pushed map[TreeRef]bool
 	// pristine is the host's own record of what it pushed that the
 	// never-allowed rules refuse (movepristine.go): a move carries such an
-	// entry only when it is this, unchanged.
-	pristine map[string]pristineEntry
+	// entry only when it is this, unchanged. A handover carries it.
+	pristine map[pristineKey]pristineEntry
 	released bool
 	// run is the box's release once one has started (release.go): every
 	// caller after it waits for it and gets its report.
@@ -619,6 +619,11 @@ type localBox struct {
 	seen atomic.Int64
 	// broker is the box's egress broker binding (brokerhost.go), under mu.
 	broker *boxBroker
+	// timers is the box's armed expiry timers (boxtimers.go), under tmu;
+	// timersStopped once its release stopped them.
+	tmu           sync.Mutex
+	timers        map[*boxTimer]struct{}
+	timersStopped bool
 }
 
 func (h *LocalHost) resolveOnce(ctx context.Context, spec Spec) (Resolution, error) {
@@ -1455,6 +1460,7 @@ func (h *LocalHost) runRelease(b *localBox, r *releaseRun, refs []TreeRef, opts 
 	_ = b.slot.Release()      // its admission slot, once nothing of it runs
 	h.gpus.free(b.id)         // its cards, once nothing of it runs
 	h.forget(b, r)
+	b.stopTimers() // its expiry timers: nothing of the box is left to expire
 	close(r.done)
 	h.event(Event{Kind: "box.release", Access: &Access{Box: b.id, Target: why}, Cleanup: &rep})
 	return rep, r.err

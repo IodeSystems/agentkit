@@ -124,8 +124,13 @@ type BoxHandover struct {
 	Hostname     string    `json:"hostname,omitempty"`
 	TreeResolved string    `json:"tree_resolved,omitempty"`
 	Pushed       []TreeRef `json:"pushed,omitempty"`
-	Gone         []string  `json:"gone,omitempty"`
-	Seen         int64     `json:"seen"`
+	// Pristine is the host's record of the .git entries and links it
+	// pushed (movepristine.go: hashes only, 64 bytes an entry, at most
+	// pristineCarryMax): without it a move in the successor refused a
+	// pushed tree's .git rather than carry it.
+	Pristine []byte   `json:"pristine,omitempty"`
+	Gone     []string `json:"gone,omitempty"`
+	Seen     int64    `json:"seen"`
 	// Mem and DiskScratch are the box's media (medium.go): its memory dir
 	// and its disk scratch in the box, for a resource's data dir.
 	Mem         BoxMemory       `json:"mem"`
@@ -172,6 +177,20 @@ type BoxHandover struct {
 	// ExposeNext is the link's last exposure number: the successor's next
 	// Expose takes a number after it, never one the box agent still holds.
 	ExposeNext int `json:"expose_next,omitempty"`
+	// Slot is the box's admission slot (slots.go), its descriptor dup'd
+	// across the exec as the box's own are: an flock is the open file's,
+	// so the successor holds the same lock with no gap. nil: none.
+	Slot *slotCarry `json:"slot,omitempty"`
+}
+
+// slotCarry is a box's admission slot in a BoxHandover: where it is, the
+// holder's record, and (set by Exec) the descriptor.
+type slotCarry struct {
+	Dir    string     `json:"dir"`
+	Index  int        `json:"index"`
+	Over   bool       `json:"over,omitempty"`
+	Holder SlotHolder `json:"holder"`
+	Fd     int        `json:"fd"`
 }
 
 // brokerCarry is a box's broker exposure in a BoxHandover.
@@ -320,6 +339,8 @@ type frozenBox struct {
 	ls     linkState
 	unprep func() // the driver's handoverPrep undone
 	timers bool   // the resources' timers were stopped: a thaw sets them
+	// slot is the box's admission slot's file (nil: none), dup'd by Exec.
+	slot *os.File
 	// sysHeld: the box's syscall lock (localBox.sysMu) is held, from before
 	// its link froze to the thaw (or the exec): no UpdateSyscalls or
 	// UpdateProfile is between its measure and its store while the box's
@@ -592,6 +613,11 @@ wait:
 		for r := range b.pushed {
 			bh.Pushed = append(bh.Pushed, r)
 		}
+		bh.Pristine = b.carryPristineLocked()
+		if f := b.slot.file(); f != nil && h.cfg.Admission != nil {
+			fb.slot = f
+			bh.Slot = &slotCarry{Dir: h.cfg.Admission.Slots.Dir, Index: b.slot.Index, Over: b.slot.Over, Holder: b.slot.Holder(), Fd: -1}
+		}
 		for k := range b.gone {
 			bh.Gone = append(bh.Gone, k)
 		}
@@ -740,6 +766,13 @@ func (ho *Handover) dupFiles(dup func(*os.File) (int, error)) error {
 			fds = append(fds, fd)
 		}
 		ho.Boxes[i].Fds = fds
+		if fb.slot != nil && ho.Boxes[i].Slot != nil {
+			fd, err := dup(fb.slot)
+			if err != nil {
+				return fmt.Errorf("isolation: handover: dup box %s's admission slot: %w", fb.b.id, err)
+			}
+			ho.Boxes[i].Slot.Fd = fd
+		}
 	}
 	ho.Host.Fds = nil
 	for _, f := range ho.hostFiles {
@@ -793,6 +826,15 @@ func closeFds(ho *Handover) {
 		for _, fd := range bh.Fds {
 			_ = syscall.Close(fd)
 		}
+		closeSlotFd(bh)
+	}
+}
+
+// closeSlotFd closes a box's carried slot descriptor (its lock let go
+// with it, unless another process inherited the description).
+func closeSlotFd(bh BoxHandover) {
+	if bh.Slot != nil && bh.Slot.Fd >= 0 {
+		_ = syscall.Close(bh.Slot.Fd)
 	}
 }
 
@@ -813,6 +855,7 @@ func (h *LocalHost) adoptBox(bh BoxHandover) (err error) {
 				_ = syscall.Close(fd)
 			}
 		}
+		closeSlotFd(bh) // a box not adopted holds no slot here
 	}()
 	resume := resumers[bh.Spec.Kind]
 	if resume == nil {
@@ -851,6 +894,7 @@ func (h *LocalHost) adoptBox(bh BoxHandover) (err error) {
 	for _, r := range bh.Pushed {
 		b.pushed[r] = true
 	}
+	b.pristine = adoptPristine(bh.Pristine)
 	if len(bh.Gone) > 0 {
 		b.gone = map[string]bool{}
 		for _, k := range bh.Gone {
@@ -878,6 +922,7 @@ func (h *LocalHost) adoptBox(bh BoxHandover) (err error) {
 	h.adoptWorkspaces(b, bh.Workspaces)
 	h.adoptResources(b, bh.Resources)
 	h.adoptBroker(b, bh.Broker)
+	h.adoptSlot(b, bh.Slot)
 	h.rewatch(b)
 	go func() {
 		_ = st.Wait()
@@ -906,6 +951,56 @@ func (h *LocalHost) adoptBox(bh BoxHandover) (err error) {
 	}
 	h.event(Event{Kind: "box.adopt", Access: &Access{Box: b.id}})
 	return nil
+}
+
+// adoptSlot gives an adopted box its admission slot in this process: the
+// carried one when it is a slot of this host's Admission (the same file,
+// its lock still the description's), else one taken now, else, the
+// budget full, an over slot (slots.go: adopted anyway, and counted, so
+// new acquires wait). A host whose Admission holds no slot for a box (none,
+// or AdmitForStart) lets a carried one go. An adoption is never refused for
+// the budget: an upgrade does not end a running box. A box.admission-over
+// event says the box is over the budget; box.admission-lost that no slot
+// could be taken at all (the slot directory refused).
+func (h *LocalHost) adoptSlot(b *localBox, c *slotCarry) {
+	var f *os.File
+	if c != nil && c.Fd >= 0 {
+		syscall.CloseOnExec(c.Fd) // this process's children never get it
+		f = os.NewFile(uintptr(c.Fd), "handover-slot-"+b.id)
+	}
+	a := h.cfg.Admission
+	if !a.forBox() {
+		if f != nil {
+			_ = f.Close()
+		}
+		return
+	}
+	hd := processHolder()
+	if c != nil {
+		hd.Start = c.Holder.Start
+	}
+	hd.Box, hd.Kind = b.id, b.spec.Kind
+	if f != nil {
+		if s := a.Slots.adopt(f, c.Dir, c.Index, c.Over, hd); s != nil {
+			b.slot = s
+			if s.Over {
+				h.event(Event{Kind: "box.admission-over", Access: &Access{Box: b.id, Target: a.Slots.Dir}})
+			}
+			return
+		}
+		_ = f.Close() // another budget's slot
+	}
+	s, err := a.Slots.TryAcquire(hd)
+	if errors.Is(err, ErrAtCapacity) {
+		if s, err = a.Slots.acquireOver(hd); err == nil {
+			h.event(Event{Kind: "box.admission-over", Access: &Access{Box: b.id, Target: a.Slots.Dir}})
+		}
+	}
+	if err != nil {
+		h.event(Event{Kind: "box.admission-lost", Access: &Access{Box: b.id, Target: a.Slots.Dir}, Denied: err.Error()})
+		return
+	}
+	b.slot = s
 }
 
 // SetReadDeadline reaches the read end: a handover stops the link's reader

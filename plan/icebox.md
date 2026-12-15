@@ -214,20 +214,6 @@ docs/isolation-security.md.
 - **resume condition:** a Linux VM kind (firecracker, a lima-on-Linux driver) is built, or a consumer asks for
   paranoid on Linux; for the files: a consumer needs a secret in a paranoid box.
 
-### ⏸ Stop the expiry timers at release
-- **what:** a `Decision.Until` expiry and a grant layer's expiry are clock timers that are not stopped when the
-  box is released (`seccomphost.go`, `profilehost.go`); one that fires finds the box gone. Box ids are never reused
-  within an instance, so it cannot act on another box. The cost is a timer held until it fires (the approval's own
-  window: a trust grant's is at most `Hooks.MaxGrantTTL`, 24h by default).
-- **resume condition:** a host acquires and releases boxes with timed grants fast enough that held timers show in
-  its memory, or the next change to either file.
-
-### ⏸ Carry a move's push record across a handover
-- **what:** the host's record of the `.git` entries and links it pushed (movepristine.go) is not in
-  `BoxHandover`, so after a keep-boxes handover a move refuses a pushed tree's `.git` rather than carry it (fails
-  closed, docs/isolation-security.md "Moving a workspace").
-- **resume condition:** a consumer moves a workspace whose pushed tree has a `.git` after an upgrade.
-
 ### ⏸ A client drop through a fleet Manager
 - **what:** a client drop at a ServeHost serving a fleet Manager reaches the member as a Close, so its jobs run on
   (the Box interface has no drop; design §8 "Known limit"). Needs drop propagation through fleetBox.

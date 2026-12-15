@@ -16,11 +16,20 @@ package isolation
 // and the exception is the host's record, compared with the bytes the
 // box sends.
 //
-// The record is kept in memory, at most pristineMax entries per box: an
-// entry past it is not recorded, and a move refuses it (it is not carried;
-// A's release still reports it). It is not carried by a handover: a moved
-// box's successor has no record, so its next move carries none of a
-// pushed tree's .git (refused, reported: never laundered).
+// The record is hashes only: an entry's key is the sha256 of its path in
+// the box, its value the sha256 of its type, exec bit and content sum (a
+// file's sha256, a link's target), so 64 bytes an entry whatever the path
+// and whatever the file. It is kept in memory, at most pristineMax entries
+// per box: an entry past it is not recorded, and a move refuses it (it is
+// not carried; A's release still reports it).
+//
+// A keep-boxes handover carries it (BoxHandover.Pristine: the pairs
+// concatenated, sorted by key, at most pristineCarryMax of them), so the
+// successor's next move carries a pushed tree's .git as this process's
+// would have. Past the cap the rest is dropped, and a move in the
+// successor refuses what was dropped (reported, never laundered): the
+// same fail-closed answer as an entry past pristineMax. A carry that does
+// not parse is dropped whole.
 
 import (
 	"archive/tar"
@@ -30,21 +39,42 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
-// pristineMax bounds the record per box.
+// pristineMax bounds the record per box (64 MiB of pairs at most).
 const pristineMax = 1 << 20
 
-// pristineEntry is one pushed entry the never-allowed rules would refuse.
-type pristineEntry struct {
-	typ  byte
-	sum  string // sha256 hex of a file's content; a link's target
-	exec bool
+// pristineCarryMax bounds the record a handover carries per box: 8 MiB of
+// pairs (about 11 MiB in the handover's JSON), the size of a pushed
+// repository's .git with 131072 loose entries.
+const pristineCarryMax = 1 << 17
+
+// pristineEntry is one pushed entry the never-allowed rules would refuse:
+// the sha256 of its type, exec bit and content sum (pristineDigest).
+type pristineEntry [sha256.Size]byte
+
+// pristineKey is an entry's record key: the sha256 of its path in the box.
+type pristineKey [sha256.Size]byte
+
+// pristinePath is an entry's path in the box: dir and its tar name.
+func pristinePath(dir, name string) string {
+	return filepath.Join(filepath.Clean(dir), filepath.Clean(name))
 }
 
-// pristineKey is an entry's record key: its path in the box.
-func pristineKey(dir, name string) string {
-	return filepath.Join(filepath.Clean(dir), filepath.Clean(name))
+// pristineKeyOf is the record key of the entry name in dir.
+func pristineKeyOf(dir, name string) pristineKey {
+	return sha256.Sum256([]byte(pristinePath(dir, name)))
+}
+
+// pristineDigest is the record value of an entry: its type, exec bit and
+// content sum (a file's sha256 hex, a link's target, "" otherwise).
+func pristineDigest(typ byte, exec bool, sum string) pristineEntry {
+	x := byte(0)
+	if exec {
+		x = 1
+	}
+	return sha256.Sum256(append([]byte{typ, x}, sum...))
 }
 
 // recordsPristine reports whether an entry is one the record keeps: one
@@ -60,14 +90,14 @@ func recordsPristine(key string, h *tar.Header) bool {
 // failed or the tar did not parse: nothing is recorded).
 type pushRecorder struct {
 	pw  *io.PipeWriter
-	out chan map[string]pristineEntry
+	out chan map[pristineKey]pristineEntry
 }
 
 func newPushRecorder(dir string, in io.Reader) (*pushRecorder, io.Reader) {
 	pr, pw := io.Pipe()
-	r := &pushRecorder{pw: pw, out: make(chan map[string]pristineEntry, 1)}
+	r := &pushRecorder{pw: pw, out: make(chan map[pristineKey]pristineEntry, 1)}
 	go func() {
-		m := map[string]pristineEntry{}
+		m := map[pristineKey]pristineEntry{}
 		ok := func() bool {
 			tr := tar.NewReader(pr)
 			for {
@@ -78,15 +108,14 @@ func newPushRecorder(dir string, in io.Reader) (*pushRecorder, io.Reader) {
 				if err != nil {
 					return false
 				}
-				key := pristineKey(dir, h.Name)
-				if !recordsPristine(key, h) || len(m) >= pristineMax {
+				if !recordsPristine(pristinePath(dir, h.Name), h) || len(m) >= pristineMax {
 					continue
 				}
 				e, err := pristineOf(h, tr)
 				if err != nil {
 					return false
 				}
-				m[key] = e
+				m[pristineKeyOf(dir, h.Name)] = e
 			}
 		}()
 		_, _ = io.Copy(io.Discard, pr) // never block the push
@@ -99,7 +128,7 @@ func newPushRecorder(dir string, in io.Reader) (*pushRecorder, io.Reader) {
 }
 
 // done ends the copy and is the record; failed: the push did not land.
-func (r *pushRecorder) done(failed bool) map[string]pristineEntry {
+func (r *pushRecorder) done(failed bool) map[pristineKey]pristineEntry {
 	_ = r.pw.Close()
 	m := <-r.out
 	if failed {
@@ -110,32 +139,31 @@ func (r *pushRecorder) done(failed bool) map[string]pristineEntry {
 
 // pristineOf is h's record entry, its body read from body.
 func pristineOf(h *tar.Header, body io.Reader) (pristineEntry, error) {
-	e := pristineEntry{typ: h.Typeflag, exec: h.Mode&0o100 != 0}
+	exec, sum := h.Mode&0o100 != 0, ""
 	switch h.Typeflag {
 	case tar.TypeSymlink, tar.TypeLink:
-		e.sum = h.Linkname
-		e.exec = false
+		exec, sum = false, h.Linkname
 	case tar.TypeReg:
 		s := sha256.New()
 		if _, err := io.Copy(s, body); err != nil {
 			return pristineEntry{}, err
 		}
-		e.sum = hex.EncodeToString(s.Sum(nil))
+		sum = hex.EncodeToString(s.Sum(nil))
 	case tar.TypeDir:
-		e.exec = false
+		exec = false
 	}
-	return e, nil
+	return pristineDigest(h.Typeflag, exec, sum), nil
 }
 
 // recordPushed adds a push's record to b's.
-func (b *localBox) recordPushed(m map[string]pristineEntry) {
+func (b *localBox) recordPushed(m map[pristineKey]pristineEntry) {
 	if len(m) == 0 {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.pristine == nil {
-		b.pristine = map[string]pristineEntry{}
+		b.pristine = map[pristineKey]pristineEntry{}
 	}
 	for k, e := range m {
 		if _, there := b.pristine[k]; there || len(b.pristine) < pristineMax {
@@ -145,11 +173,53 @@ func (b *localBox) recordPushed(m map[string]pristineEntry) {
 }
 
 // pristineFor is b's record of key.
-func (b *localBox) pristineFor(key string) (pristineEntry, bool) {
+func (b *localBox) pristineFor(key pristineKey) (pristineEntry, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	e, ok := b.pristine[key]
 	return e, ok
+}
+
+// pristinePair is one carried entry: its key, then its value.
+const pristinePair = 2 * sha256.Size
+
+// carryPristineLocked is b's record for its BoxHandover (b.mu held): the
+// pairs sorted by key, at most pristineCarryMax.
+func (b *localBox) carryPristineLocked() []byte {
+	if len(b.pristine) == 0 {
+		return nil
+	}
+	keys := make([]pristineKey, 0, len(b.pristine))
+	for k := range b.pristine {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(x, y pristineKey) int { return bytes.Compare(x[:], y[:]) })
+	keys = keys[:min(len(keys), pristineCarryMax)]
+	out := make([]byte, 0, len(keys)*pristinePair)
+	for _, k := range keys {
+		e := b.pristine[k]
+		out = append(append(out, k[:]...), e[:]...)
+	}
+	return out
+}
+
+// adoptPristine is a carried record (BoxHandover.Pristine) as a box's:
+// nil when there is none, or it is not whole pairs or over the cap (a
+// handover this build did not write: dropped, so a move refuses rather
+// than trust part of it).
+func adoptPristine(carry []byte) map[pristineKey]pristineEntry {
+	if len(carry) == 0 || len(carry)%pristinePair != 0 || len(carry)/pristinePair > pristineCarryMax {
+		return nil
+	}
+	m := make(map[pristineKey]pristineEntry, len(carry)/pristinePair)
+	for i := 0; i < len(carry); i += pristinePair {
+		var k pristineKey
+		var e pristineEntry
+		copy(k[:], carry[i:])
+		copy(e[:], carry[i+sha256.Size:])
+		m[k] = e
+	}
+	return m
 }
 
 // spooledBody is a tar entry's body, held until it is judged: in memory
@@ -218,16 +288,13 @@ func (sp *spooledBody) close() {
 // pristineMatches: the entry h (its body sp, for a file) is exactly what
 // the host pushed at key.
 func pristineMatches(e pristineEntry, h *tar.Header, sp *spooledBody) bool {
-	if e.typ != h.Typeflag {
-		return false
-	}
 	switch h.Typeflag {
 	case tar.TypeSymlink, tar.TypeLink:
-		return e.sum == h.Linkname
+		return e == pristineDigest(h.Typeflag, false, h.Linkname)
 	case tar.TypeReg:
-		return sp != nil && e.sum == sp.sum && e.exec == (h.Mode&0o100 != 0)
+		return sp != nil && e == pristineDigest(h.Typeflag, h.Mode&0o100 != 0, sp.sum)
 	case tar.TypeDir:
-		return true
+		return e == pristineDigest(h.Typeflag, false, "")
 	}
 	return false
 }
