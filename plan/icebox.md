@@ -249,20 +249,6 @@ docs/isolation-security.md.
 - **resume condition:** a machine with ruby (and its man page) is at hand; diff its ENVIRONMENT section and
   RubyGems' and Bundler's documented variables against the list.
 
-## Key rotation by a signed key list
-
-Hosts pin a VERSIONED key list (keys, scopes, optional per-key expiry). A host
-accepts a new list only if a key it already pins signed it, and only a key whose
-scope has a new `keys` permission (the device key; never the server's). The
-version is monotonic, so an older list can't be replayed to bring back a retired
-key. Hosts pick the list up at their next claim. Rotation: sign a list that adds
-the new key, switch trust to it, sign a list that drops the old one. A FROST
-device key re-shares with its public key unchanged, so no host changes. The first
-list is still placed by hand. Today rotation is a hand edit of every host's
-exec.json `keys` (and every consumer's TrustKeys).
-
-**Resume:** scheduled by Carl for Tuesday night, 2026-12-15, after v0.50.
-
 ## isolation-provider-aws (design §10c)
 
 A nested module providing fleet machines on AWS (its own go.mod, like

@@ -406,10 +406,11 @@ type ProposalLink interface {
 var ErrNoProposalPin = errors.New("trust: no key is pinned: Dial with TrustKeys.Keys (the keys and scopes this consumer honours, from trust's KeysInfo, pinned once)")
 
 func (c *Client) proposalPins() (Pins, error) {
-	if len(c.pin.Keys) == 0 {
+	p := c.pins()
+	if len(p) == 0 {
 		return nil, ErrNoProposalPin
 	}
-	return c.pin.Keys, nil
+	return p, nil
 }
 
 func (c *Client) claimProposal(ctx context.Context, id string) (ProposalClaim, error) {

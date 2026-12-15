@@ -25,6 +25,14 @@ package main
 //     ONLY used record exec reads: a vault a user's agent unlocks is a file
 //     that user can edit or roll back.
 //
+// The pins it checks by are exec.json's (the bootstrap: "keys", or the
+// legacy trust_pub) REPLACED by the newest key list it accepted
+// (/etc/trust/keylist.json, key_list): a claim hands out trust's newest
+// list, and exec accepts it, if newer and signed by a key its current pins
+// let sign keys, BEFORE it verifies the claim's grant, storing it first
+// (root's directory, an atomic rename). The claim and the report carry the
+// host's pins (version, hash, keys) for trust's rotation guard.
+//
 // Then it runs `bash -c SCRIPT trust ARGS...` as run_as, the arguments as
 // argv only, with a clean environment (PATH, HOME, USER, LOGNAME, SHELL,
 // LANG, TRUST_GRANT, and each secret as TRUST_SECRET_<NAME>), stdin /dev/null, its own
@@ -210,6 +218,22 @@ type ExecConfig struct {
 	// MaxOutput is how many bytes of stdout and of stderr are kept (the
 	// last ones; 65536).
 	MaxOutput int `json:"max_output,omitempty"`
+	// KeyList is where the accepted key list is kept (default: keylist.json
+	// beside the host key, /etc/trust/keylist.json). Root's, in a directory
+	// that is root's all the way up, like the used record.
+	KeyList string `json:"key_list,omitempty"`
+}
+
+// keyListPath is KeyList, or its default.
+func (c ExecConfig) keyListPath() string {
+	if c.KeyList != "" {
+		return c.KeyList
+	}
+	hk := c.HostKey
+	if hk == "" {
+		hk = "/etc/trust/host.key"
+	}
+	return filepath.Join(filepath.Dir(hk), "keylist.json")
 }
 
 func (c *ExecConfig) defaults() error {
@@ -231,6 +255,7 @@ func (c *ExecConfig) defaults() error {
 	if c.HostKey == "" {
 		c.HostKey = "/etc/trust/host.key"
 	}
+	c.KeyList = c.keyListPath()
 	if c.Timeout == "" {
 		c.Timeout = "15m"
 	}
@@ -347,6 +372,100 @@ func loadExecConfig(path string) (ExecConfig, error) {
 		return c, fmt.Errorf("%s: %w", path, err)
 	}
 	return c, c.defaults()
+}
+
+// ── the key list ──
+
+// loadRing is exec's key state: the bootstrap pins and the list accepted
+// before (keyListPath; none yet: the bootstrap alone). A list file that
+// fails the ownership checks is an error, not "no list": whoever could
+// plant one there chooses the pins.
+func loadRing(cfg ExecConfig, boot trust.Pins) (*trust.KeyRing, error) {
+	path := cfg.keyListPath()
+	persist := func(s trust.SignedKeyList) error { return writeKeyList(path, s) }
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return trust.NewKeyRing(boot, nil, persist)
+	}
+	if err := ownedPath(path, false); err != nil {
+		return nil, fmt.Errorf("the accepted key list: %v", err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	s, _, err := trust.ParseSignedKeyList(b)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return trust.NewKeyRing(boot, &s, persist)
+}
+
+// beforeKeyListRename runs with the written, synced temporary file just
+// before it replaces the list (tests check it, and fail it).
+var beforeKeyListRename = func(tmp string) error { return nil }
+
+// writeKeyList stores s at path atomically: a temporary file in the same
+// directory, written and fsynced, renamed over the old one, the directory
+// fsynced. Only in a directory that is the expected owner's and not
+// writable by others, all the way up (the used record's checks): in one
+// another user can write, they could swap the list between write and use.
+func writeKeyList(path string, s trust.SignedKeyList) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if err := owned(dir, false); err != nil {
+		return err
+	}
+	if err := ancestorsSafe(filepath.Dir(dir)); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".keylist-*.json")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp) // gone after the rename; the leftover of a failure otherwise
+	_, err = f.Write(s.JSON())
+	if err == nil {
+		err = f.Chmod(0o644) // public keys and a signature: readable, root's to write
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = beforeKeyListRename(tmp)
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		d.Sync()
+		d.Close()
+	}
+	return nil
+}
+
+// acceptClaimList takes the claim's key list into ring when it is newer,
+// saying so (or why not) on stderr. A list it refuses leaves the pins as
+// they were: the grant is still checked, by those.
+func acceptClaimList(ring *trust.KeyRing, c trust.RunClaim, now time.Time) {
+	if c.KeyList == nil {
+		return
+	}
+	took, err := ring.Accept(*c.KeyList, now)
+	switch {
+	case err != nil:
+		fmt.Fprintf(execStderr, "trust exec: trust's key list was not accepted (the pins stay key list version %d): %v\n", ring.Version(), err)
+	case took:
+		fmt.Fprintf(execStderr, "trust exec: accepted trust's key list version %d\n", ring.Version())
+	}
 }
 
 // ── checking a grant ──
@@ -738,12 +857,16 @@ func execGrant(cfg ExecConfig, id string, d execDeps) execOutcome {
 	if !trust.GrantIDRE.MatchString(id) {
 		return fail("%q is not a grant id", id)
 	}
-	pins, legacy, err := cfg.pins()
+	boot, legacy, err := cfg.pins()
 	if err != nil {
 		return fail("%v", err)
 	}
 	if legacy {
 		sayLegacyOnce(cfg)
+	}
+	ring, err := loadRing(cfg, boot)
+	if err != nil {
+		return fail("%v", err)
 	}
 	link, err := hex.DecodeString(cfg.TrustLink)
 	if err != nil || len(link) != 32 {
@@ -757,7 +880,7 @@ func execGrant(cfg ExecConfig, id string, d execDeps) execOutcome {
 	if err != nil {
 		return fail("the host key: %v (trust exec --init makes it)", err)
 	}
-	pin := trust.TrustKeys{Keys: pins}
+	pin := trust.TrustKeys{Ring: ring}
 	copy(pin.X25519[:], link)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+time.Minute)
 	defer cancel()
@@ -778,7 +901,12 @@ func execGrant(cfg ExecConfig, id string, d execDeps) execOutcome {
 		return o
 	}
 
-	v := verifier{pins: pins, names: cfg.Names, now: d.now(), lookup: d.lookup}
+	// The list first: a grant signed by a key it adds is honoured in the
+	// same claim (phase (a) of a rotation reaches the host with the
+	// first grant that needs it).
+	now := d.now()
+	acceptClaimList(ring, c, now)
+	v := verifier{pins: ring.Pins(now), names: cfg.Names, now: now, lookup: d.lookup}
 	g, u, err := v.verify(id, c)
 	if err != nil {
 		return report(fail("refused: %v", err))

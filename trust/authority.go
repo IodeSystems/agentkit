@@ -73,6 +73,7 @@ type Authority struct {
 	h    Hooks
 	now  func() time.Time
 	keys []heldKey
+	rot  RotationStore
 
 	mu      sync.Mutex
 	changed map[string]*watchEntry
@@ -103,14 +104,22 @@ func NewAuthority(h Hooks) (*Authority, error) {
 	// want (a request that never expires holds its slot for good, a Wait
 	// with no bound outlives every transport), and taking it as the
 	// default, as before, hid the embedder's mistake.
-	for name, d := range map[string]time.Duration{"PendingTTL": h.PendingTTL, "GrantTTL": h.GrantTTL, "MaxWait": h.MaxWait} {
+	for name, d := range map[string]time.Duration{"PendingTTL": h.PendingTTL, "GrantTTL": h.GrantTTL, "MaxWait": h.MaxWait, "RotationWindow": h.RotationWindow} {
 		if d < 0 {
 			return nil, fmt.Errorf("%w: NewAuthority: Hooks.%s is %v: 0 is the default, a negative is no lifetime", ErrInvalid, name, d)
 		}
 	}
-	a := &Authority{h: h, now: h.Clock, changed: map[string]*watchEntry{}, keys: keys}
+	a := &Authority{h: h, now: h.Clock, changed: map[string]*watchEntry{}, keys: keys, rot: h.Rotation}
 	if a.now == nil {
 		a.now = time.Now
+	}
+	if a.rot == nil {
+		a.rot = NewMemRotation()
+	}
+	// The two-phase guard at start (rotation.go): signing keys that
+	// differ from the last start's must be pinned where they are needed.
+	if err := a.checkSigningChange(context.Background()); err != nil {
+		return nil, err
 	}
 	return a, nil
 }
@@ -1403,6 +1412,11 @@ type RunClaim struct {
 	// (trust exec: its secrets_dir). Secrets holds the rest; together they
 	// are the grant's names exactly, which exec checks.
 	OutOfBand []string `json:"out_of_band,omitempty"`
+	// KeyList is the newest published key list (keylist.go), handed out
+	// with every claim so a host picks it up at its next one: trust exec
+	// accepts it, if newer, BEFORE it verifies this claim's grant, so a
+	// grant signed by a key the list adds runs in the same claim.
+	KeyList *SignedKeyList `json:"key_list,omitempty"`
 }
 
 // ClaimRun is the target's claim of run id: h must answer to the run's
@@ -1446,6 +1460,7 @@ func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string) (RunC
 	}
 	c.OutOfBand = oob
 	c.SecretsOutOfBand = len(oob) > 0 && len(c.Secrets) == 0
+	c.KeyList = a.claimList(ctx, who)
 	return c, nil
 }
 
@@ -1579,6 +1594,7 @@ func (a *Authority) claimRun(ctx context.Context, claimer string, answers func(s
 		return RunClaim{}, claimStateErr(id, StateExpired)
 	}
 	a.audit(ctx, out, "claimed", nil)
+	a.noteClaim(ctx, claimer)
 	c := RunClaim{Grant: base64.StdEncoding.EncodeToString(out.GrantCanon), Signature: base64.StdEncoding.EncodeToString(out.GrantSig),
 		Script: out.Run.Script, ResultToken: token}
 	if len(secrets) > 0 {

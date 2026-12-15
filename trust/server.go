@@ -354,13 +354,54 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 		if err != nil {
 			return nil, err
 		}
+		s.reportPins(ctx, a, p.Host, q.Pins)
 		return a.ClaimRun(ctx, p.Host, q.ID)
 	case mRunReport:
 		q, err := decode[reportParams](raw)
 		if err != nil {
 			return nil, err
 		}
+		s.reportPins(ctx, a, p.Host, q.Pins)
 		return struct{}{}, a.ReportRun(ctx, p.Host, q.ID, q.Token, q.Result)
+	case mKeyList:
+		q, err := decode[keyListParams](raw)
+		if err != nil {
+			return nil, err
+		}
+		s.reportPins(ctx, a, p.Host, q.Pins)
+		sl, _, ok, err := a.KeyList(ctx)
+		if err != nil || !ok {
+			return keyListResult{}, err
+		}
+		return keyListResult{List: &sl}, nil
+	case mKeyListDraft, mKeyListPublish, mKeyListStatus:
+		if !who.owner() {
+			return nil, fmt.Errorf("%w: %s is for the owner", ErrForbidden, method)
+		}
+		switch method {
+		case mKeyListDraft:
+			q, err := decode[keyDraftParams](raw)
+			if err != nil {
+				return nil, err
+			}
+			return a.KeyListDraft(ctx, q.Keys)
+		case mKeyListPublish:
+			q, err := decode[publishParams](raw)
+			if err != nil {
+				return nil, err
+			}
+			if len(q.Signature) == 0 {
+				if q.Signature, err = a.SignKeyList(ctx, q.List); err != nil {
+					return nil, err
+				}
+			}
+			l, err := a.PublishKeyList(ctx, q.List, q.Signature, q.Override)
+			if err != nil {
+				return nil, err
+			}
+			return publishResult{Version: l.Version}, nil
+		}
+		return a.KeyStatus(ctx)
 	case mHostEnroll:
 		q, err := decode[enrollParams](raw)
 		if err != nil {
@@ -394,6 +435,18 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 		return out, nil
 	}
 	return nil, fmt.Errorf("%w: no method %q", ErrInvalid, method)
+}
+
+// reportPins records a host's pin report, if it sent one. A malformed one
+// or a store failure does not fail the call it rode on (a claim must not
+// hang on the guard's bookkeeping); it is audited.
+func (s *Server) reportPins(ctx context.Context, a *Authority, h HostRecord, r *PinReport) {
+	if r == nil {
+		return
+	}
+	if err := a.ReportPins(ctx, h, *r); err != nil {
+		a.recordInternal(ctx, HostRequester(h), "recording a pin report", err)
+	}
 }
 
 func answer[T any](v T, p Pending, err error) (any, error) {

@@ -50,6 +50,12 @@ type Options struct {
 	// or a window over its max_ttl, is not), at the ask and at every
 	// resolution (VerifyGrant).
 	Pins trust.Pins
+	// Keys, set in place of Pins, is this host's key state (a
+	// trust.KeyRing: its bootstrap pins and the newest key list it
+	// accepted, trust.Client.RefreshKeys or the host's own delivery): every
+	// check uses Keys.Pins(Now()), so a list it accepts applies at once and
+	// an expired key is dropped at use. One of Pins and Keys.
+	Keys *trust.KeyRing
 	// Ctx is what every ask carries (Name, Hosts, Links). Box and For are
 	// set per ask: Box from the call, For from the authenticated
 	// Access.Who (never a claim the caller makes).
@@ -66,6 +72,14 @@ type Options struct {
 	Lift *LiftOptions
 	// Now is the clock (nil: time.Now): tests move it.
 	Now func() time.Time
+}
+
+// pins is the keys a grant is checked by now: Keys', else Pins.
+func (in *Integration) pins() trust.Pins {
+	if in.o.Keys != nil {
+		return in.o.Keys.Pins(in.o.Now())
+	}
+	return in.o.Pins
 }
 
 // Integration is trust wired for one LocalHost.
@@ -86,11 +100,15 @@ func New(t trust.Trust, o Options) (*Integration, error) {
 	if t == nil {
 		return nil, errors.New("trustisolation: no Trust")
 	}
-	if len(o.Pins) == 0 {
-		return nil, errors.New("trustisolation: Options.Pins is trust's keys this host honours, with their scopes, and is required")
-	}
-	if err := o.Pins.Validate(); err != nil {
-		return nil, fmt.Errorf("trustisolation: Options.Pins: %w", err)
+	switch {
+	case o.Keys != nil && len(o.Pins) > 0:
+		return nil, errors.New("trustisolation: Options has both Pins and Keys: the ring's bootstrap pins are its Pins")
+	case o.Keys == nil && len(o.Pins) == 0:
+		return nil, errors.New("trustisolation: Options.Pins (or Keys) is trust's keys this host honours, with their scopes, and is required")
+	case o.Keys == nil:
+		if err := o.Pins.Validate(); err != nil {
+			return nil, fmt.Errorf("trustisolation: Options.Pins: %w", err)
+		}
 	}
 	if o.GrantExpiry < 0 {
 		return nil, errors.New("trustisolation: Options.GrantExpiry is 0 (the default) or positive")

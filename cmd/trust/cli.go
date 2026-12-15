@@ -122,6 +122,7 @@ func commands() []*command {
 		{name: "secret", short: "the vault's secrets (the unlocked agent's owner)", sub: secretCmds()},
 		{name: "totp", short: "the second factor", sub: []*command{totpEnrollCmd()}},
 		verifyCmd(), decideCmd(), revokeCmd(), pendingCmd(),
+		{name: "keys", short: "key rotation by a signed key list: draft, publish, status (the owner); show (a host)", sub: keysCmds()},
 	}
 }
 

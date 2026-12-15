@@ -242,7 +242,7 @@ func pubkeyCmd() *command {
 			var vault, kind string
 			var ignoredEnv string
 			fs.StringVar(&vault, "config", "", "the vault file: read its keys (asks for the passphrase)")
-			fs.StringVar(&kind, "kind", trust.ScopeRun, "the keys whose scope can sign this kind: run, permit, profile, proposal, or all")
+			fs.StringVar(&kind, "kind", trust.ScopeRun, "the keys whose scope can sign this kind: run, permit, profile, proposal, keys, or all (every kind but keys)")
 			o.flags(fs)
 			// iodesystems/trust read WEBSIGN_URL from it; a key printed
 			// here is pinned on targets, so where it comes from is never
@@ -255,9 +255,9 @@ func pubkeyCmd() *command {
 				switch kind {
 				case "all":
 					kind = trust.ScopeAny
-				case trust.ScopeRun, trust.ScopePermit, trust.ScopeProfile, trust.ScopeProposal:
+				case trust.ScopeRun, trust.ScopePermit, trust.ScopeProfile, trust.ScopeProposal, trust.ScopeKeys:
 				default:
-					return usage("--kind run, permit, profile, proposal or all")
+					return usage("--kind run, permit, profile, proposal, keys or all")
 				}
 				k, err := a.keysOf(o, vault)
 				if err != nil {

@@ -14,8 +14,9 @@ package trust
 //
 //	{"allow": [RULE...], "deny": [RULE...]}
 //
-// A RULE names a kind (run, permit, profile, proposal, or * for all four)
-// and optional limits for it. An object is in scope when an allow rule
+// A RULE names a kind (run, permit, profile, proposal, keys, or * for the
+// first four: never keys, which a rule must name) and optional limits for
+// it. An object is in scope when an allow rule
 // covers it and no deny rule hits it: default deny, deny wins, and the
 // empty scope signs nothing. Within a rule every limit must hold. In an
 // allow rule a list must hold the object's value (for a list-valued field,
@@ -40,21 +41,32 @@ import (
 	"time"
 )
 
-// The kinds a scope rule names: the four things trust signs.
+// The kinds a scope rule names: the five things trust signs.
 const (
 	ScopeRun      = "run"
 	ScopePermit   = "permit"
 	ScopeProfile  = "profile"
 	ScopeProposal = "proposal"
-	ScopeAny      = "*"
+	// ScopeKeys signs a KeyList (keylist.go): the verifiers' own pins, for
+	// every kind. It is the one kind * does NOT cover: an allow rule must
+	// name it ({"kind":"keys"}), so no "everything" pin written before key
+	// lists, and no default scope, gains the power to replace a host's
+	// pins. It belongs on an external device key, never a server-held one
+	// (a server key with it can re-pin every host to a key of the thief's).
+	ScopeKeys = "keys"
+	ScopeAny  = "*"
 )
 
 // scopeKinds are the kinds a key can sign, in canonical order.
-var scopeKinds = []string{ScopeRun, ScopePermit, ScopeProfile, ScopeProposal}
+var scopeKinds = []string{ScopeRun, ScopePermit, ScopeProfile, ScopeProposal, ScopeKeys}
+
+// ScopeKinds is every kind a scope can sign, in canonical order.
+func ScopeKinds() []string { return slices.Clone(scopeKinds) }
 
 // domainOf is the domain each kind is signed under: the scope is an extra
 // check, the domains still keep the kinds apart at the signature.
-var domainOf = map[string]string{ScopeRun: DomainGrant, ScopePermit: DomainPermit, ScopeProfile: DomainProfile, ScopeProposal: DomainProposal}
+var domainOf = map[string]string{ScopeRun: DomainGrant, ScopePermit: DomainPermit, ScopeProfile: DomainProfile, ScopeProposal: DomainProposal,
+	ScopeKeys: DomainKeys}
 
 // ErrNotPinned is a verifier's refusal of an object signed by a key it has
 // no pin for.
@@ -272,11 +284,11 @@ func (r Rule) validate(deny bool) error {
 		"paths": r.Paths, "dimensions": r.Dimensions, "requesters": r.Requesters, "names": r.Names}
 	own := map[string][]string{
 		ScopeRun: {"run_as", "hosts", "secrets"}, ScopePermit: {"aud", "methods", "paths"}, ScopeProfile: {"dimensions"},
-		ScopeProposal: {"requesters", "names"}, ScopeAny: {},
+		ScopeProposal: {"requesters", "names"}, ScopeKeys: {}, ScopeAny: {},
 	}
 	mine, ok := own[r.Kind]
 	if !ok {
-		return fmt.Errorf("kind %q: run, permit, profile, proposal or *", r.Kind)
+		return fmt.Errorf("kind %q: run, permit, profile, proposal, keys or *", r.Kind)
 	}
 	for name, l := range fields {
 		if l == nil {
@@ -301,7 +313,7 @@ func (r Rule) validate(deny bool) error {
 		if deny {
 			return errors.New("max_ttl is an allow limit (a deny rule with it is refused)")
 		}
-		if r.Kind == ScopeProposal || r.Kind == ScopeAny {
+		if r.Kind == ScopeProposal || r.Kind == ScopeKeys || r.Kind == ScopeAny {
 			return fmt.Errorf("max_ttl is not a limit of kind %q", r.Kind)
 		}
 	}
@@ -332,11 +344,12 @@ func checkEntry(field, e string) error {
 
 // kinds is the kinds the scope can sign at all: an allow rule's, less a
 // deny rule that denies the whole kind (a deny with no limit). It is the
-// measure of "narrowest" when trust picks a key.
+// measure of "narrowest" when trust picks a key. An allow * is every kind
+// but keys; a deny * is every kind (deny wins).
 func (s Scope) kinds() []string {
 	var out []string
 	for _, k := range scopeKinds {
-		allowed := slices.ContainsFunc(s.Allow, func(r Rule) bool { return r.Kind == k || r.Kind == ScopeAny })
+		allowed := slices.ContainsFunc(s.Allow, func(r Rule) bool { return r.Kind == k || (r.Kind == ScopeAny && k != ScopeKeys) })
 		denied := slices.ContainsFunc(s.Deny, func(r Rule) bool { return (r.Kind == k || r.Kind == ScopeAny) && r.unlimited() })
 		if allowed && !denied {
 			out = append(out, k)
@@ -348,6 +361,10 @@ func (s Scope) kinds() []string {
 // MaySign reports whether the scope can sign some object of kind k (an
 // allow rule names it, and no deny rule denies the kind whole).
 func (s Scope) MaySign(k string) bool { return slices.Contains(s.kinds(), k) }
+
+// Kinds is the kinds the scope can sign some object of (MaySign), in
+// canonical order.
+func (s Scope) Kinds() []string { return s.kinds() }
 
 func (r Rule) unlimited() bool {
 	return r.RunAs == nil && r.Hosts == nil && r.Secrets == nil && r.Aud == nil && r.Methods == nil && r.Paths == nil &&
@@ -392,6 +409,9 @@ func (s Scope) covers(o subject) error {
 func (r Rule) allows(o subject) string {
 	if r.Kind != ScopeAny && r.Kind != o.kind {
 		return "kind " + r.Kind
+	}
+	if r.Kind == ScopeAny && o.kind == ScopeKeys {
+		return "kind * does not cover keys (a rule must name it)"
 	}
 	one := func(field string, l []string, v string, match func(p, v string) bool) string {
 		if l == nil || slices.ContainsFunc(l, func(p string) bool { return match(p, v) }) {
@@ -451,6 +471,8 @@ func (r Rule) hits(o subject) bool {
 		return anyOf(r.Dimensions, o.dims, dimGlob)
 	case ScopeProposal:
 		return one(r.Requesters, o.requester, glob) && one(r.Names, o.name, glob)
+	case ScopeKeys:
+		return true // no limits: a deny of keys (or of *) is every key list
 	}
 	return false
 }
@@ -544,6 +566,10 @@ func (p ProposalBody) subject() subject {
 type Pin struct {
 	Pub   ed25519.PublicKey
 	Scope Scope
+	// NotAfter, set, is when the verifier stops honouring the key
+	// (KeyList's not_after; a hand-placed pin may carry it too). Pins.At
+	// drops it from then: an expired key is not pinned at all.
+	NotAfter time.Time
 }
 
 // Pins is a verifier's whole trust in trust's keys: exec.json's keys,
@@ -551,8 +577,9 @@ type Pin struct {
 type Pins []Pin
 
 type pinWire struct {
-	Pub   string          `json:"pub"`
-	Scope json.RawMessage `json:"scope"`
+	Pub      string          `json:"pub"`
+	Scope    json.RawMessage `json:"scope"`
+	NotAfter string          `json:"not_after,omitempty"`
 }
 
 type pinsWire struct {
@@ -609,7 +636,13 @@ func pinsOf(ws []pinWire) (Pins, error) {
 		if err != nil {
 			return nil, fmt.Errorf("pin %d: %w", i, err)
 		}
-		p = append(p, Pin{Pub: ed25519.PublicKey(pub), Scope: sc})
+		var na time.Time
+		if k.NotAfter != "" {
+			if na, err = time.Parse(time.RFC3339, k.NotAfter); err != nil || na.UTC().Format(time.RFC3339) != k.NotAfter {
+				return nil, fmt.Errorf("%w: pin %d: not_after %q: RFC 3339, UTC, whole seconds", ErrInvalid, i, k.NotAfter)
+			}
+		}
+		p = append(p, Pin{Pub: ed25519.PublicKey(pub), Scope: sc, NotAfter: na})
 	}
 	return p, p.Validate()
 }
@@ -617,7 +650,11 @@ func pinsOf(ws []pinWire) (Pins, error) {
 func (p Pins) wire() []pinWire {
 	out := make([]pinWire, 0, len(p))
 	for _, k := range p {
-		out = append(out, pinWire{Pub: base64.StdEncoding.EncodeToString(k.Pub), Scope: k.Scope.Canonical()})
+		w := pinWire{Pub: base64.StdEncoding.EncodeToString(k.Pub), Scope: k.Scope.Canonical()}
+		if !k.NotAfter.IsZero() {
+			w.NotAfter = k.NotAfter.UTC().Format(time.RFC3339)
+		}
+		out = append(out, w)
 	}
 	return out
 }
@@ -651,6 +688,19 @@ func (p *Pins) UnmarshalJSON(b []byte) error {
 	}
 	*p = got
 	return nil
+}
+
+// At is the pins honoured at now: every pin but those whose NotAfter has
+// passed. Every verifier with expiring pins verifies through it (KeyRing.Pins
+// does), so an expired key is dropped at use time, not at some later edit.
+func (p Pins) At(now time.Time) Pins {
+	out := make(Pins, 0, len(p))
+	for _, k := range p {
+		if k.NotAfter.IsZero() || now.Before(k.NotAfter) {
+			out = append(out, k)
+		}
+	}
+	return out
 }
 
 // find is the pin with key id kid.
