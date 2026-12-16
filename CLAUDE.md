@@ -50,7 +50,8 @@ isolation/       the shared isolation layer for dun and aw4: Driver (bwrap boxes
                  Policy → Resolve, Probes, Slots/Admission (a cross-process flock
                  budget, slots.go). Profiles open..paranoid (profile.go, versioned stamps;
                  VerifyStamp, CompareProfiles by content per dimension, the host floor
-                 HostPolicy.MinimumProfile → *ProfileFloorError: profilestamp.go,
+                 HostPolicy.MinimumProfiles, every entry binds → *ProfileFloorError
+                 naming each broken; the zero stamp is no profile: profilestamp.go,
                  profilecompare.go, profilefloor.go). Boxes are Linux; the package and its
                  client side build and test on macOS too (sys_linux.go /
                  sys_darwin.go). stdlib + securelink only.

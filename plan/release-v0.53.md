@@ -96,22 +96,29 @@ Each is self-contained; another branch's entries may be merged beside them.
   1). Per dimension (`Dimensions`, in `ProfileDimensions` order): `Direction` (`DirectionLoosen`,
   `DirectionTighten`, `DirectionSame`, the strings the update labels already use), `Loosened`/`Tightened` items;
   `Loosens`/`Tightens` overall; `Dimension(name)`, `LoosenedDimensions()`. By content, not the ladder:
-  `balanced@v0.50 -> balanced@v0.51` is `same` everywhere. Symmetric by construction. Both stamps verified
-  first (an unknown name, revision or hash is the error above). *Internal change:* the per-item loop is now one
+  `balanced@v0.50 -> balanced@v0.51` is `same` everywhere. Symmetric by construction. The zero `ProfileStamp` is
+  no profile, the loosest (what a Spec with no Profile resolves to; there is no host default): it allows every
+  item and lacks the never-negotiable rules, so moving to it loosens every dimension the old profile denies
+  something in plus filesystem, syscalls and secrets (from open: only those three), and moving from it loosens
+  nothing. Any other stamp is verified first (an unknown name, revision or hash, or a partly set stamp, is the
+  error above). *Internal change:* the per-item loop is now one
   (`itemChanges`, used by the update's labels too), and `syscallChanges` also marks a differing filter default as
   the item `default` (a live update never changes it, so no label changes). *Do (dun):* replace
-  `isoprofile.Direction`'s rule "two revisions of one name count as a loosening" with `CompareProfiles(...).Loosens`.
-  *Who:* dun.
-- **`HostPolicy.MinimumProfile`: the host's floor** (branch `isolation-profile-gaps`; dun profile gap 3). A ref
-  (`"balanced"`, `"balanced@v0.50"`), checked at `NewLocalHost` (`*ProfileRefError` otherwise). Every box's whole
-  resolution (all layers, the Spec's reasons, its filter's preset and mode) is compared with the minimum's tables
-  (`CompareProfiles`' logic): looser on any item is `*ProfileFloorError{Minimum, Profile, Dimensions, Where}`
-  (`ErrDenied`; crosses a link typed), at Acquire/Resolve (so a `MoveWorkspace`'s new box, the old box running on,
-  and a fleet member's boxes), at `UpdateProfile` (after `box.profile`, before any loosening op, and again on an
-  approver's `Decision.Layers`), and at `UpdateSyscalls` (a call the minimum denies beyond what the box's profile
-  runs, or observe; on the asked and on the stored policy). The host owner's own update, an honoured trust grant
-  and a fleet approver's Allow are refused alike: trust is never asked. *Behaviour change (only when set):* a Spec
-  with no profile is refused; a host layer (`HostPolicy.Profiles`) that loosens a profile below the minimum makes
-  that profile's boxes refused. Unset is no floor. A box adopted by a handover successor is not re-judged. *Do
-  (dun):* set `MinimumProfile` from the host's minimum instead of (or beside) checking it in dun; show
-  `*ProfileFloorError`'s dimensions. *Who:* dun, aw4 (opt-in), any host that wants a floor.
+  `isoprofile.Direction`'s rule "two revisions of one name count as a loosening" with `CompareProfiles(...).Loosens`,
+  and drop the special case for None (pass `isoprofile.None`, the zero stamp, as is). *Who:* dun.
+- **`HostPolicy.MinimumProfiles []string`: the host's floors** (branches `isolation-profile-gaps` and `-2`; dun
+  profile gap 3). Refs (`"balanced"`, `"balanced@v0.50"`), checked at `NewLocalHost` (`*ProfileRefError` otherwise,
+  naming the index). A box must be at least as tight as EVERY entry: two minimums (a system's and a host's) need
+  not be ordered, so the list is not reduced to one. Every box's whole resolution (all layers, the Spec's reasons,
+  its filter's preset and mode) is compared with each entry's tables (`CompareProfiles`' logic): looser than any is
+  `*ProfileFloorError{Profile, Breaches []ProfileFloorBreach{Minimum, Dimensions}, Where}` (`ErrDenied`; crosses a
+  link typed; `Minimums()`, `LoosenedDimensions()`), at Acquire/Resolve (so a `MoveWorkspace`'s new box, the old
+  box running on, and a fleet member's boxes), at `UpdateProfile` (after `box.profile`, before any loosening op,
+  and again on an approver's `Decision.Layers`), and at `UpdateSyscalls` (a call a minimum denies beyond what the
+  box's profile runs, or observe; on the asked and on the stored policy). The host owner's own update, an honoured
+  trust grant and a fleet approver's Allow are refused alike: trust is never asked. *Behaviour change (only when
+  set):* a Spec with no profile is refused (it is the loosest, and breaks every entry); a host layer
+  (`HostPolicy.Profiles`) that loosens a profile below a minimum makes that profile's boxes refused. Empty is no
+  floor. A box adopted by a handover successor is not re-judged. *Do (dun):* set `MinimumProfiles` to the system's
+  and the host's minimums (both, not the stricter: there may be none) instead of checking them in dun; show each
+  breach's minimum and dimensions. *Who:* dun, aw4 (opt-in), any host that wants a floor.
