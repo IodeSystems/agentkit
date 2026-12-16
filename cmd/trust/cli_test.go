@@ -239,7 +239,7 @@ func TestTheCLIUnlocksEnrollsAsksDecidesAndExecRunsTheGrantOnce(t *testing.T) {
 	sockPub, _ := os.ReadFile(w.sock + ".pub")
 	hk, _ := os.ReadFile(hostKey)
 	os.WriteFile(filepath.Join(w.dir, "host.key"), []byte(hostKeyHeader+string(hk)), 0o600)
-	cfg := ExecConfig{URL: "unix://" + w.sock, TrustLink: strings.TrimSpace(string(sockPub)), Keys: &pins, Used: filepath.Join(w.dir, "lib", "used"),
+	cfg := trust.ExecConfig{URL: "unix://" + w.sock, TrustLink: strings.TrimSpace(string(sockPub)), Keys: &pins, Used: filepath.Join(w.dir, "lib", "used"),
 		Names: []string{"target"}, HostKey: filepath.Join(w.dir, "host.key"), Timeout: "1m"}
 	cb, _ := json.Marshal(cfg)
 	cfgPath := filepath.Join(w.dir, "exec.json")

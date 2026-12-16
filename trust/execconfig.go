@@ -1,0 +1,260 @@
+package trust
+
+// execconfig.go: exec-link.json, the target's config for `trust exec`, as a
+// type a host can read and write without running exec. dun's setup writes
+// this file for root and mirrored its JSON in a struct of its own
+// (hosttrust.ExecLink) because the type lived in package main; a mirror
+// drifts the first time a field is added, and the mirror's reader cannot
+// tell a typo from a field exec does not know (exec refuses unknown
+// fields, the mirror silently dropped them).
+//
+// What lives here is the pure part: the shape, the strict parse, the
+// defaults and the checks of the values themselves. What does NOT is
+// everything that reads the machine for exec's safety: who owns the file
+// and every directory above it, the root-only config path, the legacy
+// trust_pub file's contents. Those stay in cmd/trust (loadExecConfig),
+// because they are what makes the file root's word, and a library caller
+// checking a file a user wrote has no such word to check. Defaults takes
+// the hostname as an argument for the same reason: validating a config is
+// not asking this machine its name.
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+)
+
+// The defaults exec fills for a field exec-link.json leaves out.
+const (
+	ExecDefaultTrustPub = "/etc/trust/trust.pub"
+	ExecDefaultUsed     = "/var/lib/trust/used"
+	ExecDefaultHostKey  = "/etc/trust/host.key"
+	ExecDefaultTimeout  = "15m"
+)
+
+// ExecConfig is /etc/trust/exec-link.json on a target. Root's, like every file
+// it names.
+type ExecConfig struct {
+	// URL is trust's link: wss://trust.example.com/link, or unix:///path.
+	URL string `json:"url"`
+	// TrustLink is trust's pinned X25519 link key (hex, `trust identity`).
+	TrustLink string `json:"trust_link"`
+	// Keys is the signing keys exec honours, each with the scope it
+	// honours it for (`trust pubkey` prints trust's run keys in this
+	// form; narrow each scope to what this host should run). A grant is
+	// run only if the key it names is here, its signature is that key's,
+	// and it is within that key's scope HERE (docs/trust.md "Keys and
+	// their scopes"): what trust says a key may do is not consulted.
+	Keys *Pins `json:"keys,omitempty"`
+	// TrustPub is the LEGACY pin, a trust.pub file (default
+	// /etc/trust/trust.pub), read only when Keys is absent: ONE key,
+	// scoped to runs with no other limit, the power it had before scopes.
+	// exec says so on stderr, once per host. A file with both is refused.
+	TrustPub string `json:"trust_pub,omitempty"`
+	// Used records the grants run here, one line each.
+	Used string `json:"used,omitempty"`
+	// Names this host answers to in a grant's host (default: its hostname,
+	// full and short).
+	Names []string `json:"names,omitempty"`
+	// HostKey is this host's link key (`trust exec --init`); trust knows
+	// this host by it, and accepts no other for its grants.
+	HostKey string `json:"host_key,omitempty"`
+	// SecretsDir is the old secrets path (cmd/trust/exec.go); no default.
+	SecretsDir string `json:"secrets_dir,omitempty"`
+	// Timeout ends a script that runs longer ("15m").
+	Timeout string `json:"timeout,omitempty"`
+	// MaxOutput is how many bytes of stdout and of stderr are kept (the
+	// last ones; 65536).
+	MaxOutput int `json:"max_output,omitempty"`
+	// KeyList is where the accepted key list is kept (default: keylist.json
+	// beside the host key, /etc/trust/keylist.json). Root's, in a directory
+	// that is root's all the way up, like the used record.
+	KeyList string `json:"key_list,omitempty"`
+	// Allow is this host's own limit on what any grant may do here, checked
+	// after the signature and the pin's scope: a valid grant from trust
+	// still cannot go past it. iodesystems/trust's exec.json "allow", the
+	// same shape and meaning, so a host's block moves over unchanged.
+	Allow ExecAllow `json:"allow,omitzero"`
+}
+
+// ExecAllow is what a grant may ask of this host. An empty list allows any
+// (as before Allow existed); a host that sets one allows only what it
+// lists. Ported from iodesystems/trust's exec.go: the pin's scope is what
+// TRUST's key may sign for this host; this is the host's own word, kept in
+// the host's file, and narrower if the operator likes.
+type ExecAllow struct {
+	// RunAs: the users a grant may run as ("root", "deploy").
+	RunAs []string `json:"run_as,omitempty"`
+	// Secrets: the secret names a grant may set ("ZITADEL_ADMIN_PAT").
+	Secrets []string `json:"secrets,omitempty"`
+	// MaxGrantLife: the longest not_before..not_after a grant may span
+	// ("15m"; default: any). A grant valid for days is refused here.
+	MaxGrantLife string `json:"max_grant_life,omitempty"`
+}
+
+// ParseExecConfig reads exec-link.json's bytes, strictly: a field exec does
+// not know is an error (DisallowUnknownFields), so a typo in a cap the
+// operator meant ("alow") is refused instead of read as no cap. It fills
+// no default and checks no value: Defaults, then Validate, as exec does.
+// One JSON value is read, as exec always has (what follows it is not
+// looked at), so every file exec accepted parses the same.
+func ParseExecConfig(b []byte) (ExecConfig, error) {
+	var c ExecConfig
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
+		return ExecConfig{}, err
+	}
+	return c, nil
+}
+
+// Defaults fills what the file leaves out, as exec reads it: the legacy pin
+// path (only when there are no keys), the used record, the host key, the
+// key list beside it, the timeout, max_output clamped to MaxOutput, and the
+// names from hostname (full and short) when none are given. hostname is
+// the caller's: exec passes os.Hostname, a setup checking a file for
+// another machine passes that machine's, or "" to leave names empty (then
+// Validate refuses it). It reads nothing.
+func (c *ExecConfig) Defaults(hostname string) {
+	if c.Keys == nil && c.TrustPub == "" {
+		c.TrustPub = ExecDefaultTrustPub
+	}
+	if c.Used == "" {
+		c.Used = ExecDefaultUsed
+	}
+	if c.HostKey == "" {
+		c.HostKey = ExecDefaultHostKey
+	}
+	c.KeyList = c.KeyListPath()
+	if c.Timeout == "" {
+		c.Timeout = ExecDefaultTimeout
+	}
+	if c.MaxOutput <= 0 || c.MaxOutput > MaxOutput {
+		c.MaxOutput = MaxOutput
+	}
+	if len(c.Names) == 0 && hostname != "" {
+		c.Names = []string{hostname}
+		if short, _, _ := strings.Cut(hostname, "."); short != hostname {
+			c.Names = append(c.Names, short)
+		}
+	}
+}
+
+// Validate refuses a config exec could not run by, or that could not mean
+// what it says: no url; trust_link not a hex X25519 key; both pin forms or
+// an empty key list (PinsShape); a timeout that is not a positive duration;
+// no names; a bad allow block
+// (ExecAllow.Validate). It checks the config as exec runs by it, so call
+// Defaults first (a missing timeout is "15m" only once Defaults said so).
+// It does not read the legacy trust_pub file nor check who owns anything:
+// cmd/trust does.
+func (c ExecConfig) Validate() error {
+	if c.URL == "" {
+		return errors.New("url: trust's link address")
+	}
+	if c.TrustLink == "" {
+		return errors.New("trust_link: trust's pinned link key (trust identity)")
+	}
+	if k, err := hex.DecodeString(c.TrustLink); err != nil || len(k) != 32 {
+		return errors.New("trust_link: not a hex X25519 key (trust identity)")
+	}
+	if _, _, err := c.PinsShape(); err != nil {
+		return err
+	}
+	if d, err := time.ParseDuration(c.Timeout); err != nil || d <= 0 {
+		return fmt.Errorf("timeout %q: a duration such as 15m", c.Timeout)
+	}
+	if len(c.Names) == 0 || slices.Contains(c.Names, "") {
+		return errors.New("names: this host's names (none given, and no hostname to default to), none empty")
+	}
+	return c.Allow.Validate()
+}
+
+// PinsShape refuses a config with both pin forms, or an empty key list,
+// and says which form it uses.
+func (c ExecConfig) PinsShape() (keys, legacy bool, err error) {
+	switch {
+	case c.Keys != nil && c.TrustPub != "":
+		return false, false, errors.New(`exec-link.json has both "keys" and the legacy "trust_pub": keep "keys" only`)
+	case c.Keys != nil && len(*c.Keys) == 0:
+		return false, false, errors.New(`"keys" is empty: exec would honour no grant (trust pubkey prints trust's run keys)`)
+	case c.Keys != nil:
+		return true, false, nil
+	}
+	return false, true, nil
+}
+
+// KeyListPath is KeyList, or its default: keylist.json beside the host key.
+func (c ExecConfig) KeyListPath() string {
+	if c.KeyList != "" {
+		return c.KeyList
+	}
+	hk := c.HostKey
+	if hk == "" {
+		hk = ExecDefaultHostKey
+	}
+	return filepath.Join(filepath.Dir(hk), "keylist.json")
+}
+
+// Validate refuses an allow block that could not mean what it says, at
+// load: a bad duration (trust's text), a name that is not one (trust's),
+// or a name twice (agentkit's addition: a duplicate is a typo's sign, and
+// a list the operator meant to narrow would read the same either way).
+// The secret check is SecretNameRE and ReservedEnvName (a reserved name
+// cannot be in a grant, so allowing it is a mistake).
+func (a ExecAllow) Validate() error {
+	if a.MaxGrantLife != "" {
+		if d, err := time.ParseDuration(a.MaxGrantLife); err != nil || d <= 0 {
+			return fmt.Errorf("allow.max_grant_life %q: a duration such as 15m", a.MaxGrantLife)
+		}
+	}
+	seen := map[string]bool{}
+	for _, u := range a.RunAs {
+		if !UserNameRE.MatchString(u) {
+			return fmt.Errorf("allow.run_as %q: a user name", u)
+		}
+		if seen[u] {
+			return fmt.Errorf("allow.run_as %q: listed twice", u)
+		}
+		seen[u] = true
+	}
+	clear(seen)
+	for _, n := range a.Secrets {
+		if !SecretNameRE.MatchString(n) || ReservedEnvName(n) {
+			return fmt.Errorf("allow.secrets %q: a secret name (and not a reserved one)", n)
+		}
+		if seen[n] {
+			return fmt.Errorf("allow.secrets %q: listed twice", n)
+		}
+		seen[n] = true
+	}
+	return nil
+}
+
+// Check refuses a grant this host does not allow (exec-link.json's allow):
+// iodesystems/trust's check, its texts naming this file. life is
+// not_after minus not_before.
+func (a ExecAllow) Check(g RunGrant, life time.Duration) error {
+	if len(a.RunAs) > 0 && !slices.Contains(a.RunAs, g.RunAs) {
+		return fmt.Errorf("this host allows grants to run as %s only, not %s (exec-link.json allow.run_as)", strings.Join(a.RunAs, ", "), g.RunAs)
+	}
+	if len(a.Secrets) > 0 {
+		for _, n := range g.Secrets {
+			if !slices.Contains(a.Secrets, n) {
+				return fmt.Errorf("this host does not allow secret %s (exec-link.json allow.secrets)", n)
+			}
+		}
+	}
+	if a.MaxGrantLife != "" {
+		if max, _ := time.ParseDuration(a.MaxGrantLife); life > max {
+			return fmt.Errorf("the grant is valid for %s; this host allows at most %s (exec-link.json allow.max_grant_life)", life, max)
+		}
+	}
+	return nil
+}

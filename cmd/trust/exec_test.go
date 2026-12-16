@@ -97,7 +97,7 @@ func (c authClaimer) ReportRun(ctx context.Context, id, token string, res trust.
 }
 
 type target struct {
-	cfg   ExecConfig
+	cfg   trust.ExecConfig
 	a     *trust.Authority
 	h     trust.HostRecord
 	me    *user.User
@@ -132,7 +132,7 @@ func newTarget(t *testing.T, hooks ...func(*trust.Hooks)) *target {
 	// The pin is trust's run keys with their scopes (trust pubkey's):
 	// never the permit key s, which may sign no run.
 	pins := trust.Pins{{Pub: h.Keys.(keys).runPub(), Scope: trust.VaultRunScope}}
-	tg.cfg = ExecConfig{URL: "unix:///unused", TrustLink: hex.EncodeToString(x.Public), Keys: &pins,
+	tg.cfg = trust.ExecConfig{URL: "unix:///unused", TrustLink: hex.EncodeToString(x.Public), Keys: &pins,
 		Used: filepath.Join(dir, "lib", "used"), Names: []string{"target"}, HostKey: filepath.Join(dir, "host.key"), Timeout: "1m", MaxOutput: 4096}
 	os.WriteFile(tg.cfg.HostKey, []byte(hostKeyHeader+hex.EncodeToString(hk.Private)+"\n"), 0o600)
 	return tg
@@ -152,7 +152,7 @@ func (tg *target) useLegacy(t *testing.T) {
 
 func (tg *target) deps() execDeps {
 	return execDeps{
-		dial: func(_ context.Context, _ ExecConfig, _ securelink.Identity, pin trust.TrustKeys) (claimer, error) {
+		dial: func(_ context.Context, _ trust.ExecConfig, _ securelink.Identity, pin trust.TrustKeys) (claimer, error) {
 			return tamper{authClaimer{tg.a, tg.h, pin.Ring}, tg.claim}, nil
 		},
 		lookup: user.Lookup,
@@ -225,7 +225,7 @@ func TestAReplayedGrantIsRefusedByTheUsedFile(t *testing.T) {
 		t.Fatal(o)
 	}
 	replay := tg.deps()
-	replay.dial = func(context.Context, ExecConfig, securelink.Identity, trust.TrustKeys) (claimer, error) {
+	replay.dial = func(context.Context, trust.ExecConfig, securelink.Identity, trust.TrustKeys) (claimer, error) {
 		return replayed{first}, nil
 	}
 	if o := execGrant(tg.cfg, id, replay); o.State != "error" || !strings.Contains(o.Error, errUsed.Error()) || tg.ran != 1 {
@@ -305,7 +305,7 @@ func TestAsRootOnlyTheDefaultConfigIsRead(t *testing.T) {
 	geteuid = func() int { return 0 }
 	defer func() { geteuid = os.Geteuid }()
 	p := filepath.Join(tdir(t), "exec.json")
-	os.WriteFile(p, []byte(`{"url":"unix:///x","trust_link":"00"}`), 0o644)
+	os.WriteFile(p, []byte(`{"url":"unix:///x","trust_link":"0000000000000000000000000000000000000000000000000000000000000000"}`), 0o644)
 	if _, err := loadExecConfig(p); err == nil || !strings.Contains(err.Error(), "as root") {
 		t.Fatalf("--config as root: %v", err)
 	}
@@ -318,7 +318,7 @@ func TestAsRootOnlyTheDefaultConfigIsRead(t *testing.T) {
 func TestConfigIsReadUnprivilegedAndMustBeOwnedAndNotWritableByOthers(t *testing.T) {
 	dir := tdir(t)
 	p := filepath.Join(dir, "exec.json")
-	os.WriteFile(p, []byte(`{"url":"unix:///x","trust_link":"00","names":["h"]}`), 0o644)
+	os.WriteFile(p, []byte(`{"url":"unix:///x","trust_link":"0000000000000000000000000000000000000000000000000000000000000000","names":["h"]}`), 0o644)
 	if c, err := loadExecConfig(p); err != nil || c.URL != "unix:///x" || c.Used != "/var/lib/trust/used" {
 		t.Fatal(c, err)
 	}
@@ -371,7 +371,7 @@ func TestTheOwnershipChecksCoverTheKeysTheUsedFileAndSecrets(t *testing.T) {
 
 func TestExecInitNeverWritesThroughALinkOrOverAKey(t *testing.T) {
 	dir := tdir(t)
-	cfg := ExecConfig{HostKey: filepath.Join(dir, "host.key"), Names: []string{"h"}}
+	cfg := trust.ExecConfig{HostKey: filepath.Join(dir, "host.key"), Names: []string{"h"}}
 	victim := filepath.Join(dir, "victim")
 	os.Symlink(victim, cfg.HostKey)
 	var out strings.Builder
@@ -577,7 +577,7 @@ func TestAnOutOfBandClaimOverTheLinkCarriesNoValuesAndExecReadsOnlyTheGrantsName
 	}
 	var sent []trust.RunClaim
 	d := tg.deps()
-	d.dial = func(ctx context.Context, cfg ExecConfig, me securelink.Identity, pin trust.TrustKeys) (claimer, error) {
+	d.dial = func(ctx context.Context, cfg trust.ExecConfig, me securelink.Identity, pin trust.TrustKeys) (claimer, error) {
 		c, err := trust.Dial(ctx, cfg.URL, me, pin, trust.DialOptions{AllowInsecure: true, WS: securelink.WSOptions{PingEvery: -1}})
 		if err != nil {
 			return nil, err
