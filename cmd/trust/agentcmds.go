@@ -236,7 +236,7 @@ func (a *app) keysOf(o linkOpts, vault string) (trust.KeysInfo, error) {
 }
 
 func pubkeyCmd() *command {
-	return &command{name: "pubkey", short: "print the pin file of trust's keys that can sign a kind (default run): exec.json's \"keys\"",
+	return &command{name: "pubkey", short: "print the pin file of trust's keys that can sign a kind (default run): exec-link.json's \"keys\"",
 		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
 			var o linkOpts
 			var vault, kind string

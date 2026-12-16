@@ -407,7 +407,7 @@ func requestRunCmd() *command {
 			var wait, keep bool
 			var timeout time.Duration
 			o.flags(fs)
-			fs.StringVar(&in.Host, "host", "", "the host it runs on (as its trust exec knows itself: exec.json names)")
+			fs.StringVar(&in.Host, "host", "", "the host it runs on (as its trust exec knows itself: exec-link.json names)")
 			fs.StringVar(&in.RunAs, "as", "", "the user it runs as")
 			fs.StringVar(&script, "script", "", "the script (bash), shown and run byte for byte")
 			fs.Var(&args, "arg", "an argument ($1, $2, ...: repeat, in order)")

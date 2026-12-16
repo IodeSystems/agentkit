@@ -6,7 +6,7 @@ package main
 // securelink link to trust, pinned both ways, instead of HTTPS) and where
 // the secrets come from (with the claim, see below). It trusts nothing the
 // caller says but the grant's ID: everything else comes from root-owned
-// files (/etc/trust/exec.json and the keys it pins, the host key) and from
+// files (/etc/trust/exec-link.json and the keys it pins, the host key) and from
 // trust, and is checked here:
 //
 //   - the grant's signature, by the pinned key it names, over its
@@ -16,6 +16,8 @@ package main
 //   - sha256(script) is the grant's script_sha256;
 //   - its host is one of this machine's names;
 //   - now is within not_before..not_after;
+//   - the grant is within this host's own allow (run_as, secrets, the
+//     not_before..not_after span), as iodesystems/trust's exec checks it;
 //   - its run_as user exists;
 //   - the claim's secret NAMES are exactly the grant's: a server cannot add
 //     an environment variable to a root run (LD_PRELOAD, say) by sending
@@ -25,7 +27,7 @@ package main
 //     ONLY used record exec reads: a vault a user's agent unlocks is a file
 //     that user can edit or roll back.
 //
-// The pins it checks by are exec.json's (the bootstrap: "keys", or the
+// The pins it checks by are exec-link.json's (the bootstrap: "keys", or the
 // legacy trust_pub) REPLACED by the newest key list it accepted
 // (/etc/trust/keylist.json, key_list): a claim hands out trust's newest
 // list, and exec accepts it, if newer and signed by a key its current pins
@@ -79,7 +81,14 @@ import (
 	"github.com/iodesystems/agentkit/trust"
 )
 
-const defaultExecConfig = "/etc/trust/exec.json"
+// defaultExecConfig is the ONLY config root reads. It is exec-link.json,
+// not iodesystems/trust's exec.json: during hz's cut-over both execs run
+// side by side on one host, and the two files differ in meaning (`url` is
+// trust's HTTP base there, the link here; this one requires trust_link).
+// The used record stays shared (/var/lib/trust/used). Moving back to
+// exec.json once trust's exec is deleted is this one line
+// (plan/icebox.md).
+const defaultExecConfig = "/etc/trust/exec-link.json"
 
 // defaultTrustPub is the legacy pin's default path.
 const defaultTrustPub = "/etc/trust/trust.pub"
@@ -92,7 +101,7 @@ var execStderr io.Writer = os.Stderr
 func (c ExecConfig) pinsShape() (keys, legacy bool, err error) {
 	switch {
 	case c.Keys != nil && c.TrustPub != "":
-		return false, false, errors.New(`exec.json has both "keys" and the legacy "trust_pub": keep "keys" only`)
+		return false, false, errors.New(`exec-link.json has both "keys" and the legacy "trust_pub": keep "keys" only`)
 	case c.Keys != nil && len(*c.Keys) == 0:
 		return false, false, errors.New(`"keys" is empty: exec would honour no grant (trust pubkey prints trust's run keys)`)
 	case c.Keys != nil:
@@ -138,7 +147,7 @@ func legacyNotice(path string) string {
 	if path == "" {
 		path = defaultTrustPub
 	}
-	return fmt.Sprintf("trust exec: exec.json pins trust's key the legacy way (trust_pub %s: one key, runs only, no other limit); "+
+	return fmt.Sprintf("trust exec: exec-link.json pins trust's key the legacy way (trust_pub %s: one key, runs only, no other limit); "+
 		"replace \"trust_pub\" with \"keys\": `trust pubkey` prints them, with their scopes\n", path)
 }
 
@@ -183,7 +192,7 @@ var (
 	expectedOwner = os.Geteuid
 )
 
-// ExecConfig is /etc/trust/exec.json on a target. Root's, like every file
+// ExecConfig is /etc/trust/exec-link.json on a target. Root's, like every file
 // it names.
 type ExecConfig struct {
 	// URL is trust's link: wss://trust.example.com/link, or unix:///path.
@@ -222,6 +231,83 @@ type ExecConfig struct {
 	// beside the host key, /etc/trust/keylist.json). Root's, in a directory
 	// that is root's all the way up, like the used record.
 	KeyList string `json:"key_list,omitempty"`
+	// Allow is this host's own limit on what any grant may do here, checked
+	// after the signature and the pin's scope: a valid grant from trust
+	// still cannot go past it. iodesystems/trust's exec.json "allow", the
+	// same shape and meaning, so a host's block moves over unchanged.
+	Allow ExecAllow `json:"allow,omitzero"`
+}
+
+// ExecAllow is what a grant may ask of this host. An empty list allows any
+// (as before Allow existed); a host that sets one allows only what it
+// lists. Ported from iodesystems/trust's exec.go: the pin's scope is what
+// TRUST's key may sign for this host; this is the host's own word, kept in
+// the host's file, and narrower if the operator likes.
+type ExecAllow struct {
+	// RunAs: the users a grant may run as ("root", "deploy").
+	RunAs []string `json:"run_as,omitempty"`
+	// Secrets: the secret names a grant may set ("ZITADEL_ADMIN_PAT").
+	Secrets []string `json:"secrets,omitempty"`
+	// MaxGrantLife: the longest not_before..not_after a grant may span
+	// ("15m"; default: any). A grant valid for days is refused here.
+	MaxGrantLife string `json:"max_grant_life,omitempty"`
+}
+
+// validate refuses an allow block that could not mean what it says, at
+// load: a bad duration (trust's text), a name that is not one (trust's),
+// or a name twice (agentkit's addition: a duplicate is a typo's sign, and
+// a list the operator meant to narrow would read the same either way).
+// The secret check is trust.SecretNameRE and trust.ReservedEnvName (a
+// reserved name cannot be in a grant, so allowing it is a mistake).
+func (a ExecAllow) validate() error {
+	if a.MaxGrantLife != "" {
+		if d, err := time.ParseDuration(a.MaxGrantLife); err != nil || d <= 0 {
+			return fmt.Errorf("allow.max_grant_life %q: a duration such as 15m", a.MaxGrantLife)
+		}
+	}
+	seen := map[string]bool{}
+	for _, u := range a.RunAs {
+		if !trust.UserNameRE.MatchString(u) {
+			return fmt.Errorf("allow.run_as %q: a user name", u)
+		}
+		if seen[u] {
+			return fmt.Errorf("allow.run_as %q: listed twice", u)
+		}
+		seen[u] = true
+	}
+	clear(seen)
+	for _, n := range a.Secrets {
+		if !trust.SecretNameRE.MatchString(n) || trust.ReservedEnvName(n) {
+			return fmt.Errorf("allow.secrets %q: a secret name (and not a reserved one)", n)
+		}
+		if seen[n] {
+			return fmt.Errorf("allow.secrets %q: listed twice", n)
+		}
+		seen[n] = true
+	}
+	return nil
+}
+
+// check refuses a grant this host does not allow (exec-link.json's allow):
+// iodesystems/trust's check, its texts naming this file. life is
+// not_after minus not_before.
+func (a ExecAllow) check(g trust.RunGrant, life time.Duration) error {
+	if len(a.RunAs) > 0 && !slices.Contains(a.RunAs, g.RunAs) {
+		return fmt.Errorf("this host allows grants to run as %s only, not %s (exec-link.json allow.run_as)", strings.Join(a.RunAs, ", "), g.RunAs)
+	}
+	if len(a.Secrets) > 0 {
+		for _, n := range g.Secrets {
+			if !slices.Contains(a.Secrets, n) {
+				return fmt.Errorf("this host does not allow secret %s (exec-link.json allow.secrets)", n)
+			}
+		}
+	}
+	if a.MaxGrantLife != "" {
+		if max, _ := time.ParseDuration(a.MaxGrantLife); life > max {
+			return fmt.Errorf("the grant is valid for %s; this host allows at most %s (exec-link.json allow.max_grant_life)", life, max)
+		}
+	}
+	return nil
 }
 
 // keyListPath is KeyList, or its default.
@@ -261,6 +347,9 @@ func (c *ExecConfig) defaults() error {
 	}
 	if c.MaxOutput <= 0 || c.MaxOutput > trust.MaxOutput {
 		c.MaxOutput = trust.MaxOutput
+	}
+	if err := c.Allow.validate(); err != nil {
+		return err
 	}
 	if len(c.Names) == 0 {
 		hn, err := os.Hostname()
@@ -473,6 +562,7 @@ func acceptClaimList(ring *trust.KeyRing, c trust.RunClaim, now time.Time) {
 type verifier struct {
 	pins  trust.Pins
 	names []string
+	allow ExecAllow
 	now   time.Time
 	// lookup finds run_as (user.Lookup).
 	lookup func(string) (*user.User, error)
@@ -515,6 +605,9 @@ func (v verifier) verify(id string, c trust.RunClaim) (trust.RunGrant, *user.Use
 	}
 	if v.now.After(na) {
 		return g, nil, fmt.Errorf("the grant expired at %s", g.NotAfter)
+	}
+	if err := v.allow.check(g, na.Sub(nb)); err != nil {
+		return g, nil, err
 	}
 	u, err := v.lookup(g.RunAs)
 	if err != nil {
@@ -840,7 +933,7 @@ func realDeps() execDeps {
 	return execDeps{
 		dial: func(ctx context.Context, cfg ExecConfig, me securelink.Identity, pin trust.TrustKeys) (claimer, error) {
 			// No proxy from the environment: as root, nothing but
-			// exec.json decides where it connects (the link is pinned
+			// exec-link.json decides where it connects (the link is pinned
 			// regardless).
 			return trust.Dial(ctx, cfg.URL, me, pin, trust.DialOptions{Timeout: 30 * time.Second})
 		},
@@ -906,7 +999,7 @@ func execGrant(cfg ExecConfig, id string, d execDeps) execOutcome {
 	// first grant that needs it).
 	now := d.now()
 	acceptClaimList(ring, c, now)
-	v := verifier{pins: ring.Pins(now), names: cfg.Names, now: now, lookup: d.lookup}
+	v := verifier{pins: ring.Pins(now), names: cfg.Names, allow: cfg.Allow, now: now, lookup: d.lookup}
 	g, u, err := v.verify(id, c)
 	if err != nil {
 		return report(fail("refused: %v", err))

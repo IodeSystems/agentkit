@@ -8,7 +8,7 @@ package main
 //	                   [--override REASON]              with the server-held key it names)
 //	trust keys status [--json]                          the owner: the list served, each host's
 //	                                                    reported version
-//	trust keys show [--config exec.json] [--json]       on a host: its effective pins and the
+//	trust keys show [--config exec-link.json] [--json]       on a host: its effective pins and the
 //	                                                    version it accepted
 //
 // The draft is JSON: {"key","version","domain","list","message"}, list the
@@ -251,7 +251,7 @@ func keysShowCmd() *command {
 				case legacy:
 					fmt.Fprintln(a.stdout, "no key list: the bootstrap pin (the legacy trust_pub: one key, runs only)")
 				default:
-					fmt.Fprintln(a.stdout, "no key list: the bootstrap pins (exec.json keys)")
+					fmt.Fprintln(a.stdout, "no key list: the bootstrap pins (exec-link.json keys)")
 				}
 				fmt.Fprintf(a.stdout, "effective pins %s:\n", trust.PinsHash(eff))
 				for _, p := range eff {
