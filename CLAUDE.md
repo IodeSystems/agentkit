@@ -89,6 +89,11 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  `run.revoke`) and Withdraw (requester's own pending or unclaimed -> withdrawn,
                  `request.withdraw`; merged refused): revoke.go. Enforced at the claim: exec
                  runs only what ClaimRun hands out.
+                 A decision reason that LooksSecret (reason.go) is ErrReasonSecret, before
+                 anything is recorded; ask reasons are not checked. Decision.Key picks the
+                 signing key of a run/proposal (pick(ctx, o, want); KeyListDraft's signer).
+                 NewFileStore/NewFileRotation (filestore.go): MemStore + a save, flock on
+                 path.lock, a second opener ErrStoreBusy. DialOptions.Conn: Dial over any stream.
 trust/internal/minisig/  the ONE strict .minisig/key-line parser (stdlib), used by trust
                  (Signed) and by trust/minisign across the module line (internal is by path).
 trust/minisign/  NESTED MODULE (own go.mod; the one place x/crypto is allowed: blake2b +

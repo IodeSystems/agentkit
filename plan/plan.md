@@ -24,6 +24,13 @@ Packages: `llm`, `mcpmgr` (+ `mcpmgr/mcpauth`; stdlib only, standalone), `agent`
 
 ## Active work
 
+### ◐ trust gaps for dun, phase A (2026-12-16, branch `trust-gaps-lib` off `dev`)
+Phase A of the keypart design (dun's gap list, dun `docs/decisions.md` ~8505-8519), root only, no new deps.
+- **built:** A1 `trust.LooksSecret` + `CheckDecisionReason` (`ErrReasonSecret`, wire `reason_secret`) on every decision path and the agent's handlers before the code is spent; decisions only, not asks (iodesystems/trust does the same); vectors `trust/testdata/looks-secret-vectors.json`. A2 `Decision.Key` through `pick(ctx, o, want)`, Draft/ApproveSigned/Decide, proposals (fixed at the ask), `KeyListDraft(ctx, keys, signer)`, the wire. A3 `NewFileStore` / `NewFileRotation` (flock on `path.lock`, second opener refused: `ErrStoreBusy`), with a Store conformance suite over MemStore and FileStore. A6 `DialOptions.Conn` (rawURL may be "" with it). Docs: docs/trust.md; notes: `plan/release-v0.53.md` §0.
+- **next:** review; merge to `dev`; the other phase A items (A4 ExecConfig export, A5 `--init --json`, A7 `--drain`/`--watch`) are a parallel branch in cmd/trust.
+- **risks:** LooksSecret refuses a legitimate reason with a long mixed-case token (accepted; the error says to rephrase). FileStore writes the whole file per change (O(requests); Sweep bounds it).
+- **blocking decisions:** none (design §5 Q5 `Decision.Key` and Q6 decisions-only taken as recommended).
+
 ### ◐ corrallm generation lookup + reply identity (2026-12-15, branch `corrallm-generation` off `dev`)
 corrallm v0.4.0-13-g12f88be stamps `provider` (= the served member) on every reply body and answers `GET /api/v1/generation?id=` (body id or ticket) on its root.
 - **built:** `Client.Generation` asks corrallm once a corrallm header was heard or `Client.Gateway = GatewayCorrallm`; `ErrNotOpenRouter` → `ErrNoGenerationAPI`; `*GenerationError` (huma or OpenRouter message); `GenerationStats.API`/`APIType`/`FinishReason`/`NativeFinishReason`, `ProviderResponse.ID`. `joinProvider` does not double a provider equal to served (direct corrallm keys stay "member"), `routeMismatch` ignores that stamp. Tests: llm/generation_corrallm_test.go. Docs: docs/features.md, plan/zdr-and-routes.md, CLAUDE.md.
