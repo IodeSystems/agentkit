@@ -287,3 +287,49 @@ func TestHealthzNeedsNoAuthTouchesNoStateAndNeverRedirects(t *testing.T) {
 		t.Fatal("the health check touched the authority")
 	}
 }
+
+// A Client with a Ring checks the permit trust sends by the ring's pins
+// (it skipped the check: c.pin.Keys is empty with a Ring), and a hand pin
+// past its not_after is not honoured. Each client pins trust's run key
+// (so the dial's early check passes) and pins the permit key only in a
+// way that must not count.
+func TestTheClientChecksAPermitByItsRingAndNotByAnExpiredHandPin(t *testing.T) {
+	l := newLinked(t, false)
+	l.pol.standing = func(Request) (Decision, bool) { return Decision{Verdict: Approve, By: "policy"}, true }
+	q := PermitAsk{Aud: "https://api.example", Method: "GET", Path: "/v1/x", TTL: time.Minute, Ctx: ctxBox}
+	runOnly := Pin{Pub: l.keys.gPub(), Scope: KindScope(ScopeRun)}
+	dial := func(pin TrustKeys) *Client {
+		t.Helper()
+		pin.X25519 = l.keys.x.PublicKey()
+		c, err := Dial(t.Context(), "unix://"+l.sock, l.hk, pin, DialOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	// The control: a hand pin of the permit key, current: the permit is
+	// taken.
+	ok := dial(TrustKeys{Keys: Pins{runOnly, {Pub: l.keys.sPub(), Scope: KindScope(ScopePermit)}}})
+	if _, err := ok.Permit(t.Context(), q); err != nil {
+		t.Fatal(err)
+	}
+	// A ring that pins no permit key: refused.
+	r, err := NewKeyRing(Pins{runOnly}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dial(TrustKeys{Ring: r}).Permit(t.Context(), q); err == nil || !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("a ring that pins no permit key: %v", err)
+	}
+	// The permit key pinned by hand, expired an hour ago: refused.
+	expired := Pin{Pub: l.keys.sPub(), Scope: KindScope(ScopePermit), NotAfter: time.Now().Add(-time.Hour).UTC().Truncate(time.Second)}
+	if _, err := dial(TrustKeys{Keys: Pins{runOnly, expired}}).Permit(t.Context(), q); err == nil || !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("an expired hand pin: %v", err)
+	}
+	// Every hand pin expired: no key checks it, and that is a refusal, not
+	// a client that pins nothing.
+	if _, err := dial(TrustKeys{Keys: Pins{expired}}).Permit(t.Context(), q); err == nil || !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("every hand pin expired: %v", err)
+	}
+}

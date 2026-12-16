@@ -225,8 +225,11 @@ func (c *Client) askPermit(ctx context.Context, q PermitAsk, id string) (Permit,
 		return Permit{}, Pending{}, err
 	}
 	p, pd, err := unwrap(r)
-	if err == nil && pd.ID == "" && len(c.pin.Keys) > 0 {
-		if _, err := ParsePermit(c.pin.Keys, p.Header); err != nil {
+	// A client that pins anything (Keys or a Ring) checks it by c.pins(),
+	// never c.pin.Keys: with a Ring, Keys is empty, and the permit went
+	// unchecked. Pins all expired check by none, and refuse.
+	if err == nil && pd.ID == "" && (len(c.pin.Keys) > 0 || c.pin.Ring != nil) {
+		if _, err := ParsePermit(c.pins(), p.Header); err != nil {
 			return Permit{}, Pending{}, fmt.Errorf("trust: the permit trust sent does not verify: %w", err)
 		}
 	}
@@ -336,12 +339,13 @@ func (c *Client) Wait(ctx context.Context, id string, from State, within time.Du
 	return v, c.Call(ctx, mRequestWait, idParams{ID: id, From: from, WithinMS: within.Milliseconds()}, &v)
 }
 
-// pins is the client's effective pins now: Ring's, else Keys.
+// pins is the client's effective pins now: Ring's, else Keys, less every
+// key past its not_after (a hand pin expires as a list's does).
 func (c *Client) pins() Pins {
 	if c.pin.Ring != nil {
 		return c.pin.Ring.Pins(time.Now())
 	}
-	return c.pin.Keys
+	return c.pin.Keys.At(time.Now())
 }
 
 // report is the pin report a claim carries: Ring's (nil without one).

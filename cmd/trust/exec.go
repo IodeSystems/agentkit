@@ -473,8 +473,18 @@ func loadExecConfig(path string) (ExecConfig, error) {
 func loadRing(cfg ExecConfig, boot trust.Pins) (*trust.KeyRing, error) {
 	path := cfg.keyListPath()
 	persist := func(s trust.SignedKeyList) error { return writeKeyList(path, s) }
+	s, err := readKeyList(path)
+	if err != nil {
+		return nil, err
+	}
+	return trust.NewKeyRing(boot, s, persist)
+}
+
+// readKeyList is the stored list at path (nil: none), under the ownership
+// checks.
+func readKeyList(path string) (*trust.SignedKeyList, error) {
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-		return trust.NewKeyRing(boot, nil, persist)
+		return nil, nil
 	}
 	if err := ownedPath(path, false); err != nil {
 		return nil, fmt.Errorf("the accepted key list: %v", err)
@@ -487,7 +497,67 @@ func loadRing(cfg ExecConfig, boot trust.Pins) (*trust.KeyRing, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	return trust.NewKeyRing(boot, &s, persist)
+	return &s, nil
+}
+
+// lockKeyList takes the key list's lock: an exclusive flock on its
+// directory, held around load, accept and write (claimPins). Two execs at
+// once each loaded the list, and the one that took the OLDER chain renamed
+// it over the newer list the other had just stored: a rollback on disk,
+// and each process checked its grant by the ring it had loaded, not by the
+// newer list. The directory, not a lock file beside the list: nothing new
+// to plant or to own, and the checks are writeKeyList's (made 0755, the
+// expected owner's, ancestors not writable by others).
+func lockKeyList(path string) (unlock func(), err error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := owned(dir, false); err != nil {
+		return nil, err
+	}
+	if err := ancestorsSafe(filepath.Dir(dir)); err != nil {
+		return nil, err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(d.Fd()), syscall.LOCK_EX); err != nil {
+		d.Close()
+		return nil, err
+	}
+	return func() {
+		syscall.Flock(int(d.Fd()), syscall.LOCK_UN)
+		d.Close()
+	}, nil
+}
+
+// claimPins is the pins a claim's grant is checked by: under the key
+// list's lock, the stored list read again and adopted by ring when newer
+// (another exec may have stored one since this one loaded ring to dial:
+// KeyRing.Adopt), the claim's chain accepted into it (each new list stored
+// before it is honoured, never over a newer one: writeKeyList), and the
+// effective pins at now. ring is the one the link holds, so the run's
+// report states the pins the grant was checked by.
+func claimPins(cfg ExecConfig, ring *trust.KeyRing, c trust.RunClaim, now time.Time) (trust.Pins, error) {
+	path := cfg.keyListPath()
+	unlock, err := lockKeyList(path)
+	if err != nil {
+		return nil, fmt.Errorf("the key list's lock: %v", err)
+	}
+	defer unlock()
+	s, err := readKeyList(path)
+	if err != nil {
+		return nil, err
+	}
+	if s != nil {
+		if _, err := ring.Adopt(*s); err != nil {
+			return nil, err
+		}
+	}
+	acceptClaimList(ring, c, now)
+	return ring.Pins(now), nil
 }
 
 // beforeKeyListRename runs with the written, synced temporary file just
@@ -499,6 +569,9 @@ var beforeKeyListRename = func(tmp string) error { return nil }
 // fsynced. Only in a directory that is the expected owner's and not
 // writable by others, all the way up (the used record's checks): in one
 // another user can write, they could swap the list between write and use.
+// Never over a stored list of the same or a newer version (ErrRollback):
+// the caller holds lockKeyList, so the stored version read here is the one
+// the rename replaces.
 func writeKeyList(path string, s trust.SignedKeyList) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -508,6 +581,28 @@ func writeKeyList(path string, s trust.SignedKeyList) error {
 		return err
 	}
 	if err := ancestorsSafe(filepath.Dir(dir)); err != nil {
+		return err
+	}
+	nl, err := trust.ParseKeyList(s.List)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Lstat(path); err == nil {
+		if err := ownedPath(path, false); err != nil {
+			return fmt.Errorf("the stored key list: %v", err)
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		_, held, err := trust.ParseSignedKeyList(b)
+		if err != nil {
+			return fmt.Errorf("the stored key list %s: %w", path, err)
+		}
+		if held.Version >= nl.Version {
+			return fmt.Errorf("%w: key list version %d; version %d is stored (%s): not replaced", trust.ErrRollback, nl.Version, held.Version, path)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	f, err := os.CreateTemp(dir, ".keylist-*.json")
@@ -1005,8 +1100,11 @@ func execGrant(cfg ExecConfig, id string, d execDeps) execOutcome {
 	// same claim (phase (a) of a rotation reaches the host with the
 	// first grant that needs it).
 	now := d.now()
-	acceptClaimList(ring, c, now)
-	v := verifier{pins: ring.Pins(now), names: cfg.Names, allow: cfg.Allow, now: now, lookup: d.lookup}
+	pins, err := claimPins(cfg, ring, c, now)
+	if err != nil {
+		return report(fail("refused: %v", err))
+	}
+	v := verifier{pins: pins, names: cfg.Names, allow: cfg.Allow, now: now, lookup: d.lookup}
 	g, u, err := v.verify(id, c)
 	if err != nil {
 		return report(fail("refused: %v", err))

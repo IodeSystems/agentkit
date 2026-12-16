@@ -207,6 +207,7 @@ func (ag *Agent) Unlock(passphrase []byte, code string, owner [32]byte) error {
 		v.Close()
 		return err
 	}
+	a.noKeyLists = errAgentKeyLists
 	att.Success()
 	ag.mu.Lock()
 	defer ag.mu.Unlock()
@@ -255,6 +256,24 @@ func (ag *Agent) fresh(code string) (bool, error) {
 	}
 	return true, nil
 }
+
+// errAgentKeyLists is the Agent's answer to trust.keylist.draft and
+// trust.keylist.publish (and signing a list).
+//
+// Why refuse rather than persist the rotation state in the vault: the
+// Agent's Hooks.Rotation is the in-memory default, so each unlock starts
+// a fresh RotationStore: a list published under one unlock is gone after
+// a relock, the next draft is version 1 again, and every host holding the
+// old version 1 or later refuses it as a rollback; the start guard has
+// no record to compare with either. Persisting it would put a write of
+// the whole vault (seal, fsync, rename) behind every claim's pin report,
+// for a feature this tier cannot use anyway: the vault's two keys are
+// scoped to runs and to permits/profiles/proposals, neither may sign
+// keys (ScopeKeys), and the vault holds no external key, so no draft was
+// ever possible here. A host of the Agent tier keeps its hand-placed pins
+// (exec-link.json keys; re-pinned by hand: `trust pubkey`). Rotation by
+// key list is the embedded tier's, with a durable Hooks.Rotation.
+var errAgentKeyLists = fmt.Errorf("%w: the local agent does not publish key lists: its rotation state would not survive a lock (a draft after an unlock would restart at version 1, which hosts refuse as a rollback), and its vault holds no key that may sign keys. Re-pin its hosts by hand (`trust pubkey`); key lists are for an embedded trust with a durable Hooks.Rotation", ErrForbidden)
 
 // ── the authority's hooks over the vault ──
 

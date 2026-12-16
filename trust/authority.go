@@ -74,6 +74,9 @@ type Authority struct {
 	now  func() time.Time
 	keys []heldKey
 	rot  RotationStore
+	// noKeyLists, set, refuses drafting, signing and publishing key lists
+	// (the local Agent: agent.go, errAgentKeyLists).
+	noKeyLists error
 
 	mu      sync.Mutex
 	changed map[string]*watchEntry

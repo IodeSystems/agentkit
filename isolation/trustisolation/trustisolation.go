@@ -87,12 +87,13 @@ type Options struct {
 	Now func() time.Time
 }
 
-// pins is the keys a grant is checked by now: Keys', else Pins.
+// pins is the keys a grant is checked by now: Keys', else Pins, less
+// every key past its not_after (a hand pin expires as a list's does).
 func (in *Integration) pins() trust.Pins {
 	if in.o.Keys != nil {
 		return in.o.Keys.Pins(in.o.Now())
 	}
-	return in.o.Pins
+	return in.o.Pins.At(in.o.Now())
 }
 
 // Integration is trust wired for one LocalHost.

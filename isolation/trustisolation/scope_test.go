@@ -3,6 +3,7 @@ package trustisolation
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/iodesystems/agentkit/isolation"
 	"github.com/iodesystems/agentkit/trust"
@@ -40,5 +41,36 @@ func TestAGrantOutsideTheHostsPinnedScopeIsNotHonoured(t *testing.T) {
 	d2, _ := ask(t, w, strict, cfg2, t.Context(), loosenAccess("box-2", loosen()), trust.Decision{Verdict: trust.Approve})
 	if d2.Verdict != isolation.Deny || !errors.Is(d2.Err, trust.ErrOutOfScope) {
 		t.Fatalf("the ask under a no-syscalls pin: %+v", d2)
+	}
+}
+
+// A hand pin (Options.Pins) past its not_after is not honoured: the grant
+// trust's key signed is checked by no key once the pin expires, as it
+// would be under a ring (Options.Keys).
+func TestAnExpiredHandPinIsNotHonoured(t *testing.T) {
+	w := newWorld(t)
+	in, cfg := applied(t, w, Options{})
+	dec, _ := ask(t, w, in, cfg, t.Context(), loosenAccess("box-1", loosen()), trust.Decision{Verdict: trust.Approve})
+	if dec.Verdict != isolation.Allow || len(dec.Layers) != 1 {
+		t.Fatalf("%+v", dec)
+	}
+	l := dec.Layers[0]
+	pin := w.pins()[0]
+	pin.NotAfter = time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	current, err := New(w.t, Options{Pins: trust.Pins{pin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := current.VerifyGrant(*l.Grant, l); err != nil {
+		t.Fatalf("a pin expiring in an hour: %v", err)
+	}
+	pin.NotAfter = time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	expired, err := New(w.t, Options{Pins: trust.Pins{pin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var np *trust.NotPinnedError
+	if err := expired.VerifyGrant(*l.Grant, l); !errors.As(err, &np) {
+		t.Fatalf("a pin that expired an hour ago: %v", err)
 	}
 }

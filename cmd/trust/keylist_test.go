@@ -6,9 +6,14 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -187,10 +192,10 @@ func TestExecStoresTheKeyListAtomicallyAndRefusesAnUnsafeDirectory(t *testing.T)
 		os.MkdirAll(dir, 0o755)
 		os.Chmod(dir, 0o777)
 		stderr.Reset()
-		// The list cannot be kept, so it is not honoured: the grant by the
-		// key it adds is refused.
-		if o := tg.runOnce(t); o.State != "error" || !strings.Contains(o.Error, "not pinned") ||
-			!strings.Contains(stderr.String(), "writable by others") {
+		// The list's directory cannot be locked (nor the list kept): the
+		// claim is refused before any list is taken.
+		if o := tg.runOnce(t); o.State != "error" || !strings.Contains(o.Error, "the key list's lock") ||
+			!strings.Contains(o.Error, "writable by others") {
 			t.Fatalf("%+v %q", o, stderr)
 		}
 		// A list planted in such a directory is not read as "no list".
@@ -321,7 +326,7 @@ func TestKeysShowPrintsTheEffectivePinsAndTheAcceptedVersion(t *testing.T) {
 		t.Fatalf("%d %s", code, out)
 	}
 	exp := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
-	if err := tg.publishBy(t, old, trust.Pins{{Pub: edPub(old), Scope: runAndKeys, NotAfter: exp}, {Pub: edPub(nw), Scope: trust.KindScope(trust.ScopeRun)}}); err != nil {
+	if err := tg.publishBy(t, old, trust.Pins{{Pub: edPub(old), Scope: runAndKeys}, {Pub: edPub(nw), Scope: trust.KindScope(trust.ScopeRun), NotAfter: exp}}); err != nil {
 		t.Fatal(err)
 	}
 	if o := tg.runOnce(t); o.State != "ok" {
@@ -336,8 +341,10 @@ func TestKeysShowPrintsTheEffectivePinsAndTheAcceptedVersion(t *testing.T) {
 
 // A claim carries the chain after the version the host reports: a host on
 // its bootstrap pins (k1), three lists behind, whose pins hold neither the
-// newest list's signer (k3) nor the run key it adds, takes all three in
-// order and runs a grant by that run key in the same claim.
+// newest list's signer (k3) nor trust's run key (every list pins it: a
+// list without a key trust holds for runs is refused, rotation.go
+// heldCover), takes all three in order and runs a grant by that run key in
+// the same claim.
 func TestAClaimCarriesTheChainAndAHostThreeVersionsBehindRunsAGrantByTheNewestKey(t *testing.T) {
 	stderr := captureExecStderr(t)
 	tg := newTarget(t)
@@ -352,8 +359,8 @@ func TestAClaimCarriesTheChainAndAHostThreeVersionsBehindRunsAGrantByTheNewestKe
 		by   ed25519.PrivateKey
 		keys trust.Pins
 	}{
-		{k1, trust.Pins{{Pub: edPub(k2), Scope: keysOnly}}},
-		{k2, trust.Pins{{Pub: edPub(k3), Scope: keysOnly}}},
+		{k1, trust.Pins{{Pub: edPub(k2), Scope: keysOnly}, {Pub: edPub(nw), Scope: trust.KindScope(trust.ScopeRun)}}},
+		{k2, trust.Pins{{Pub: edPub(k3), Scope: keysOnly}, {Pub: edPub(nw), Scope: trust.KindScope(trust.ScopeRun)}}},
 		{k3, trust.Pins{{Pub: edPub(k3), Scope: keysOnly}, {Pub: edPub(nw), Scope: trust.KindScope(trust.ScopeRun)}}},
 	} {
 		if err := tg.publishBy(t, step.by, step.keys); err != nil {
@@ -370,4 +377,132 @@ func TestAClaimCarriesTheChainAndAHostThreeVersionsBehindRunsAGrantByTheNewestKe
 	if err != nil || ring.Version() != 3 {
 		t.Fatalf("stored: %v", err)
 	}
+}
+
+// Two execs at once, on one stored list, through claimPins (the path
+// execGrant takes after its claim): one claim brings version 1 only, the
+// other versions 1 and 2. Each loaded its ring before the claim (to dial),
+// at version 0. Whatever the interleaving, the stored list ends at
+// version 2 (the older chain never renames over the newer list), and a
+// third exec whose ring is stale is bound by the stored list, not by the
+// ring it loaded.
+func TestConcurrentExecsNeverRollTheStoredKeyListBack(t *testing.T) {
+	old := execStderr
+	execStderr = io.Discard
+	t.Cleanup(func() { execStderr = old })
+	tg := newTarget(t)
+	k, nw := newEd(t), newEd(t)
+	if err := tg.restart(trust.NewMemRotation(), "", trust.SigningKey{Signer: nw, Scope: trust.KindScope(trust.ScopeRun)},
+		trust.SigningKey{Signer: k, Scope: trust.KindScope(trust.ScopeKeys)}); err != nil {
+		t.Fatal(err)
+	}
+	boot := trust.Pins{{Pub: edPub(k), Scope: runAndKeys}}
+	tg.pinOnly(boot)
+	run := trust.KindScope(trust.ScopeRun)
+	if err := tg.publishBy(t, k, trust.Pins{{Pub: edPub(k), Scope: runAndKeys}, {Pub: edPub(nw), Scope: run}}); err != nil {
+		t.Fatal(err)
+	}
+	// Version 2 drops k's run scope: a host bound by it honours no run by k.
+	if err := tg.publishBy(t, k, trust.Pins{{Pub: edPub(k), Scope: trust.KindScope(trust.ScopeKeys)}, {Pub: edPub(nw), Scope: run}}); err != nil {
+		t.Fatal(err)
+	}
+	ch, err := tg.a.KeyLists(t.Context(), 0)
+	if err != nil || len(ch.Lists) != 2 {
+		t.Fatal(len(ch.Lists), err)
+	}
+	v1Only := trust.RunClaim{KeyLists: &trust.KeyChain{Lists: ch.Lists[:1]}}
+	both := trust.RunClaim{KeyLists: &ch}
+	now := time.Now()
+	base := filepath.Dir(tg.cfg.HostKey)
+	// At every rename the lock is held: another open of the directory
+	// cannot take it (flock is per open file description). An interleaving
+	// the scheduler rarely produces is ruled out by construction, here.
+	var unlocked atomic.Int32
+	beforeKeyListRename = func(tmp string) error {
+		d, err := os.Open(filepath.Dir(tmp))
+		if err != nil {
+			return err
+		}
+		defer d.Close()
+		if syscall.Flock(int(d.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+			unlocked.Add(1)
+			syscall.Flock(int(d.Fd()), syscall.LOCK_UN)
+		}
+		return nil
+	}
+	t.Cleanup(func() { beforeKeyListRename = func(string) error { return nil } })
+	for i := range 32 {
+		cfg := tg.cfg
+		cfg.KeyList = filepath.Join(base, fmt.Sprintf("kl%d", i), "keylist.json")
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		var rings []*trust.KeyRing
+		for _, c := range []trust.RunClaim{v1Only, both} {
+			ring, err := loadRing(cfg, boot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rings = append(rings, ring)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				if _, err := claimPins(cfg, ring, c, now); err != nil {
+					t.Error(err)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		// Each claim's grant is checked by at least the list it brought
+		// (never by the bootstrap pins because the other exec stored a
+		// newer list first), and the one bringing version 2 by version 2.
+		if rings[0].Version() < 1 || rings[1].Version() != 2 {
+			t.Fatalf("round %d: the rings hold versions %d and %d", i, rings[0].Version(), rings[1].Version())
+		}
+		s, err := readKeyList(cfg.KeyList)
+		if err != nil || s == nil {
+			t.Fatal(err)
+		}
+		if _, l, _ := trust.ParseSignedKeyList(s.JSON()); l.Version != 2 {
+			t.Fatalf("round %d: the stored list is version %d: rolled back", i, l.Version)
+		}
+	}
+	if n := unlocked.Load(); n > 0 {
+		t.Fatalf("%d rename(s) of the key list without its lock held", n)
+	}
+	// A ring loaded before another exec stored version 2 is bound by it.
+	cfg := tg.cfg
+	cfg.KeyList = filepath.Join(base, "stale", "keylist.json")
+	stale, err := loadRing(cfg, boot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, _ := loadRing(cfg, boot)
+	if _, err := claimPins(cfg, fresh, both, now); err != nil {
+		t.Fatal(err)
+	}
+	pins, err := claimPins(cfg, stale, v1Only, now)
+	if err != nil || stale.Version() != 2 || len(pins) != 2 {
+		t.Fatalf("the stale ring: version %d, %v", stale.Version(), err)
+	}
+	if p, _ := findPin(pins, edPub(k)); p.Scope.MaySign(trust.ScopeRun) {
+		t.Fatal("the stale ring still lets k sign runs: not bound by version 2")
+	}
+	// And writeKeyList itself never replaces a newer or an equal version.
+	if err := writeKeyList(cfg.KeyList, ch.Lists[0]); !errors.Is(err, trust.ErrRollback) {
+		t.Fatalf("version 1 over version 2: %v", err)
+	}
+	if err := writeKeyList(cfg.KeyList, ch.Lists[1]); !errors.Is(err, trust.ErrRollback) {
+		t.Fatalf("version 2 over itself: %v", err)
+	}
+}
+
+func findPin(p trust.Pins, pub ed25519.PublicKey) (trust.Pin, bool) {
+	for _, k := range p {
+		if k.Pub.Equal(pub) {
+			return k, true
+		}
+	}
+	return trust.Pin{}, false
 }
