@@ -325,6 +325,19 @@ deferred (`plan/icebox.md`).
   boxes take the broker by the same path as bwrap and docker, but its test
   (`broker_lima_test.go`) has not been run on a real instance yet; docker
   is measured (docs/isolation-broker.md's kind table).
+- **A host's minimum profile** (`HostPolicy.MinimumProfile`,
+  docs/isolation-profiles.md "Stamps, comparisons and the host's minimum").
+  Every box's whole resolution (every layer, the Spec's own reasons, its
+  filter's preset and mode) is compared with the minimum's tables on
+  content, at Acquire and Resolve (so a move's new box and a fleet member's
+  boxes), at UpdateProfile (the asked layers and an approver's answer) and
+  at UpdateSyscalls (the policy asked and the policy stored). Looser on any
+  item is `*ProfileFloorError` (`ErrDenied`), whoever asks or approves: the
+  host owner's own update, a trust grant and a fleet approver's Allow
+  included, and the loosening's op is not asked. What it does not cover: a
+  box handed over to a successor host is adopted with the profile it has, not
+  judged against the successor's minimum; and a Spec with no profile is
+  refused outright rather than given the minimum.
 - **Moving a workspace** (`MoveWorkspace`, design §22). B's Acquire is the
   caller's: a mover who is not the box's owner is asked every op of it
   (acquire, secrets, resources) Sideways, and may not give B a secret,

@@ -48,7 +48,10 @@ isolation/       the shared isolation layer for dun and aw4: Driver (bwrap boxes
                  containers of a pinned image, docker.go, via the CLI), Scope (exec, fs, net,
                  MCP) served over a link (ServeScope, ServeHost/RemoteHost),
                  Policy → Resolve, Probes, Slots/Admission (a cross-process flock
-                 budget, slots.go). Boxes are Linux; the package and its
+                 budget, slots.go). Profiles open..paranoid (profile.go, versioned stamps;
+                 VerifyStamp, CompareProfiles by content per dimension, the host floor
+                 HostPolicy.MinimumProfile → *ProfileFloorError: profilestamp.go,
+                 profilecompare.go, profilefloor.go). Boxes are Linux; the package and its
                  client side build and test on macOS too (sys_linux.go /
                  sys_darwin.go). stdlib + securelink only.
 securelink/      Noise_IK_25519_AESGCM_SHA256 on the stdlib, wire-compatible with
