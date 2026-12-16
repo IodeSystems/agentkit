@@ -207,11 +207,6 @@ docs/isolation-security.md.
 - **resume condition:** a Linux VM kind (firecracker, a lima-on-Linux driver) is built, or a consumer asks for
   paranoid on Linux; for the files: a consumer needs a secret in a paranoid box.
 
-### ⏸ A client drop through a fleet Manager
-- **what:** a client drop at a ServeHost serving a fleet Manager reaches the member as a Close, so its jobs run on
-  (the Box interface has no drop; design §8 "Known limit"). Needs drop propagation through fleetBox.
-- **resume condition:** a consumer serves a Manager through ServeHost and relies on a drop killing jobs.
-
 ### ⏸ `SecretRef.Broker`
 - **what:** reserved in v0.50 (design §9): a ref with Broker is refused (`ErrNotImplemented`). The egress broker
   (`Spec.Broker`) is how a box uses a credential it never holds; this would bind one secret ref to a route.

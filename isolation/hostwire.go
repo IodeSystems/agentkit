@@ -206,16 +206,11 @@ func ServeHost(rw io.ReadWriteCloser, link Identity, h Host, cfg ServeHostConfig
 	return p
 }
 
-// dropBox is a handle the link ended under: a LocalHost's box hears it as
-// a drop (boxHandle.dropLink); any other Box (a RemoteHost's, a fleet
-// Manager's, a test's) is Closed, which is all its interface can say.
-func dropBox(b Box) {
-	if d, ok := b.(interface{ dropLink() }); ok {
-		d.dropLink()
-		return
-	}
-	_ = b.Close()
-}
+// dropBox is a handle the link ended under: DropBox (drop.go), so a
+// LocalHost's box hears it as a drop, a RemoteHost's sends box.drop on
+// (a fleet Manager's boxes are these, so the member's LocalHost hears the
+// drop too), and a Box that is no Dropper is Closed.
+func dropBox(b Box) { _ = DropBox(b) }
 
 type hostServer struct {
 	h    Host
@@ -590,10 +585,10 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 		default:
 			return nil, hh.box.HeartbeatResources(rctx)
 		}
-	case "box.info", "box.close", "box.setlimits", "box.usage":
+	case "box.info", "box.close", "box.drop", "box.setlimits", "box.usage":
 		hh := s.handleOf(in.Handle)
 		if hh == nil {
-			if method == "box.close" {
+			if method == "box.close" || method == "box.drop" {
 				return nil, nil
 			}
 			return nil, fmt.Errorf("isolation: handle %s: %w", in.Handle, ErrNotFound)
@@ -637,6 +632,13 @@ func (s *hostServer) handle(ctx context.Context, p *Peer, method string, raw jso
 			s.mu.Lock()
 			delete(s.handles, in.Handle)
 			s.mu.Unlock()
+			if method == "box.drop" {
+				// A drop the client relays (a fleet Manager whose own
+				// client's link ended): what this link ending under the
+				// handle would do. Not gated, as box.close is not: the
+				// caller could end its link and get the same.
+				return nil, DropBox(hh.box)
+			}
 			return nil, hh.box.Close()
 		}
 	}
@@ -1282,4 +1284,23 @@ func (b *remoteBox) Close() error {
 	return err
 }
 
-var _ Box = (*remoteBox)(nil)
+// Drop detaches this handle as a drop (Dropper): box.drop, so the host
+// that serves the box does what its link ending under the handle would
+// (a LocalHost: jobs killed unless Spec.Reattach), while this link, and
+// every other handle on it, lives on. A fleet Manager's boxes are these:
+// it is how a drop at a ServeHost serving a Manager reaches the member.
+func (b *remoteBox) Drop() error {
+	b.rh.mu.Lock()
+	delete(b.rh.boxes, b)
+	b.rh.mu.Unlock()
+	err := b.hostCall(context.Background(), "box.drop", hostParams{}, nil)
+	if errors.Is(err, ErrGone) {
+		return nil
+	}
+	return err
+}
+
+var (
+	_ Box     = (*remoteBox)(nil)
+	_ Dropper = (*remoteBox)(nil)
+)

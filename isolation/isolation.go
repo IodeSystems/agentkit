@@ -271,7 +271,8 @@ type Spec struct {
 	//
 	// A drop is a handle that was still open when the link it was served
 	// on ended (ServeHost: the client crashed, its transport went away for
-	// good, RemoteHost.Close, a fleet Manager's Detach); a close is the
+	// good, RemoteHost.Close, a fleet Manager's Detach; through a served
+	// fleet Manager too, carried to the member by Dropper); a close is the
 	// handle's own Box.Close (box.close on the wire). Only the LAST
 	// handle's going counts, and either way the box's orphan timer starts.
 	//

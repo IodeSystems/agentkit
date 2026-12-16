@@ -11,7 +11,8 @@ package isolation
 // ways: CLOSED (Box.Close, box.close on the wire: the caller is done with
 // it) or DROPPED (it was still open when the link ServeHost served it on
 // ended: a client that crashed or went away, RemoteHost.Close, a fleet
-// Manager's Detach). Only the last handle's going decides anything:
+// Manager's Detach; or a box.drop, a serving host relaying its own
+// client's drop: drop.go's Dropper). Only the last handle's going decides anything:
 //
 //   - closed: the jobs run on (as before Reattach existed);
 //   - dropped, Spec.Reattach: the jobs run on, their output into each
@@ -1743,10 +1744,13 @@ func (x *boxHandle) Close() error {
 	return nil
 }
 
-// dropLink is ServeHost's when the link this handle was served on ended
-// with it open: a drop (host.go's "Drop and close").
-func (x *boxHandle) dropLink() {
+// Drop is ServeHost's when the link this handle was served on ended with
+// it open (or a box.drop from a Manager relaying its own client's drop): a
+// drop (host.go's "Drop and close"). It is a Dropper; like Close, only the
+// handle's first going counts.
+func (x *boxHandle) Drop() error {
 	x.once.Do(func() { x.b.detach(true) })
+	return nil
 }
 
 // Job is ErrGone for a job a drop killed (Spec.Reattach off): the design's
@@ -1759,7 +1763,10 @@ func (x *boxHandle) Job(ctx context.Context, id string, from int64, out io.Write
 	return x.RemoteScope.Job(ctx, id, from, out)
 }
 
-var _ Box = (*boxHandle)(nil)
+var (
+	_ Box     = (*boxHandle)(nil)
+	_ Dropper = (*boxHandle)(nil)
+)
 
 // rootBox is the host itself as a Box. h resolves its execs' SecretRefs.
 type rootBox struct {

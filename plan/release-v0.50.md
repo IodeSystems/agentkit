@@ -394,8 +394,6 @@ Each fails closed (refused, `ErrNotImplemented`, or no claim made).
   lima; when an owner asks for routes in the policy file.
 - **paranoid on Linux, and paranoid's file secrets**: when a Linux VM kind exists or a consumer asks; for files,
   when a consumer needs a secret in a paranoid box.
-- **A client drop through a fleet Manager**: when a consumer serves a Manager through ServeHost and relies on a
-  drop killing jobs.
 - **`SecretRef.Broker`**: when a consumer wants a route's credential named by a SecretRef.
 - **`trust exec --grant <id>`** (CLI proposal consumer): when a consumer without Go needs admitted proposals.
 - **`ExecProposal`** wrapper: when a second consumer repeats the claim/report pattern.

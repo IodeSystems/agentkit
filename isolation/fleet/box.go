@@ -23,7 +23,16 @@ type fleetBox struct {
 	pb *placed
 }
 
+var _ isolation.Dropper = (*fleetBox)(nil)
+
 func (b *fleetBox) ID() string { return b.pb.id }
+
+// Drop is the caller's drop carried to the member (isolation.Dropper):
+// the member's box is a RemoteHost one, which sends box.drop, so the
+// member's LocalHost does what it does when a direct client's link drops
+// (jobs killed unless Spec.Reattach). Without it, a ServeHost serving the
+// Manager could only Close the box, and the jobs ran on.
+func (b *fleetBox) Drop() error { return isolation.DropBox(b.Box) }
 
 func (b *fleetBox) Info(ctx context.Context) (isolation.BoxInfo, error) {
 	bi, err := b.Box.Info(ctx)

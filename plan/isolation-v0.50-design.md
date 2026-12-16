@@ -1001,7 +1001,7 @@ Rules:
   - A handle goes one of two ways, and only the LAST one's going decides anything. CLOSED is the caller's
     own act (`Box.Close`, `box.close` on the wire): the jobs run on, exactly as before Reattach existed, so
     a caller that means to come back closes first and keeps them. DROPPED is the link ending under a handle
-    still open (`ServeHost`'s teardown calls `dropLink`, not `Close`): a client crash, `RemoteHost.Close`,
+    still open (`ServeHost`'s teardown calls `DropBox`, not `Close`): a client crash, `RemoteHost.Close`,
     a fleet Manager's Detach. Why the split: aw4's default (kill on drop) only makes sense for the case
     nobody chose; killing on an orderly Close would have broken every caller that closes and reopens.
   - Drop, no Reattach (the default): every running job, workspace jobs too, is SIGKILLed through the box's
@@ -1014,10 +1014,27 @@ Rules:
   - Drop + Reattach: jobs run on, output into the ring; a new handle's `Job(id, 0, w)` replays it with no
     gap (the test checks one pid and an unbroken counter across the drop).
   - The orphan timer starts in all three cases: Reattach widens what survives a drop, never how long.
-  - A ServeHost in front of anything but a LocalHost (a RemoteHost's box, a fleet Manager's) can only
-    Close its boxes: the Box interface has no drop. Known limit: a client drop at a ServeHost serving a
-    fleet Manager reaches the member as a Close, so its jobs run on. Fixing it needs drop propagation
-    through fleetBox; deferred until a consumer serves a Manager that way.
+  - A drop is carried through any serving, not only a LocalHost's (drop.go's `Dropper`). It is an optional
+    interface, `Drop() error` (no ctx or reason, as Close: a link's teardown calls it), that a Box may
+    satisfy; ServeHost's teardown calls `DropBox` (Drop if a Dropper, else Close). A LocalHost's handle
+    is one (detach as a drop). A RemoteHost's box is one: it sends `box.drop`, which the serving host
+    answers as its link ending under that one handle would (DropBox on it; not gated, as box.close is
+    not: the caller could end its link for the same), while the link and its other handles live on. A
+    fleet Manager's boxes (fleetBox, and a member's root box) forward Drop to the RemoteHost box they
+    wrap. So a client drop at a ServeHost serving a Manager is a drop at the member's LocalHost, exactly
+    as for a client served the member directly: jobs killed unless Reattach, the box kept for its orphan
+    timer. A Box wrapper that does not forward Drop turns a drop through it into a close (the old
+    limit, now only a wrapper's). dun and aw4 need no change: neither wraps a Box it serves (aw4's
+    PolicyHost hands out the LocalHost's boxes as they are). A member older than `box.drop` answers it
+    ErrNotImplemented and its handle stays open until the Manager's link to it ends.
+  - The other case, the member losing the Manager (its session link ends, a Detach, a Manager crash), was
+    a drop already and is unchanged: the member's own ServeHost tears down that session's handles as
+    drops, so a box without Reattach has its jobs killed there (TestADetachKillsTheJobsOfABoxWithoutReattachButTheBoxIsAdopted).
+  - Test (fleet/clientdrop_test.go, each case against a served Manager and the member's LocalHost served
+    directly, side by side): TestAClientDropThroughAManagerKillsTheJobAsADirectOneDoes;
+    TestACleanCloseThroughAManagerKeepsTheJobAsADirectOneDoes. Mutation-checked: fleetBox.Drop as a
+    Close; remoteBox.Drop sending box.close; the served box.drop as a Close; DropBox always closing;
+    remoteBox.Close sending box.drop.
   - Behavior change for dun: its dund-restart tests now set Reattach (a dund crash without it kills jobs).
   - Mutation-checked (each makes a test fail): Reattach ignored; no orphan timer for a dropped Reattach box
     (also with the box.orphan event kept); a drop taken as a close; a drop-killed main releasing the box.
