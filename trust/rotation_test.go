@@ -1,6 +1,7 @@
 package trust
 
 import (
+	"context"
 	"crypto/ed25519"
 	"errors"
 	"strings"
@@ -20,6 +21,8 @@ type rotWorld struct {
 	hz    HostRecord
 	hosts *MemHosts
 	store *MemStore
+	// history is Hooks.KeyListHistory (0: the default).
+	history int
 }
 
 func newRotWorld(t *testing.T) *rotWorld {
@@ -33,7 +36,7 @@ func newRotWorld(t *testing.T) *rotWorld {
 func (w *rotWorld) start(override string, ks ...SigningKey) (*Authority, error) {
 	return NewAuthority(Hooks{Keys: StaticKeys(w.x, ks...), Hosts: w.hosts, Store: w.store, Policy: &policy{},
 		Approver: approver{make(chan Request, 64)}, Secrets: secrets{}, Runner: &runner{}, Audit: w.audit, Clock: w.clk.now,
-		Rotation: w.rot, RotationOverride: override})
+		Rotation: w.rot, RotationOverride: override, KeyListHistory: w.history})
 }
 
 func (w *rotWorld) mustStart(t *testing.T, ks ...SigningKey) *Authority {
@@ -308,13 +311,21 @@ func TestKeyListsOverTheLinkAreTheOwnersAndEveryClaimCarriesTheList(t *testing.T
 	l.pol.mu.Lock()
 	l.pol.standing = func(Request) (Decision, bool) { return Decision{Verdict: Approve, By: "test"}, true }
 	l.pol.mu.Unlock()
-	req, err := a.RequestRun(t.Context(), HostRequester(l.world.h2), LiftAsk{Host: "hz", RunAs: "carl", Script: "true\n", Args: []string{}})
-	if err != nil || req.State != StateApproved {
-		t.Fatal(req.State, err)
+	approved := func() string {
+		req, err := a.RequestRun(t.Context(), HostRequester(l.world.h2), LiftAsk{Host: "hz", RunAs: "carl", Script: "true\n", Args: []string{}})
+		if err != nil || req.State != StateApproved {
+			t.Fatal(req.State, err)
+		}
+		return req.ID
 	}
-	c, err := hz2.ClaimRun(t.Context(), req.ID)
-	if err != nil || c.KeyList == nil || string(c.KeyList.List) != string(d.Canon) {
-		t.Fatalf("%v %+v", err, c.KeyList)
+	// The chain is the lists after the version the claim reports: hz, on
+	// its bootstrap pins, gets version 1; hz2, on version 1, gets none.
+	c, err := hz.ClaimRun(t.Context(), approved())
+	if err != nil || c.KeyLists == nil || len(c.KeyLists.Lists) != 1 || string(c.KeyLists.Lists[0].List) != string(d.Canon) {
+		t.Fatalf("%v %+v", err, c.KeyLists)
+	}
+	if c, err := hz2.ClaimRun(t.Context(), approved()); err != nil || c.KeyLists != nil {
+		t.Fatalf("%v %+v", err, c.KeyLists)
 	}
 	st, _ = owner.KeyStatus(t.Context())
 	for _, h := range st.Hosts {
@@ -323,3 +334,169 @@ func TestKeyListsOverTheLinkAreTheOwnersAndEveryClaimCarriesTheList(t *testing.T
 		}
 	}
 }
+
+var keysOnly = KindScope(ScopeKeys)
+
+// chain3 starts a trust holding k1..k3 (keys only) and publishes three
+// lists, each signed by a key only the one before pins: v1 {k2} by k1,
+// v2 {k3} by k2, v3 {k3, k4 for runs} by k3.
+func chain3(t *testing.T, w *rotWorld) (a *Authority, k []ed25519.PrivateKey) {
+	t.Helper()
+	k = []ed25519.PrivateKey{newKey(t), newKey(t), newKey(t), newKey(t)}
+	a = w.mustStart(t, SigningKey{Signer: k[0], Scope: keysOnly}, SigningKey{Signer: k[1], Scope: keysOnly}, SigningKey{Signer: k[2], Scope: keysOnly})
+	for i, keys := range []Pins{{{Pub: pubOf(k[1]), Scope: keysOnly}}, {{Pub: pubOf(k[2]), Scope: keysOnly}},
+		{{Pub: pubOf(k[2]), Scope: keysOnly}, {Pub: pubOf(k[3]), Scope: KindScope(ScopeRun)}}} {
+		if _, err := publish(t, a, k[i], Override{}, keys); err != nil {
+			t.Fatalf("v%d: %v", i+1, err)
+		}
+	}
+	return a, k
+}
+
+// A host three versions behind, whose pins do not hold the newest list's
+// signer, walks the chain forward: each step is signed by a key the step
+// before pins.
+func TestAHostThreeVersionsBehindFollowsTheChain(t *testing.T) {
+	w := newRotWorld(t)
+	a, k := chain3(t, w)
+	r := ring(t, Pins{{Pub: pubOf(k[0]), Scope: keysOnly}})
+	took, err := RefreshRing(t.Context(), a, r, t0)
+	if err != nil || !took || r.Version() != 3 {
+		t.Fatalf("%v %v version %d", took, err, r.Version())
+	}
+	if _, ok := r.Pins(t0).find(KeyID(pubOf(k[3]))); !ok {
+		t.Fatal("the newest list's run key is not pinned")
+	}
+	// The newest alone, as before chains, is refused by these pins.
+	s, _, _, _ := a.KeyList(t.Context())
+	if _, err := ring(t, Pins{{Pub: pubOf(k[0]), Scope: keysOnly}}).Accept(s, t0); !errors.Is(err, ErrNotPinned) {
+		t.Fatalf("the newest list alone: %v", err)
+	}
+	ch, err := a.KeyLists(t.Context(), 1)
+	if err != nil || len(ch.Lists) != 2 || ch.More {
+		t.Fatalf("%v %+v", err, ch)
+	}
+}
+
+type countingSource struct {
+	KeySource
+	calls int
+}
+
+func (c *countingSource) KeyLists(ctx context.Context, after uint64) (KeyChain, error) {
+	c.calls++
+	return c.KeySource.KeyLists(ctx, after)
+}
+
+// Past MaxKeyListChain the answer says More, and RefreshRing asks again
+// from the last list it saw.
+func TestALongChainComesInBoundedAnswers(t *testing.T) {
+	w := newRotWorld(t)
+	k := newKey(t)
+	a := w.mustStart(t, SigningKey{Signer: k, Scope: keysOnly})
+	for range MaxKeyListChain + 6 {
+		if _, err := publish(t, a, k, Override{}, Pins{{Pub: pubOf(k), Scope: keysOnly}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ch, _ := a.KeyLists(t.Context(), 0); len(ch.Lists) != MaxKeyListChain || !ch.More {
+		t.Fatalf("%d %v", len(ch.Lists), ch.More)
+	}
+	src := &countingSource{KeySource: a}
+	r := ring(t, Pins{{Pub: pubOf(k), Scope: keysOnly}})
+	if took, err := RefreshRing(t.Context(), src, r, t0); err != nil || !took || r.Version() != MaxKeyListChain+6 || src.calls != 2 {
+		t.Fatalf("%v %v version %d calls %d", took, err, r.Version(), src.calls)
+	}
+}
+
+// A step of the chain signed by a key the step before does not pin is
+// refused, and the walk stops there: the lists before it are kept, none
+// after it is taken.
+func TestAChainStepSignedByAnUnpinnedKeyIsRefusedAndStopsThere(t *testing.T) {
+	k1, k2, stranger := newKey(t), newKey(t), newKey(t)
+	v1 := signedList(t, k1, 1, Pins{{Pub: pubOf(k1), Scope: keysOnly}, {Pub: pubOf(k2), Scope: keysOnly}})
+	v2 := signedList(t, stranger, 2, Pins{{Pub: pubOf(stranger), Scope: runKeys}})
+	v3 := signedList(t, k2, 3, Pins{{Pub: pubOf(k2), Scope: runKeys}})
+	r := ring(t, Pins{{Pub: pubOf(k1), Scope: keysOnly}})
+	n, err := r.AcceptChain([]SignedKeyList{v1, v2, v3}, t0)
+	if !errors.Is(err, ErrNotPinned) || errors.Is(err, ErrKeyListGap) || n != 1 || r.Version() != 1 {
+		t.Fatalf("%d %v version %d", n, err, r.Version())
+	}
+	if !strings.Contains(err.Error(), "key list version 2") {
+		t.Fatalf("%v", err)
+	}
+	// Out of order is refused too.
+	if _, err := ring(t, Pins{{Pub: pubOf(k1), Scope: keysOnly}}).AcceptChain([]SignedKeyList{v3, v1}, t0); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("%v", err)
+	}
+}
+
+// With the history pruned past a host's version, the chain it gets starts
+// above it; a host whose pins accept none of it is told to re-pin by hand,
+// and one whose pins accept a later list bridges the gap.
+func TestAPrunedHistoryGivesTheRePinError(t *testing.T) {
+	w := newRotWorld(t)
+	w.history = 2
+	a, k := chain3(t, w)
+	if ch, _ := a.KeyLists(t.Context(), 0); len(ch.Lists) != 2 {
+		t.Fatalf("kept %d lists, not 2", len(ch.Lists))
+	}
+	r := ring(t, Pins{{Pub: pubOf(k[0]), Scope: keysOnly}})
+	took, err := RefreshRing(t.Context(), a, r, t0)
+	if took || !errors.Is(err, ErrKeyListGap) || !strings.Contains(err.Error(), "re-pin it by hand") || r.Version() != 0 {
+		t.Fatalf("%v %v", took, err)
+	}
+	bridge := ring(t, Pins{{Pub: pubOf(k[1]), Scope: keysOnly}})
+	if took, err := RefreshRing(t.Context(), a, bridge, t0); err != nil || !took || bridge.Version() != 3 {
+		t.Fatalf("a host pinning v2's signer: %v %v %d", took, err, bridge.Version())
+	}
+	// Versions are published one at a time, so a gap is pruning's only.
+	canon, sig, err := SignKeyList(k[2], NewKeyList(5, Pins{{Pub: pubOf(k[2]), Scope: keysOnly}}, t0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.PublishKeyList(t.Context(), canon, sig, Override{}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("version 5 after 3: %v", err)
+	}
+}
+
+// The signer rule relaxes for a recent host that can walk the chain: hz,
+// on its bootstrap pins (k1), does not pin v2's signer, but v1 (signed by
+// k1) leads to it. Once the history no longer holds hz's next list, the
+// old rule is back: it must pin the signer itself, or the publish is
+// refused, so no recent host is left with a chain it cannot follow.
+func TestTheGuardLetsARecentHostFollowTheChainButNotPastTheHistory(t *testing.T) {
+	w := newRotWorld(t)
+	w.history = 2
+	k1, k2, k3 := newKey(t), newKey(t), newKey(t)
+	a := w.mustStart(t, SigningKey{Signer: k1, Scope: keysOnly}, SigningKey{Signer: k2, Scope: keysOnly})
+	boot := Pins{{Pub: pubOf(k1), Scope: keysOnly}}
+	w.reportPins(t, a, boot, 0)
+	v1 := Pins{{Pub: pubOf(k1), Scope: keysOnly}, {Pub: pubOf(k2), Scope: keysOnly}}
+	if _, err := publish(t, a, k1, Override{}, v1); err != nil {
+		t.Fatal(err)
+	}
+	// The same keys, k2 first: trust's drafts name k2 now.
+	a = w.mustStart(t, SigningKey{Signer: k2, Scope: keysOnly}, SigningKey{Signer: k1, Scope: keysOnly})
+	v2 := append(slicesClone(v1), Pin{Pub: pubOf(k3), Scope: KindScope(ScopeRun)})
+	l, err := publish(t, a, k2, Override{}, v2)
+	if err != nil || l.Key != KeyID(pubOf(k2)) {
+		t.Fatalf("v2 by k2, hz on v0 following v1: %v", err)
+	}
+	// v3 would prune v1, hz's next: hz could not follow, and pins no k2.
+	v3 := append(slicesClone(v2), Pin{Pub: pubOf(newKey(t)), Scope: KindScope(ScopeRun)})
+	if _, err := publish(t, a, k2, Override{}, v3); !errors.Is(err, ErrRotation) || !strings.Contains(err.Error(), "hz (on key list version 0") {
+		t.Fatalf("v3 pruning hz's next list: %v", err)
+	}
+	// hz catches up (its walk), and v3 goes through.
+	r := ring(t, boot)
+	if _, err := RefreshRing(t.Context(), a, r, t0); err != nil || r.Version() != 2 {
+		t.Fatal(err)
+	}
+	w.reportPins(t, a, r.Pins(t0), 2)
+	if _, err := publish(t, a, k2, Override{}, v3); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func slicesClone(p Pins) Pins { return append(Pins{}, p...) }

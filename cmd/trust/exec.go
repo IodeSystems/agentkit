@@ -29,9 +29,10 @@ package main
 //
 // The pins it checks by are exec-link.json's (the bootstrap: "keys", or the
 // legacy trust_pub) REPLACED by the newest key list it accepted
-// (/etc/trust/keylist.json, key_list): a claim hands out trust's newest
-// list, and exec accepts it, if newer and signed by a key its current pins
-// let sign keys, BEFORE it verifies the claim's grant, storing it first
+// (/etc/trust/keylist.json, key_list): a claim hands out the chain of
+// trust's lists after the version this host holds, and exec accepts them in
+// order, each signed by a key the pins before it let sign keys, BEFORE it
+// verifies the claim's grant, storing each first
 // (root's directory, an atomic rename). The claim and the report carry the
 // host's pins (version, hash, keys) for trust's rotation guard.
 //
@@ -541,19 +542,25 @@ func writeKeyList(path string, s trust.SignedKeyList) error {
 	return nil
 }
 
-// acceptClaimList takes the claim's key list into ring when it is newer,
-// saying so (or why not) on stderr. A list it refuses leaves the pins as
-// they were: the grant is still checked, by those.
+// acceptClaimList takes the claim's chain of key lists into ring, in
+// order, each checked by the pins the one before it gave
+// (KeyRing.AcceptChain), saying what it took (or why not) on stderr. A list
+// it refuses leaves the pins as the lists before it made them: the grant is
+// still checked, by those.
 func acceptClaimList(ring *trust.KeyRing, c trust.RunClaim, now time.Time) {
-	if c.KeyList == nil {
+	if c.KeyLists == nil || len(c.KeyLists.Lists) == 0 {
 		return
 	}
-	took, err := ring.Accept(*c.KeyList, now)
-	switch {
-	case err != nil:
+	from := ring.Version()
+	n, err := ring.AcceptChain(c.KeyLists.Lists, now)
+	if n > 0 {
+		fmt.Fprintf(execStderr, "trust exec: accepted trust's key list version %d (from version %d, %d list(s))\n", ring.Version(), from, n)
+	}
+	if err != nil {
 		fmt.Fprintf(execStderr, "trust exec: trust's key list was not accepted (the pins stay key list version %d): %v\n", ring.Version(), err)
-	case took:
-		fmt.Fprintf(execStderr, "trust exec: accepted trust's key list version %d\n", ring.Version())
+	}
+	if c.KeyLists.More {
+		fmt.Fprintf(execStderr, "trust exec: trust has key lists after version %d still: the next claim brings them\n", ring.Version())
 	}
 }
 

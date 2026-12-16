@@ -81,6 +81,13 @@ type Hooks struct {
 	// NewMemRotation, lost at a restart, and with it the guard's memory of
 	// the hosts: an embedder that rotates keys keeps it durable.
 	Rotation RotationStore
+	// KeyListHistory is how many published key lists Rotation keeps, the
+	// newest included (0: DefaultKeyListHistory, 256; negative: refused).
+	// A host behind the oldest kept cannot follow the chain and needs a
+	// hand re-pin, unless it pins a later list's signer itself; the
+	// rotation guard waits for a recent host the next publish would leave
+	// so (rotation.go, followers).
+	KeyListHistory int
 	// RotationWindow is how recently a host must have claimed for the
 	// rotation guard to wait for it (0: DefaultRotationWindow, 30 days;
 	// negative: refused).

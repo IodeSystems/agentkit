@@ -8,6 +8,13 @@
 > kept as written. Slice-level "Not done (icebox)" / "Known limits" notes stay inside
 > their entries below.
 
+### ✅ Key rotation: the chain, and trustisolation's own refresh (2026-12-15)
+- Closes two known gaps of docs/trust.md: "trustisolation does not refresh its ring by itself" and "only the newest list is served".
+- trust: lists published one version at a time; `Hooks.KeyListHistory` (default 256) kept by `RotationStore` (`KeyLists(after, limit)`, `PutKeyList(..., keep)`); `Authority.KeyLists` / `Client.KeyLists` (`KeySource`) serve `KeyChain{lists, more}` (bound `MaxKeyListChain` 64); `KeyRing.AcceptChain` + `RefreshRing` walk it (a contiguous refusal stops; a gap may be bridged, else `ErrKeyListGap`: re-pin by hand); `RunClaim.KeyLists` (`key_lists`) replaces `key_list`, the chain after the host's last reported version. `*NotPinnedError{Kind, Key}`.
+- Guard: the signer rule is met by a recent host that can follow the chain after this publish's prune (`Authority.followers`); the replacement rule never relaxes (a list is not trust's signing keys). hz lockout test unchanged and passing.
+- trustisolation (keys.go): `Options.KeySource` (default: the Trust if it is one), refresh at New, on a `*NotPinnedError` (one per key id per `KeyRefreshEvery`, one per `KeyRefreshEvery/6` overall, singleflighted), never on `ErrOutOfScope`; `OnKeyRefresh`.
+- Wire change for iodesystems/trust: `trust.keylist {pins?, after}` → `{lists, more}` (was `{list}`); `run.claim`'s `key_list` → `key_lists: {lists, more}`; publish refuses a version other than current+1.
+
 ### ✅ Key rotation by a signed key list, in two phases (2026-12-15)
 - Carl scheduled it for 2026-12-15, after v0.50 (not on the release branch). docs/trust.md "Rotating keys".
 - `trust/keylist.go`: `KeyList` (`{v,kind "keys",version,keys,issued_at,key}`, canonical, strict `ParseKeyList`) signed under `DomainKeys` ("trust keys v1\n"); scope kind `keys` (never covered by `*`; not in any default scope or DomainSigner default); `Pin.NotAfter` + `Pins.At(now)`; `Pins.Accept(canon, sig, after, now)` (signer pinned for keys, strict, version > held: `ErrRollback`); `KeyRing` (bootstrap + accepted list, persist-before-take); `PinReport`/`PinsHash`.

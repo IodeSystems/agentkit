@@ -35,6 +35,7 @@ package trust
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -412,3 +413,124 @@ func (r *KeyRing) Accept(s SignedKeyList, now time.Time) (bool, error) {
 
 // errNoList is KeyList's answer when trust has published none.
 var errNoList = errors.New("trust: no key list is published")
+
+// ── following the chain ──
+//
+// trust publishes lists one version at a time (PublishKeyList takes only
+// the version after the current one), each checked by the list before it,
+// and keeps the newest of them (Hooks.KeyListHistory). So a verifier that
+// holds version H does not need the newest list's signer pinned: it takes
+// H+1 (signed by a key H pins for keys), then H+2 (by a key H+1 pins), and
+// so on. A host idle for many rotations comes back and walks forward, as
+// long as trust still holds the list after its own. When it does not (the
+// history is pruned past it), the chain starts above H+1: the host tries
+// each list it is given against the pins it holds (one signed by a key it
+// still pins bridges the gap), and when none is, the answer is
+// ErrKeyListGap, which says to re-pin by hand.
+
+// MaxKeyListChain bounds the lists one answer carries (trust.keylist, a
+// claim's KeyLists): a host further behind asks again from the last.
+const MaxKeyListChain = 64
+
+// ErrKeyListGap is a chain a verifier cannot follow because the lists
+// between its version and the ones trust still holds are pruned, and no
+// list it was given is signed by a key it still pins. Only a hand re-pin
+// recovers it.
+var ErrKeyListGap = errors.New("trust: the key lists after the one held are pruned from trust's history")
+
+// KeyChain is the lists after a version, oldest first (trust.keylist's
+// answer, RunClaim.KeyLists). More: there are lists after the last one
+// here; ask again after it.
+type KeyChain struct {
+	Lists []SignedKeyList `json:"lists"`
+	More  bool            `json:"more,omitempty"`
+}
+
+// KeySource is where a ring's lists come from: a *Client over the link
+// (trust.keylist), an *Authority in process.
+type KeySource interface {
+	// KeyLists is the published lists of a version above after, oldest
+	// first, at most MaxKeyListChain of them.
+	KeyLists(ctx context.Context, after uint64) (KeyChain, error)
+}
+
+// AcceptChain takes lists, oldest first, into the ring, each checked by
+// the pins the one before it gave (Accept, one at a time). It returns how
+// many were newly taken. A list at or below the version held is skipped
+// (the held one itself is compared: a different list under it is
+// ErrRollback). A list one above the version held that is refused stops
+// the walk there, the lists before it kept. A list further above (a gap:
+// the ones between are not in the chain) that is refused is passed over,
+// and a later one may bridge it; if none does, the answer is ErrKeyListGap.
+func (r *KeyRing) AcceptChain(lists []SignedKeyList, now time.Time) (int, error) {
+	n, _, err := r.acceptChain(lists, now)
+	return n, err
+}
+
+// acceptChain is AcceptChain, also returning the last version seen.
+func (r *KeyRing) acceptChain(lists []SignedKeyList, now time.Time) (n int, last uint64, err error) {
+	var gap error
+	for _, s := range lists {
+		l, err := ParseKeyList(s.List)
+		if err != nil {
+			return n, last, fmt.Errorf("a key list in the chain: %w", err)
+		}
+		if l.Version <= last {
+			return n, last, fmt.Errorf("%w: the key list chain is not in version order (%d after %d)", ErrInvalid, l.Version, last)
+		}
+		last = l.Version
+		held := r.Version()
+		if l.Version < held {
+			continue
+		}
+		took, err := r.Accept(s, now)
+		switch {
+		case err == nil:
+			if took {
+				n++
+			}
+			gap = nil
+		case l.Version > held+1:
+			gap = gapError(held, l.Version, err)
+		default:
+			return n, last, fmt.Errorf("key list version %d: %w", l.Version, err)
+		}
+	}
+	return n, last, gap
+}
+
+func gapError(held, first uint64, why error) error {
+	return fmt.Errorf("%w: this verifier holds key list version %d and the first trust still serves after it is version %d, whose signer its pins do not accept (%v): "+
+		"re-pin it by hand to the keys of trust's current list (`trust pubkey --kind keys`; on a target: exec-link.json keys, and remove the stored key list; "+
+		"a consumer: its ring's bootstrap pins)", ErrKeyListGap, held, first, why)
+}
+
+// RefreshRing fetches from src every list after the ring's version and
+// accepts them in order (AcceptChain), asking again while the answer has
+// More. It returns whether the ring took any. On an error the ring keeps
+// what it took before it (a refused or unfetched list changes nothing).
+func RefreshRing(ctx context.Context, src KeySource, r *KeyRing, now time.Time) (bool, error) {
+	took := false
+	cursor := r.Version()
+	for range maxRefreshRounds {
+		ch, err := src.KeyLists(ctx, cursor)
+		if err != nil {
+			return took, err
+		}
+		n, last, err := r.acceptChain(ch.Lists, now)
+		took = took || n > 0
+		if err != nil && !errors.Is(err, ErrKeyListGap) {
+			return took, err
+		}
+		if !ch.More || last <= cursor {
+			return took, err
+		}
+		// A gap not bridged yet may be by a list of the next answer.
+		cursor = last
+	}
+	return took, fmt.Errorf("trust: the key list chain did not end within %d answers", maxRefreshRounds)
+}
+
+// maxRefreshRounds bounds RefreshRing's answers: a server whose chain
+// never ends is not followed for ever.
+const maxRefreshRounds = 1024

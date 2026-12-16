@@ -198,23 +198,21 @@ const (
 	mHostEnroll      = "host.enroll"
 	mTrustKeys       = "trust.keys"
 	mRequestList     = "request.list"
-	// Key lists (keylist.go, rotation.go): the newest list for any
-	// enrolled host (with its pin report); the owner's draft, publish and
-	// status.
+	// Key lists (keylist.go, rotation.go): the chain after a version for
+	// any enrolled host (with its pin report); the owner's draft, publish
+	// and status.
 	mKeyList        = "trust.keylist"
 	mKeyListDraft   = "trust.keylist.draft"
 	mKeyListPublish = "trust.keylist.publish"
 	mKeyListStatus  = "trust.keylist.status"
 )
 
-// keyListParams is trust.keylist's: the caller's pins, when it reports.
+// keyListParams is trust.keylist's: the caller's pins, when it reports,
+// and the version it holds (0: none, its bootstrap pins). The answer is a
+// KeyChain: every list after it, oldest first, at most MaxKeyListChain.
 type keyListParams struct {
-	Pins *PinReport `json:"pins,omitempty"`
-}
-
-// keyListResult is trust.keylist's answer: the newest list (none: absent).
-type keyListResult struct {
-	List *SignedKeyList `json:"list,omitempty"`
+	Pins  *PinReport `json:"pins,omitempty"`
+	After uint64     `json:"after,omitempty"`
 }
 
 type keyDraftParams struct {

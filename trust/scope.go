@@ -72,6 +72,25 @@ var domainOf = map[string]string{ScopeRun: DomainGrant, ScopePermit: DomainPermi
 // no pin for.
 var ErrNotPinned = errors.New("trust: the signing key is not pinned")
 
+// NotPinnedError is every ErrNotPinned a parser returns: Key is the key id
+// the object names ("" when it names none), so a verifier that can fetch
+// newer pins (a KeyRing's RefreshRing) knows which key it is missing and
+// can limit its refreshes per key. errors.Is(err, ErrNotPinned) holds.
+type NotPinnedError struct {
+	Kind string // the object's kind: run, permit, profile, proposal, keys
+	Key  string
+}
+
+func (e *NotPinnedError) Error() string {
+	if e.Key == "" {
+		return fmt.Sprintf("%v: the %s names no key", ErrNotPinned, e.Kind)
+	}
+	return fmt.Sprintf("%v: the %s is signed by key %s, which is not pinned", ErrNotPinned, e.Kind, e.Key)
+}
+
+// Is makes errors.Is(err, ErrNotPinned) true.
+func (e *NotPinnedError) Is(target error) bool { return target == ErrNotPinned }
+
 // ErrOutOfScope is a verifier's refusal of an object its pin does not let
 // that key sign (and trust's own, before it signs).
 var ErrOutOfScope = errors.New("trust: outside the signing key's pinned scope")
@@ -729,10 +748,7 @@ func (p Pins) verify(kind string, canon, sig []byte) (Pin, error) {
 	kid := keyOf(canon)
 	pin, ok := p.find(kid)
 	if !ok {
-		if kid == "" {
-			return Pin{}, fmt.Errorf("%w: the %s names no key", ErrNotPinned, kind)
-		}
-		return Pin{}, fmt.Errorf("%w: the %s is signed by key %s, which is not pinned", ErrNotPinned, kind, kid)
+		return Pin{}, &NotPinnedError{Kind: kind, Key: kid}
 	}
 	if len(sig) != ed25519.SignatureSize || !ed25519.Verify(pin.Pub, append([]byte(domainOf[kind]), canon...), sig) {
 		return Pin{}, fmt.Errorf("the %s's signature is not pinned key %s's", kind, kid)

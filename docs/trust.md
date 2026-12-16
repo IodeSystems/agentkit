@@ -610,11 +610,37 @@ back strictly but its signature is NOT re-checked (the key that signed it may
 be one only an earlier list held); the stored copy is as trusted as the
 bootstrap pins beside it (root's, on a target).
 
-**Delivery.** trust serves the newest list on the wire (`trust.keylist`,
-any enrolled host, with its pin report) and hands it out with every run
-claim (`RunClaim.KeyList`). `trust exec` accepts it, if newer, BEFORE it
-verifies the claim's grant, so a grant signed by a key the list adds runs in
-the same claim; it stores the list first (`key_list`, default
+**The chain.** trust publishes one version at a time (`PublishKeyList`
+takes only the version after the current one: `ErrInvalid` otherwise),
+each checked by the list before it, and keeps the newest
+`Hooks.KeyListHistory` of them (default `DefaultKeyListHistory`, 256; the
+`RotationStore` drops the rest at each publish, `PutKeyList(..., keep)`). So
+a verifier holding version H does not need the newest list's signer pinned:
+it takes H+1 (signed by a key H pins for `keys`), then H+2 (by a key H+1
+pins), and on. `KeyRing.AcceptChain(lists, now)` walks lists oldest first,
+each by `Accept` against the pins the one before gave: a list at or below
+the version held is skipped (the held one compared: a different list under
+it is `ErrRollback`); a refused list ONE above the version held stops the
+walk there (the lists before it kept, none after it taken); a refused list
+further above (a gap: the history is pruned past H) is passed over, and a
+later one signed by a key the host still pins bridges it. When none does:
+`ErrKeyListGap`, whose message says to re-pin by hand (exec-link.json `keys`
+to the current list's keys and remove the stored list; a consumer, its
+ring's bootstrap pins). `RefreshRing(ctx, KeySource, ring, now)` fetches and
+walks until the answer has no `More`. A `KeySource` is `KeyLists(ctx,
+after) (KeyChain, error)`: a `*Client` over the link, an `*Authority` in
+process.
+
+**Delivery.** trust serves the chain on the wire: `trust.keylist {pins?,
+after}` (any enrolled host; `after` the version it holds, 0 its bootstrap)
+answers `KeyChain{lists, more}`, the published lists above `after`, oldest
+first, at most `MaxKeyListChain` (64; `more`: ask again after the last). Every
+run claim carries the same chain after the version the host last REPORTED
+(`RunClaim.KeyLists`, `key_lists`; nil when nothing is newer or the host
+never reported, since a host with no ring takes no list; past 64, the rest
+come with its next claim). `trust exec` accepts the chain, in order, BEFORE it
+verifies the claim's grant, so a grant signed by a key the chain adds runs in
+the same claim; it stores each list first (`key_list`, default
 `/etc/trust/keylist.json` beside the host key: a temporary file in the same
 directory, fsynced, renamed, the directory fsynced; only in a directory that
 is root's and not writable by others all the way up, the used record's
@@ -622,9 +648,32 @@ checks), and a list it cannot keep is not honoured (it says so on stderr and
 checks the grant by the pins it had). A list file that fails those checks is
 an error, never "no list". A `Client` with `TrustKeys.Ring` reports the
 ring's pins with every run claim and report and `trust.keylist` call;
-`Client.RefreshKeys` fetches and accepts. trustisolation takes
-`Options.Keys` (a ring) in place of `Options.Pins` and checks every grant by
-`Keys.Pins(Now())`.
+`Client.RefreshKeys` is `RefreshRing` over the client.
+
+**trustisolation refreshes its ring itself.** It takes `Options.Keys` (a
+ring) in place of `Options.Pins` and checks every grant by
+`Keys.Pins(Now())`. With a `KeySource` (`Options.KeySource`, else the Trust
+given to `New` when it is one, as a `*Client` is) it refreshes the ring:
+
+- at `New`, once; a failure keeps the ring as it was (trust being down does
+  not stop a host from starting on the pins it has) and goes to
+  `Options.OnKeyRefresh` (`KeyRefresh{Key, Took, Version, Err}`);
+- when a grant (at the ask or at `VerifyGrant`) is signed by a key the ring
+  does not pin (`*NotPinnedError`, which carries the key id and
+  `errors.Is` `ErrNotPinned`): one refresh, then the check once more. A
+  refresh that fails, is limited, or does not bring the key is said in the
+  error; the ring keeps what it took;
+- never on `ErrOutOfScope`: the key IS pinned, narrower, and widening it is
+  a rotation the operator publishes, not one a box can make the host go
+  looking for.
+
+A box decides which proofs reach `VerifyGrant`, so the refreshes on a miss
+are bounded: one per key id per `Options.KeyRefreshEvery` (default a
+minute), one per `KeyRefreshEvery/6` for all ids together (the refresh at
+`New` does not count), and one at a time (a caller arriving while one runs
+waits for it, then checks again). A storm of made-up key ids costs trust one
+`trust.keylist` call per ten seconds. Negative `KeyRefreshEvery`: no refresh
+on a miss, only the one at `New`. One refresh is bounded at 30s.
 
 **Publishing** (`trust/rotation.go`), the owner's:
 
@@ -638,18 +687,22 @@ ring's pins with every run claim and report and `trust.keylist` call;
   (`ErrExternal` for an external one).
 - `Authority.PublishKeyList(ctx, canon, sig, Override) (KeyList, error)`:
   checked as a host on the current list would (`Pins.Accept` by that list's
-  keys, or with no list by trust's own `Pins`), then by the rotation guard
-  (below), then stored by one compare-and-swap (`RotationStore.PutKeyList`;
-  `ErrRollback` when the version is not above the stored one). Audited
-  `keylist.published` (`Event.Kind` `keys`).
+  keys, or with no list by trust's own `Pins`), its version the next one,
+  then by the rotation guard (below), then stored by one compare-and-swap
+  (`RotationStore.PutKeyList`; `ErrRollback` when the version is not above
+  the stored one), which prunes the history to `Hooks.KeyListHistory`.
+  Audited `keylist.published` (`Event.Kind` `keys`).
 - Wire, owner only: `trust.keylist.draft {keys}` → Draft,
   `trust.keylist.publish {list, signature?, override?}` → `{version}` (no
   signature: trust signs with the server-held key the draft names),
   `trust.keylist.status` → `KeyStatus`. Errors `rollback`, `rotation` (409).
-- `Hooks.Rotation RotationStore` keeps the list, each host's reported pins
-  and the signing keys trust last started with (nil: `NewMemRotation`, lost
-  at a restart, and with it the guard's memory: an embedder that rotates
-  keeps it where it keeps requests).
+- `Hooks.Rotation RotationStore` keeps the lists (the newest
+  `Hooks.KeyListHistory`: `KeyList` the newest, `KeyLists(after, limit)` the
+  history oldest first, `PutKeyList(s, version, keep)` drops all but the
+  newest `keep`), each host's reported pins and the signing keys trust last
+  started with (nil: `NewMemRotation`, lost at a restart, and with it the
+  guard's memory and the history: an embedder that rotates keeps it where it
+  keeps requests).
 
 **The two-phase guard.** iodesystems/trust's lockout (2026-12-14): trust
 started a new external root key and, at the same restart, denied root to the
@@ -673,8 +726,8 @@ not ready and what it lacks):
   list ADDS is on no host yet, so add-and-drop in one list is refused: the
   addition goes alone first. A list that only adds keys always goes
   through. And every recent host that takes lists at all (pins some key for
-  `keys`) must pin the new list's signer for `keys`, or the list could never
-  reach it.
+  `keys`) must be able to REACH the new list: it pins the new list's signer
+  for `keys` itself, or it can follow the chain to it (below).
 - **`NewAuthority` with signing keys that differ from the last start's**
   (`RotationStore.Signing`): a key trust now holds that it did not ("switch
   signing to a new key") must be pinned by every recent host that pins some
@@ -685,6 +738,32 @@ not ready and what it lacks):
 - A recent host that claimed with NO report (an exec from before key lists,
   a vouched claim of the cut-over) has pins trust cannot see: it blocks
   every narrowing, none of the additions.
+
+**Which hosts can follow the chain** (the signer rule's relaxation,
+`Authority.followers`). A recent host that reported version V can follow
+when, AFTER this publish prunes the history (the newest
+`KeyListHistory`, the new list included), trust still holds every list
+from V+1 on, its report pins V+1's signer for `keys`, and each later step
+(the new list included) is accepted by the keys of the one before it now (a
+key that expired since it signed breaks the step). Such a host gets, at its
+next claim or refresh, a chain it accepts step by step, so it need not pin
+the new signer. A host whose next list the history no longer holds (idle
+past the retention, or about to be by THIS publish) is judged by the old
+rule: it pins the new signer itself, or the publish is refused naming it.
+So the guard's promise (no recent host is left unable to take the new list)
+holds whatever the retention: a small `KeyListHistory` makes the guard wait
+for lagging hosts sooner, it never strands one. A host idle past the
+`RotationWindow` is not waited for, as before; it follows the chain on its
+return if the history still holds the list after its own, else it gets
+`ErrKeyListGap` and is re-pinned by hand.
+
+Only the signer rule relaxes. The replacement rule (a list that drops or
+narrows a key needs every recent host to ALREADY pin the other keys that may
+sign its kinds) does not, even for a host that could follow: a list is not
+trust's signing keys, and a list that adds K2 and drops K1 in one step,
+followed at once, would leave a host refusing every grant trust still signs
+with K1. Phase (a), the switch of signing (its own guard at start), then
+phase (b) stays the order.
 
 Break-glass is an override, audited `rotation.override` (the reason, who,
 and the hosts left behind): `Override{Reason, By}` on `PublishKeyList`
@@ -1038,9 +1117,9 @@ line:
   scopes), as the host's own key (`host_key`, made by
   `trust exec --init` with O_EXCL);
 - the pins are exec-link.json's REPLACED by the newest key list it accepted
-  (`key_list`, default `/etc/trust/keylist.json`): a claim's newer list is
-  accepted and stored BEFORE the grant is checked, and the claim and report
-  carry the host's pin report ("Rotating keys");
+  (`key_list`, default `/etc/trust/keylist.json`): the claim's chain of newer
+  lists is accepted in order, each stored, BEFORE the grant is checked, and
+  the claim and report carry the host's pin report ("Rotating keys");
 - the grant's signature, ID, script sha256, host, time window and run_as
   are checked, then the host's own `allow` (below); the claim's secret NAMES must be the grant's exactly (a
   server cannot add `LD_PRELOAD`);
@@ -1229,11 +1308,11 @@ ledger of every review finding is `plan/v0.50-findings.md`.
   mistake: a host that lies about its pins locks out itself), and a
   verifier that never claims or calls `trust.keylist` (a permit service, a
   trustisolation host that only reads grants) is invisible to it: such a
-  consumer must take lists itself (`Client.RefreshKeys`) and be rotated with
-  care. With the default in-memory `RotationStore` a restart forgets every
-  report and the last start's keys, so the first start after it checks
-  nothing. trustisolation does not refresh its ring by itself (the host
-  calls `RefreshKeys`, at start and on `ErrNotPinned`).
+  consumer must take lists itself (`Client.RefreshKeys`, or trustisolation's
+  own refresh) and be rotated with care. With the default in-memory
+  `RotationStore` a restart forgets every report, the last start's keys and
+  the history, so the first start after it checks nothing and a host behind
+  the newest list gets a chain with a gap.
 - **Lists are global.** One list for every host: a host's own narrowing of
   a pin (exec-link.json's "narrow each scope to what this host should run") is
   replaced by the list's scope; express per-host limits in the list's
@@ -1241,11 +1320,15 @@ ledger of every review finding is `plan/v0.50-findings.md`.
 - **The local agent cannot sign key lists.** Its vault keys never have
   `keys` (by design), and it has no way to hold an external key yet; key
   lists are for an embedder with a device key (iodesystems/trust).
-- **Only the newest list is served.** A host several versions behind
-  accepts it only if its current pins still let the newest list's signer
-  sign `keys`; the publish guard checks that for every recent host, but a
-  host idle past the window can come back to a chain it cannot follow, and
-  needs a hand re-pin.
+- **The history is bounded.** trust keeps `Hooks.KeyListHistory` lists
+  (256). A host further behind than that, and not waited for by the guard
+  (idle past the `RotationWindow`), comes back to `ErrKeyListGap` unless a
+  list it is given is signed by a key it still pins, and needs a hand
+  re-pin.
+- **A miss can be made by a box.** A proof naming a made-up key makes
+  trustisolation refresh, within its limits (one per key a minute, one per
+  ten seconds overall): a box can make its host call `trust.keylist` six
+  times a minute, never more.
 
 ## Embedding the Authority
 

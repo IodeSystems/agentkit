@@ -35,8 +35,8 @@ type TrustKeys struct {
 	// Ring, when set, is the client's key state (keylist.go) and REPLACES
 	// Keys: the effective pins are Ring.Pins(now) at each use, the run
 	// claim and its report carry Ring.Report (the rotation guard's input),
-	// and RefreshKeys accepts trust's newest list into it. A RunClaim's
-	// KeyList is the caller's to accept (trust exec does, before it
+	// and RefreshKeys follows trust's chain of lists into it. A RunClaim's
+	// KeyLists is the caller's to accept (trust exec does, before it
 	// verifies the grant).
 	Ring *KeyRing
 }
@@ -354,7 +354,8 @@ func (c *Client) report() *PinReport {
 }
 
 // ClaimRun is trust exec's claim of an approved run, carrying the ring's
-// pin report. The claim's KeyList is the caller's to accept.
+// pin report. The claim's KeyLists is the caller's to accept
+// (KeyRing.AcceptChain).
 func (c *Client) ClaimRun(ctx context.Context, id string) (RunClaim, error) {
 	var r RunClaim
 	return r, c.Call(ctx, mRunClaim, idParams{ID: id, Pins: c.report()}, &r)
@@ -366,29 +367,26 @@ func (c *Client) ReportRun(ctx context.Context, id, token string, res LiftResult
 	return c.Call(ctx, mRunReport, reportParams{ID: id, Token: token, Result: res, Pins: c.report()}, nil)
 }
 
-// KeyList is trust's newest key list (false: none published), reporting
-// the ring's pins.
-func (c *Client) KeyList(ctx context.Context) (SignedKeyList, bool, error) {
-	var r keyListResult
-	if err := c.Call(ctx, mKeyList, keyListParams{Pins: c.report()}, &r); err != nil || r.List == nil {
-		return SignedKeyList{}, false, err
+// KeyLists is trust's published key lists after version after, oldest
+// first, at most MaxKeyListChain (More: ask again after the last),
+// reporting the ring's pins. A *Client is a KeySource.
+func (c *Client) KeyLists(ctx context.Context, after uint64) (KeyChain, error) {
+	var r KeyChain
+	if err := c.Call(ctx, mKeyList, keyListParams{Pins: c.report(), After: after}, &r); err != nil {
+		return KeyChain{}, err
 	}
-	return *r.List, true, nil
+	return r, nil
 }
 
-// RefreshKeys fetches trust's newest list and accepts it into the ring
-// (KeyRing.Accept: true when it was newer). A consumer that verifies
-// between claims (trustisolation, a permit service) calls it at start and
-// on an ErrNotPinned.
+// RefreshKeys follows trust's chain of key lists from the ring's version
+// (RefreshRing: each list checked by the pins the one before gave; true
+// when the ring took any). A consumer that verifies between claims calls
+// it at start and on an ErrNotPinned (trustisolation does both itself).
 func (c *Client) RefreshKeys(ctx context.Context) (bool, error) {
 	if c.pin.Ring == nil {
 		return false, errors.New("trust: RefreshKeys needs TrustKeys.Ring")
 	}
-	s, ok, err := c.KeyList(ctx)
-	if err != nil || !ok {
-		return false, err
-	}
-	return c.pin.Ring.Accept(s, time.Now())
+	return RefreshRing(ctx, c, c.pin.Ring, time.Now())
 }
 
 // KeyListDraft is Authority.KeyListDraft over the link (owner only).

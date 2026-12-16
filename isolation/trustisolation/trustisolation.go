@@ -52,10 +52,23 @@ type Options struct {
 	Pins trust.Pins
 	// Keys, set in place of Pins, is this host's key state (a
 	// trust.KeyRing: its bootstrap pins and the newest key list it
-	// accepted, trust.Client.RefreshKeys or the host's own delivery): every
-	// check uses Keys.Pins(Now()), so a list it accepts applies at once and
-	// an expired key is dropped at use. One of Pins and Keys.
+	// accepted): every check uses Keys.Pins(Now()), so a list it accepts
+	// applies at once and an expired key is dropped at use. One of Pins and
+	// Keys. With a KeySource the Integration refreshes it itself (keys.go):
+	// at New, and when a grant names a key it does not pin.
 	Keys *trust.KeyRing
+	// KeySource is where Keys' lists come from (nil: the Trust given to
+	// New, when it is one, as a *trust.Client is; else none, and the host
+	// delivers lists to Keys itself). Unused without Keys.
+	KeySource trust.KeySource
+	// KeyRefreshEvery bounds the refreshes a grant by an unpinned key
+	// starts: one per key id per KeyRefreshEvery, one per KeyRefreshEvery/6
+	// for all ids (0: DefaultKeyRefreshEvery, a minute; negative: no
+	// refresh on a miss, only the one at New).
+	KeyRefreshEvery time.Duration
+	// OnKeyRefresh, when set, is told each refresh of Keys and how it went
+	// (from the goroutine that ran it).
+	OnKeyRefresh func(KeyRefresh)
 	// Ctx is what every ask carries (Name, Hosts, Links). Box and For are
 	// set per ask: Box from the call, For from the authenticated
 	// Access.Who (never a claim the caller makes).
@@ -88,6 +101,8 @@ type Integration struct {
 	o      Options
 	ds     *isolation.Decisions
 	lifter *Lifter
+	// ref refreshes o.Keys (nil: no KeySource, or no Keys).
+	ref *refresher
 
 	mu sync.Mutex
 	// denied is refinable's record: request id → box and caller.
@@ -120,6 +135,22 @@ func New(t trust.Trust, o Options) (*Integration, error) {
 		o.Now = time.Now
 	}
 	in := &Integration{t: t, o: o}
+	if o.Keys != nil {
+		src := o.KeySource
+		if src == nil {
+			src, _ = t.(trust.KeySource)
+		}
+		if src != nil {
+			every := o.KeyRefreshEvery
+			if every == 0 {
+				every = DefaultKeyRefreshEvery
+			}
+			in.ref = &refresher{src: src, ring: o.Keys, every: every, now: o.Now, on: o.OnKeyRefresh, tried: map[string]time.Time{}}
+			// At start, once: a failure keeps the ring as it was (the
+			// host starts on the pins it has) and is OnKeyRefresh's.
+			in.ref.run(context.Background(), "")
+		}
+	}
 	if o.Lift != nil {
 		l, err := NewLifter(t, *o.Lift, o.Ctx, o.Now)
 		if err != nil {
