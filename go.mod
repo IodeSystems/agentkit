@@ -1,6 +1,6 @@
 module github.com/iodesystems/agentkit
 
-go 1.26.2
+go 1.27.5
 
 require github.com/iodesystems/openai-claude-api-shim v0.7.0
 
