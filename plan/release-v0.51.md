@@ -157,6 +157,9 @@ From the pre-release security review (Review 5 in plan/v0.50-findings.md):
     `SetReasoningDialect(DialectOpenRouter)`. A proxy URL containing "openrouter" is now refused under a policy.
 33. **A sideways fleet move is placed, and asked about, as the old box's owner** (5911c7c, bfa7a15). A sideways
     mover may not add a manager secret ref the old box did not carry.
+34. **Once a key list is published, trust signs only with keys that list pins** (5fd111a). An ask no pinned key
+    covers fails with `ErrNoKey` at Draft or approval, instead of producing a grant hosts refuse. Permits and
+    profile grants need a server-held key the list pins. *Do:* match `ErrNoKey`, not the old message text.
 
 ## 1. What v0.51 is
 
