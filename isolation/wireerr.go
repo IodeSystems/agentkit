@@ -83,6 +83,9 @@ var errKinds = []struct {
 	{"unavailable_any", ErrUnavailable}, {"at_capacity_any", ErrAtCapacity},
 	{"bootstrap_any", ErrBootstrap}, {"host_unavailable_any", mcpmgr.ErrHostUnavailable},
 	{"frame_limit", ErrFrameLimit}, {"identity_namespace", ErrIdentityNamespace},
+	// A Spec.Profile naming a profile or revision the far host lacks (an
+	// older release): a *ProfileRefError's cause.
+	{"unknown_profile", ErrUnknownProfile}, {"unknown_profile_revision", ErrUnknownProfileRevision},
 }
 
 // wireType is one typed error the link carries. enc is the error's fields
@@ -137,6 +140,8 @@ var wireTypes = []wireType{
 	typedErr[BootstrapError]("bootstrap", ErrBootstrap, nil),
 	typedErr[ProfileUnmetError]("profile_unmet", ErrUnavailable, func(e *ProfileUnmetError) *error { return &e.Err }),
 	typedErr[ProfileRefusedError]("profile_refused", ErrDenied, nil),
+	typedErr[ProfileFloorError]("profile_floor", ErrDenied, nil),
+	typedErr[ProfileRefError]("profile_ref", nil, func(e *ProfileRefError) *error { return &e.Err }),
 	typedErr[RefusedChangesError]("refused_changes", ErrDenied, nil),
 	typedErr[HostPolicyError]("host_policy", ErrDenied, func(e *HostPolicyError) *error { return &e.Err }),
 	typedErr[GPUBusyError]("gpu_busy", ErrBusy, nil),
