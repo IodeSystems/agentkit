@@ -587,9 +587,13 @@ another) by the key `key` names. `ParseKeyList` is strict: no unknown field,
 the keys sorted by key id, each scope canonical, times RFC 3339 UTC in whole
 seconds, `version` 1..2^53-1, 1..64 keys, no key id twice, and at least one
 key whose scope may sign `keys` (a list with none could never be replaced:
-the next rotation would be a hand edit again); the bytes must be its
-canonical encoding exactly. `not_after` is optional per key (a hand-placed
-pin in exec-link.json may carry it too).
+the next rotation would be a hand edit again) and at least one such key with
+NO `not_after` (past the date the last keys key expires, the hosts' effective
+pins hold none, and no list reaches them again); the bytes must be its
+canonical encoding exactly. `not_after` is optional per key, and other keys
+keys may carry it. A hand-placed pin (exec-link.json `keys`, a consumer's
+`TrustKeys.Keys`, trustisolation's `Options.Pins`) may carry it too, and is
+dropped at use time the same way (`Pins.At(now)`).
 
 **A verifier accepts a list** (`Pins.Accept(canon, sig, after, now)`, held by
 a `KeyRing`) only when:
@@ -646,7 +650,14 @@ directory, fsynced, renamed, the directory fsynced; only in a directory that
 is root's and not writable by others all the way up, the used record's
 checks), and a list it cannot keep is not honoured (it says so on stderr and
 checks the grant by the pins it had). A list file that fails those checks is
-an error, never "no list". A `Client` with `TrustKeys.Ring` reports the
+an error, never "no list". Two execs at once share that file: each takes an
+exclusive flock on the list's DIRECTORY around reading the stored list again,
+accepting the claim's chain and writing (`claimPins`), adopts a stored list
+newer than the ring it dialed with (`KeyRing.Adopt`: another exec stored it
+meanwhile; parsed strictly, as a stored copy), and checks its grant by the
+result. `writeKeyList` never renames over a stored list of the same or a
+newer version (`ErrRollback`). A directory that cannot be locked (it fails
+the ownership checks) refuses the claim. A `Client` with `TrustKeys.Ring` reports the
 ring's pins with every run claim and report and `trust.keylist` call;
 `Client.RefreshKeys` is `RefreshRing` over the client.
 
@@ -688,7 +699,8 @@ on a miss, only the one at `New`. One refresh is bounded at 30s.
 - `Authority.PublishKeyList(ctx, canon, sig, Override) (KeyList, error)`:
   checked as a host on the current list would (`Pins.Accept` by that list's
   keys, or with no list by trust's own `Pins`), its version the next one,
-  then by the rotation guard (below), then stored by one compare-and-swap
+  then by the held-key check (below), then by the rotation guard (below),
+  then stored by one compare-and-swap
   (`RotationStore.PutKeyList`; `ErrRollback` when the version is not above
   the stored one), which prunes the history to `Hooks.KeyListHistory`.
   Audited `keylist.published` (`Event.Kind` `keys`).
@@ -703,6 +715,23 @@ on a miss, only the one at `New`. One refresh is bounded at 30s.
   started with (nil: `NewMemRotation`, lost at a restart, and with it the
   guard's memory and the history: an embedder that rotates keeps it where it
   keeps requests).
+
+**trust must hold what the list keeps** (`heldCover`, no override). For
+every kind a key of trust's may sign (its own scope) and today's pins let it
+sign (the current list's; no list yet, trust's own pins), the new list must
+pin, at now, a key trust HOLDS (`Keys.Signing`, server-held or external)
+whose own scope and pin both let it sign that kind. Else `ErrRotation`,
+naming the kinds, from `KeyListDraft` and `PublishKeyList` alike, and
+`Override` does not take it. The case: trust signs runs with k1 alone, hosts
+pin {k1, k2}, and a list of {k2} passes the guard (every host pins k2), but
+trust holds no k2: exec accepts the list before it checks the grant, so the
+claim delivering it is refused, and every one after (the 2026-12-14 lockout
+by a list instead of a restart). Dropping or expiring k1 in the list, or
+narrowing it out of a kind, is the same. The guard is about hosts trust has
+seen, and break-glass accepts leaving some behind; this is about trust
+itself, and every host that took the list. The way through is to start
+trust holding the new key first (`NewAuthority`'s guard, with its own
+override), then publish.
 
 **The two-phase guard.** iodesystems/trust's lockout (2026-12-14): trust
 started a new external root key and, at the same restart, denied root to the
@@ -774,7 +803,9 @@ reason) at start; unset it once started.
 
 1. Give trust the new key (if trust signs with it: a restart that only ADDS
    the key to `Keys.Signing` needs hosts that pin it, so publish first and
-   restart after, or add it with a scope no host's kinds need yet).
+   restart after, or add it with a scope no host's kinds need yet). trust
+   must hold it before step (c): a list that keeps no key trust holds for a
+   kind is refused with no override.
 2. (a) Publish a list that ADDS the new key, signed by a key the hosts'
    current pins let sign `keys` (`trust keys draft --keys new.json`, the
    device signs the draft's `message`, `trust keys publish --draft D --sig S`).
@@ -1317,9 +1348,19 @@ ledger of every review finding is `plan/v0.50-findings.md`.
   a pin (exec-link.json's "narrow each scope to what this host should run") is
   replaced by the list's scope; express per-host limits in the list's
   scopes (`hosts` in a run rule).
-- **The local agent cannot sign key lists.** Its vault keys never have
-  `keys` (by design), and it has no way to hold an external key yet; key
-  lists are for an embedder with a device key (iodesystems/trust).
+- **The local agent refuses key lists.** `trust.keylist.draft` and
+  `trust.keylist.publish` (and signing a list) answer `ErrForbidden` with
+  the reason, on every unlock. Its rotation state is the in-memory default,
+  new at each unlock: a list published under one unlock would be gone after
+  a relock, the next draft version 1 again (which hosts refuse as a
+  rollback), and the start guard would have nothing to compare with. And
+  its vault keys never have `keys` (by design) and it holds no external
+  key, so no draft was possible anyway. Persisting the state in the vault
+  would put a whole-vault write behind every claim's pin report for a
+  feature this tier has no key for. Its hosts keep hand pins (`trust
+  pubkey`); key lists are for an embedder with a durable `Hooks.Rotation`
+  and a device key (iodesystems/trust). `trust.keylist.status` still
+  answers.
 - **The history is bounded.** trust keeps `Hooks.KeyListHistory` lists
   (256). A host further behind than that, and not waited for by the guard
   (idle past the `RotationWindow`), comes back to `ErrKeyListGap` unless a
