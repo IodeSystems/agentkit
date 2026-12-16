@@ -217,7 +217,8 @@ type keyListParams struct {
 }
 
 type keyDraftParams struct {
-	Keys Pins `json:"keys"`
+	Keys Pins   `json:"keys"`
+	Key  string `json:"key,omitempty"` // the signer (KeyListDraft's signer); "": trust's pick
 }
 
 // publishParams is trust.keylist.publish's: the drafted canon and its

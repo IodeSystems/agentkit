@@ -318,7 +318,7 @@ func TestAListWhoseOnlyKeysKeyExpiresIsRefused(t *testing.T) {
 	// The draft too.
 	w := newRotWorld(t)
 	a := w.mustStart(t, SigningKey{Signer: k1, Scope: runKeys})
-	if _, err := a.KeyListDraft(t.Context(), only); !errors.Is(err, ErrInvalid) {
+	if _, err := a.KeyListDraft(t.Context(), only, ""); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("the draft: %v", err)
 	}
 	// Every keys key expiring, two of them: refused all the same.

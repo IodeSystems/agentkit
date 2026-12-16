@@ -469,6 +469,23 @@ the list pins).
   its grant as drafted now); otherwise the request waits for a person, and
   a standing Deny still applies. Standing approvals still never admit a
   proposal, enroll, or sign a product (policy, not keys).
+- **The person can choose: `Decision.Key`.** With two keys that both cover
+  an object (two devices, each its own external key), the order above
+  picks the first; `Decision.Key` (a key id) names the one to sign with
+  instead. Exactly that key signs, or the call is `ErrNoKey` naming why:
+  not one of trust's, its scope does not cover the object, the published
+  list does not pin it in force with a covering scope, or it is external
+  for a server-only kind. Never a fallback to another key. It is for an
+  APPROVAL of a run or a proposal only (a Deny, Resubmit, or any other
+  kind naming a key is `ErrInvalid`). A run's canon names the key, so the
+  key is part of the Decision a `Draft` is for: `ApproveSigned` must be
+  given the same Key as the `Draft` (else `ErrDraftStale`), and the same
+  Decision always gives the same bytes. A proposal's key is fixed at the
+  ask (its canon names it); a `Key` other than that one is `ErrInvalid`.
+  `KeyListDraft(ctx, keys, signer)` takes the same choice for a key list
+  (`signer` "" = the first key that may sign keys). On the wire:
+  `DraftParams.Key`, `ApproveSignedParams.Key`, `DecideParams.Key`, and
+  `Client.KeyListDraft(ctx, keys, signer)` (`trust.keylist.draft`'s `key`).
 
 ### The external path (one, for runs and proposals)
 
@@ -707,11 +724,13 @@ on a miss, only the one at `New`. One refresh is bounded at 30s.
 
 **Publishing** (`trust/rotation.go`), the owner's:
 
-- `Authority.KeyListDraft(ctx, keys Pins) (Draft, error)`: `Draft{Kind:
-  "keys", Key, Domain: DomainKeys, Canon}`, the next version (one above the
-  published list, 1 with none), issued now, naming a key of trust's that may
-  sign `keys` and, once a list is published, whose pin in that list may too
-  (what the hosts on it check). None: `ErrNoKey`. The ceremony signs
+- `Authority.KeyListDraft(ctx, keys Pins, signer string) (Draft, error)`:
+  `Draft{Kind: "keys", Key, Domain: DomainKeys, Canon}`, the next version
+  (one above the published list, 1 with none), issued now, naming a key of
+  trust's that may sign `keys` and, once a list is published, whose pin in
+  that list may too (what the hosts on it check): key `signer` exactly when
+  set (a device the owner chose, as `Decision.Key`), else the first such
+  key. None, or `signer` not such a key: `ErrNoKey`. The ceremony signs
   `Domain‖Canon`.
 - `Authority.SignKeyList(ctx, canon)`: a server-held keys key signs it
   (`ErrExternal` for an external one).
@@ -988,8 +1007,8 @@ server's own keys may not sign (a root run, say). agentkit's side
   shown, so the person approves what they saw), or drafts them at the
   approval.
 - **On the wire.** The local agent's socket serves `request.draft`
-  (`DraftParams{ID, Narrowed}` -> `Draft`) and `request.approve_signed`
-  (`ApproveSignedParams{ID, Reason, Narrowed, Canon, Signature, Code}` ->
+  (`DraftParams{ID, Narrowed, Key}` -> `Draft`) and `request.approve_signed`
+  (`ApproveSignedParams{ID, Reason, Narrowed, Key, Canon, Signature, Code}` ->
   the View), owner only, beside `sign.signed`; error kinds `external`,
   `draft_stale` and `no_key` (409), `bad_signature` (400).
 

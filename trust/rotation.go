@@ -267,7 +267,13 @@ func (a *Authority) listPins(ctx context.Context) (Pins, uint64, error) {
 // An external key's ceremony signs Draft.Domain‖Draft.Canon and the owner
 // submits it (PublishKeyList); a server-held one signs with SignKeyList.
 // No such key: ErrNoKey. The owner's call.
-func (a *Authority) KeyListDraft(ctx context.Context, keys Pins) (Draft, error) {
+//
+// signer, set, is the KeyID of the key to sign with, as Decision.Key is
+// for a run: the owner's choice when two devices each hold a keys key.
+// Exactly that key, or ErrNoKey if it is not one of trust's or does not
+// pass the same rules (its scope signs keys, the current list's pin of it
+// in force does too). Empty: the first such key in trust's list.
+func (a *Authority) KeyListDraft(ctx context.Context, keys Pins, signer string) (Draft, error) {
 	if a.noKeyLists != nil {
 		return Draft{}, a.noKeyLists
 	}
@@ -280,22 +286,34 @@ func (a *Authority) KeyListDraft(ctx context.Context, keys Pins) (Draft, error) 
 	}
 	now := a.now()
 	l := NewKeyList(after+1, keys, now)
-	var signer *heldKey
+	var key *heldKey
 	for i := range a.keys {
 		k := &a.keys[i]
-		if k.Scope.covers(l.subject()) != nil {
+		if signer != "" && k.id != signer {
+			continue
+		}
+		if err := k.Scope.covers(l.subject()); err != nil {
+			if signer != "" {
+				return Draft{}, fmt.Errorf("%w: key %s may not sign a key list: %v", ErrNoKey, signer, err)
+			}
 			continue
 		}
 		if p, ok := pins.At(now).find(k.id); !ok || p.Scope.covers(l.subject()) != nil {
+			if signer != "" {
+				return Draft{}, fmt.Errorf("%w: key %s is not pinned in force for kind keys by the current list (version %d)", ErrNoKey, signer, after)
+			}
 			continue
 		}
-		signer = k
+		key = k
 		break
 	}
-	if signer == nil {
+	if key == nil && signer != "" {
+		return Draft{}, fmt.Errorf("%w: key %s is not one of trust's (trust holds %s)", ErrNoKey, signer, keyIDs(a.Pins()))
+	}
+	if key == nil {
 		return Draft{}, fmt.Errorf("%w: no key of trust's may sign a key list (scope kind keys, which * does not cover; once a list is published, in that list's pin of it too): add an external device key with {\"allow\":[{\"kind\":\"keys\"}]}", ErrNoKey)
 	}
-	l.Key = signer.id
+	l.Key = key.id
 	if err := l.check(); err != nil {
 		return Draft{}, err
 	}
@@ -306,7 +324,7 @@ func (a *Authority) KeyListDraft(ctx context.Context, keys Pins) (Draft, error) 
 	if err := a.heldCover(cur, l.Keys, now); err != nil {
 		return Draft{}, err
 	}
-	return Draft{Kind: KindKeys, Key: signer.id, Domain: DomainKeys, Canon: l.Canonical()}, nil
+	return Draft{Kind: KindKeys, Key: key.id, Domain: DomainKeys, Canon: l.Canonical()}, nil
 }
 
 // SignKeyList signs a drafted list with the server-held key it names

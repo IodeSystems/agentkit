@@ -437,7 +437,7 @@ func TestTheAgentRefusesKeyListsAcrossARelock(t *testing.T) {
 	for round := range 2 {
 		oc, _ := aw.owner(t)
 		keys := aw.ag.auth.Pins()
-		if _, err := oc.KeyListDraft(t.Context(), keys); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "the local agent does not publish key lists") {
+		if _, err := oc.KeyListDraft(t.Context(), keys, ""); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "the local agent does not publish key lists") {
 			t.Fatalf("round %d: the draft: %v", round, err)
 		}
 		l := NewKeyList(1, keys, aw.clk.now())

@@ -211,7 +211,7 @@ func (a *Authority) fixProposal(ctx context.Context, r *Request) error {
 	b := ProposalBody{V: 2, Kind: "proposal", ID: r.ID, Requester: r.Requester.ID, Name: s.Name,
 		ArgsSHA256: SHA256Hex(s.Args), SummarySHA256: SHA256Hex([]byte(s.Summary)),
 		IssuedAt: r.Created.UTC().Format(time.RFC3339), Nonce: randomHex(16)}
-	k, err := a.pick(ctx, b.subject())
+	k, err := a.pick(ctx, b.subject(), "")
 	if err != nil {
 		return err
 	}

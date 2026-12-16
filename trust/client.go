@@ -393,10 +393,11 @@ func (c *Client) RefreshKeys(ctx context.Context) (bool, error) {
 	return RefreshRing(ctx, c, c.pin.Ring, time.Now())
 }
 
-// KeyListDraft is Authority.KeyListDraft over the link (owner only).
-func (c *Client) KeyListDraft(ctx context.Context, keys Pins) (Draft, error) {
+// KeyListDraft is Authority.KeyListDraft over the link (owner only);
+// signer "" is trust's pick.
+func (c *Client) KeyListDraft(ctx context.Context, keys Pins, signer string) (Draft, error) {
 	var d Draft
-	return d, c.Call(ctx, mKeyListDraft, keyDraftParams{Keys: keys}, &d)
+	return d, c.Call(ctx, mKeyListDraft, keyDraftParams{Keys: keys, Key: signer}, &d)
 }
 
 // PublishKeyList is Authority.PublishKeyList over the link (owner only).

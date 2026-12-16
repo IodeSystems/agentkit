@@ -71,7 +71,7 @@ func keysDraftCmd() *command {
 					return err
 				}
 				defer c.Close()
-				d, err := c.KeyListDraft(a.ctx, pins)
+				d, err := c.KeyListDraft(a.ctx, pins, "")
 				if err != nil {
 					return err
 				}

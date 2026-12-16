@@ -53,7 +53,7 @@ func (tg *target) pinOnly(p trust.Pins) { tg.cfg.Keys = &p }
 // publishBy drafts keys on tg's trust and has signer sign the draft.
 func (tg *target) publishBy(t *testing.T, signer ed25519.PrivateKey, keys trust.Pins) error {
 	t.Helper()
-	d, err := tg.a.KeyListDraft(t.Context(), keys)
+	d, err := tg.a.KeyListDraft(t.Context(), keys, "")
 	if err != nil {
 		t.Fatal(err)
 	}
