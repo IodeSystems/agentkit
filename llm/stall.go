@@ -105,10 +105,17 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 	}
 	// AGENTKIT_WIRE_DUMP: nil when off. It wraps the watched body, so a stall
 	// the watchdog reports is in the dump too. See wiredump.go.
+	var resp *http.Response
+	var err error
 	if d := startWireDump(req); d != nil {
-		return d.response(c.doWatched(req))
+		resp, err = d.response(c.doWatched(req))
+	} else {
+		resp, err = c.doWatched(req)
 	}
-	return c.doWatched(req)
+	if resp != nil {
+		c.noteCorrallm(resp.Header)
+	}
+	return resp, err
 }
 
 // doWatched is do after the headers are final: the watchdog part.

@@ -314,7 +314,12 @@ func TestClientDataPolicyGatesNonChatRequests(t *testing.T) {
 	if _, err := c.Transcribe(t.Context(), "w", "a.wav", []byte("x")); !errors.Is(err, ErrDataPolicyUnsupported) {
 		t.Errorf("transcribe: %v", err)
 	}
-	if _, err := c.DiscoverContext(t.Context()); !errors.Is(err, ErrDataPolicyUnsupported) {
+	// The context probe is a chat request: refused where a chat is (a plain
+	// endpoint), sent with the fields where they are honoured
+	// (TestContextProbeCarriesThePolicyFieldsWhereHonoured).
+	plain := NewClient(srv.URL, "k", "m")
+	plain.DataPolicy = DataPolicyNoTrain
+	if _, err := plain.DiscoverContext(t.Context()); !errors.Is(err, ErrDataPolicyUnsupported) {
 		t.Errorf("discover context: %v", err)
 	}
 	if _, ok := c.CountTokens(t.Context(), "abc"); ok {
@@ -368,9 +373,14 @@ func TestDataPolicyRefusalIsTypedNotRetriedNotLearned(t *testing.T) {
 		}
 	}
 	// The match is narrow: another 404 is an ordinary error.
-	if isDataPolicyRefusal(404, `{"error":{"message":"No endpoints found for some/model"}}`) ||
-		isDataPolicyRefusal(500, openRouterDataPolicy404) || !isDataPolicyRefusal(404, openRouterDataPolicy404) {
-		t.Fatal("isDataPolicyRefusal matched wrongly")
+	if _, ok := dataPolicyRefusal(404, `{"error":{"message":"No endpoints found for some/model"}}`); ok {
+		t.Fatal("dataPolicyRefusal matched a plain 404")
+	}
+	if _, ok := dataPolicyRefusal(500, openRouterDataPolicy404); ok {
+		t.Fatal("dataPolicyRefusal matched a 500")
+	}
+	if r, ok := dataPolicyRefusal(404, openRouterDataPolicy404); !ok || r != "" {
+		t.Fatal("dataPolicyRefusal missed OpenRouter's 404")
 	}
 }
 
@@ -395,8 +405,8 @@ func TestZDRGateTrustsTheOpenRouterHostNotASubstring(t *testing.T) {
 		if err := c.checkChatPolicy(msgs, zdr); !errors.Is(err, ErrDataPolicyUnsupported) {
 			t.Errorf("%s: err %v, want refused", u, err)
 		}
-		if _, err := c.Generation(t.Context(), "gen-1"); !errors.Is(err, ErrNotOpenRouter) {
-			t.Errorf("%s: Generation err %v, want ErrNotOpenRouter", u, err)
+		if _, err := c.Generation(t.Context(), "gen-1"); !errors.Is(err, ErrNoGenerationAPI) {
+			t.Errorf("%s: Generation err %v, want ErrNoGenerationAPI", u, err)
 		}
 	}
 	for _, u := range []string{"https://openrouter.ai/api/v1", "https://OpenRouter.AI./api/v1", "https://eu.openrouter.ai:443/api/v1"} {
