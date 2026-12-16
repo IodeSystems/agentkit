@@ -22,7 +22,7 @@ var hostOwner = Identity{ID: "person", Owner: true}
 func floorHost(t *testing.T, min string, az Authorizer) (*LocalHost, *hostEvents) {
 	t.Helper()
 	return newTestHost(t, LocalHostConfig{CgroupParent: cgroupParent(t), Authorizer: az,
-		Policy: HostPolicy{MinimumProfile: min, VerifyGrant: func(ProfileGrant, ProfileLayer) error { return nil }}})
+		Policy: HostPolicy{MinimumProfiles: []string{min}, VerifyGrant: func(ProfileGrant, ProfileLayer) error { return nil }}})
 }
 
 func floorErr(t *testing.T, err error, dims ...string) *ProfileFloorError {
@@ -60,14 +60,15 @@ func TestTheMinimumProfileRefusesALooserBoxAtAcquire(t *testing.T) {
 	}
 	// A weaker profile, named.
 	fe := floorErr(t, try(Spec{Limits: capped, Profile: &ProfileSpec{Name: ProfileOpen}}), DimKinds, DimNetwork, DimSyscalls)
-	if fe.Minimum.Name != ProfileBalanced || fe.Profile.Name != ProfileOpen || !strings.Contains(fe.Error(), "MinimumProfile") {
+	if m := fe.Minimums(); len(m) != 1 || m[0].Name != ProfileBalanced || fe.Profile.Name != ProfileOpen || !strings.Contains(fe.Error(), "MinimumProfiles") {
 		t.Errorf("the refusal: %v", fe)
 	}
 	// The minimum's own name, loosened by the Spec's reason (a spec-layer
 	// loosening): the box's resolution is what is compared.
 	floorErr(t, try(Spec{Limits: capped, Network: NetFull, Profile: &ProfileSpec{Name: ProfileBalanced, Reason: "the LAN printer"}}), DimNetwork)
-	// No profile at all: none of the minimum's rules.
-	if fe := floorErr(t, try(Spec{Limits: capped})); fe.Profile.Name != "" {
+	// No profile at all: the loosest (CompareProfiles' zero stamp), below
+	// every dimension of balanced.
+	if fe := floorErr(t, try(Spec{Limits: capped}), ProfileDimensions...); fe.Profile != (ProfileStamp{}) {
 		t.Errorf("a profileless Spec: %+v", fe)
 	}
 	// An approved grant cannot pass it either.
@@ -100,8 +101,8 @@ func TestUpdateProfileNeverTakesABoxBelowTheMinimumWhoeverApproves(t *testing.T)
 	// The host owner's own loosening: no op is asked of the owner, and the
 	// floor still refuses it.
 	err := h.UpdateProfile(WithIdentity(t.Context(), hostOwner), b.ID(), ProfileUpdate{Layers: []ProfileLayer{bpf}})
-	if fe := floorErr(t, err, DimSyscalls); !slices.Contains(fe.Dimensions[0].Loosened, "bpf") {
-		t.Errorf("the refusal's items: %+v", fe.Dimensions)
+	if fe := floorErr(t, err, DimSyscalls); !slices.Contains(fe.Breaches[0].Dimensions[0].Loosened, "bpf") {
+		t.Errorf("the refusal's items: %+v", fe.Breaches)
 	}
 	// A session's, with an approver that allows everything, and an
 	// honoured grant: refused before the loosening's op is asked (nobody
@@ -143,7 +144,7 @@ func TestUpdateSyscallsNeverTakesABoxBelowTheMinimum(t *testing.T) {
 	for _, who := range []Identity{hostOwner, me} {
 		ctx := WithIdentity(t.Context(), who)
 		err := h.UpdateSyscalls(ctx, b.ID(), SyscallUpdate{Layers: []SyscallLayer{{Reason: "bpftrace", Override: SyscallSet{Allow: []string{"bpf"}}}}})
-		if fe := floorErr(t, err, DimSyscalls); fe.Where != "UpdateSyscalls" || !slices.Equal(fe.Dimensions[0].Loosened, []string{"bpf"}) {
+		if fe := floorErr(t, err, DimSyscalls); fe.Where != "UpdateSyscalls" || !slices.Equal(fe.Breaches[0].Dimensions[0].Loosened, []string{"bpf"}) {
 			t.Errorf("%s: %+v", who.ID, fe)
 		}
 		if err := h.UpdateSyscalls(ctx, b.ID(), SyscallUpdate{Mode: SysObserve}); !errors.As(err, new(*ProfileFloorError)) {

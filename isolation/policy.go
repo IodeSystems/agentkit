@@ -73,16 +73,19 @@ type HostPolicy struct {
 	// profile here. Checked at NewLocalHost against this release's
 	// revision.
 	Profiles map[string][]ProfileLayer
-	// MinimumProfile is the host's floor of every box's profile, a ref
+	// MinimumProfiles are the host's floors of every box's profile, refs
 	// ("balanced", "balanced@v0.50"; a bare name is this release's
-	// revision, resolved once at NewLocalHost): a box whose resolution,
-	// layers included, is looser than its tables on any item of any
-	// dimension is refused at Acquire, Resolve and MoveWorkspace, and
-	// UpdateProfile and UpdateSyscalls never take a box below it, whoever
-	// approved the loosening (*ProfileFloorError, ErrDenied;
-	// profilefloor.go). A Spec that names no profile is refused under it.
-	// "": no floor.
-	MinimumProfile string
+	// revision, resolved once at NewLocalHost). A box must be at least as
+	// tight as EVERY entry: two need not be ordered (one may loosen the
+	// other on some dimension), so the list is not reduced to one. A box
+	// whose resolution, layers included, is looser than any entry's tables
+	// on any item of any dimension is refused at Acquire, Resolve and
+	// MoveWorkspace, and UpdateProfile and UpdateSyscalls never take a box
+	// below one, whoever approved the loosening (*ProfileFloorError,
+	// ErrDenied, naming each minimum broken; profilefloor.go). A Spec that
+	// names no profile is the loosest and breaks every entry. Empty: no
+	// floor.
+	MinimumProfiles []string
 	// TrustedProjects are the content hashes (ProfileLayer.Hash) of the
 	// project files whose loosening this host honours. Any other project
 	// layer's loosening is ignored, and said in its records.
@@ -120,7 +123,7 @@ type HostPolicy struct {
 func (p HostPolicy) IsZero() bool {
 	return len(p.Floor.Require) == 0 && len(p.Floor.Prefer) == 0 && len(p.Floor.Providers) == 0 &&
 		len(p.Floor.Accept) == 0 && len(p.Mounts) == 0 && p.Filter == nil && len(p.Resources) == 0 && p.MaxLimits.IsZero() &&
-		len(p.Profiles) == 0 && p.MinimumProfile == "" && len(p.TrustedProjects) == 0 && p.TrustProject == nil && p.VerifyGrant == nil && p.Remedy == nil
+		len(p.Profiles) == 0 && len(p.MinimumProfiles) == 0 && len(p.TrustedProjects) == 0 && p.TrustProject == nil && p.VerifyGrant == nil && p.Remedy == nil
 }
 
 // NamedMount is one host directory a Spec reaches by name.
@@ -269,8 +272,8 @@ func checkHostPolicy(p HostPolicy) error {
 			return bad("Profiles[%s]: %v", name, err)
 		}
 	}
-	if _, err := floorOf(p.MinimumProfile); err != nil {
-		return fmt.Errorf("isolation: LocalHostConfig.Policy.MinimumProfile: %w", err)
+	if _, err := floorsOf(p.MinimumProfiles); err != nil {
+		return fmt.Errorf("isolation: LocalHostConfig.Policy.MinimumProfiles%w", err)
 	}
 	for name, m := range p.Mounts {
 		if err := checkNamedMount(name, m); err != nil {

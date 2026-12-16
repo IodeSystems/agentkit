@@ -545,7 +545,7 @@ func (h *LocalHost) updateSyscallsLocked(ctx context.Context, b *localBox, u Sys
 	// own step was judged with the profile already (profileAuthorized),
 	// and a tightening cannot pass it.
 	floorCheck := func(pol SyscallPolicy) error {
-		if !loosens || h.floor == nil || profileAuthorized(ctx) {
+		if !loosens || len(h.floor) == 0 || profileAuthorized(ctx) {
 			return nil
 		}
 		pa, err := b.profileOf(ctx)

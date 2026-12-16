@@ -154,7 +154,7 @@ func TestAProfileUpdateThroughTheManagerIsJudgedAtTheMemberAndItsLooseningAskedO
 	}
 }
 
-// A member host's minimum profile (HostPolicy.MinimumProfile) binds a
+// A member host's minimum profile (HostPolicy.MinimumProfiles) binds a
 // forwarded update there: the fleet's Authorizer allows every loosening,
 // and the member still refuses one below its floor, typed, before the
 // fleet's approver is asked it. The floor is the member's, not the
@@ -167,7 +167,7 @@ func TestAForwardedProfileUpdateNeverTakesABoxBelowTheMembersMinimum(t *testing.
 			return isolation.Decision{Verdict: isolation.Allow}, nil
 		}
 	})
-	f.enroll(att, "s-1", memberOpt{pool: "s", policy: isolation.HostPolicy{MinimumProfile: isolation.ProfileBalanced}})
+	f.enroll(att, "s-1", memberOpt{pool: "s", policy: isolation.HostPolicy{MinimumProfiles: []string{isolation.ProfileBalanced}}})
 	ctx := as(t.Context(), "alice")
 	spec := bwrapSpec()
 	spec.Profile = &isolation.ProfileSpec{Name: isolation.ProfileBalanced}
@@ -187,7 +187,7 @@ func TestAForwardedProfileUpdateNeverTakesABoxBelowTheMembersMinimum(t *testing.
 	err = f.m.UpdateProfile(ctx, b.ID(), isolation.ProfileUpdate{Layers: []isolation.ProfileLayer{loose}})
 	var fe *isolation.ProfileFloorError
 	if !errors.As(err, &fe) || !errors.Is(err, isolation.ErrDenied) || !slices.Contains(fe.LoosenedDimensions(), isolation.DimSyscalls) ||
-		fe.Minimum.Name != isolation.ProfileBalanced {
+		len(fe.Minimums()) != 1 || fe.Minimums()[0].Name != isolation.ProfileBalanced {
 		t.Fatalf("a forwarded loosening below the member's minimum: %v", err)
 	}
 	if n := len(fleetLog.of(isolation.OpSyscallsLoosen)); n != 0 {

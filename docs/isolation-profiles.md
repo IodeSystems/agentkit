@@ -311,28 +311,40 @@ not the ladder: every item's verdict over both revisions' vocabularies (an item 
 the composed filters call by call (`default` for the calls neither names: paranoid's allowlist), and paranoid's
 tight bounds. So `balanced@v0.50` to `balanced@v0.51` is `same` on every dimension, although the hashes differ. It
 is symmetric: what `b` loosens past `a` is exactly what `a` tightens past `b`. An errno change between two
-denials is neither. Both stamps are verified first, and either refusal above is its error. It is the same
-per-item judgement an update's direction labels use.
+denials is neither. It is the same per-item judgement an update's direction labels use.
 
-**`HostPolicy.MinimumProfile`** is the host's floor: a ref (`"balanced"`, or `"balanced@v0.50"` to pin a
-revision), checked and resolved at `NewLocalHost`. Every box is compared with it on content, its whole resolution
-counted (host, grant, user, project and spec layers, its filter's preset and mode). A box looser than the minimum
-on any item is refused with `*ProfileFloorError` (`ErrDenied`), naming the dimensions and the items
-(`LoosenedDimensions()`, `Dimensions`):
+The zero `ProfileStamp` is **no profile**, and it is the loosest. That is what a Spec with no profile resolves to:
+the Spec's own fields, judged by no table. It is not a host default, because there is none. (`HostPolicy.Floor`,
+`MaxLimits` and the Filter bind every box, profiled or not, so they are no difference between the two.) So no
+profile allows every item, as open does, and is also free of the never-negotiable rules that bind every profiled
+box, open's included: the Apply rules (filesystem), the non-native ABI block, which means it needs no filter and
+can run on host, landlock and seatbelt (syscalls), and the argv rule (secrets). Moving to it loosens every
+dimension the old profile denies something in, plus filesystem, syscalls and secrets by those rules (from
+balanced and stronger: every dimension; from open: those three). Moving from it loosens nothing. Any other stamp
+is verified first, and a refusal above is its error, a partly set stamp (a name with no revision, a hash alone)
+included.
+
+**`HostPolicy.MinimumProfiles`** are the host's floors: refs (`"balanced"`, or `"balanced@v0.50"` to pin a
+revision), checked and resolved at `NewLocalHost` (a bad entry names its index). A box must be at least as tight
+as every entry: two minimums need not be ordered (a system's and a host's may each loosen the other on some
+dimension), so the list is not reduced to one. Every box is compared with each on content, its whole resolution
+counted (host, grant, user, project and spec layers, its filter's preset and mode). A box looser than any entry on
+any item is refused with `*ProfileFloorError` (`ErrDenied`). Its `Breaches` name each minimum broken, in the list's
+order, with the dimensions and items (`Minimums()`, `LoosenedDimensions()` across them):
 
 - at `Acquire` and `Resolve`, so also a `MoveWorkspace` into a looser box (the old box runs on) and a fleet
-  member's boxes. A Spec that names no profile is refused under a minimum;
+  member's boxes. A Spec that names no profile is the loosest (above) and breaks every minimum;
 - at `UpdateProfile`, on the new resolution and again on an approver's answer (`Decision.Layers`), after
   `box.profile` and before any loosening op is asked, so nobody is asked to approve what the floor refuses. The
   host owner's own update included: the minimum is the host's, not the box owner's, and no approval, grant or
-  owner op lifts it. A fleet's forwarded update is judged on the member, so the member's minimum binds it;
-- at `UpdateSyscalls`: a loosening that allows a call the minimum denies (beyond what the box's profile already
+  owner op lifts it. A fleet's forwarded update is judged on the member, so the member's minimums bind it;
+- at `UpdateSyscalls`: a loosening that allows a call a minimum denies (beyond what the box's profile already
   runs), or observe, is refused, on the policy as asked and on the policy it would store.
 
-A loosening that stays at or above the minimum is decided as before (a secure box can loosen its secrets to env
-under a `balanced` minimum). A host layer (`HostPolicy.Profiles`) that loosens a profile below the minimum makes
-every box of that profile refused: the owner's two rules contradict each other, and the refusal says so. Unset
-(`""`) is no floor.
+A loosening that stays at or above every minimum is decided as before (a secure box can loosen its secrets to env
+under a `balanced` minimum). A host layer (`HostPolicy.Profiles`) that loosens a profile below a minimum makes
+every box of that profile refused: the owner's two rules contradict each other, and the refusal says so. An empty
+list is no floor.
 
 ## Safe readings
 
