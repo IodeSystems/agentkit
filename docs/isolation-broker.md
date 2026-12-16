@@ -143,10 +143,20 @@ agent link to the host agent, which hands it to that box's
 
 A box whose broker routes are its **only** network claims the guarantee
 `net.broker`. The box must have network none with at least one route, and
-no allow rule, host port, use of an endpoint or exposed endpoint. Its kind
-must give it a network namespace of its own and claim `net.policy` for it.
-`net.broker` takes `net.policy`'s provenance. A `Policy` can require it
-like any guarantee.
+no network rule (allow or deny), host port, use of an endpoint or exposed
+endpoint. Its kind must give it a network namespace of its own and claim
+`net.policy` for it (docker: on `--network none`; a none box with a domain
+rule is fenced on the bridge and has no `net.policy`). `net.broker` takes
+`net.policy`'s provenance. Nothing else claims it: a declared `net.broker`
+is dropped where these conditions fail. A `Policy` can require it like any
+guarantee.
+
+A box that claims `net.broker`, or whose profile denies `unbrokered`,
+refuses `Box.Expose` and `Box.Dial` (and a workspace's) with `ErrDenied`:
+neither goes through `Spec.Rules`, and either is a way out or in that is
+not a route. A pathname unix socket mounted into the box (in a `Mount`, an
+`Overlay` or the `Tree`) is reached through the file system, not the
+network, so it is still a way out: mount none into a broker-only box.
 
 Under a profile (revision v0.51 on), a layer opts a box in by denying the
 network item `unbrokered`:

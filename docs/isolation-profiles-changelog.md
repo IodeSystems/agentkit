@@ -21,7 +21,7 @@ The first revision (Carl approved the table, 2026-12-13).
 ## v0.51
 
 The tables are v0.50's, unchanged. The vocabulary gains one item: network `unbrokered`, a way in or out of the box
-that is not one of its egress broker routes (Network egress or full, a host port, any allow rule, a use of an
+that is not one of its egress broker routes (Network egress or full, a host port, any network rule, allow or deny, a use of an
 endpoint, an exposed one). Every profile's network default allows it, so a v0.51 box whose layers do not name it is
 the same box as under v0.50. A layer that denies it (`add.network.deny: [unbrokered]`, a tightening) makes the box
 broker-only: its default network is none, `Spec.Broker` must name a route, and `net.broker` is required

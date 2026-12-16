@@ -288,11 +288,14 @@ and set on the served ctx by `ServeHost`; trustisolation binds it to the box and
   (with the nft helper) egress; a box without it, a full box at the broker box's bridge address and the host reach
   no listener. `broker_lima_test.go` is written behind the real-instance switch and waits for the Mac run.
 - **Revision v0.51** keeps v0.50's tables and adds one network item, `unbrokered`: any way in or out of the box that
-  is not one of its broker routes (Network egress or full, HostPorts, any allow rule, Uses, Expose). Every profile
+  is not one of its broker routes (Network egress or full, HostPorts, any Rules entry, allow or deny, Uses, Expose). Every profile
   allows it. A layer's `add.network.deny: [unbrokered]` makes the box broker-only: it defaults to network none,
   each of those fields is refused, a Spec with no Broker route is refused, and `net.broker` is required.
 - **`net.broker`** is claimed per box as the last step of `forBox`: a route, network none, no other way out, a
-  namespace of the box's own, and `net.policy` claimed; it takes `net.policy`'s provenance.
+  namespace of the box's own, and `net.policy` claimed; it takes `net.policy`'s provenance. Nothing else claims it:
+  a declared `net.broker` is dropped where those fail. A docker none box with a domain rule (fenced, on the bridge)
+  keeps no `net.policy`. A box claiming `net.broker`, or whose profile denies `unbrokered`, refuses `Box.Dial` and
+  `Box.Expose` (and a workspace's) with `ErrDenied`.
 - **Hashes.** From v0.51 on a revision's hash covers its item list; v0.50's hashes are unchanged and pinned
   (docs/isolation-profiles-changelog.md). A move from a v0.51 box to a v0.50 box reads an item v0.50 lacks as
   allowed. **A bare profile name now resolves to v0.51.**

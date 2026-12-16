@@ -312,7 +312,14 @@ deferred (`plan/icebox.md`).
   boxes get which routes. Since profile revision v0.51 a layer can make a
   box broker-only (network `unbrokered` denied: its routes are its only
   network, and `net.broker` is required; docs/isolation-profiles.md "The
-  broker-only network"). And lima
+  broker-only network"). Under it every `Spec.Rules` entry is refused, a
+  deny one included (a deny domain rule put a docker box on the bridge,
+  reachable from the other containers there), and so are `Box.Expose` and
+  `Box.Dial`, which no rule decides. `net.broker` is claimed only where its
+  conditions hold, never from a declaration, and a fenced docker none box
+  keeps no `net.policy` from the `--network none` measurement. What it does
+  not cover: a pathname unix socket in a mount, an overlay or the tree is
+  file system, not network, and stays a way out. And lima
   boxes take the broker by the same path as bwrap and docker, but its test
   (`broker_lima_test.go`) has not been run on a real instance yet; docker
   is measured (docs/isolation-broker.md's kind table).

@@ -2,6 +2,7 @@ package isolation
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"slices"
@@ -123,5 +124,94 @@ func TestADockerBoxReachesItsBrokerRouteAndNoOtherBoxOrTheHostDoes(t *testing.T)
 				t.Errorf("the broker's calls were recorded as %v, want only %s", recorded, a.ID())
 			}
 		})
+	}
+}
+
+// Security review 5, M1: a deny domain rule moved a broker-only docker box
+// off --network none onto the default bridge (fenced: an nft table with an
+// output chain only), where a NetFull box connected to a listener inside
+// it, and net.broker (and net.policy, from the net.none measurement) were
+// still claimed. Now: under network unbrokered denied a rule of any action
+// is refused; without the profile the fenced box claims neither; and the
+// broker-only box that does start is on --network none, with nothing a
+// NetFull box can reach.
+func TestADockerBrokerOnlyBoxWithADenyRuleIsRefusedAndAFencedBoxClaimsNoBrokerOrNone(t *testing.T) {
+	env := needNftHelper(t)
+	u := newUpstream(t, nil)
+	br, err := NewBroker(BrokerConfig{Port: freePort(t), Transport: u.srv.Client().Transport.(*http.Transport), Routes: []BrokerRoute{testRoute(u, "gh", "/x")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := dockerHost(t, env, true, func(c *LocalHostConfig) { c.Broker = br })
+	if p := h.docker.cachedProbe(); !p.Meets(GNetDomains) {
+		t.Skipf("net.domains not measured on docker here: %v", p.Detail)
+	}
+	deny := []Rule{{Dir: "egress", Action: "deny", To: "example.com"}}
+	brokered := func(rules []Rule, prof bool) Spec {
+		s := dockerSpec(NetNone)
+		s.Broker, s.Rules = []string{"gh"}, rules
+		if prof {
+			s.Limits = Limits{MemoryMax: 1 << 30, Pids: 256, CPUWeight: 100}
+			s.Profile = &ProfileSpec{Name: ProfileBalanced, Layers: []ProfileLayer{brokerOnlyLayer}}
+		}
+		return s
+	}
+	full := acquireDocker(t, h, dockerSpec(NetFull))
+	// reachIn is whether full connects to a listener of b's own on b's
+	// bridge address ("" address: b has none, so nothing to reach).
+	reachIn := func(b Box) (string, bool) {
+		t.Helper()
+		ipOut, _ := sh(t, b, `ip -4 -o addr show | awk '$2 != "lo" {print $4}' | cut -d/ -f1`)
+		ip := strings.Fields(ipOut)
+		if len(ip) == 0 {
+			return "", false
+		}
+		port := strconv.Itoa(freePort(t))
+		lp, err := b.Exec(t.Context(), ExecSpec{Argv: []string{"sh", "-c", `echo in-ok | nc -l -p ` + port}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lp.Signal(syscall.SIGKILL)
+		got, _ := sh(t, full, `for i in 1 2 3 4 5; do nc -w 2 `+ip[0]+` `+port+` </dev/null && break; sleep 1; done`)
+		return ip[0], strings.Contains(got, "in-ok")
+	}
+
+	// The scenario: refused by the profile, naming the rule, before a box.
+	_, _, err = h.Acquire(WithIdentity(t.Context(), me), brokered(deny, true))
+	var pe *ProfileRefusedError
+	if !errors.As(err, &pe) || !errors.Is(err, ErrDenied) ||
+		!slices.ContainsFunc(pe.Records, func(r ProfileRecord) bool { return r.Item == itemNetUnbrokered && r.Field == "Spec.Rules[0]" }) {
+		t.Fatalf("a broker-only box with a deny domain rule: %v", err)
+	}
+
+	// The same box with no rule starts broker-only: on --network none,
+	// nothing for the NetFull box to reach.
+	b, res, err := h.Acquire(WithIdentity(t.Context(), me), brokered(nil, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = h.Release(context.Background(), b.ID(), ReleaseOptions{Discard: true}) })
+	if !slices.Contains(res.Guarantees, GNetBroker) {
+		t.Errorf("the broker-only box: guarantees %v", res.Guarantees)
+	}
+	if ip, ok := reachIn(b); ip != "" || ok {
+		t.Errorf("the broker-only box has a bridge address %q (reached from a full box: %v)", ip, ok)
+	}
+
+	// No profile: the fenced box runs (a deny rule is a v0.50 Spec), and
+	// claims neither net.broker nor net.policy: the full box reaches in.
+	f := acquireDocker(t, h, brokered(deny, false))
+	info, _ := f.Info(t.Context())
+	for _, g := range []Guarantee{GNetBroker, GNetPolicy} {
+		if slices.Contains(info.Provided.Guarantees, g) {
+			t.Errorf("a fenced none box (a deny domain rule) claims %s: %+v", g, info.Provided)
+		}
+	}
+	ip, ok := reachIn(f)
+	if ip == "" {
+		t.Fatal("the fenced box has no bridge address: the scenario is not the bridge's")
+	}
+	if !ok {
+		t.Logf("the full box did not reach the fenced box at %s (this bridge isolates containers); the claims are checked above", ip)
 	}
 }

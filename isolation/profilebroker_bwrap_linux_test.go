@@ -87,6 +87,26 @@ func TestABrokerOnlyBoxReachesItsRouteAndNothingElse(t *testing.T) {
 	if got := interfaces(t, ctl); len(got) < 2 {
 		t.Errorf("an egress box has interfaces %v: the check cannot see one out", got)
 	}
+	// Expose and Dial are ways out and in that no rule decides (security
+	// review 5, M2): refused on the broker-only box, taken on the control.
+	never := func(context.Context) (Conn, error) { return nil, errors.New("never dialed") }
+	if x, err := box.Expose(t.Context(), "tcp", "127.0.0.1:0", never); !errors.Is(err, ErrDenied) {
+		if x != nil {
+			x.Close()
+		}
+		t.Errorf("Expose on a broker-only box: %v", err)
+	}
+	if c, err := box.Dial(t.Context(), "tcp", "127.0.0.1:1"); !errors.Is(err, ErrDenied) {
+		if c != nil {
+			c.Close()
+		}
+		t.Errorf("Dial on a broker-only box: %v", err)
+	}
+	x, err := ctl.Expose(t.Context(), "tcp", "127.0.0.1:0", never)
+	if err != nil {
+		t.Fatalf("Expose on the control box: %v", err)
+	}
+	x.Close()
 }
 
 func TestAnUpdateIntoBrokerOnlyIsATighteningOfAFixedDimensionAndV050LacksTheWord(t *testing.T) {
