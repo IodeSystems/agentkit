@@ -14,7 +14,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/url"
 	"slices"
@@ -60,17 +59,19 @@ type DialOptions struct {
 	// reaching a user's agent).
 	PeerUID *int
 	// Conn, set, is the transport: Dial, and every reconnect after a
-	// drop, calls it for a fresh byte stream to trust's server (a relay
-	// channel, a pipe to a process, a forwarded socket, a net.Pipe in a
-	// test) instead of dialing a URL, and frames it with
-	// securelink.FrameConn as a unix socket is (the server side is
-	// Server.ServeConn over the same framing). The stream is not trusted:
-	// the handshake pins trust's key over it as over any other. ctx bounds
-	// the connect (Timeout). rawURL is then only trust's name in errors,
-	// and may be empty; AllowInsecure and WS do not apply. PeerUID is
-	// checked when the stream is a net.Conn that carries credentials (a
-	// unix socket), and refuses any other.
-	Conn func(ctx context.Context) (io.ReadWriteCloser, error)
+	// drop, calls it for a fresh link to trust's server (a relay channel,
+	// a pipe to a process, a net.Pipe in a test) instead of dialing a URL.
+	// It is message-framed, the shape Server.ServeConn takes on the other
+	// side: a transport that carries whole messages already (dun's relay)
+	// is passed as it is, and a byte stream is wrapped by the caller with
+	// securelink.FrameConn (2-byte lengths, as a unix socket gets). The
+	// link is not trusted: the handshake pins trust's key over it as over
+	// any other. ctx bounds the connect (Timeout). rawURL is then only
+	// trust's name in errors, and may be empty; AllowInsecure and WS do
+	// not apply, and PeerUID is refused with it (ErrInvalid at Dial): a
+	// securelink.Conn has no socket to ask, so a caller that wants the
+	// check runs it on its own socket before it returns the Conn.
+	Conn func(ctx context.Context) (securelink.Conn, error)
 }
 
 // Client is a Trust over a link, plus the requester and target calls the
@@ -100,6 +101,9 @@ func Dial(ctx context.Context, rawURL string, me securelink.Identity, pin TrustK
 	if rawURL == "" && opts.Conn == nil {
 		return nil, errors.New("trust: Dial needs a URL or DialOptions.Conn")
 	}
+	if opts.Conn != nil && opts.PeerUID != nil {
+		return nil, fmt.Errorf("%w: Dial: DialOptions.PeerUID checks a unix socket Dial opens itself, not a DialOptions.Conn (check the socket before returning the Conn)", ErrInvalid)
+	}
 	if pin.Ring != nil && len(pin.Keys) > 0 {
 		return nil, errors.New("trust: Dial: TrustKeys has both Keys and Ring: the ring's bootstrap pins are its Keys")
 	}
@@ -118,30 +122,16 @@ func (c *Client) name() string {
 	return "DialOptions.Conn's transport"
 }
 
-// streamConn is the raw Conn over DialOptions.Conn's stream.
+// streamConn is DialOptions.Conn's link.
 func (c *Client) streamConn(ctx context.Context) (securelink.Conn, error) {
-	rwc, err := c.opts.Conn(ctx)
+	sc, err := c.opts.Conn(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("trust is not reachable over %s: %w", c.name(), err)
 	}
-	if rwc == nil {
-		return nil, fmt.Errorf("trust: %s: DialOptions.Conn returned no stream", c.name())
+	if sc == nil {
+		return nil, fmt.Errorf("trust: %s: DialOptions.Conn returned no link", c.name())
 	}
-	if want := c.opts.PeerUID; want != nil {
-		nc, ok := rwc.(net.Conn)
-		uid, err := -1, errors.New("the stream is not a socket")
-		if ok {
-			uid, err = peerUID(nc)
-		}
-		if err != nil || uid != *want {
-			rwc.Close()
-			if err != nil {
-				return nil, fmt.Errorf("%w: %s: the server's uid: %v", ErrForbidden, c.name(), err)
-			}
-			return nil, fmt.Errorf("%w: %s is served by uid %d, not %d", ErrForbidden, c.name(), uid, *want)
-		}
-	}
-	return securelink.FrameConn(rwc), nil
+	return sc, nil
 }
 
 // conn makes the raw Conn for the client's URL, or its DialOptions.Conn.
