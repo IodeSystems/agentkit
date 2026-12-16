@@ -45,6 +45,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -74,7 +75,7 @@ const DefaultKeyListHistory = 256
 // before it), the hosts' reported pins, and the signing keys the
 // Authority last started with. Hooks.Rotation; NewMemRotation when nil
 // (lost at a restart, which forgets the guard's memory too: an embedder
-// that rotates keeps it where it keeps requests).
+// that rotates keeps it where it keeps requests, or in NewFileRotation).
 type RotationStore interface {
 	// KeyList is the newest list, or ErrNotFound.
 	KeyList(ctx context.Context) (SignedKeyList, error)
@@ -110,6 +111,27 @@ type memRotation struct {
 	hosts   map[string]HostPins
 	signing Pins
 	hasSign bool
+	// save, when set (FileRotation), persists the state after a change,
+	// under mu; a failed save undoes the change (commit).
+	save func() error
+}
+
+// commit runs change under m.mu (held by the caller) and, with a save,
+// saves the result, restoring the state before it if the save fails: the
+// store in memory never holds what the file does not.
+func (m *memRotation) commit(change func() error) error {
+	if m.save == nil {
+		return change()
+	}
+	lists, version, hosts, signing, hasSign := slices.Clone(m.lists), m.version, maps.Clone(m.hosts), slices.Clone(m.signing), m.hasSign
+	if err := change(); err != nil {
+		return err
+	}
+	if err := m.save(); err != nil {
+		m.lists, m.version, m.hosts, m.signing, m.hasSign = lists, version, hosts, signing, hasSign
+		return err
+	}
+	return nil
 }
 
 type storedList struct {
@@ -145,14 +167,16 @@ func (m *memRotation) PutKeyList(_ context.Context, s SignedKeyList, version uin
 		return fmt.Errorf("%w: version %d; version %d is published", ErrRollback, version, m.version)
 	}
 	c := SignedKeyList{List: slices.Clone(s.List), Signature: slices.Clone(s.Signature)}
-	m.lists, m.version = append(m.lists, storedList{version, c}), version
-	if keep < 1 {
-		keep = 1
-	}
-	if n := len(m.lists) - keep; n > 0 {
-		m.lists = slices.Delete(m.lists, 0, n)
-	}
-	return nil
+	return m.commit(func() error {
+		m.lists, m.version = append(m.lists, storedList{version, c}), version
+		if keep < 1 {
+			keep = 1
+		}
+		if n := len(m.lists) - keep; n > 0 {
+			m.lists = slices.Delete(m.lists, 0, n)
+		}
+		return nil
+	})
 }
 
 func (m *memRotation) UpdateHost(_ context.Context, host string, f func(*HostPins)) error {
@@ -164,8 +188,7 @@ func (m *memRotation) UpdateHost(_ context.Context, host string, f func(*HostPin
 	}
 	f(&h)
 	h.Host = host
-	m.hosts[host] = h
-	return nil
+	return m.commit(func() error { m.hosts[host] = h; return nil })
 }
 
 func (m *memRotation) Hosts(context.Context) ([]HostPins, error) {
@@ -188,8 +211,7 @@ func (m *memRotation) Signing(context.Context) (Pins, bool, error) {
 func (m *memRotation) PutSigning(_ context.Context, p Pins) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.signing, m.hasSign = slices.Clone(p), true
-	return nil
+	return m.commit(func() error { m.signing, m.hasSign = slices.Clone(p), true; return nil })
 }
 
 // ── the Authority's list ──
@@ -267,7 +289,13 @@ func (a *Authority) listPins(ctx context.Context) (Pins, uint64, error) {
 // An external key's ceremony signs Draft.Domain‖Draft.Canon and the owner
 // submits it (PublishKeyList); a server-held one signs with SignKeyList.
 // No such key: ErrNoKey. The owner's call.
-func (a *Authority) KeyListDraft(ctx context.Context, keys Pins) (Draft, error) {
+//
+// signer, set, is the KeyID of the key to sign with, as Decision.Key is
+// for a run: the owner's choice when two devices each hold a keys key.
+// Exactly that key, or ErrNoKey if it is not one of trust's or does not
+// pass the same rules (its scope signs keys, the current list's pin of it
+// in force does too). Empty: the first such key in trust's list.
+func (a *Authority) KeyListDraft(ctx context.Context, keys Pins, signer string) (Draft, error) {
 	if a.noKeyLists != nil {
 		return Draft{}, a.noKeyLists
 	}
@@ -280,22 +308,34 @@ func (a *Authority) KeyListDraft(ctx context.Context, keys Pins) (Draft, error) 
 	}
 	now := a.now()
 	l := NewKeyList(after+1, keys, now)
-	var signer *heldKey
+	var key *heldKey
 	for i := range a.keys {
 		k := &a.keys[i]
-		if k.Scope.covers(l.subject()) != nil {
+		if signer != "" && k.id != signer {
+			continue
+		}
+		if err := k.Scope.covers(l.subject()); err != nil {
+			if signer != "" {
+				return Draft{}, fmt.Errorf("%w: key %s may not sign a key list: %v", ErrNoKey, signer, err)
+			}
 			continue
 		}
 		if p, ok := pins.At(now).find(k.id); !ok || p.Scope.covers(l.subject()) != nil {
+			if signer != "" {
+				return Draft{}, fmt.Errorf("%w: key %s is not pinned in force for kind keys by the current list (version %d)", ErrNoKey, signer, after)
+			}
 			continue
 		}
-		signer = k
+		key = k
 		break
 	}
-	if signer == nil {
+	if key == nil && signer != "" {
+		return Draft{}, fmt.Errorf("%w: key %s is not one of trust's (trust holds %s)", ErrNoKey, signer, keyIDs(a.Pins()))
+	}
+	if key == nil {
 		return Draft{}, fmt.Errorf("%w: no key of trust's may sign a key list (scope kind keys, which * does not cover; once a list is published, in that list's pin of it too): add an external device key with {\"allow\":[{\"kind\":\"keys\"}]}", ErrNoKey)
 	}
-	l.Key = signer.id
+	l.Key = key.id
 	if err := l.check(); err != nil {
 		return Draft{}, err
 	}
@@ -306,7 +346,7 @@ func (a *Authority) KeyListDraft(ctx context.Context, keys Pins) (Draft, error) 
 	if err := a.heldCover(cur, l.Keys, now); err != nil {
 		return Draft{}, err
 	}
-	return Draft{Kind: KindKeys, Key: signer.id, Domain: DomainKeys, Canon: l.Canonical()}, nil
+	return Draft{Kind: KindKeys, Key: key.id, Domain: DomainKeys, Canon: l.Canonical()}, nil
 }
 
 // SignKeyList signs a drafted list with the server-held key it names

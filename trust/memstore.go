@@ -3,12 +3,14 @@ package trust
 // In-memory Store and Hosts: the local agent's (a restart of `trust
 // unlock` drops waiting requests, as trust's own run store does), and the
 // tests'. An embedder that needs pending decisions to survive a restart
-// supplies a Store that persists.
+// supplies a Store that persists, or uses FileStore (filestore.go): this
+// store with a save.
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -19,6 +21,26 @@ import (
 type MemStore struct {
 	mu sync.Mutex
 	rs map[string]Request
+	// save, when set (FileStore), persists the next state before it
+	// replaces the live one: a failed save changes nothing (commit).
+	save func(map[string]Request) error
+}
+
+// commit applies change to the store's map, under m.mu. With a save, the
+// change is made on a copy, saved, and only then made live, so the store
+// in memory never holds what the file does not.
+func (m *MemStore) commit(change func(map[string]Request)) error {
+	if m.save == nil {
+		change(m.rs)
+		return nil
+	}
+	next := maps.Clone(m.rs)
+	change(next)
+	if err := m.save(next); err != nil {
+		return err
+	}
+	m.rs = next
+	return nil
 }
 
 // NewMemStore is an empty MemStore.
@@ -62,8 +84,8 @@ func (m *MemStore) CreateIf(_ context.Context, r Request, check func([]Request) 
 		}
 	}
 	r.Version = 1
-	m.rs[r.ID] = clone(r)
-	return nil
+	stored := clone(r)
+	return m.commit(func(rs map[string]Request) { rs[r.ID] = stored })
 }
 
 func (m *MemStore) Get(_ context.Context, id string) (Request, error) {
@@ -88,8 +110,8 @@ func (m *MemStore) Update(_ context.Context, id string, f func(*Request) error) 
 		return err
 	}
 	c.ID, c.Version = id, r.Version+1
-	m.rs[id] = clone(c)
-	return nil
+	stored := clone(c) // f may keep its pointer: the store's is a copy
+	return m.commit(func(rs map[string]Request) { rs[id] = stored })
 }
 
 func (m *MemStore) DeleteMany(_ context.Context, ids []string) error {
@@ -104,10 +126,11 @@ func (m *MemStore) DeleteMany(_ context.Context, ids []string) error {
 			return fmt.Errorf("%w: request %s refines %s", ErrConflict, id, r.ResubmitOf)
 		}
 	}
-	for _, id := range ids {
-		delete(m.rs, id)
-	}
-	return nil
+	return m.commit(func(rs map[string]Request) {
+		for _, id := range ids {
+			delete(rs, id)
+		}
+	})
 }
 
 func (m *MemStore) List(_ context.Context, f Filter) ([]Request, error) {

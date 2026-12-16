@@ -858,12 +858,16 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 	}
 	// The reason and the approver's name are shown to the requester and
 	// on pages, as the context is: the same shape checks (length, no
-	// control or bidi characters).
+	// control or bidi characters), and one that looks like a key is
+	// refused (reason.go): it would leave with the decision.
 	var err error
-	if d.Reason, err = CheckReason(d.Reason); err != nil {
+	if d.Reason, err = CheckDecisionReason(d.Reason); err != nil {
 		return err
 	}
 	if d.By, err = checkLine("decided by", d.By, MaxDecidedBy); err != nil {
+		return err
+	}
+	if d.Key, err = checkLine("signing key", d.Key, MaxKeyID); err != nil {
 		return err
 	}
 	if d.Verdict != Approve && len(d.Narrowed) > 0 {
@@ -890,6 +894,9 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 		var sig, productSig []byte
 		if signed != nil && pre.Kind != KindSign && pre.Kind != KindProposal {
 			return fmt.Errorf("%w: %s is a %s request: Signed approves a sign request", ErrInvalid, id, pre.Kind)
+		}
+		if err := checkDecisionKey(pre, d); err != nil {
+			return err
 		}
 		if pre.Kind == KindProposal && len(d.Narrowed) > 0 {
 			return fmt.Errorf("%w: %s is a proposal: it is admitted exactly as proposed or not at all (approve or deny; no narrowing)", ErrInvalid, id)
@@ -1209,7 +1216,7 @@ func (a *Authority) AskPermit(ctx context.Context, who Requester, q PermitAsk, r
 	}
 	b := PermitBody{V: 2, Kind: "permit", ID: randomHex(16), Aud: r.Aud, Method: r.Method, Path: path, Box: r.Ctx.Box,
 		For: r.Ctx.For, NotBefore: now.UTC().Format(time.RFC3339), NotAfter: now.Add(ttl).UTC().Format(time.RFC3339), Nonce: randomHex(16)}
-	k, err := a.pick(ctx, b.subject())
+	k, err := a.pick(ctx, b.subject(), "")
 	if err != nil {
 		return Permit{}, Pending{}, err
 	}
@@ -1264,7 +1271,7 @@ func (a *Authority) AskGrant(ctx context.Context, who Requester, q GrantAsk, req
 	// Signed at the claim, as a permit is: the host that asked, the box,
 	// who it is for, what was approved and the window, under DomainProfile.
 	b := profileBody(r, changes, exp)
-	k, err := a.pick(ctx, b.subject())
+	k, err := a.pick(ctx, b.subject(), "")
 	if err != nil {
 		return Grant{}, Pending{}, err
 	}

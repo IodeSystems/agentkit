@@ -53,7 +53,7 @@ func (w *rotWorld) mustStart(t *testing.T, ks ...SigningKey) *Authority {
 // ceremony would), then publishes it.
 func publish(t *testing.T, a *Authority, signer ed25519.PrivateKey, ov Override, keys Pins) (KeyList, error) {
 	t.Helper()
-	d, err := a.KeyListDraft(t.Context(), keys)
+	d, err := a.KeyListDraft(t.Context(), keys, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +201,7 @@ func TestAListLeavingAKindWithNoKeyTrustHoldsIsRefusedWithNoOverride(t *testing.
 	v3 := Pins{{Pub: pubOf(k2), Scope: runKeys}}
 	// The draft refuses it, and so does a publish of bytes signed without
 	// one, override or not.
-	if _, err := a.KeyListDraft(t.Context(), v3); !errors.Is(err, ErrRotation) || !strings.Contains(err.Error(), "no key trust holds that may sign run, keys") {
+	if _, err := a.KeyListDraft(t.Context(), v3, ""); !errors.Is(err, ErrRotation) || !strings.Contains(err.Error(), "no key trust holds that may sign run, keys") {
 		t.Fatalf("the draft: %v", err)
 	}
 	raw := func(keys Pins, ov Override) error {
@@ -242,7 +242,7 @@ func TestAListLeavingAKindWithNoKeyTrustHoldsIsRefusedWithNoOverride(t *testing.
 	w2 := newRotWorld(t)
 	srv, dev := newKey(t), newKey(t)
 	a2 := w2.mustStart(t, SigningKey{Signer: srv, Scope: KindScope(ScopeRun)}, SigningKey{Signer: ExternalSigner(pubOf(dev)), Scope: KindScope(ScopeKeys)})
-	if _, err := a2.KeyListDraft(t.Context(), Pins{{Pub: pubOf(dev), Scope: KindScope(ScopeKeys)}}); !errors.Is(err, ErrRotation) || !strings.Contains(err.Error(), "may sign run,") {
+	if _, err := a2.KeyListDraft(t.Context(), Pins{{Pub: pubOf(dev), Scope: KindScope(ScopeKeys)}}, ""); !errors.Is(err, ErrRotation) || !strings.Contains(err.Error(), "may sign run,") {
 		t.Fatalf("a first list without the run key: %v", err)
 	}
 	// The way through: trust starts holding k2 (the start guard: hz pins
@@ -295,7 +295,7 @@ func TestAnExternalKeysKeyDraftsAndTheOwnerSubmitsTheSignature(t *testing.T) {
 	a := w.mustStart(t, SigningKey{Signer: DomainSigner(srv, DomainGrant), Scope: KindScope(ScopeRun)},
 		SigningKey{Signer: ExternalSigner(pubOf(dev)), Scope: KindScope(ScopeKeys)})
 	keys := Pins{{Pub: pubOf(srv), Scope: KindScope(ScopeRun)}, {Pub: pubOf(dev), Scope: KindScope(ScopeKeys)}}
-	d, err := a.KeyListDraft(t.Context(), keys)
+	d, err := a.KeyListDraft(t.Context(), keys, "")
 	if err != nil || d.Kind != KindKeys || d.Domain != DomainKeys || d.Key != KeyID(pubOf(dev)) {
 		t.Fatalf("%+v %v", d, err)
 	}
@@ -332,7 +332,7 @@ func TestAnExternalKeysKeyDraftsAndTheOwnerSubmitsTheSignature(t *testing.T) {
 	// The server-held key may not sign keys, so with no keys key no draft.
 	w2 := newRotWorld(t)
 	a2 := w2.mustStart(t, SigningKey{Signer: srv, Scope: AllScope()})
-	if _, err := a2.KeyListDraft(t.Context(), keys); !errors.Is(err, ErrNoKey) {
+	if _, err := a2.KeyListDraft(t.Context(), keys, ""); !errors.Is(err, ErrNoKey) {
 		t.Fatalf("%v", err)
 	}
 }
@@ -360,13 +360,16 @@ func TestKeyListsOverTheLinkAreTheOwnersAndEveryClaimCarriesTheList(t *testing.T
 	}
 	boot := Pins{{Pub: pubOf(k), Scope: runKeys}}
 	hz := dial(l.hk, ring(t, boot))
-	if _, err := hz.KeyListDraft(t.Context(), boot); !errors.Is(err, ErrForbidden) {
+	if _, err := hz.KeyListDraft(t.Context(), boot, ""); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("a host drafting: %v", err)
 	}
 	owner := dial(ok, ring(t, boot))
-	d, err := owner.KeyListDraft(t.Context(), boot)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := owner.KeyListDraft(t.Context(), boot, KeyID(pubOf(newKey(t)))); !errors.Is(err, ErrNoKey) {
+		t.Fatalf("a signer trust does not hold, over the link: %v", err)
+	}
+	d, err := owner.KeyListDraft(t.Context(), boot, KeyID(pubOf(k)))
+	if err != nil || d.Key != KeyID(pubOf(k)) {
+		t.Fatal(d, err)
 	}
 	if v, err := owner.PublishKeyList(t.Context(), d.Canon, nil, Override{}); err != nil || v != 1 {
 		t.Fatalf("published with trust's server-held key: %d %v", v, err)
@@ -768,7 +771,7 @@ func TestAListLeavingPermitToADeviceKeyAloneIsRefused(t *testing.T) {
 	if _, err := publish(t, a, k1, Override{}, Pins{{Pub: pubOf(k1), Scope: all}, {Pub: pubOf(k2), Scope: all}}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := a.KeyListDraft(t.Context(), Pins{{Pub: pubOf(k1), Scope: runKeys}, {Pub: pubOf(k2), Scope: all}})
+	_, err := a.KeyListDraft(t.Context(), Pins{{Pub: pubOf(k1), Scope: runKeys}, {Pub: pubOf(k2), Scope: all}}, "")
 	if !errors.Is(err, ErrRotation) || !strings.Contains(err.Error(), "may sign permit,") {
 		t.Fatalf("permit left to the device key: %v", err)
 	}

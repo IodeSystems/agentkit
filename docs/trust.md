@@ -61,6 +61,19 @@ no state, and never a 3xx: the health check for a proxy in front of `/link`.
 `https://` only, unless `DialOptions.AllowInsecure`: a `ws://` link is still
 Noise end to end, but its upgrade is visible to the network.
 
+**Any byte stream: `DialOptions.Conn`.** `Conn func(ctx) (io.ReadWriteCloser,
+error)`, set, is the transport: `Dial` calls it instead of dialing a URL, and
+calls it AGAIN for every reconnect after a drop (the reconnect loop is the
+same one). The stream is framed with `securelink.FrameConn` (a 2-byte length
+per message), as a unix socket is, so the server side is `Server.ServeConn(ctx,
+securelink.FrameConn(stream), nil)`. The stream is not trusted: the handshake
+pins trust's key over it as over any other. `rawURL` is then only trust's
+name in errors, and may be `""` (with no `Conn`, `""` is refused).
+`AllowInsecure` and `WS` do not apply; `PeerUID` is checked when the stream
+is a socket that carries credentials, and refuses any other (a pipe has no
+uid to give). For dun: a relay channel or a pipe to a process, with no
+listener of trust's own.
+
 ## Requests
 
 Every ask becomes a `Request` in the `Store`: pending, then approved and
@@ -139,6 +152,22 @@ running, and finished once (run). The rules (lessons from trust):
   not. A resubmission names a request of the SAME requester that was
   denied for refining. Narrowing may only narrow (per change kind: subset,
   duration, access, prefix, exact); a widening is refused.
+- **A reason that looks like a key is refused** (`CheckDecisionReason`,
+  `trust.LooksSecret`, reason.go). A decision's reason reaches the requester
+  word for word, so a part of a split key (`trust-part-v1.`), a minisign
+  secret key (its `minisign secret key` / `minisign encrypted secret key`
+  comment) or a run of 40+ base64 characters mixing upper and lower case is
+  refused with `ErrReasonSecret` (it is `ErrInvalid` too; wire kind
+  `reason_secret`, 400) before anything is recorded: `Decide`, `Signed`,
+  `Draft`, `ApproveSigned`, and the agent's `agent.decide` / `sign.signed`
+  / `request.approve_signed` before the TOTP code is spent. The error does
+  not repeat the text. A hex hash and a key ID pass (one case); a long
+  mixed-case token that is not a secret (a JWT as an example) is refused
+  too, and the error says to rephrase. The rules are iodesystems/trust's
+  `looksSecret`; `trust/testdata/looks-secret-vectors.json` is the shared
+  set. **Decisions only:** an ask's reason goes from the requester to the
+  approver, the keys' owner, and does not leave, so it is not checked (as
+  in iodesystems/trust).
 - **Fresh proof.** `Decision.Fresh` says the embedder checked the person just
   now (the agent: a TOTP code, read from the terminal or stdin by
   `trust decide --fresh`; a code is never taken from argv, where every
@@ -453,6 +482,23 @@ the list pins).
   its grant as drafted now); otherwise the request waits for a person, and
   a standing Deny still applies. Standing approvals still never admit a
   proposal, enroll, or sign a product (policy, not keys).
+- **The person can choose: `Decision.Key`.** With two keys that both cover
+  an object (two devices, each its own external key), the order above
+  picks the first; `Decision.Key` (a key id) names the one to sign with
+  instead. Exactly that key signs, or the call is `ErrNoKey` naming why:
+  not one of trust's, its scope does not cover the object, the published
+  list does not pin it in force with a covering scope, or it is external
+  for a server-only kind. Never a fallback to another key. It is for an
+  APPROVAL of a run or a proposal only (a Deny, Resubmit, or any other
+  kind naming a key is `ErrInvalid`). A run's canon names the key, so the
+  key is part of the Decision a `Draft` is for: `ApproveSigned` must be
+  given the same Key as the `Draft` (else `ErrDraftStale`), and the same
+  Decision always gives the same bytes. A proposal's key is fixed at the
+  ask (its canon names it); a `Key` other than that one is `ErrInvalid`.
+  `KeyListDraft(ctx, keys, signer)` takes the same choice for a key list
+  (`signer` "" = the first key that may sign keys). On the wire:
+  `DraftParams.Key`, `ApproveSignedParams.Key`, `DecideParams.Key`, and
+  `Client.KeyListDraft(ctx, keys, signer)` (`trust.keylist.draft`'s `key`).
 
 ### The external path (one, for runs and proposals)
 
@@ -691,11 +737,13 @@ on a miss, only the one at `New`. One refresh is bounded at 30s.
 
 **Publishing** (`trust/rotation.go`), the owner's:
 
-- `Authority.KeyListDraft(ctx, keys Pins) (Draft, error)`: `Draft{Kind:
-  "keys", Key, Domain: DomainKeys, Canon}`, the next version (one above the
-  published list, 1 with none), issued now, naming a key of trust's that may
-  sign `keys` and, once a list is published, whose pin in that list may too
-  (what the hosts on it check). None: `ErrNoKey`. The ceremony signs
+- `Authority.KeyListDraft(ctx, keys Pins, signer string) (Draft, error)`:
+  `Draft{Kind: "keys", Key, Domain: DomainKeys, Canon}`, the next version
+  (one above the published list, 1 with none), issued now, naming a key of
+  trust's that may sign `keys` and, once a list is published, whose pin in
+  that list may too (what the hosts on it check): key `signer` exactly when
+  set (a device the owner chose, as `Decision.Key`), else the first such
+  key. None, or `signer` not such a key: `ErrNoKey`. The ceremony signs
   `Domain‖Canon`.
 - `Authority.SignKeyList(ctx, canon)`: a server-held keys key signs it
   (`ErrExternal` for an external one).
@@ -707,7 +755,7 @@ on a miss, only the one at `New`. One refresh is bounded at 30s.
   (`RotationStore.PutKeyList`; `ErrRollback` when the version is not above
   the stored one), which prunes the history to `Hooks.KeyListHistory`.
   Audited `keylist.published` (`Event.Kind` `keys`).
-- Wire, owner only: `trust.keylist.draft {keys}` → Draft,
+- Wire, owner only: `trust.keylist.draft {keys, key?}` → Draft,
   `trust.keylist.publish {list, signature?, override?}` → `{version}` (no
   signature: trust signs with the server-held key the draft names),
   `trust.keylist.status` → `KeyStatus`. Errors `rollback`, `rotation` (409).
@@ -717,7 +765,7 @@ on a miss, only the one at `New`. One refresh is bounded at 30s.
   newest `keep`), each host's reported pins and the signing keys trust last
   started with (nil: `NewMemRotation`, lost at a restart, and with it the
   guard's memory and the history: an embedder that rotates keeps it where it
-  keeps requests).
+  keeps requests, or in `NewFileRotation(path)`, "Embedding the Authority").
 
 **trust must hold what the list keeps** (`heldCover`, no override). For
 every kind a key of trust's may sign (its own scope) and today's pins let it
@@ -972,8 +1020,8 @@ server's own keys may not sign (a root run, say). agentkit's side
   shown, so the person approves what they saw), or drafts them at the
   approval.
 - **On the wire.** The local agent's socket serves `request.draft`
-  (`DraftParams{ID, Narrowed}` -> `Draft`) and `request.approve_signed`
-  (`ApproveSignedParams{ID, Reason, Narrowed, Canon, Signature, Code}` ->
+  (`DraftParams{ID, Narrowed, Key}` -> `Draft`) and `request.approve_signed`
+  (`ApproveSignedParams{ID, Reason, Narrowed, Key, Canon, Signature, Code}` ->
   the View), owner only, beside `sign.signed`; error kinds `external`,
   `draft_stale` and `no_key` (409), `bad_signature` (400).
 
@@ -1408,6 +1456,22 @@ What an embedder (iodesystems/trust is the first) can rely on and set:
   (`ExternalSigner`) goes through `Draft`/`ApproveSigned` ("Keys and their
   scopes", "The external signer" above). `Authority.Pins` and `KeysInfo`
   are what consumers pin.
+- **A durable Store with no database: `NewFileStore(path)`** (filestore.go;
+  `NewFileRotation(path)` is the same for `Hooks.Rotation`). `MemStore`'s
+  semantics exactly (the conformance suite, filestore_test.go, runs both),
+  and every `CreateIf`/`Update`/`DeleteMany` is saved before it returns: the
+  whole state as JSON, 0600, an atomic write (temp file, fsync, rename,
+  fsync the directory). A save that fails changes nothing in memory either.
+  **One process per file:** open takes an exclusive flock on `path.lock`
+  and holds it until `Close`; a second opener (this process or another) is
+  refused at once with `ErrStoreBusy`, not queued (serializing processes
+  would mean re-reading the file before every call; two trusts on one store
+  is a mistake to report). A crashed owner's flock dies with it. A damaged
+  file (not JSON, an unknown format version, an entry with no id or one id
+  twice) is refused at open and left as it is; a missing one is created
+  empty at once. After `Close` a change is `ErrGone`. Unix only (flock);
+  elsewhere open is an error. The cost is a whole-file write per change:
+  `Sweep` keeps it bounded, and a busier trust wants a database Store.
 - **No hook runs under the Store's lock.** Decide reads the request,
   runs every hook it needs (Policy.NeedsFresh, a signing key, Hosts for an
   enrollment) outside `Store.Update`, then applies the result in an
@@ -1448,8 +1512,9 @@ What an embedder (iodesystems/trust is the first) can rely on and set:
 - **The approver's read.** `Authority.Get(id)` has no requester check, for
   the approval page; the embedder authenticates the person first.
   Requesters use `Status`.
-- **Decisions are checked like contexts**: `Reason` (`CheckReason`) and
-  `By` (one line, at most 200 bytes) refuse control and bidi characters.
+- **Decisions are checked like contexts**: `Reason` (`CheckDecisionReason`:
+  `CheckReason`'s shape, and no key-like text) and `By` (one line, at most
+  200 bytes) refuse control and bidi characters.
 - **Retention.** `Sweep(ctx, keep)` settles deadlines and deletes final
   requests that ended more than keep ago, in ONE `Store.DeleteMany` call.
   Along a resubmit chain (linked by resubmit_of), a request kept on its

@@ -114,7 +114,15 @@ func (a *Authority) Pins() Pins {
 // own scopes decide alone (each host's bootstrap pins are the embedder's
 // to keep in step). A store that cannot answer fails the pick: trust does
 // not guess which pins the hosts hold.
-func (a *Authority) pick(ctx context.Context, o subject) (heldKey, error) {
+//
+// want, set (Decision.Key), is the person's choice among the candidates:
+// trust holding two keys that both cover o (two devices, each its own
+// external key) signs with the one named, and the order above does not
+// matter. It must pass every rule a candidate passes (trust holds it, its
+// scope covers o, a published list pins it in force with a scope covering
+// o, not external for a server-only kind), else ErrNoKey naming which:
+// never a fallback to another key, since the person chose that device.
+func (a *Authority) pick(ctx context.Context, o subject, want string) (heldKey, error) {
 	_, l, listed, err := a.KeyList(ctx)
 	if err != nil {
 		return heldKey{}, fmt.Errorf("trust: choosing a signing key: %w", err)
@@ -124,6 +132,9 @@ func (a *Authority) pick(ctx context.Context, o subject) (heldKey, error) {
 		pins = l.Keys.At(a.now())
 	}
 	serverOnly := serverOnlyKind(o.kind)
+	if want != "" {
+		return a.pickWanted(o, want, serverOnly, listed, l.Version, pins)
+	}
 	var best *heldKey
 	for _, ext := range []bool{false, true} {
 		if ext && serverOnly {
@@ -157,6 +168,30 @@ func (a *Authority) pick(ctx context.Context, o subject) (heldKey, error) {
 			ErrNoKey, o.kind, held, l.Version, o.describe, keyIDs(a.Pins()), keyIDs(pins), o.kind)
 	}
 	return heldKey{}, fmt.Errorf("%w: no %s's scope covers %s", ErrNoKey, held, o.describe)
+}
+
+// pickWanted is pick for a named key: exactly key want, or ErrNoKey.
+func (a *Authority) pickWanted(o subject, want string, serverOnly, listed bool, version uint64, pins Pins) (heldKey, error) {
+	k, ok := a.key(want)
+	switch {
+	case !ok:
+		return heldKey{}, fmt.Errorf("%w: key %s is not one of trust's (trust holds %s)", ErrNoKey, want, keyIDs(a.Pins()))
+	case serverOnly && k.ext:
+		return heldKey{}, fmt.Errorf("%w: key %s is external, and %s is signed at its claim by a server-held key only", ErrNoKey, want, o.kind)
+	}
+	if err := k.Scope.covers(o); err != nil {
+		return heldKey{}, fmt.Errorf("%w: key %s's scope does not cover %s: %v", ErrNoKey, want, o.describe, err)
+	}
+	if listed {
+		p, ok := pins.find(k.id)
+		if !ok {
+			return heldKey{}, fmt.Errorf("%w: key %s is not pinned in force by key list version %d (the list pins %s): every host on the list would refuse its signature", ErrNoKey, want, version, keyIDs(pins))
+		}
+		if err := p.Scope.covers(o); err != nil {
+			return heldKey{}, fmt.Errorf("%w: key list version %d's pin of %s does not cover %s: %v", ErrNoKey, version, want, o.describe, err)
+		}
+	}
+	return k, nil
 }
 
 // serverOnlyKind reports whether objects of kind are signed by
@@ -270,7 +305,7 @@ func (a *Authority) claimKey(ctx context.Context, pre Request, d Decision) (held
 	if err != nil {
 		return heldKey{}, err
 	}
-	return a.pick(ctx, o)
+	return a.pick(ctx, o, "")
 }
 
 // standingCannotSign reports whether a standing approval d of r would

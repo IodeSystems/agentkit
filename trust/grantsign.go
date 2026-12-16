@@ -93,13 +93,15 @@ func (a *Authority) runTTL(pre Request, d Decision) (time.Duration, error) {
 }
 
 // grantAt is run pre's grant for window start from and nonce, lasting
-// ttl, signed by the narrowest key that covers it (keys.go: server-held
-// first). No key covers it: ErrNoKey.
-func (a *Authority) grantAt(ctx context.Context, pre Request, from time.Time, nonce string, ttl time.Duration) (grantDraft, error) {
+// ttl, signed by key (Decision.Key) or, with key "", the narrowest key
+// that covers it (keys.go: server-held first). No such key: ErrNoKey. The
+// key is named in the canon, so it is part of what one Decision's bytes
+// are: the same Decision, the same bytes.
+func (a *Authority) grantAt(ctx context.Context, pre Request, from time.Time, nonce string, ttl time.Duration, key string) (grantDraft, error) {
 	g := RunGrant{V: 2, Kind: "run", ID: pre.ID, ScriptSHA256: pre.Run.ScriptSHA256, Host: pre.Run.Host, RunAs: pre.Run.RunAs,
 		Args: pre.Run.Args, Secrets: pre.Run.Secrets, NotBefore: from.UTC().Format(time.RFC3339),
 		NotAfter: from.Add(ttl).UTC().Format(time.RFC3339), Nonce: nonce}
-	k, err := a.pick(ctx, g.subject())
+	k, err := a.pick(ctx, g.subject(), key)
 	if err != nil {
 		return grantDraft{}, err
 	}
@@ -122,7 +124,7 @@ func (a *Authority) draft(ctx context.Context, pre Request, d Decision, now time
 	if from.IsZero() || now.Before(from) || !now.Before(from.Add(ttl)) {
 		from, fresh = now, true
 	}
-	dr, err := a.grantAt(ctx, pre, from, nonce, ttl)
+	dr, err := a.grantAt(ctx, pre, from, nonce, ttl, d.Key)
 	dr.fresh = fresh
 	return dr, err
 }
@@ -219,8 +221,18 @@ func (a *Authority) Draft(ctx context.Context, id string, d Decision) (Draft, er
 	if d.Verdict != Approve {
 		return Draft{}, fmt.Errorf("%w: only an approval has a draft, not a %q", ErrInvalid, d.Verdict)
 	}
+	if _, err := CheckDecisionReason(d.Reason); err != nil {
+		return Draft{}, err
+	}
+	var err error
+	if d.Key, err = checkLine("signing key", d.Key, MaxKeyID); err != nil {
+		return Draft{}, err
+	}
 	pre, err := a.get(ctx, id)
 	if err != nil {
+		return Draft{}, err
+	}
+	if err := checkDecisionKey(pre, d); err != nil {
 		return Draft{}, err
 	}
 	switch pre.Kind {
@@ -237,6 +249,9 @@ func (a *Authority) Draft(ctx context.Context, id string, d Decision) (Draft, er
 		if len(d.Narrowed) > 0 {
 			return Draft{}, fmt.Errorf("%w: %s is a proposal: it is admitted exactly as proposed or not at all", ErrInvalid, id)
 		}
+		if err := checkProposalKey(pre, d); err != nil {
+			return Draft{}, err
+		}
 		switch pre.State {
 		case StatePending:
 		case StateExpired:
@@ -247,6 +262,40 @@ func (a *Authority) Draft(ctx context.Context, id string, d Decision) (Draft, er
 		return Draft{Kind: KindProposal, Key: keyOf(pre.Proposal.Canon), Domain: DomainProposal, Canon: bytes.Clone(pre.Proposal.Canon)}, nil
 	}
 	return Draft{}, fmt.Errorf("%w: %s is a %s request: only a run or a proposal is signed by an external key", ErrInvalid, id, pre.Kind)
+}
+
+// checkProposalKey refuses a Decision.Key on proposal pre other than the
+// key its admission names: that key was chosen at the ask (fixProposal),
+// the canon names it and the requester already holds the canon's hash
+// (args, summary), so the approval cannot move it to another key.
+func checkProposalKey(pre Request, d Decision) error {
+	if d.Key == "" || pre.Proposal == nil {
+		return nil
+	}
+	if k := keyOf(pre.Proposal.Canon); d.Key != k {
+		return fmt.Errorf("%w: %s is a proposal: its key %s was fixed at the ask, not %s (leave Decision.Key empty or name that key)", ErrInvalid, pre.ID, k, d.Key)
+	}
+	return nil
+}
+
+// checkDecisionKey is the shape of d.Key for request pre: only an
+// approval of a run or a proposal names a key (a permit and a profile
+// grant are signed at their claim, by trust's own choice; a product by
+// its signer; the rest sign nothing).
+func checkDecisionKey(pre Request, d Decision) error {
+	if d.Key == "" {
+		return nil
+	}
+	if d.Verdict != Approve {
+		return fmt.Errorf("%w: only an approval names a signing key, not a %q", ErrInvalid, d.Verdict)
+	}
+	switch pre.Kind {
+	case KindRun:
+		return nil
+	case KindProposal:
+		return checkProposalKey(pre, d)
+	}
+	return fmt.Errorf("%w: %s is a %s request: Decision.Key chooses the key of a run or a proposal only", ErrInvalid, pre.ID, pre.Kind)
 }
 
 // ApproveSigned records an approval of run or proposal request id whose
@@ -271,6 +320,9 @@ func (a *Authority) Draft(ctx context.Context, id string, d Decision) (Draft, er
 func (a *Authority) ApproveSigned(ctx context.Context, id string, d Decision, canon, sig []byte) error {
 	if d.Verdict != Approve {
 		return fmt.Errorf("%w: ApproveSigned records an approval: a %q is Decide's", ErrInvalid, d.Verdict)
+	}
+	if _, err := CheckDecisionReason(d.Reason); err != nil {
+		return err
 	}
 	if len(canon) == 0 {
 		return fmt.Errorf("%w: no bytes", ErrDraftStale)
@@ -305,7 +357,7 @@ func (a *Authority) checkGranted(ctx context.Context, pre Request, d Decision, g
 	if err != nil {
 		return grantDraft{}, err
 	}
-	want, err := a.grantAt(ctx, pre, pre.GrantFrom, pre.GrantNonce, ttl)
+	want, err := a.grantAt(ctx, pre, pre.GrantFrom, pre.GrantNonce, ttl, d.Key)
 	if err != nil {
 		return grantDraft{}, err
 	}

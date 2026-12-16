@@ -300,6 +300,17 @@ type Decision struct {
 	// cannot check it; the embedder vouches for it, like By. Required for
 	// an Approve when Policy.NeedsFresh says so.
 	Fresh bool `json:"fresh,omitempty"`
+	// Key, set, is the KeyID of the key that signs this approval: the
+	// person's choice when more than one of trust's keys covers it (two
+	// devices, each with its own external key). Exactly that key signs,
+	// or the approval is ErrNoKey (not one of trust's, not pinned in
+	// force by the published key list, or its scope does not cover the
+	// ask): never another key. Empty: trust's own pick (keys.go). An
+	// approval of a run or a proposal only (else ErrInvalid); a
+	// proposal's key was fixed at the ask, so Key must name that one.
+	// It is part of the Decision a Draft is for: the canon names the key,
+	// so ApproveSigned must be given the same Key as the Draft was.
+	Key string `json:"key,omitempty"`
 }
 
 // RunSpec is a run request's content (wire §2).
@@ -561,6 +572,7 @@ const (
 	MaxLinkLabel = 80
 	MaxLinkURL   = 2048
 	MaxReason    = 1000 // characters (4 bytes each at most)
+	MaxKeyID     = 64   // Decision.Key's bytes ("ed25519:" and 16 hex digits)
 	MaxCtxField  = 128  // Box, For, Exec
 	MaxRef       = 256
 )
