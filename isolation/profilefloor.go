@@ -117,14 +117,15 @@ func (f *profileFloor) check(pa *profileApplied, where string) error {
 	if f == nil {
 		return nil
 	}
-	if pa == nil {
-		return &ProfileFloorError{Minimum: f.stamp, Where: where}
+	v, stamp := noneView(), ProfileStamp{}
+	if pa != nil {
+		v, stamp = appliedView(pa), pa.st.stamp
 	}
-	c := compareViews(f.view, appliedView(pa))
+	c := compareViews(f.view, v)
 	if !c.Loosens {
 		return nil
 	}
-	e := &ProfileFloorError{Minimum: f.stamp, Profile: pa.st.stamp, Where: where}
+	e := &ProfileFloorError{Minimum: f.stamp, Profile: stamp, Where: where}
 	for _, d := range c.Dimensions {
 		if d.Direction == DirectionLoosen {
 			e.Dimensions = append(e.Dimensions, d)

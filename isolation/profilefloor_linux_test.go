@@ -66,8 +66,9 @@ func TestTheMinimumProfileRefusesALooserBoxAtAcquire(t *testing.T) {
 	// The minimum's own name, loosened by the Spec's reason (a spec-layer
 	// loosening): the box's resolution is what is compared.
 	floorErr(t, try(Spec{Limits: capped, Network: NetFull, Profile: &ProfileSpec{Name: ProfileBalanced, Reason: "the LAN printer"}}), DimNetwork)
-	// No profile at all: none of the minimum's rules.
-	if fe := floorErr(t, try(Spec{Limits: capped})); fe.Profile.Name != "" {
+	// No profile at all: the loosest (CompareProfiles' zero stamp), below
+	// every dimension of balanced.
+	if fe := floorErr(t, try(Spec{Limits: capped}), ProfileDimensions...); fe.Profile != (ProfileStamp{}) {
 		t.Errorf("a profileless Spec: %+v", fe)
 	}
 	// An approved grant cannot pass it either.

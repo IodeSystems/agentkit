@@ -24,6 +24,25 @@ package isolation
 // a dimension that loosens one item and tightens another is a
 // loosening), tighten when only tightenings, else same.
 //
+// The zero ProfileStamp is NO PROFILE, the loosest there is (dun,
+// 2026-12-16: every consumer special-cased it). That is what a Spec with no
+// Profile resolves to: not a host default (there is none; HostPolicy.Floor,
+// MaxLimits and the Filter bind every box, profiled or not, so they are no
+// difference between the two), but the Spec's own fields, judged by no
+// table. So none allows every item of every dimension (open's tables, which
+// deny nothing) AND is not bound by the never-negotiable rules (profile.go:
+// neverItems), which bind every profiled box, open's included: a .git entry
+// or an escaping link through Apply (filesystem), a non-native ABI, which
+// means no filter at all and so also the host, landlock and seatbelt kinds
+// open cannot run on (syscalls), a secret in argv (secrets). Moving to none
+// loosens every dimension From denies something in, plus those three, by
+// name; moving from none loosens nothing, and tightens to To by exactly the
+// same items (symmetric, as above). From open, then, kinds, network,
+// caches, limits, accept and gpus are "same": open already allows all of
+// them, and content says so. A stamp that is only partly set (a name with
+// no revision, a hash alone) is not none: it is refused, as any stamp
+// VerifyStamp refuses.
+//
 // The same comparison of a box's resolution (its layers, its spec-layer
 // loosenings and its filter's mode included) against a profile's tables is
 // the host's floor (profilefloor.go: HostPolicy.MinimumProfile).
@@ -85,7 +104,8 @@ func (c ProfileComparison) LoosenedDimensions() []string {
 }
 
 // CompareProfiles judges b against a, per dimension, by the profiles'
-// content at their revisions (this file's doc). Both stamps are verified
+// content at their revisions (this file's doc). The zero stamp is no
+// profile (the loosest: this file's doc). Any other stamp is verified
 // first (VerifyStamp): an unknown name or revision, or a hash that is not
 // its revision's here, is an error, never a guess.
 func CompareProfiles(a, b ProfileStamp) (ProfileComparison, error) {
@@ -103,15 +123,33 @@ func CompareProfiles(a, b ProfileStamp) (ProfileComparison, error) {
 }
 
 // profileView is what a comparison reads of a profile: its resolution (the
-// items' verdicts, the composed filter, the revision's tables) and
-// whether its filter runs in observe (it denies nothing).
+// items' verdicts, the composed filter, the revision's tables), whether
+// its filter runs in observe (it denies nothing), and whether it is no
+// profile at all (none: open's tables, and no never-negotiable rule).
 type profileView struct {
 	st      *profileState
 	observe bool
+	none    bool
 }
 
-// stampView is s's tables, verified, as a view: no layer, no Spec.
+// noneView is no profile's view (this file's doc).
+func noneView() profileView {
+	st, err := resolveProfile(&ProfileSpec{Name: ProfileOpen}, ProfileOptions{}, nil)
+	if err == nil {
+		err = st.composeSyscalls(nil, "")
+	}
+	if err != nil {
+		panic(err) // this release's open resolves, or nothing does
+	}
+	return profileView{st: st, none: true}
+}
+
+// stampView is s's tables, verified, as a view: no layer, no Spec. The
+// zero stamp is no profile.
 func stampView(s ProfileStamp) (profileView, error) {
+	if s == (ProfileStamp{}) {
+		return noneView(), nil
+	}
 	if err := VerifyStamp(s); err != nil {
 		return profileView{}, err
 	}
@@ -165,6 +203,14 @@ func loosenedPast(a, b profileView) map[string][]string {
 	for n, dir := range syscallChanges(a.st.sysR, b.st.sysR) {
 		if dir == dirLoosen {
 			out[DimSyscalls] = append(out[DimSyscalls], n)
+		}
+	}
+	if b.none && !a.none {
+		// The rules every profiled box has and no profile does.
+		for dim, never := range neverItems {
+			for it := range never {
+				out[dim] = append(out[dim], it)
+			}
 		}
 	}
 	if b.observe && !a.observe && filterDenies(a.st.sysR) {

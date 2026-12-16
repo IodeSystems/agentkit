@@ -73,7 +73,7 @@ func TestARevisionMoveOfOneNameIsJudgedByContent(t *testing.T) {
 // every pair of every revision, and a stamp compared with itself is the
 // same on every dimension.
 func TestACompareIsSymmetricConsistent(t *testing.T) {
-	all := allStamps(t)
+	all := append(allStamps(t), ProfileStamp{}) // no profile among them
 	for _, a := range all {
 		for _, b := range all {
 			ab, ba := mustCompare(t, a, b), mustCompare(t, b, a)
@@ -179,4 +179,52 @@ func mustLookup(t *testing.T, ref string) ProfileStamp {
 		t.Fatal(err)
 	}
 	return st
+}
+
+// The zero stamp is no profile: what a Spec with no Profile resolves to,
+// the loosest there is. Moving to it loosens every dimension a profile
+// denies something in, plus the never-negotiable rules (no profile has
+// them); moving from it loosens nothing. A stamp only partly set is not it.
+func TestTheZeroStampIsNoProfileTheLoosest(t *testing.T) {
+	none := ProfileStamp{}
+	for _, s := range allStamps(t) {
+		from := mustCompare(t, none, s)
+		if from.Loosens || !from.Tightens {
+			t.Errorf("none → %s: loosens %v", s.Ref(), from.LoosenedDimensions())
+		}
+		to := mustCompare(t, s, none)
+		for _, dim := range []string{DimFilesystem, DimSyscalls, DimSecrets} {
+			for never := range neverItems[dim] {
+				if !slices.Contains(to.Dimension(dim).Loosened, never) {
+					t.Errorf("%s → none: %s does not loosen %s: %v", s.Ref(), dim, never, to.Dimension(dim).Loosened)
+				}
+			}
+		}
+	}
+	// From balanced (and up) every dimension loosens.
+	for _, name := range []string{ProfileBalanced, ProfileSecure, ProfileParanoid} {
+		if got := mustCompare(t, mustLookup(t, name), none).LoosenedDimensions(); !slices.Equal(got, ProfileDimensions) {
+			t.Errorf("%s → none loosens %v, want every dimension", name, got)
+		}
+	}
+	// From open only the never-negotiable rules' dimensions: open's tables
+	// deny nothing else.
+	if got := mustCompare(t, mustLookup(t, ProfileOpen), none).LoosenedDimensions(); !slices.Equal(got, []string{DimFilesystem, DimSyscalls, DimSecrets}) {
+		t.Errorf("open → none loosens %v", got)
+	}
+	if c := mustCompare(t, none, none); c.Loosens || c.Tightens {
+		t.Errorf("none → none: %+v", c)
+	}
+	// Partly set: refused, as VerifyStamp refuses it.
+	b := mustLookup(t, ProfileBalanced)
+	for st, want := range map[ProfileStamp]error{
+		{Name: ProfileBalanced}:                       ErrUnknownProfileRevision,
+		{Name: ProfileBalanced, Revision: b.Revision}: ErrProfileHashMismatch,
+		{Hash: b.Hash}:                                ErrUnknownProfileRevision,
+		{Revision: b.Revision, Hash: b.Hash}:          ErrUnknownProfile,
+	} {
+		if _, err := CompareProfiles(st, b); !errors.Is(err, want) {
+			t.Errorf("%+v: %v, want %v", st, err, want)
+		}
+	}
 }
