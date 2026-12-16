@@ -1499,6 +1499,12 @@ type Event struct { // member.enroll|refuse|drain|taint|preempt|terminate, pool.
     approver anything, and asks OpAcquire and each OpSecretUse Sideways with `Owner` the old box's owner (as
     the member's LocalHost asks B's, `ownerIfMoved`). An adopted box's manager refs are unknown: a Sideways
     mover carries none.
+  - **A move is placed as the owner's box.** `checkLocked`/`useLocked`/`gpuTenantLocked` take the new box's
+    tenant (an owner id), not the caller: an Acquire's caller, a move's old-box owner, whoever moves it. Judged
+    by the mover, a Sideways move with ReuseOwner (or `label:`) was refused on the member that ran the owner's
+    box, and a move that got through recorded the mover as a tenant of a box it never owned. The move stays
+    on its member, so the owner's Reuse is met where the owner's box already ran; a member the owner's Reuse
+    refuses is refused to the mover (R5F-M2).
   - **The relay is bound to the forwarded call's kind.** `relayBegin(…, kind)` records `profile`, `syscalls`
     or `move`; `relayAt` answers only an op some in-flight call on the box can produce (`relayKindOps`:
     profile → box.profile + OpRaiseLimits/OpSecretsLoosen/OpSyscallsLoosen; syscalls → OpSyscallsLoosen;

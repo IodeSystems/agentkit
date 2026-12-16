@@ -220,8 +220,11 @@ func taintIDs(ts []isolation.Taint) string {
 	return strings.Join(ids, ", ")
 }
 
-// checkLocked is whether mb may take spec for who (m.mu held).
-func (m *Manager) checkLocked(mb *member, spec isolation.Spec, who isolation.Identity) (candidate, *refusal) {
+// checkLocked is whether mb may take spec for a box of tenant's (m.mu
+// held): the owner the new box will be, which Reuse and the GPU tenancy
+// are judged by. An Acquire's is its caller; a move's is the old box's
+// owner, whoever moves it (MoveWorkspace), as the box it starts is.
+func (m *Manager) checkLocked(mb *member, spec isolation.Spec, tenant string) (candidate, *refusal) {
 	no := func(hard bool, f string, a ...any) (candidate, *refusal) {
 		return candidate{}, &refusal{member: mb.id, reason: fmt.Sprintf(f, a...), hard: hard}
 	}
@@ -293,7 +296,7 @@ func (m *Manager) checkLocked(mb *member, spec isolation.Spec, who isolation.Ide
 		}
 	case r == isolation.ReuseOwner:
 		for _, t := range tenants {
-			if t.Owner != who.ID {
+			if t.Owner != tenant {
 				return no(false, "reuse owner: member %s ran another owner's box", mb.id)
 			}
 		}
@@ -304,7 +307,7 @@ func (m *Manager) checkLocked(mb *member, spec isolation.Spec, who isolation.Ide
 			return no(true, "reuse %s: the Spec has no %s label to match", r, key)
 		}
 		for _, t := range tenants {
-			if t.Owner != who.ID {
+			if t.Owner != tenant {
 				return no(false, "reuse %s: member %s ran another owner's box", r, mb.id)
 			}
 			if tv, ok := t.Labels[key]; !ok || tv != v {
@@ -312,7 +315,7 @@ func (m *Manager) checkLocked(mb *member, spec isolation.Spec, who isolation.Ide
 			}
 		}
 	}
-	if why := m.gpuTenantLocked(mb, rec, who); why != "" {
+	if why := m.gpuTenantLocked(mb, rec, tenant); why != "" {
 		return no(false, "%s", why)
 	}
 	gpus, why := gpuHoldsOn(mb, spec)
@@ -408,7 +411,7 @@ func (m *Manager) pick(ctx context.Context, spec isolation.Spec, who isolation.I
 	var cands []candidate
 	var refusals []*refusal
 	for _, mb := range ms {
-		c, r := m.checkLocked(mb, spec, who)
+		c, r := m.checkLocked(mb, spec, who.ID)
 		if r != nil {
 			refusals = append(refusals, r)
 			continue
@@ -457,11 +460,11 @@ func (m *Manager) pick(ctx context.Context, spec isolation.Spec, who isolation.I
 			return nil, nil, errRetry
 		}
 		// Checked again under the lock: the snapshot may be stale.
-		c, r := m.checkLocked(mb, spec, who)
+		c, r := m.checkLocked(mb, spec, who.ID)
 		if r != nil {
 			return nil, nil, errRetry
 		}
-		if err := m.useLocked(ctx, mb, spec, who); err != nil {
+		if err := m.useLocked(ctx, mb, spec, who.ID); err != nil {
 			return nil, nil, err
 		}
 		c.reserveGPUsLocked()
@@ -537,22 +540,23 @@ func boolInt(b bool) int {
 // errRetry is a reservation that lost a race: pick again.
 var errRetry = errors.New("fleet: placement raced, again")
 
-// useLocked records mb's next box for who: a use, a tenant, saved first.
+// useLocked records mb's next box, of tenant's (checkLocked): a use, a
+// tenant, saved first.
 //
 // It is one compare-and-swap, not updateLocked's retry: the placement was
 // decided on this record, so a conflict (another Manager saved it since)
 // reloads it and sends the placement back to be decided again on what is
 // stored now (errRetry).
-func (m *Manager) useLocked(ctx context.Context, mb *member, spec isolation.Spec, who isolation.Identity) error {
+func (m *Manager) useLocked(ctx context.Context, mb *member, spec isolation.Spec, tenant string) error {
 	next := MachineRecord{Instance: mb.id, Pool: mb.pool, History: isolation.MachineHistory{ID: mb.id, Since: clock()}}
 	if rec := m.records[mb.id]; rec != nil {
 		next = cloneRecord(*rec)
 	}
 	next.History.Uses++
-	next.Tenants = addTenant(next.Tenants, Tenant{Owner: who.ID, Labels: spec.Labels})
+	next.Tenants = addTenant(next.Tenants, Tenant{Owner: tenant, Labels: spec.Labels})
 	next.History.Owners = owners(next.Tenants)
 	if len(spec.GPUs) > 0 {
-		next.GPUTenants = addTenant(next.GPUTenants, Tenant{Owner: who.ID})
+		next.GPUTenants = addTenant(next.GPUTenants, Tenant{Owner: tenant})
 	}
 	if err := m.saveLocked(ctx, next); err != nil {
 		if errors.Is(err, ErrConflict) {
