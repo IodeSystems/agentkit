@@ -70,8 +70,12 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  ceremony's .minisig, verified by stdlib Ed25519 over the ask's prehash;
                  SignProduct answers ErrSignExternal; wire `sign.signed`, owner only).
                  Key rotation (keylist.go, rotation.go): a signed versioned KeyList (DomainKeys, scope kind
-                 `keys` that * never covers) a verifier's KeyRing accepts by Pins.Accept, delivered with run
-                 claims, behind a two-phase guard (ErrRotation) fed by the hosts' PinReports.
+                 `keys` that * never covers) a verifier's KeyRing accepts by Pins.Accept, published one version
+                 at a time, the newest Hooks.KeyListHistory kept, served as a CHAIN (trust.keylist {after},
+                 RunClaim.KeyLists; KeyRing.AcceptChain/RefreshRing walk it, ErrKeyListGap = re-pin by hand),
+                 behind a two-phase guard (ErrRotation) fed by the hosts' PinReports (signer rule met by a host
+                 that can follow the chain after the publish's prune; the replacement rule never relaxes).
+                 trustisolation refreshes Options.Keys itself (keys.go: at New, on a *NotPinnedError, rate-limited).
                  SCOPED keys (scope.go, docs/trust.md "Keys and their scopes"):
                  Keys.Signing() is []SigningKey{Signer, Scope}; trust signs with the
                  narrowest server-held key covering the ask, else an ExternalSigner via

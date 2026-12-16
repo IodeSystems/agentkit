@@ -109,6 +109,9 @@ func NewAuthority(h Hooks) (*Authority, error) {
 			return nil, fmt.Errorf("%w: NewAuthority: Hooks.%s is %v: 0 is the default, a negative is no lifetime", ErrInvalid, name, d)
 		}
 	}
+	if h.KeyListHistory < 0 {
+		return nil, fmt.Errorf("%w: NewAuthority: Hooks.KeyListHistory is %d: 0 is the default (%d), else at least 1", ErrInvalid, h.KeyListHistory, DefaultKeyListHistory)
+	}
 	a := &Authority{h: h, now: h.Clock, changed: map[string]*watchEntry{}, keys: keys, rot: h.Rotation}
 	if a.now == nil {
 		a.now = time.Now
@@ -1412,11 +1415,15 @@ type RunClaim struct {
 	// (trust exec: its secrets_dir). Secrets holds the rest; together they
 	// are the grant's names exactly, which exec checks.
 	OutOfBand []string `json:"out_of_band,omitempty"`
-	// KeyList is the newest published key list (keylist.go), handed out
-	// with every claim so a host picks it up at its next one: trust exec
-	// accepts it, if newer, BEFORE it verifies this claim's grant, so a
-	// grant signed by a key the list adds runs in the same claim.
-	KeyList *SignedKeyList `json:"key_list,omitempty"`
+	// KeyLists is the chain of published key lists after the version the
+	// host last reported (keylist.go "following the chain"), oldest first,
+	// at most MaxKeyListChain (More: the rest at the next claim), handed out
+	// with every claim so a host picks them up at its next one: trust exec
+	// accepts them in order, each checked by the pins the one before gave,
+	// BEFORE it verifies this claim's grant, so a grant signed by a key the
+	// chain adds runs in the same claim. nil: none newer, or the host never
+	// reported its pins.
+	KeyLists *KeyChain `json:"key_lists,omitempty"`
 }
 
 // ClaimRun is the target's claim of run id: h must answer to the run's
@@ -1460,7 +1467,7 @@ func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string) (RunC
 	}
 	c.OutOfBand = oob
 	c.SecretsOutOfBand = len(oob) > 0 && len(c.Secrets) == 0
-	c.KeyList = a.claimList(ctx, who)
+	c.KeyLists = a.claimList(ctx, who)
 	return c, nil
 }
 

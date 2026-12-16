@@ -29,6 +29,12 @@
 - Behavior change on the shared path: the default estimator counts a large image more than the old flat 1,600 (1568² 3,136; URL 14,364) and a small one less (200² 64): folds/LOD sooner on large-image contexts, later on thumbnails. docs/features.md §8.
 - Shim: `EstimateTokens` prices image/document blocks (branch estimate-media-tokens, 2000ec7, untagged; agentkit stays on v0.7.0).
 - The icebox entry "Images in tool results" was already done in v0.42.0 (`llm.ToolResult`, per-endpoint tool media) and is removed; the aw4 and shim entries are narrowed.
+### ✅ Key rotation: the chain, and trustisolation's own refresh (2026-12-15)
+- Closes two known gaps of docs/trust.md: "trustisolation does not refresh its ring by itself" and "only the newest list is served".
+- trust: lists published one version at a time; `Hooks.KeyListHistory` (default 256) kept by `RotationStore` (`KeyLists(after, limit)`, `PutKeyList(..., keep)`); `Authority.KeyLists` / `Client.KeyLists` (`KeySource`) serve `KeyChain{lists, more}` (bound `MaxKeyListChain` 64); `KeyRing.AcceptChain` + `RefreshRing` walk it (a contiguous refusal stops; a gap may be bridged, else `ErrKeyListGap`: re-pin by hand); `RunClaim.KeyLists` (`key_lists`) replaces `key_list`, the chain after the host's last reported version. `*NotPinnedError{Kind, Key}`.
+- Guard: the signer rule is met by a recent host that can follow the chain after this publish's prune (`Authority.followers`); the replacement rule never relaxes (a list is not trust's signing keys). hz lockout test unchanged and passing.
+- trustisolation (keys.go): `Options.KeySource` (default: the Trust if it is one), refresh at New, on a `*NotPinnedError` (one per key id per `KeyRefreshEvery`, one per `KeyRefreshEvery/6` overall, singleflighted), never on `ErrOutOfScope`; `OnKeyRefresh`.
+- Wire change for iodesystems/trust: `trust.keylist {pins?, after}` → `{lists, more}` (was `{list}`); `run.claim`'s `key_list` → `key_lists: {lists, more}`; publish refuses a version other than current+1.
 
 ### ✅ Key rotation by a signed key list, in two phases (2026-12-15)
 - Carl scheduled it for 2026-12-15, after v0.50 (not on the release branch). docs/trust.md "Rotating keys".

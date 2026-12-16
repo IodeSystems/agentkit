@@ -369,11 +369,7 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 			return nil, err
 		}
 		s.reportPins(ctx, a, p.Host, q.Pins)
-		sl, _, ok, err := a.KeyList(ctx)
-		if err != nil || !ok {
-			return keyListResult{}, err
-		}
-		return keyListResult{List: &sl}, nil
+		return a.KeyLists(ctx, q.After)
 	case mKeyListDraft, mKeyListPublish, mKeyListStatus:
 		if !who.owner() {
 			return nil, fmt.Errorf("%w: %s is for the owner", ErrForbidden, method)

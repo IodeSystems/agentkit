@@ -84,7 +84,7 @@ func TestAGrantByAKeyTheClaimsListAddsRunsInThatSameClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Without the list in the claim, the new key is not pinned here.
-	tg.claim = func(c trust.RunClaim) trust.RunClaim { c.KeyList = nil; return c }
+	tg.claim = func(c trust.RunClaim) trust.RunClaim { c.KeyLists = nil; return c }
 	if o := tg.runOnce(t); o.State != "error" || !strings.Contains(o.Error, "not pinned") {
 		t.Fatalf("no list: %+v", o)
 	}
@@ -105,7 +105,7 @@ func TestAGrantByAKeyTheClaimsListAddsRunsInThatSameClaim(t *testing.T) {
 		t.Fatalf("%+v", st.Hosts)
 	}
 	// The next exec starts from the stored list, with no list in its claim.
-	tg.claim = func(c trust.RunClaim) trust.RunClaim { c.KeyList = nil; return c }
+	tg.claim = func(c trust.RunClaim) trust.RunClaim { c.KeyLists = nil; return c }
 	if o := tg.runOnce(t); o.State != "ok" {
 		t.Fatalf("from the stored list: %+v", o)
 	}
@@ -331,5 +331,43 @@ func TestKeysShowPrintsTheEffectivePinsAndTheAcceptedVersion(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "key list version 1 (accepted") || !strings.Contains(out, trust.KeyID(edPub(nw))) ||
 		!strings.Contains(out, "until "+exp.Format(time.RFC3339)) {
 		t.Fatalf("%d %s", code, out)
+	}
+}
+
+// A claim carries the chain after the version the host reports: a host on
+// its bootstrap pins (k1), three lists behind, whose pins hold neither the
+// newest list's signer (k3) nor the run key it adds, takes all three in
+// order and runs a grant by that run key in the same claim.
+func TestAClaimCarriesTheChainAndAHostThreeVersionsBehindRunsAGrantByTheNewestKey(t *testing.T) {
+	stderr := captureExecStderr(t)
+	tg := newTarget(t)
+	k1, k2, k3, nw := newEd(t), newEd(t), newEd(t), newEd(t)
+	keysOnly := trust.KindScope(trust.ScopeKeys)
+	if err := tg.restart(trust.NewMemRotation(), "", trust.SigningKey{Signer: nw, Scope: trust.KindScope(trust.ScopeRun)},
+		trust.SigningKey{Signer: k1, Scope: keysOnly}, trust.SigningKey{Signer: k2, Scope: keysOnly}, trust.SigningKey{Signer: k3, Scope: keysOnly}); err != nil {
+		t.Fatal(err)
+	}
+	tg.pinOnly(trust.Pins{{Pub: edPub(k1), Scope: runAndKeys}})
+	for i, step := range []struct {
+		by   ed25519.PrivateKey
+		keys trust.Pins
+	}{
+		{k1, trust.Pins{{Pub: edPub(k2), Scope: keysOnly}}},
+		{k2, trust.Pins{{Pub: edPub(k3), Scope: keysOnly}}},
+		{k3, trust.Pins{{Pub: edPub(k3), Scope: keysOnly}, {Pub: edPub(nw), Scope: trust.KindScope(trust.ScopeRun)}}},
+	} {
+		if err := tg.publishBy(t, step.by, step.keys); err != nil {
+			t.Fatalf("v%d: %v", i+1, err)
+		}
+	}
+	if o := tg.runOnce(t); o.State != "ok" {
+		t.Fatalf("%+v (%s)", o, stderr)
+	}
+	if !strings.Contains(stderr.String(), "accepted trust's key list version 3 (from version 0, 3 list(s))") {
+		t.Fatalf("%q", stderr)
+	}
+	ring, err := loadRing(tg.cfg, *tg.cfg.Keys)
+	if err != nil || ring.Version() != 3 {
+		t.Fatalf("stored: %v", err)
 	}
 }

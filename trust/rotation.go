@@ -65,18 +65,30 @@ type HostPins struct {
 	Report   *PinReport `json:"report,omitempty"`
 }
 
-// RotationStore keeps the newest key list, the hosts' reported pins, and
-// the signing keys the Authority last started with. Hooks.Rotation;
-// NewMemRotation when nil (lost at a restart, which forgets the guard's
-// memory too: an embedder that rotates keeps it where it keeps requests).
+// DefaultKeyListHistory is Hooks.KeyListHistory's default: trust keeps
+// the newest 256 lists, so a host up to 255 versions behind can follow the
+// chain forward (keylist.go "following the chain").
+const DefaultKeyListHistory = 256
+
+// RotationStore keeps the published key lists (the newest and the history
+// before it), the hosts' reported pins, and the signing keys the
+// Authority last started with. Hooks.Rotation; NewMemRotation when nil
+// (lost at a restart, which forgets the guard's memory too: an embedder
+// that rotates keeps it where it keeps requests).
 type RotationStore interface {
 	// KeyList is the newest list, or ErrNotFound.
 	KeyList(ctx context.Context) (SignedKeyList, error)
+	// KeyLists is the stored lists of a version above after, oldest first,
+	// at most limit of them (none: an empty slice, no error).
+	KeyLists(ctx context.Context, after uint64, limit int) ([]SignedKeyList, error)
 	// PutKeyList stores s, of version, as the newest, iff version is above
 	// the stored list's, as one compare-and-swap under the store's lock:
 	// else ErrRollback, storing nothing. Two publishes racing cannot both
-	// win.
-	PutKeyList(ctx context.Context, s SignedKeyList, version uint64) error
+	// win. It then drops every stored list but the newest keep (keep >= 1:
+	// Hooks.KeyListHistory). The guard counts on exactly that: a host whose
+	// next list the drop would remove is judged as one that cannot follow
+	// the chain.
+	PutKeyList(ctx context.Context, s SignedKeyList, version uint64, keep int) error
 	// UpdateHost changes host's record under the store's lock (a new one
 	// starts as HostPins{Host: host}).
 	UpdateHost(ctx context.Context, host string, f func(*HostPins)) error
@@ -93,30 +105,53 @@ func NewMemRotation() RotationStore { return &memRotation{hosts: map[string]Host
 
 type memRotation struct {
 	mu      sync.Mutex
-	list    *SignedKeyList
+	lists   []storedList // oldest first
 	version uint64
 	hosts   map[string]HostPins
 	signing Pins
 	hasSign bool
 }
 
+type storedList struct {
+	version uint64
+	s       SignedKeyList
+}
+
 func (m *memRotation) KeyList(context.Context) (SignedKeyList, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.list == nil {
+	if len(m.lists) == 0 {
 		return SignedKeyList{}, fmt.Errorf("%w: %v", ErrNotFound, errNoList)
 	}
-	return *m.list, nil
+	return m.lists[len(m.lists)-1].s, nil
 }
 
-func (m *memRotation) PutKeyList(_ context.Context, s SignedKeyList, version uint64) error {
+func (m *memRotation) KeyLists(_ context.Context, after uint64, limit int) ([]SignedKeyList, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []SignedKeyList{}
+	for _, l := range m.lists {
+		if l.version > after && len(out) < limit {
+			out = append(out, l.s)
+		}
+	}
+	return out, nil
+}
+
+func (m *memRotation) PutKeyList(_ context.Context, s SignedKeyList, version uint64, keep int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if version <= m.version {
 		return fmt.Errorf("%w: version %d; version %d is published", ErrRollback, version, m.version)
 	}
 	c := SignedKeyList{List: slices.Clone(s.List), Signature: slices.Clone(s.Signature)}
-	m.list, m.version = &c, version
+	m.lists, m.version = append(m.lists, storedList{version, c}), version
+	if keep < 1 {
+		keep = 1
+	}
+	if n := len(m.lists) - keep; n > 0 {
+		m.lists = slices.Delete(m.lists, 0, n)
+	}
 	return nil
 }
 
@@ -161,6 +196,13 @@ func (m *memRotation) PutSigning(_ context.Context, p Pins) error {
 
 func (a *Authority) rotation() RotationStore { return a.rot }
 
+func (a *Authority) keyListHistory() int {
+	if a.h.KeyListHistory > 0 {
+		return a.h.KeyListHistory
+	}
+	return DefaultKeyListHistory
+}
+
 func (a *Authority) rotationWindow() time.Duration {
 	if a.h.RotationWindow > 0 {
 		return a.h.RotationWindow
@@ -182,6 +224,24 @@ func (a *Authority) KeyList(ctx context.Context) (SignedKeyList, KeyList, bool, 
 		return SignedKeyList{}, KeyList{}, false, fmt.Errorf("the stored key list: %w", err)
 	}
 	return s, l, true, nil
+}
+
+// KeyLists is the published lists of a version above after, oldest first,
+// at most MaxKeyListChain (More: there are more; ask after the last). The
+// history held is Hooks.KeyListHistory lists: a verifier behind it gets a
+// chain that starts above its version + 1, and follows it only if a list
+// of it is signed by a key it still pins (else ErrKeyListGap, on its
+// side). Any enrolled host's (trust.keylist); it is a KeySource.
+func (a *Authority) KeyLists(ctx context.Context, after uint64) (KeyChain, error) {
+	ls, err := a.rot.KeyLists(ctx, after, MaxKeyListChain+1)
+	if err != nil {
+		return KeyChain{}, err
+	}
+	ch := KeyChain{Lists: ls}
+	if len(ls) > MaxKeyListChain {
+		ch.Lists, ch.More = ls[:MaxKeyListChain], true
+	}
+	return ch, nil
 }
 
 // listPins is the pins a new list's signature is checked by, and the
@@ -282,11 +342,20 @@ func (a *Authority) PublishKeyList(ctx context.Context, canon, sig []byte, ov Ov
 	if err != nil {
 		return KeyList{}, err
 	}
+	// One version at a time: the chain a lagging host walks has no holes
+	// but the ones pruning makes, and a host can tell those apart.
+	if l.Version != after+1 {
+		return KeyList{}, fmt.Errorf("%w: key list version %d: the next version is %d", ErrInvalid, l.Version, after+1)
+	}
 	var cur Pins
 	if after > 0 {
 		cur = pins
 	}
-	lag, err := a.lagging(ctx, a.listNeeds(cur, l))
+	follow, err := a.followers(ctx, l, now)
+	if err != nil {
+		return KeyList{}, err
+	}
+	lag, err := a.lagging(ctx, a.listNeeds(cur, l), follow)
 	if err != nil {
 		return KeyList{}, err
 	}
@@ -296,7 +365,7 @@ func (a *Authority) PublishKeyList(ctx context.Context, canon, sig []byte, ov Ov
 		}
 		a.auditRotation(ctx, "rotation.override", fmt.Sprintf("key list version %d published though: %s; reason: %s", l.Version, strings.Join(lag, "; "), ov.Reason), ov.By)
 	}
-	if err := a.rot.PutKeyList(ctx, SignedKeyList{List: canon, Signature: sig}, l.Version); err != nil {
+	if err := a.rot.PutKeyList(ctx, SignedKeyList{List: canon, Signature: sig}, l.Version, a.keyListHistory()); err != nil {
 		return KeyList{}, err
 	}
 	a.auditRotation(ctx, "keylist.published", fmt.Sprintf("version %d signed by %s: %s", l.Version, l.Key, keyIDs(l.Keys)), ov.By)
@@ -339,17 +408,31 @@ func (a *Authority) noteClaim(ctx context.Context, host string) {
 	}
 }
 
-// claimList is the list a claim hands out (nil: none, or the store could
-// not answer: the claim goes on, the failure is audited).
-func (a *Authority) claimList(ctx context.Context, who Requester) *SignedKeyList {
-	s, err := a.rot.KeyList(ctx)
+// claimList is the chain a claim hands out: the lists after the version
+// the host last reported (ReportPins: the link records the claim's report
+// before the claim), at most MaxKeyListChain (More: the rest come with the
+// next claim, or trust.keylist). nil: the host never reported (it keeps no
+// ring, so it takes no list), nothing is newer, or the store could not
+// answer (the claim goes on, the failure is audited).
+func (a *Authority) claimList(ctx context.Context, who Requester) *KeyChain {
+	hs, err := a.rot.Hosts(ctx)
 	if err != nil {
-		if !errors.Is(err, ErrNotFound) {
-			a.recordInternal(ctx, who, "reading the key list for a claim", err)
-		}
+		a.recordInternal(ctx, who, "reading the host's pin report for a claim", err)
 		return nil
 	}
-	return &s
+	i := slices.IndexFunc(hs, func(h HostPins) bool { return h.Host == who.Name })
+	if i < 0 || hs[i].Report == nil {
+		return nil
+	}
+	ch, err := a.KeyLists(ctx, hs[i].Report.Version)
+	if err != nil {
+		a.recordInternal(ctx, who, "reading the key lists for a claim", err)
+		return nil
+	}
+	if len(ch.Lists) == 0 {
+		return nil
+	}
+	return &ch
 }
 
 // KeyStatus is the rotation's state as the owner reads it (`trust keys
@@ -405,10 +488,72 @@ func (a *Authority) recent(h HostPins) bool {
 // need is one thing a recent host must hold: a pin of key for kind, when
 // it pins some key for kind at all (a host that verifies no runs needs no
 // run key). Unknown pins (no report) fail a need unless it is soft (the
-// signer check: a host with no report takes no list anyway).
+// signer check: a host with no report takes no list anyway). A soft need
+// is also met by a host that can follow the chain to the new list
+// (followers): it never needs the signer pinned, only each step's.
 type need struct {
 	kind, key, why string
 	soft           bool
+}
+
+// followers is, for the list l about to be published, whether a host with
+// a given report can walk the chain from its version to l, now: every
+// list after its version is still held AFTER l's publish prunes the
+// history (the newest Hooks.KeyListHistory, l included), its report pins
+// the first step's signer for keys, and each later step (l included) is
+// accepted by the keys of the one before it at now (a key that expired
+// since it signed breaks the step). A host on the current version has no
+// chain to walk: l is its one step, the signer rule as before.
+//
+// This is what lets the signer rule relax without a lockout: a host that
+// passes it gets, at its next claim or refresh, a chain that it accepts
+// step by step. A host whose next list the history no longer holds (idle
+// past the retention, or about to be by this publish) is judged by the
+// old rule: it must pin l's signer itself.
+func (a *Authority) followers(ctx context.Context, l KeyList, now time.Time) (func(PinReport) bool, error) {
+	// The history after this publish's prune: the newest keep lists, l
+	// included, so the stored ones of version l.Version-keep+1 and up.
+	keep := a.keyListHistory()
+	var after uint64
+	if l.Version > uint64(keep) {
+		after = l.Version - uint64(keep)
+	}
+	held, err := a.rot.KeyLists(ctx, after, keep-1)
+	if err != nil {
+		return nil, err
+	}
+	type step struct {
+		version uint64
+		signer  string
+		keys    Pins
+		s       SignedKeyList
+		ok      bool // a host that takes this step can walk on to l
+	}
+	steps := make([]step, 0, len(held)+1)
+	for _, s := range held {
+		pl, err := ParseKeyList(s.List)
+		if err != nil {
+			return nil, fmt.Errorf("a stored key list: %w", err)
+		}
+		steps = append(steps, step{version: pl.Version, signer: pl.Key, keys: pl.Keys, s: s})
+	}
+	steps = append(steps, step{version: l.Version, signer: l.Key, ok: true})
+	for i := len(steps) - 2; i >= 0; i-- {
+		next := steps[i+1]
+		switch {
+		case next.version != steps[i].version+1 || !next.ok:
+		case i+1 == len(steps)-1:
+			// l: PublishKeyList checked it by the current list, this one.
+			steps[i].ok = true
+		default:
+			_, _, err := steps[i].keys.Accept(next.s.List, next.s.Signature, steps[i].version, now)
+			steps[i].ok = err == nil
+		}
+	}
+	return func(r PinReport) bool {
+		i := slices.IndexFunc(steps, func(s step) bool { return s.version == r.Version+1 })
+		return i >= 0 && steps[i].ok && r.pins(steps[i].signer, ScopeKeys)
+	}, nil
 }
 
 // listNeeds is what publishing l over the current list cur needs.
@@ -464,7 +609,7 @@ func signingNeeds(last, now Pins) []need {
 }
 
 // lagging is each recent host that fails a need, with why.
-func (a *Authority) lagging(ctx context.Context, needs []need) ([]string, error) {
+func (a *Authority) lagging(ctx context.Context, needs []need, follow func(PinReport) bool) ([]string, error) {
 	if len(needs) == 0 {
 		return nil, nil
 	}
@@ -485,7 +630,7 @@ func (a *Authority) lagging(ctx context.Context, needs []need) ([]string, error)
 		}
 		var miss []string
 		for _, n := range needs {
-			if h.Report.any(n.kind) && !h.Report.pins(n.key, n.kind) {
+			if h.Report.any(n.kind) && !h.Report.pins(n.key, n.kind) && !(n.soft && follow != nil && follow(*h.Report)) {
 				miss = append(miss, fmt.Sprintf("%s for %s (%s)", n.key, n.kind, n.why))
 			}
 		}
@@ -511,7 +656,7 @@ func (a *Authority) checkSigningChange(ctx context.Context) error {
 	}
 	now := a.Pins()
 	if ok {
-		lag, err := a.lagging(ctx, signingNeeds(last, now))
+		lag, err := a.lagging(ctx, signingNeeds(last, now), nil)
 		if err != nil {
 			return fmt.Errorf("trust: NewAuthority: the rotation store: %w", err)
 		}

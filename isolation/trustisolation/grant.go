@@ -139,7 +139,7 @@ func (in *Integration) grant(ctx context.Context, a isolation.Access, asked []tr
 		}
 		return deny(fmt.Errorf("trustisolation: %s on box %s: %w", a.Op, a.Box, err))
 	}
-	body, exp, err := trust.ParseProfileGrant(in.pins(), g.Signed)
+	body, exp, err := in.parseGrant(ctx, g.Signed)
 	if err != nil {
 		return deny(fmt.Errorf("trustisolation: grant %s: %w", g.Request, err))
 	}
@@ -272,13 +272,16 @@ func grantLayers(body trust.ProfileGrantBody, exp time.Time, signed string) ([]i
 }
 
 // VerifyGrant is HostPolicy.VerifyGrant: a grant layer is honoured only
-// when its Proof is signed by a pinned key (Options.Pins), within that
-// pin's scope, over the same id, scope
+// when its Proof is signed by a pinned key (Options.Pins, or Keys: a key
+// the ring does not pin refreshes it once, within keys.go's limits), within
+// that pin's scope, over the same id, scope
 // and expiry, and over changes that make exactly this layer. (isolation
 // checks the rest itself: the expiry against its clock, the scope against
 // the box, Diff against the layer.)
 func (in *Integration) VerifyGrant(g isolation.ProfileGrant, l isolation.ProfileLayer) error {
-	body, exp, err := trust.ParseProfileGrant(in.pins(), g.Proof)
+	ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
+	defer cancel()
+	body, exp, err := in.parseGrant(ctx, g.Proof)
 	if err != nil {
 		return err
 	}
