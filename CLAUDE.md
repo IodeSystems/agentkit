@@ -84,7 +84,10 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  Every VERIFIER checks the body's key id against its OWN Pins and that
                  pin's Scope (ErrNotPinned/ErrOutOfScope), never the signer's word. Bodies
                  are v2 (they name their key). exec-link.json `keys` (legacy `trust_pub` = one
-                 run-only pin, with a notice).
+                 run-only pin, with a notice). exec-link.json is `trust.ExecConfig`
+                 (execconfig.go: ParseExecConfig strict, Defaults(hostname) reads nothing,
+                 Validate; `ExecInit` is `exec --init --json`); ownership and root paths stay
+                 in cmd/trust.
                  Revoke (owner, approved+unclaimed run/secret/permit/grant -> revoked, wire
                  `run.revoke`) and Withdraw (requester's own pending or unclaimed -> withdrawn,
                  `request.withdraw`; merged refused): revoke.go. Enforced at the claim: exec
@@ -108,7 +111,9 @@ isolation/trustisolation/  the glue of isolation and trust (imports both; neithe
 cmd/trust/       the trust program: `trust exec` (iodesystems/trust's exec.go ported
                  line by line, over the link; root reads /etc/trust/exec-link.json only, beside
                  trust's exec.json; its `allow` block is trust's host caps, checked after the pin's
-                 scope), the requester CLI (cli.go's flags and
+                 scope; `--drain DIR`/`--watch DIR`, queue.go: root claims each queued id
+                 for a requester with no sudo, as root DIR = exec-link.json `queue` only),
+                 the requester CLI (cli.go's flags and
                  exit codes 0-6, stdlib flag), the agent's commands.
 cmd/box-agent/   isolation's agent binary: `box-agent box`, the first process in a
                  box, serving its Scope on stdio.
@@ -489,6 +494,10 @@ plan/     living plan. plan.md = current state + active work + decisions;
   edit or roll that back. The claim's secret names must equal the grant's
   (exact set), values come with `RunClaim.Secrets` (fetched at claim time, never
   in the Store/Audit). Ownership checks use `expectedOwner` (tests inject it).
+  The queue (`exec --drain`/`--watch`, queue.go) is untrusted input and only
+  hands execGrant an id: entry NAME matched by GrantIDRE, Lstat regular, opened
+  O_NOFOLLOW|O_NONBLOCK and fstat-matched, capped (128 B), removed BEFORE the
+  run; the used record and the grant check stay the gate.
 - **trust: every state change is one `Store.Update` (CAS)**, and the limits and
   merge are one `Store.CreateIf`: claim-once, decide-once, finish-once hold under
   any embedder concurrency. Expiry is settled inside those Updates. Requests key

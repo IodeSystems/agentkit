@@ -1234,6 +1234,107 @@ SecretStore for the claiming host at claim time, never stored). The old
 `secrets_dir` (a root 0600 file per name) is read only when configured and
 the claim carries none: the cut-over path, to be deleted after.
 
+### exec-link.json as a type: `trust.ExecConfig`
+
+The file's type is in package trust (trust/execconfig.go), so a host that
+writes it (dun's setup) uses exec's own type and its checks, not a mirror
+of the JSON:
+
+- `trust.ParseExecConfig(b)`: strict (`DisallowUnknownFields`), one JSON
+  value, no defaults, no checks; the JSON is the one exec always read.
+- `(*ExecConfig).Defaults(hostname)`: the legacy pin path (with no `keys`),
+  `used`, `host_key`, `key_list` beside it, `timeout` 15m, `max_output`
+  clamped to 64 KiB, and `names` from the hostname given (full and short).
+  It reads nothing of the machine: a setup checking a file for another host
+  passes that host's name.
+- `(ExecConfig).Validate()`, after Defaults: `url`; `trust_link` a 32-byte
+  hex key; the pin shape (not both `keys` and `trust_pub`, not an empty
+  `keys`); `timeout` a positive duration; `names` non-empty; `queue`
+  absolute; `allow` (`ExecAllow.Validate`). exec runs it at load, so a bad
+  `trust_link` or `timeout` now fails the config instead of the first grant.
+- What stays in cmd/trust is what makes the file root's word: the file and
+  every directory above it owned and not writable by others, the root-only
+  config path, reading the legacy trust.pub (`execPins`).
+
+### `trust exec --init --json`
+
+`--init` makes the host key (O_EXCL, root's directory) or reads it, and
+prints its identity. With `--json` it prints one `trust.ExecInit` object on
+one line:
+
+```json
+{"host_key":"/etc/trust/host.key","host":"web1.example.com","names":["web1.example.com","web1"],"link_key":"<hex X25519>","fingerprint":"<securelink.Fingerprint>"}
+```
+
+`host_key` is the key FILE's path; `link_key` is the public key trust pins
+the host by; `host` is `names[0]`, the name to enroll it as. Without
+`--json` the text is what it always was (`host key …`, `host H, link key
+K`, `fingerprint F`, the enroll hint).
+
+### The queue: `trust exec --drain DIR`, `--watch DIR`
+
+A requester with no sudo (dun's gateway runs as its own user under
+NoNewPrivileges) hands root an approved run by creating a file in a queue
+directory. `--drain DIR` takes every entry and exits (for a systemd path
+unit with `DirectoryNotEmpty=DIR`, or launchd's `QueueDirectories`);
+`--watch DIR` drains, then again each time DIR changes (inotify on Linux,
+stdlib `syscall`, with a pass a minute regardless; a 2s poll elsewhere),
+until SIGTERM. Both print one line per entry (the summary on stderr, or the
+outcome as one JSON object a line on stdout with `--json`) and exit 0
+however the runs went; 2 when the queue itself is refused or the watch
+fails. A script's own output is in its outcome and reported to trust, not
+echoed.
+
+**An entry** is a file named by the grant's id (`trust.GrantIDRE`,
+`[0-9a-f]{16,64}`), empty or holding that id (one trailing newline
+allowed), at most 128 bytes. dun's gateway writes an empty file, and
+`echo ID > DIR/ID` works too. The NAME is the only thing exec takes from it.
+
+**The directory.** As root it must be exec-link.json's `"queue"` (absolute,
+no default), as the config is the fixed path only: sudo lets its caller
+pass any argument, and `sudo trust exec --drain /etc` would remove /etc's
+files that are not entries. It must be the expected owner's (root's), not a
+link, not writable by every user, with every directory above it root's.
+The intended mode is dun's: `root:USER 1730` (the requesters' group adds
+names, lists none, removes none).
+
+**Each entry**, in name order, per pass:
+
+1. the name must match GrantIDRE (never an option, a path, or text that
+   reaches a terminal: refusals quote it);
+2. `Lstat`: a regular file (not a link, a directory, a FIFO or a device),
+   at most 128 bytes;
+3. opened `O_NOFOLLOW|O_NONBLOCK`, `fstat` the same file (dev, inode) and
+   still regular, read under the cap, the contents empty or the id;
+4. **removed**, and not run if it cannot be: a drain racing another runs
+   an entry at most once, and a run that hangs or crashes is not retried
+   by the next pass. A refused entry is removed too, so a path unit is not
+   retriggered by it; a non-empty directory cannot be and is left (logged,
+   never descended into);
+5. `execGrant(cfg, id)`: the path `sudo trust exec ID` takes, every check
+   above, the used record written before the script starts.
+
+A pass repeats until one removes nothing, so entries that arrive during a
+run are taken before `--drain` exits.
+
+**Why a hostile entry can do no more than a hostile sudo caller.** Whoever
+can create a file in DIR is a requester, as whoever may run `sudo trust
+exec *` is one; the directory's mode is that sudoers line. Both hand exec a
+grant id and nothing else, and everything that decides whether and what
+runs is execGrant's: the claim from trust over the pinned link, the
+grant's signature by a pinned key within its scope, the script's sha256,
+the host, the window, `allow`, run_as, the secret names, and the used
+record. An id trust did not approve for this host, or one already run, is
+refused there, as it would be from sudo. The checks on the entry (name,
+O_NOFOLLOW, fstat, cap) are there so that the FILE cannot be used against
+root: a link cannot aim root's read at another file, a FIFO cannot block
+the drain, a big file cannot be read into memory. What the queue adds is
+reach (a writer of DIR need not be in sudoers), which is the point; its
+cost is that a writer can make root claim ids, a link round trip each.
+
+**`--serve`** (trust pushing approved runs to the host over the link,
+with no queue at all) needs a new RPC and is deferred (plan/plan.md).
+
 ## The local agent and the vault
 
 The vault is one file: secrets, trust's two Ed25519 signing keys (permits and profile grants; run grants), trust's X25519
@@ -1500,7 +1601,7 @@ and meaning, so a host's block moves over unchanged:
   `allow.max_grant_life`), before the used record or the script.
 - At load, a duration that is not one (or not positive), a user or secret
   name that is not one (or a reserved secret name), and a name listed twice
-  fail the config (`ExecAllow.validate`). Duplicates are agentkit's addition;
+  fail the config (`trust.ExecAllow.Validate`). Duplicates are agentkit's addition;
   trust's exec takes them.
 
 ### The config path
@@ -1678,7 +1779,8 @@ trust enroll --name H           ask to enroll this client's key as host H
 trust request run ... [--wait [--keep]] | status ID | wait ID [--approved]
 trust withdraw ID               take back your own request (pending, or approved and unclaimed)
 trust revoke ID                 the owner: take back an approval before its claim
-trust exec ID | exec --init     on the target, as root
+trust exec ID | exec --init [--json] | exec --drain DIR | exec --watch DIR
+                                on the target, as root (--drain/--watch: the queue)
 trust verify --keys F --permit H --aud A --method M --path P | --grant B64 --signature B64
                                 (offline: single use is the service's to check)
 trust sign ...                  not here: trust-sign request (trust/minisign)

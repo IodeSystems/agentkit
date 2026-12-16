@@ -24,6 +24,14 @@ Packages: `llm`, `mcpmgr` (+ `mcpmgr/mcpauth`; stdlib only, standalone), `agent`
 
 ## Active work
 
+### ◐ dun's trust gaps 3/4/5: exec config, init JSON, the queue (2026-12-16, branch `trust-gaps-exec` off `dev`)
+dun `docs/decisions.md` "agentkit gaps"; design `keypart-design.md` §4 gaps 3/4/5.
+- **built:** `trust.ExecConfig`/`ExecAllow` moved into package trust (trust/execconfig.go) with `ParseExecConfig` (strict), `Defaults(hostname)` (reads nothing), `Validate` (now also `trust_link` hex and `timeout` at load); ownership/root-path/legacy pin read stay in cmd/trust. `trust exec --init --json` prints one `trust.ExecInit`. `trust exec --drain DIR` / `--watch DIR` (cmd/trust/queue.go; inotify on Linux, poll elsewhere): an entry is a file named by the grant id, empty or holding it, ≤128 B; Lstat + O_NOFOLLOW|O_NONBLOCK + fstat match, removed before execGrant; as root DIR = exec-link.json's new `queue` field only. Security argument: docs/trust.md "The queue". Call-outs: `plan/release-v0.53.md` §0.
+- **next:** merge to `dev`; dun replaces trust-drain.sh with `trust exec --drain` (adding `"queue"` to the exec-link.json it writes), its `ExecLink` mirror with `trust.ExecConfig`, its text parse with `--init --json`.
+- **deferred:** `trust exec --serve` (trust pushes approved runs over the link, no queue): needs a new RPC (a host-side subscription on the link) and a decision on who holds the connection open; not started.
+- **risks:** a config that loaded with a bad `trust_link` or `timeout` (exec refused at the first grant) now fails at load, `--init` included.
+- **blocking decisions:** none.
+
 ### ◐ corrallm generation lookup + reply identity (2026-12-15, branch `corrallm-generation` off `dev`)
 corrallm v0.4.0-13-g12f88be stamps `provider` (= the served member) on every reply body and answers `GET /api/v1/generation?id=` (body id or ticket) on its root.
 - **built:** `Client.Generation` asks corrallm once a corrallm header was heard or `Client.Gateway = GatewayCorrallm`; `ErrNotOpenRouter` → `ErrNoGenerationAPI`; `*GenerationError` (huma or OpenRouter message); `GenerationStats.API`/`APIType`/`FinishReason`/`NativeFinishReason`, `ProviderResponse.ID`. `joinProvider` does not double a provider equal to served (direct corrallm keys stay "member"), `routeMismatch` ignores that stamp. Tests: llm/generation_corrallm_test.go. Docs: docs/features.md, plan/zdr-and-routes.md, CLAUDE.md.
