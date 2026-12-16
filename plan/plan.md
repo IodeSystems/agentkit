@@ -24,6 +24,13 @@ Packages: `llm`, `mcpmgr` (+ `mcpmgr/mcpauth`; stdlib only, standalone), `agent`
 
 ## Active work
 
+### ◐ corrallm generation lookup + reply identity (2026-12-15, branch `corrallm-generation` off `dev`)
+corrallm v0.4.0-13-g12f88be stamps `provider` (= the served member) on every reply body and answers `GET /api/v1/generation?id=` (body id or ticket) on its root.
+- **built:** `Client.Generation` asks corrallm once a corrallm header was heard or `Client.Corrallm` is set; `ErrNotOpenRouter` → `ErrNoGenerationAPI`; `*GenerationError` (huma or OpenRouter message); `GenerationStats.API`/`APIType`/`FinishReason`/`NativeFinishReason`, `ProviderResponse.ID`. `joinProvider` does not double a provider equal to served (direct corrallm keys stay "member"), `routeMismatch` ignores that stamp. Tests: llm/generation_corrallm_test.go. Docs: docs/features.md, plan/zdr-and-routes.md, CLAUDE.md.
+- **next:** merge to `dev`; ship in v0.52 with `plan/release-v0.52.md` §0.
+- **risks:** a corrallm member whose name equals the upstream's provider name (case ignored) is keyed as the member alone; the stream pin check reads served as known at the first naming chunk (the late comment comes first from corrallm).
+- **blocking decisions:** none.
+
 ### ◐ v0.51 release (2026-12-15; v0.50.0 never tagged)
 - **next:** the RC (`release/v0.51.0-rc.X`, `v0.51.0-rc.N`), then dun and aw4 approve, then Carl; tag `v0.51.0`, then `trust/minisign/v0.51.0`.
 - **risks:** `plan/release-v0.51.md` "Docs vs code: fix before tagging" lists the doc drift still to check.

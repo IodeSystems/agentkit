@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -676,6 +677,16 @@ type Client struct {
 	apiKey           string
 	model            string
 	http             *http.Client
+	// corrallmSeen is set once any response carried a corrallm header
+	// (noteCorrallm): the evidence Generation needs to use corrallm's lookup.
+	corrallmSeen atomic.Bool
+
+	// Corrallm is the host naming this endpoint corrallm, so Generation uses
+	// corrallm's GET /api/v1/generation before any reply has said so (an
+	// audit client built only to fetch stats). A response carrying
+	// X-Corrallm-Request-Id or X-Corrallm-Served teaches the same thing; this
+	// is only for a client that has not heard one yet.
+	Corrallm bool
 
 	// RetryBudget caps the total wall-clock a single request spends retrying
 	// 429/5xx before giving up (exponential backoff to retryMaxBackoff,
@@ -2500,7 +2511,7 @@ func (c *Client) ChatWithOpts(ctx context.Context, messages []Message, tools []T
 	// A reply from outside the pin is delivered to OnUsage and OnRoute like
 	// any other (the host's audit needs it most), then returned as an error.
 	var mismatch error
-	if m := routeMismatch(sent.pin, route.Provider); m != nil {
+	if m := routeMismatch(sent.pin, route.Served, route.Provider); m != nil {
 		m.Route = &route
 		mismatch = m
 	}
@@ -2858,7 +2869,7 @@ func (c *Client) streamAttempt(ctx context.Context, body io.ReadCloser, rawCh ch
 			obs.provider = strings.TrimSpace(event.Provider)
 			// A provider outside the pin ends the stream at its first word:
 			// nothing more from it reaches the caller as a reply.
-			if m := routeMismatch(sent.pin, obs.provider); m != nil {
+			if m := routeMismatch(sent.pin, obs.served, obs.provider); m != nil {
 				if streamID == "" {
 					streamID = event.ID
 				}

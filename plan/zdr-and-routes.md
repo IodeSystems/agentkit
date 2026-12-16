@@ -2,6 +2,8 @@
 
 **Built:** `ChatOpts.DataPolicy`/`Client.DataPolicy`/`Client.AccountZDR`, `*DataPolicyError`, `Usage.Route` + `Client.OnRoute`, `Client.Generation`, `*RouteMismatchError` (llm/datapolicy.go, route.go, generation.go; docs/features.md "Data policy (ZDR) and the route record"). The proposal below is kept as written.
 
+**corrallm (2026-12-15, after corrallm v0.4.0-13-g12f88be):** corrallm now stamps `provider` (= the member, the `X-Corrallm-Served` value) on every reply an upstream did not name itself in, and answers the same `GET /api/v1/generation?id=` on its root (body id or ticket; huma errors). `Client.Generation` asks it once a corrallm header was heard or `Client.Corrallm` is set (`ErrNotOpenRouter` → `ErrNoGenerationAPI`, `*GenerationError`, `GenerationStats.API`/`APIType`/finish reasons, `ProviderResponse.ID`). The capability key does not double a provider equal to served (a direct corrallm route stays "member"; corrallm in front of OpenRouter stays "member/Provider"), and a pin mismatch ignores that stamp. `plan/release-v0.52.md` §0.
+
 Carl: "We want to be able to proactively request ZDR, and to also know what
 provider was used so we can back research compromised routers."
 

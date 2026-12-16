@@ -395,8 +395,8 @@ func TestZDRGateTrustsTheOpenRouterHostNotASubstring(t *testing.T) {
 		if err := c.checkChatPolicy(msgs, zdr); !errors.Is(err, ErrDataPolicyUnsupported) {
 			t.Errorf("%s: err %v, want refused", u, err)
 		}
-		if _, err := c.Generation(t.Context(), "gen-1"); !errors.Is(err, ErrNotOpenRouter) {
-			t.Errorf("%s: Generation err %v, want ErrNotOpenRouter", u, err)
+		if _, err := c.Generation(t.Context(), "gen-1"); !errors.Is(err, ErrNoGenerationAPI) {
+			t.Errorf("%s: Generation err %v, want ErrNoGenerationAPI", u, err)
 		}
 	}
 	for _, u := range []string{"https://openrouter.ai/api/v1", "https://OpenRouter.AI./api/v1", "https://eu.openrouter.ai:443/api/v1"} {
