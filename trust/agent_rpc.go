@@ -171,6 +171,10 @@ func (ag *Agent) methods() map[string]Method {
 			if err != nil {
 				return nil, err
 			}
+			// before the code is spent: a refused reason costs no code
+			if _, err := CheckDecisionReason(q.Reason); err != nil {
+				return nil, err
+			}
 			a, err := ag.authority()
 			if err != nil {
 				return nil, err
@@ -191,6 +195,10 @@ func (ag *Agent) methods() map[string]Method {
 		MSignSigned: owner(func(ctx context.Context, _ Peer, raw json.RawMessage) (any, error) {
 			q, err := decode[SignedParams](raw)
 			if err != nil {
+				return nil, err
+			}
+			// before the code is spent: a refused reason costs no code
+			if _, err := CheckDecisionReason(q.Reason); err != nil {
 				return nil, err
 			}
 			a, err := ag.authority()
@@ -224,6 +232,10 @@ func (ag *Agent) methods() map[string]Method {
 		MRequestApproveSigned: owner(func(ctx context.Context, _ Peer, raw json.RawMessage) (any, error) {
 			q, err := decode[ApproveSignedParams](raw)
 			if err != nil {
+				return nil, err
+			}
+			// before the code is spent: a refused reason costs no code
+			if _, err := CheckDecisionReason(q.Reason); err != nil {
 				return nil, err
 			}
 			a, err := ag.authority()

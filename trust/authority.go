@@ -858,9 +858,10 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 	}
 	// The reason and the approver's name are shown to the requester and
 	// on pages, as the context is: the same shape checks (length, no
-	// control or bidi characters).
+	// control or bidi characters), and one that looks like a key is
+	// refused (reason.go): it would leave with the decision.
 	var err error
-	if d.Reason, err = CheckReason(d.Reason); err != nil {
+	if d.Reason, err = CheckDecisionReason(d.Reason); err != nil {
 		return err
 	}
 	if d.By, err = checkLine("decided by", d.By, MaxDecidedBy); err != nil {

@@ -139,6 +139,22 @@ running, and finished once (run). The rules (lessons from trust):
   not. A resubmission names a request of the SAME requester that was
   denied for refining. Narrowing may only narrow (per change kind: subset,
   duration, access, prefix, exact); a widening is refused.
+- **A reason that looks like a key is refused** (`CheckDecisionReason`,
+  `trust.LooksSecret`, reason.go). A decision's reason reaches the requester
+  word for word, so a part of a split key (`trust-part-v1.`), a minisign
+  secret key (its `minisign secret key` / `minisign encrypted secret key`
+  comment) or a run of 40+ base64 characters mixing upper and lower case is
+  refused with `ErrReasonSecret` (it is `ErrInvalid` too; wire kind
+  `reason_secret`, 400) before anything is recorded: `Decide`, `Signed`,
+  `Draft`, `ApproveSigned`, and the agent's `agent.decide` / `sign.signed`
+  / `request.approve_signed` before the TOTP code is spent. The error does
+  not repeat the text. A hex hash and a key ID pass (one case); a long
+  mixed-case token that is not a secret (a JWT as an example) is refused
+  too, and the error says to rephrase. The rules are iodesystems/trust's
+  `looksSecret`; `trust/testdata/looks-secret-vectors.json` is the shared
+  set. **Decisions only:** an ask's reason goes from the requester to the
+  approver, the keys' owner, and does not leave, so it is not checked (as
+  in iodesystems/trust).
 - **Fresh proof.** `Decision.Fresh` says the embedder checked the person just
   now (the agent: a TOTP code, read from the terminal or stdin by
   `trust decide --fresh`; a code is never taken from argv, where every
@@ -1448,8 +1464,9 @@ What an embedder (iodesystems/trust is the first) can rely on and set:
 - **The approver's read.** `Authority.Get(id)` has no requester check, for
   the approval page; the embedder authenticates the person first.
   Requesters use `Status`.
-- **Decisions are checked like contexts**: `Reason` (`CheckReason`) and
-  `By` (one line, at most 200 bytes) refuse control and bidi characters.
+- **Decisions are checked like contexts**: `Reason` (`CheckDecisionReason`:
+  `CheckReason`'s shape, and no key-like text) and `By` (one line, at most
+  200 bytes) refuse control and bidi characters.
 - **Retention.** `Sweep(ctx, keep)` settles deadlines and deletes final
   requests that ended more than keep ago, in ONE `Store.DeleteMany` call.
   Along a resubmit chain (linked by resubmit_of), a request kept on its

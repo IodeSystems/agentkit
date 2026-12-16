@@ -219,6 +219,9 @@ func (a *Authority) Draft(ctx context.Context, id string, d Decision) (Draft, er
 	if d.Verdict != Approve {
 		return Draft{}, fmt.Errorf("%w: only an approval has a draft, not a %q", ErrInvalid, d.Verdict)
 	}
+	if _, err := CheckDecisionReason(d.Reason); err != nil {
+		return Draft{}, err
+	}
 	pre, err := a.get(ctx, id)
 	if err != nil {
 		return Draft{}, err
@@ -271,6 +274,9 @@ func (a *Authority) Draft(ctx context.Context, id string, d Decision) (Draft, er
 func (a *Authority) ApproveSigned(ctx context.Context, id string, d Decision, canon, sig []byte) error {
 	if d.Verdict != Approve {
 		return fmt.Errorf("%w: ApproveSigned records an approval: a %q is Decide's", ErrInvalid, d.Verdict)
+	}
+	if _, err := CheckDecisionReason(d.Reason); err != nil {
+		return err
 	}
 	if len(canon) == 0 {
 		return fmt.Errorf("%w: no bytes", ErrDraftStale)
