@@ -21,7 +21,7 @@ func TestParseExecConfigReadsAnExistingExecLinkJSONFieldForField(t *testing.T) {
 	file := fmt.Sprintf(`{"url":"wss://trust.example.com/link","trust_link":"%s",`+
 		`"keys":[{"pub":"%s","scope":{"allow":[{"kind":"run","run_as":["deploy","root"],"max_ttl":"1h0m0s"}]}}],`+
 		`"used":"/var/lib/trust/used","names":["hz","hz.example.com"],"host_key":"/etc/trust/host-link.key",`+
-		`"secrets_dir":"/etc/trust/secrets","timeout":"30m","max_output":32768,"key_list":"/etc/trust/kl.json",`+
+		`"secrets_dir":"/etc/trust/secrets","timeout":"30m","max_output":32768,"key_list":"/etc/trust/kl.json","queue":"/var/lib/trust/queue",`+
 		`"allow":{"run_as":["root","deploy"],"secrets":["NPM_TOKEN"],"max_grant_life":"15m"}}`,
 		testLink, base64.StdEncoding.EncodeToString(pub))
 	c, err := ParseExecConfig([]byte(file))
@@ -30,7 +30,7 @@ func TestParseExecConfigReadsAnExistingExecLinkJSONFieldForField(t *testing.T) {
 	}
 	if c.URL != "wss://trust.example.com/link" || c.TrustLink != testLink || c.Keys == nil || len(*c.Keys) != 1 ||
 		c.Used != "/var/lib/trust/used" || c.HostKey != "/etc/trust/host-link.key" || c.SecretsDir != "/etc/trust/secrets" ||
-		c.Timeout != "30m" || c.MaxOutput != 32768 || c.KeyList != "/etc/trust/kl.json" || len(c.Names) != 2 ||
+		c.Timeout != "30m" || c.MaxOutput != 32768 || c.KeyList != "/etc/trust/kl.json" || c.Queue != "/var/lib/trust/queue" || len(c.Names) != 2 ||
 		c.Allow.MaxGrantLife != "15m" || len(c.Allow.RunAs) != 2 || c.Allow.Secrets[0] != "NPM_TOKEN" {
 		t.Fatalf("%+v", c)
 	}
@@ -111,6 +111,7 @@ func TestExecConfigValidateNamesTheBadField(t *testing.T) {
 		"timeout":               func(c *ExecConfig) { c.Timeout = "soon" },
 		`timeout "0s"`:          func(c *ExecConfig) { c.Timeout = "0s" },
 		"names":                 func(c *ExecConfig) { c.Names = []string{"h", ""} },
+		"queue":                 func(c *ExecConfig) { c.Queue = "var/lib/trust/queue" },
 		"allow.run_as":          func(c *ExecConfig) { c.Allow.RunAs = []string{"Root"} },
 		"allow.secrets":         func(c *ExecConfig) { c.Allow.Secrets = []string{"LD_PRELOAD"} },
 		"allow.max_grant_life":  func(c *ExecConfig) { c.Allow.MaxGrantLife = "forever" },

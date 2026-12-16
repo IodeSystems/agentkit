@@ -53,6 +53,10 @@ package main
 //
 //	export NPM_TOKEN="$TRUST_SECRET_NPM"
 //
+// A requester with no sudo hands root the id through a queue directory
+// instead: `trust exec --drain DIR` / `--watch DIR` (queue.go) take each
+// entry's name as the ID and run it through execGrant, the same checks.
+//
 // secrets_dir (a root 0600 file per NAME) is the old path, read only when it is configured AND the claim carries no values:
 // for the cut-over from trust's HTTP claim, and then to be deleted.
 
@@ -852,6 +856,8 @@ type execDeps struct {
 	lookup func(string) (*user.User, error)
 	run    func(runSpec) trust.LiftResult
 	now    func() time.Time
+	// events watches a queue directory for --watch (nil: newQueueEvents).
+	events func(dir string) (queueEvents, error)
 }
 
 func realDeps() execDeps {
@@ -862,7 +868,7 @@ func realDeps() execDeps {
 			// regardless).
 			return trust.Dial(ctx, cfg.URL, me, pin, trust.DialOptions{Timeout: 30 * time.Second})
 		},
-		lookup: user.Lookup, run: runScript, now: time.Now,
+		lookup: user.Lookup, run: runScript, now: time.Now, events: newQueueEvents,
 	}
 }
 

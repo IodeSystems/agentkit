@@ -76,6 +76,12 @@ type ExecConfig struct {
 	// beside the host key, /etc/trust/keylist.json). Root's, in a directory
 	// that is root's all the way up, like the used record.
 	KeyList string `json:"key_list,omitempty"`
+	// Queue is the directory `trust exec --drain` and `--watch` read as
+	// root (docs/trust.md "The queue"): an absolute path, no default. As
+	// root they take this directory only, as the config is the fixed path
+	// only: a sudo caller naming another directory of root's (/etc) would
+	// have exec remove what it found there that is not an entry.
+	Queue string `json:"queue,omitempty"`
 	// Allow is this host's own limit on what any grant may do here, checked
 	// after the signature and the pin's scope: a valid grant from trust
 	// still cannot go past it. iodesystems/trust's exec.json "allow", the
@@ -149,7 +155,7 @@ func (c *ExecConfig) Defaults(hostname string) {
 // Validate refuses a config exec could not run by, or that could not mean
 // what it says: no url; trust_link not a hex X25519 key; both pin forms or
 // an empty key list (PinsShape); a timeout that is not a positive duration;
-// no names; a bad allow block
+// no names; a queue that is not an absolute path; a bad allow block
 // (ExecAllow.Validate). It checks the config as exec runs by it, so call
 // Defaults first (a missing timeout is "15m" only once Defaults said so).
 // It does not read the legacy trust_pub file nor check who owns anything:
@@ -172,6 +178,9 @@ func (c ExecConfig) Validate() error {
 	}
 	if len(c.Names) == 0 || slices.Contains(c.Names, "") {
 		return errors.New("names: this host's names (none given, and no hostname to default to), none empty")
+	}
+	if c.Queue != "" && !filepath.IsAbs(c.Queue) {
+		return fmt.Errorf("queue %q: an absolute path", c.Queue)
 	}
 	return c.Allow.Validate()
 }

@@ -580,20 +580,33 @@ func waitCmd() *command {
 }
 
 func execCmd() *command {
-	return &command{name: "exec", short: "on the target, as root: check grant ID and run its script",
+	return &command{name: "exec", short: "on the target, as root: check grant ID and run its script (or each one queued: --drain, --watch)",
 		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
-			var cfgPath string
+			var cfgPath, drain, watch string
 			var asJSON, initKey bool
 			fs.StringVar(&cfgPath, "config", "", "the exec config (not as root; default "+defaultExecConfig+", or TRUST_EXEC_CONFIG)")
-			fs.BoolVar(&asJSON, "json", false, "print the outcome as JSON (with --init: the host's identity, one object)")
+			fs.BoolVar(&asJSON, "json", false, "print the outcome as JSON (with --init: the host's identity, one object; with --drain/--watch: one object a line)")
 			fs.BoolVar(&initKey, "init", false, "make this host's link key and print it, to enroll with trust")
+			fs.StringVar(&drain, "drain", "", "run each grant queued in `DIR` (a file named by its id), then exit; as root, exec-link.json's queue only")
+			fs.StringVar(&watch, "watch", "", "as --drain, and again each time `DIR` changes, until stopped")
 			return func(pos []string) error {
-				if initKey {
-					if err := nArgs(pos, 0, "no arguments with --init"); err != nil {
+				modes := 0
+				for _, on := range []bool{initKey, drain != "", watch != ""} {
+					if on {
+						modes++
+					}
+				}
+				switch {
+				case modes > 1:
+					return usage("one of --init, --drain, --watch")
+				case modes == 1:
+					if err := nArgs(pos, 0, "no arguments with --init, --drain or --watch"); err != nil {
 						return err
 					}
-				} else if err := nArgs(pos, 1, "ID"); err != nil {
-					return err
+				default:
+					if err := nArgs(pos, 1, "ID"); err != nil {
+						return err
+					}
 				}
 				cfg, err := loadExecConfig(cfgPath)
 				if err != nil {
@@ -610,6 +623,9 @@ func execCmd() *command {
 				if a.execDeps != nil {
 					d = *a.execDeps
 				}
+				if drain != "" || watch != "" {
+					return a.execQueue(cfg, drain, watch, d, asJSON)
+				}
 				o := execGrant(cfg, pos[0], d)
 				if asJSON {
 					b, _ := json.MarshalIndent(o, "", "  ")
@@ -617,11 +633,7 @@ func execCmd() *command {
 				} else {
 					io.WriteString(a.stdout, o.Stdout)
 					io.WriteString(a.stderr, o.Stderr)
-					line := fmt.Sprintf("trust exec %s: %s, exit code %d", o.ID, o.State, o.ExitCode)
-					if o.Error != "" {
-						line += ": " + o.Error
-					}
-					fmt.Fprintln(a.stderr, line)
+					fmt.Fprintln(a.stderr, outcomeLine(o))
 				}
 				if code := stateExit(trust.State(o.State), false); code != 0 {
 					return &exitErr{code: code}
@@ -629,6 +641,64 @@ func execCmd() *command {
 				return nil
 			}
 		}}
+}
+
+// outcomeLine is exec's one-line summary of an outcome.
+func outcomeLine(o execOutcome) string {
+	if o.ID == "" { // a refused queue entry: the reason names it
+		return "trust exec: " + o.Error
+	}
+	line := fmt.Sprintf("trust exec %s: %s, exit code %d", o.ID, o.State, o.ExitCode)
+	if o.Error != "" {
+		line += ": " + o.Error
+	}
+	return line
+}
+
+// execQueue is --drain DIR (one drain) or --watch DIR (drains until a
+// signal). Each outcome is one line: the summary on stderr, or with --json
+// the outcome as one object on stdout. A script's own output is in its
+// outcome (reported to trust, and in --json), not echoed: under a path
+// unit stdout is the journal. The exit code is 0 however the runs went
+// (each is trust's to report); 2 when the queue itself is refused or the
+// watch fails.
+func (a *app) execQueue(cfg trust.ExecConfig, drain, watch string, d execDeps, asJSON bool) error {
+	report := func(o execOutcome) {
+		if asJSON {
+			b, _ := json.Marshal(o)
+			a.stdout.Write(append(b, '\n'))
+			return
+		}
+		fmt.Fprintln(a.stderr, outcomeLine(o))
+	}
+	flagName, arg := "--drain", drain
+	if watch != "" {
+		flagName, arg = "--watch", watch
+	}
+	dir, err := queueDir(cfg, arg)
+	if err != nil {
+		return usage("exec %s: %v", flagName, err)
+	}
+	if drain != "" {
+		if err := drainQueue(cfg, dir, d, report); err != nil {
+			return usage("exec --drain: %v", err)
+		}
+		return nil
+	}
+	events := d.events
+	if events == nil {
+		events = newQueueEvents
+	}
+	ev, err := events(dir)
+	if err != nil {
+		return usage("exec --watch: %v", err)
+	}
+	ctx, stop := signal.NotifyContext(a.ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := watchQueue(ctx, cfg, dir, d, ev, report); err != nil {
+		return usage("exec --watch: %v", err)
+	}
+	return nil
 }
 
 // ── helpers shared by the agent's commands ──
