@@ -45,7 +45,7 @@ package isolation
 //
 // The same comparison of a box's resolution (its layers, its spec-layer
 // loosenings and its filter's mode included) against a profile's tables is
-// the host's floor (profilefloor.go: HostPolicy.MinimumProfile).
+// the host's floor (profilefloor.go: HostPolicy.MinimumProfiles).
 
 import (
 	"slices"

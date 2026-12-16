@@ -361,7 +361,7 @@ type memberOpt struct {
 	// Version.
 	upgrade *UpgradePolicy
 	version string
-	// policy is the member host's HostPolicy (its MinimumProfile).
+	// policy is the member host's HostPolicy (its MinimumProfiles).
 	policy isolation.HostPolicy
 }
 

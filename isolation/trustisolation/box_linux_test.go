@@ -322,7 +322,7 @@ func TestARemoteCallerGetsTheGrantDenialTypedAndResubmitsOverTheLink(t *testing.
 	}
 }
 
-// The host's minimum profile (isolation.HostPolicy.MinimumProfile) is not
+// The host's minimum profile (isolation.HostPolicy.MinimumProfiles) is not
 // trust's to grant past: a loosening below it is refused on the host
 // before the person is asked, so no approval (and no grant layer) can
 // ever carry a box under it. A loosening above it is trust's as before.
@@ -337,7 +337,7 @@ func TestTrustIsNeverAskedToGrantPastTheHostsMinimumProfile(t *testing.T) {
 	if err := in.Apply(&cfg); err != nil {
 		t.Fatal(err)
 	}
-	cfg.Policy.MinimumProfile = isolation.ProfileLoose
+	cfg.Policy.MinimumProfiles = []string{isolation.ProfileLoose}
 	h, err := isolation.NewLocalHost(cfg)
 	if err != nil {
 		t.Fatal(err)
