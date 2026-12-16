@@ -39,6 +39,11 @@ const (
 	// HeaderServed is the model that answered, after lane failover. Absent
 	// when no failover target was chosen.
 	HeaderServed = "X-Corrallm-Served"
+	// HeaderServedDigest identifies WHAT served, "sha256:<16 lowercase hex>":
+	// sent exactly when HeaderServed is (on a stream whose headers went first,
+	// as the late SSE comment ": x-corrallm-served-digest:"). See
+	// Route.ServedDigest.
+	HeaderServedDigest = "X-Corrallm-Served-Digest"
 	// HeaderRequestID is the caller's X-Corrallm-Request-Id or X-Request-Id
 	// when it sent one, else an id corrallm minted.
 	HeaderRequestID = "X-Corrallm-Request-Id"

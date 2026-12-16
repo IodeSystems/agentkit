@@ -301,9 +301,11 @@ type responseMeta struct {
 	// served and requestID are attribution read from headers. served is only
 	// the corrallm header here; the body's "model" is folded in by stamp.
 	served, requestID string
-	cost              Cost
-	limits            RateLimits
-	budget            KeyBudget
+	// servedDigest is X-Corrallm-Served-Digest; it rides Route only.
+	servedDigest string
+	cost         Cost
+	limits       RateLimits
+	budget       KeyBudget
 	// bodyCurrency is the currency a usage.cost in the body is in, when the
 	// response or the endpoint says which.
 	bodyCurrency string
@@ -349,14 +351,15 @@ func (c *Client) metaFromCall(h http.Header, ctx context.Context, opts *ChatOpts
 
 func (c *Client) metaFrom(h http.Header) responseMeta {
 	m := responseMeta{
-		timing:    serverTimingFrom(h),
-		served:    strings.TrimSpace(h.Get(HeaderServed)),
-		requestID: requestIDFrom(h),
-		cost:      costFromHeader(h),
-		limits:    rateLimitsFrom(h, time.Now()),
-		budget:    keyBudgetFromHeader(h),
-		ids:       requestIDsFrom(h),
-		lane:      strings.TrimSpace(h.Get(HeaderRequested)),
+		timing:       serverTimingFrom(h),
+		served:       strings.TrimSpace(h.Get(HeaderServed)),
+		servedDigest: strings.TrimSpace(h.Get(HeaderServedDigest)),
+		requestID:    requestIDFrom(h),
+		cost:         costFromHeader(h),
+		limits:       rateLimitsFrom(h, time.Now()),
+		budget:       keyBudgetFromHeader(h),
+		ids:          requestIDsFrom(h),
+		lane:         strings.TrimSpace(h.Get(HeaderRequested)),
 	}
 	switch {
 	case isLiteLLM(h):

@@ -2613,8 +2613,10 @@ func (c *Client) streamAttempt(ctx context.Context, body io.ReadCloser, rawCh ch
 	// obs is what this stream showed about the endpoint, read by the route
 	// below and learned by the defer after it.
 	obs := streamObservation{served: meta.served}
+	// servedDigest is the header's, replaced by a late comment (as obs.served).
+	servedDigest := meta.servedDigest
 	streamRoute := func() Route {
-		return Route{Provider: obs.provider, Served: obs.served, Lane: meta.lane,
+		return Route{Provider: obs.provider, Served: obs.served, ServedDigest: servedDigest, Lane: meta.lane,
 			RequestedModel: sent.ask.model, Model: lastModel, GenerationID: streamID,
 			RequestIDs: meta.ids, Fingerprint: fingerprint, DataPolicy: sent.ask.policy, Status: http.StatusOK,
 			Requested: sent.ask.at, Completed: time.Now()}
@@ -2787,6 +2789,8 @@ func (c *Client) streamAttempt(ctx context.Context, body io.ReadCloser, rawCh ch
 			// the response headers went out.
 			if s, ok := lateServed(line); ok {
 				obs.served = s
+			} else if d, ok := lateServedDigest(line); ok {
+				servedDigest = d
 			}
 			continue
 		}

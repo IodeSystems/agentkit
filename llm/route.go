@@ -36,6 +36,16 @@ type Route struct {
 	// Served is corrallm's X-Corrallm-Served (on a stream, its late SSE
 	// comment wins), the lane that answered.
 	Served string `json:"served,omitempty"`
+	// ServedDigest is corrallm's X-Corrallm-Served-Digest (on a stream, its
+	// late SSE comment wins), "sha256:<16 hex>", read exactly as Served is.
+	// It is an opaque identifier of what served, NOT a content hash: for a
+	// local backend corrallm hashes the spawned command plus the path, size
+	// and mtime of the files on it; for a remote one, the upstream URL plus
+	// the model name. Equal digests mean the same thing served; a changed
+	// file or flag changes it. The audit lookup is corrallm's (admin-only)
+	// GET /api/v1/activity/by-request?id=<X-Corrallm-Request-Id>, whose
+	// answering row carries servedDigest.
+	ServedDigest string `json:"served_digest,omitempty"`
 	// RequestedModel is the model this client SENT (after alias resolution
 	// on the Messages API). Model is what the body says answered; Served is
 	// the proxy's lane member. All three are kept apart because they differ:
@@ -50,9 +60,10 @@ type Route struct {
 	//     member that was failed over, and never a build or weights hash; Lane
 	//     is X-Corrallm-Requested, the ask it echoes; the body `model` is the
 	//     upstream's own (e.g. "qwen4-35b-a3b"), never rewritten. No response
-	//     says which build or weights served: corrallm's activity record
-	//     (placement, served), grouped by ticket (RequestIDs
-	//     "X-Corrallm-Request-Id"), is at /api/v1/activity/journeys.
+	//     says which build or weights served beyond ServedDigest (an opaque
+	//     identifier, not a weights hash): corrallm's activity record for one
+	//     ticket (RequestIDs "X-Corrallm-Request-Id") is at
+	//     /api/v1/activity/by-request?id=<ticket>.
 	//   - a direct vLLM / llama.cpp server echoes the name it was started with.
 	RequestedModel string `json:"requested_model,omitempty"`
 	// Model is the body's `model`, verbatim (on a stream, the last chunk that
@@ -166,6 +177,7 @@ func newRoute(status int, h http.Header, f routeFields, ask routeAsk) Route {
 	}
 	if h != nil {
 		r.Served = strings.TrimSpace(h.Get(HeaderServed))
+		r.ServedDigest = strings.TrimSpace(h.Get(HeaderServedDigest))
 		r.Lane = strings.TrimSpace(h.Get(HeaderRequested))
 		r.RequestIDs = requestIDsFrom(h)
 	}
