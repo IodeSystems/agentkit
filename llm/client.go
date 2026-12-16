@@ -399,7 +399,12 @@ type StreamChunk struct {
 	// outside the request's pin (ChatOpts.Provider Only, or Order without
 	// fallbacks). It is the stream's last chunk. Nil otherwise.
 	RouteMismatch *RouteMismatchError
-	Usage         *Usage
+	// DataPolicy is set beside StreamErr when that error event is a
+	// data-policy refusal (corrallm's reason zdr_unavailable): the same
+	// *DataPolicyError a refusal before the stream gets. Err() returns it.
+	// Not retried. Nil otherwise.
+	DataPolicy *DataPolicyError
+	Usage      *Usage
 
 	// PartialToolCalls carries whatever tool-call arguments had accumulated
 	// when an Error chunk was produced. Providers stream tool arguments
@@ -681,12 +686,18 @@ type Client struct {
 	// (noteCorrallm): the evidence Generation needs to use corrallm's lookup.
 	corrallmSeen atomic.Bool
 
-	// Corrallm is the host naming this endpoint corrallm, so Generation uses
-	// corrallm's GET /api/v1/generation before any reply has said so (an
-	// audit client built only to fetch stats). A response carrying
-	// X-Corrallm-Request-Id or X-Corrallm-Served teaches the same thing; this
-	// is only for a client that has not heard one yet.
-	Corrallm bool
+	// Gateway is the host naming what this endpoint is, when the address
+	// cannot show it (datapolicy.go): "" (nothing named), GatewayCorrallm, or
+	// GatewayProviderFields. Both named gateways ENFORCE OpenRouter's
+	// per-request data-policy fields, so a request under a DataPolicy is sent
+	// with `provider.zdr` / `provider.data_collection` instead of being
+	// refused, and a gateway with no eligible route refuses it
+	// (*DataPolicyError). That is a different promise from AccountZDR, which
+	// says an account-level agreement exists and sends no field.
+	// GatewayCorrallm also says Generation may use corrallm's
+	// GET /api/v1/generation before any reply carried a corrallm header. Any
+	// other value names nothing.
+	Gateway string
 
 	// RetryBudget caps the total wall-clock a single request spends retrying
 	// 429/5xx before giving up (exponential backoff to retryMaxBackoff,
@@ -2304,8 +2315,8 @@ func (c *Client) sendChat(ctx context.Context, messages []Message, tools []ToolD
 		route := newRoute(resp.StatusCode, resp.Header, routeFieldsOf([]byte(msg)), ask)
 		// No endpoint matches the data policy: never learned from, never
 		// resent (a resend could only be looser).
-		if isDataPolicyRefusal(resp.StatusCode, msg) {
-			err := &DataPolicyError{Status: resp.StatusCode, Body: msg, Asked: ask.policy, Route: &route}
+		if reason, ok := dataPolicyRefusal(resp.StatusCode, msg); ok {
+			err := &DataPolicyError{Status: resp.StatusCode, Body: msg, Asked: ask.policy, Reason: reason, Route: &route}
 			c.emitRoute(route, err)
 			return nil, sentRequest{}, callStart, err
 		}
@@ -2894,16 +2905,29 @@ func (c *Client) streamAttempt(ctx context.Context, body io.ReadCloser, rawCh ch
 			// whatever code the event carries (llama.cpp's batch overflow says
 			// 500, which the gate would otherwise retry).
 			tooLarge := streamInputTooLarge(se, data)
+			// A data-policy refusal is never resent (Retryable says no) and
+			// is typed as the refusal before a stream is.
+			var policy *DataPolicyError
+			if se.isDataPolicy() {
+				r := streamRoute()
+				st := se.Status
+				if st == 0 {
+					st = http.StatusForbidden
+				}
+				policy = &DataPolicyError{Status: st, Body: se.Raw, Asked: sent.ask.policy,
+					Reason: ReasonZDRUnavailable, Route: &r}
+			}
 			// Nothing sent yet and the gate agrees it is transient: let the
 			// caller resend. See pumpStream.
-			if tooLarge == nil && gate != nil && !forwarded && gate(se) {
+			if tooLarge == nil && policy == nil && gate != nil && !forwarded && gate(se) {
 				return se
 			}
 			// Hand back whatever arguments had accumulated. The buffer holds the
 			// partial write at exactly this moment; returning without it drops
 			// work the caller could otherwise resume from.
 			obs.failed = true
-			send(StreamChunk{Error: se.Error(), StreamErr: se, InputTooLarge: tooLarge, PartialToolCalls: partialTools(toolBuf, toolOrder)})
+			send(StreamChunk{Error: se.Error(), StreamErr: se, InputTooLarge: tooLarge, DataPolicy: policy,
+				PartialToolCalls: partialTools(toolBuf, toolOrder)})
 			return
 		}
 		if streamID == "" {

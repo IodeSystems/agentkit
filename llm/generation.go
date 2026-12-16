@@ -19,7 +19,8 @@ package llm
 //
 // Which one a client asks is decided by evidence, never by the address's
 // spelling (generationAPI): an openrouter.ai host is OpenRouter; a client
-// that heard a corrallm header (or whose host set Client.Corrallm) is
+// that heard a corrallm header (or whose host set Client.Gateway =
+// GatewayCorrallm) is
 // corrallm; a dialect the host named openrouter is OpenRouter. Anything else
 // is refused (ErrNoGenerationAPI) before a byte is sent: a GET with the key to
 // a path the endpoint does not have teaches nothing.
@@ -47,7 +48,7 @@ const maxGenerationBody = 4 << 20
 
 // ErrNoGenerationAPI is returned by Generation on a client whose endpoint is
 // neither OpenRouter (by host, or named with SetReasoningDialect) nor corrallm
-// (a corrallm header heard, or Client.Corrallm). Nothing was sent.
+// (a corrallm header heard, or Client.Gateway GatewayCorrallm). Nothing was sent.
 var ErrNoGenerationAPI = errors.New("llm: generation stats are OpenRouter's or corrallm's API, and this endpoint is shown to be neither")
 
 // The generation APIs Generation speaks (GenerationStats.API).
@@ -144,7 +145,7 @@ func (c *Client) generationAPI() string {
 			return ""
 		}
 		return GenerationOpenRouter
-	case c.Corrallm || c.corrallmSeen.Load():
+	case c.Gateway == GatewayCorrallm || c.corrallmSeen.Load():
 		return GenerationCorrallm
 	case c.openRouterVerified() && !c.usesMessagesAPI():
 		return GenerationOpenRouter

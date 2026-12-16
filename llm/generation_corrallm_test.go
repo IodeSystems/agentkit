@@ -187,7 +187,7 @@ func checkCorrallmStats(t *testing.T, g GenerationStats) {
 func TestGenerationCorrallmOptInNeedsNoReplyFirst(t *testing.T) {
 	srv := newCorrallmServer(t, clMember, 200, corrallmGenerationDoc)
 	c := NewClient(srv.URL+"/v1", "k", "coding")
-	c.Corrallm = true
+	c.Gateway = GatewayCorrallm
 	g, err := c.Generation(t.Context(), clTicket)
 	if err != nil {
 		t.Fatal(err)
@@ -209,7 +209,7 @@ func TestGenerationDecodesCorrallmsHumaErrors(t *testing.T) {
 	} {
 		srv := newCorrallmServer(t, clMember, tc.status, tc.body)
 		c := NewClient(srv.URL+"/v1", "k", "coding")
-		c.Corrallm = true
+		c.Gateway = GatewayCorrallm
 		_, err := c.Generation(t.Context(), clBodyID)
 		var ge *GenerationError
 		if !errors.As(err, &ge) || ge.Status != tc.status || ge.Message != tc.msg || ge.API != GenerationCorrallm || ge.ID != clBodyID {
@@ -258,8 +258,8 @@ func TestGenerationURLPerAPI(t *testing.T) {
 		}
 	}
 	c := NewClient("https://openrouter.ai/api/v1", "k", "m")
-	c.Corrallm = true
+	c.Gateway = GatewayCorrallm
 	if api := c.generationAPI(); api != GenerationOpenRouter {
-		t.Errorf("openrouter.ai host with Corrallm set: %q", api)
+		t.Errorf("openrouter.ai host with Gateway corrallm: %q", api)
 	}
 }
