@@ -12,10 +12,13 @@ package llm
 // so it is REFUSED before a byte is sent (ErrDataPolicyUnsupported) unless the
 // host vouches for its account with Client.AccountZDR.
 //
-// Dialect detection is by URL, so a proxy in front of OpenRouter (a LiteLLM,
-// a corrallm) detects as llamacpp and is refused: the flags would reach a
-// server that may drop them. A host that knows its proxy forwards `provider`
-// names the dialect (SetReasoningDialect(DialectOpenRouter)). Fail closed.
+// The gate trusts OpenRouter by the base URL's HOST (openrouter.ai or
+// *.openrouter.ai: openRouterVerified), not by the reasoning dialect's
+// substring match, so a proxy in front of OpenRouter (a LiteLLM, a corrallm),
+// even one whose path or hostname merely contains "openrouter", is refused:
+// the flags would reach a server that may drop them. A host that knows its
+// proxy forwards `provider` names the dialect
+// (SetReasoningDialect(DialectOpenRouter)). Fail closed.
 //
 // No response from any provider says ZDR was honoured. The evidence is what was
 // asked (Route.DataPolicy) plus OpenRouter's generation stats (Client.Generation:
@@ -116,10 +119,10 @@ func (c *Client) checkChatPolicy(messages []Message, opts *ChatOpts) error {
 	if c.usesMessagesAPI() {
 		return unsupported("%s: the Claude Messages API has no per-request data policy (ZDR is an org arrangement); set Client.AccountZDR if this account has it", p)
 	}
-	if c.dialect() == DialectOpenRouter {
+	if c.openRouterVerified() {
 		return nil
 	}
-	return unsupported("%s: dialect %q has no per-request data policy, only OpenRouter does; set Client.AccountZDR if this account has it, or SetReasoningDialect(DialectOpenRouter) if this endpoint is OpenRouter behind a proxy that forwards `provider`", p, c.dialect())
+	return unsupported("%s: dialect %q has no per-request data policy, only OpenRouter does (an address whose host is openrouter.ai); set Client.AccountZDR if this account has it, or SetReasoningDialect(DialectOpenRouter) if this endpoint is OpenRouter behind a proxy that forwards `provider`", p, c.dialect())
 }
 
 // checkAuxPolicy is the refusal for a request that is not a chat completion but

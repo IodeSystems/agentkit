@@ -60,7 +60,7 @@ Cost currency. `Usage.Cost.Currency` for a `usage.cost` in the body, first match
 
 **Only OpenRouter accepts a per-request flag.** `ChatOpts.DataPolicy` (or a client-wide `Client.DataPolicy` that `ChatOpts` can only tighten) is `DataPolicyNoTrain` or `DataPolicyZDR`. On the OpenRouter dialect it is merged into `provider` as `data_collection: "deny"` (and `zdr: true` for ZDR), tightening the host's own routing, never loosening it. OpenRouter ORs these with the account's settings. On every other provider (OpenAI, Anthropic, Azure, Bedrock and the rest), ZDR is an account or org arrangement with no request field. So the openai, llamacpp, anthropic-compat and Messages API dialects refuse a policy with `ErrDataPolicyUnsupported` before a byte is sent, unless the host sets `Client.AccountZDR` to vouch for its account. With it, the openai dialect also sends `store: false` (this does not remove OpenAI's 30-day abuse logs; only the account's ZDR does).
 
-- **Fail closed behind a proxy.** Dialect detection is by URL, so a proxy in front of OpenRouter is refused until the host names it with `SetReasoningDialect(DialectOpenRouter)`.
+- **Fail closed behind a proxy.** The policy is sent only when the base URL's host is `openrouter.ai` or a subdomain of it, or the host named the dialect with `SetReasoningDialect(DialectOpenRouter)`. A proxy in front of OpenRouter is refused until it is named, even one whose address contains "openrouter" (`http://127.0.0.1/litellm/openrouter/v1`, `https://openrouter.ai.evil.example`): that substring still picks the reasoning dialect, but it does not vouch for `provider.zdr` being honoured. `Client.Generation` applies the same check, since it sends the client's key.
 - **Features that keep data.** Under ZDR, `ChatOpts.Batch` and a file part by `file_id` are refused even with `AccountZDR`.
 - **Requests that are not chat.** Under `Client.DataPolicy`, embeddings, transcription, tokenize and `DiscoverContext` go only with `AccountZDR`: no endpoint takes a flag on them.
 - **When no endpoint matches.** OpenRouter's refusal (404 "No endpoints found matching your data policy") is `*DataPolicyError`. It is not retried, not resent without the flag and not learned.
@@ -644,6 +644,8 @@ base64's length:
 | audio | duration (WAV header, mp4/m4a `mvhd`, else size at 128 kbps) × 32 tokens/s |
 | video | duration (`mvhd`, else size at 1 Mbps) × 300 tokens/s; by URL, one minute |
 | file | PDF: page objects (else one per 100 KB) × (3,000 + 1,600); text/json/xml: its text; else one page |
+
+A header is the payload's own word, so it is read defensively. Every box and chunk size is checked against the bytes present before it is used. A duration is capped at one day and a PDF at 100,000 pages. Both caps are still past every context window, so a crafted header counts high instead of overflowing. A WAV byte rate under 1 kB/s is read as 1 kB/s. A PDF's page count is cached by the SHA-256 of its whole data URI (256 entries). agent recovers a panic in any part estimator and counts that part as one minute of video (18,000 tokens), and it sums estimates with saturation.
 
 The formula comes from the model id first (`anthropic/claude-…` on OpenRouter
 is Claude), then the dialect. A plain `TokenEstimator` names neither, so an

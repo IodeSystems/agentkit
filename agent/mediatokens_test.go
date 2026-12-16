@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"math"
 	"testing"
 
 	"github.com/iodesystems/agentkit/llm"
@@ -146,5 +147,39 @@ func TestShaper_SmallImagesNoLongerCountAsTheCap(t *testing.T) {
 	}
 	if n := markerCount(store); n != 0 {
 		t.Fatalf("six 200x200 images folded under a 4k budget (%d markers)", n)
+	}
+}
+
+type panickyEstimator struct{ CharsByThree }
+
+func (panickyEstimator) EstimatePart(llm.ContentPart) int { panic("estimator bug") }
+
+type hugeEstimator struct{ CharsByThree }
+
+func (hugeEstimator) EstimatePart(llm.ContentPart) int { return 1 << 62 }
+
+// A persisted part whose estimator panics must not kill every later build: it
+// counts partPanicTokens.
+func TestPartTokens_EstimatorPanicCountsHighNotFatal(t *testing.T) {
+	m := llm.Message{Role: "user", Parts: []llm.ContentPart{llm.VideoPart("https://x/v.mp4")}}
+	if got, want := messageTokens(panickyEstimator{}, m), partPanicTokens+(CharsByThree{}).Estimate("user"); got != want {
+		t.Fatalf("tokens = %d, want %d", got, want)
+	}
+}
+
+// Two parts of 2^62 wrapped the sum negative ("fits"); it saturates.
+func TestMessageTokens_SaturatesInsteadOfWrapping(t *testing.T) {
+	p := llm.VideoPart("https://x/v.mp4")
+	m := llm.Message{Role: "user", Parts: []llm.ContentPart{p, p, p}}
+	if got := messageTokens(hugeEstimator{}, m); got != math.MaxInt {
+		t.Fatalf("message = %d, want MaxInt", got)
+	}
+	sh := &Shaper{Estimate: hugeEstimator{}}
+	if got := sh.tokens([]llm.Message{m, m}); got != math.MaxInt {
+		t.Fatalf("shaper = %d, want MaxInt", got)
+	}
+	s := &Session{Estimate: hugeEstimator{}}
+	if got := s.estimateTokens([]llm.Message{m, m}); got != math.MaxInt {
+		t.Fatalf("session = %d, want MaxInt", got)
 	}
 }

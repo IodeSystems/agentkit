@@ -1,6 +1,10 @@
 package agent
 
-import "github.com/iodesystems/agentkit/llm"
+import (
+	"math"
+
+	"github.com/iodesystems/agentkit/llm"
+)
 
 // TokenEstimator estimates the token count of a string for budget
 // calculations. Real tokenizers plug in behind the same interface.
@@ -96,12 +100,24 @@ func messageTokens(est TokenEstimator, m llm.Message) int {
 	// estimate is unchanged by default. The opaque record is not counted: its
 	// text is the same text, or encrypted bytes the provider does not bill as
 	// prompt text at their length.
-	t := est.Estimate(m.Content) + est.Estimate(m.Role) + est.Estimate(m.Name) + est.Estimate(m.Reasoning)
+	t := satAdd(satAdd(est.Estimate(m.Content), est.Estimate(m.Role)), satAdd(est.Estimate(m.Name), est.Estimate(m.Reasoning)))
 	for _, p := range m.Parts {
-		t += partTokens(est, p)
+		t = satAdd(t, partTokens(est, p))
 	}
 	for _, tc := range m.ToolCalls {
-		t += est.Estimate(tc.Function.Name) + est.Estimate(tc.Function.Arguments)
+		t = satAdd(t, satAdd(est.Estimate(tc.Function.Name), est.Estimate(tc.Function.Arguments)))
 	}
 	return t
+}
+
+// satAdd adds two token counts, saturating at math.MaxInt instead of wrapping:
+// two parts of ~2^62 once summed to a negative estimate, i.e. "fits". A
+// negative operand counts as 0 (an estimator that returns one is wrong, and
+// the safe side of wrong is not subtracting).
+func satAdd(a, b int) int {
+	a, b = max(a, 0), max(b, 0)
+	if a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	return a + b
 }

@@ -35,10 +35,18 @@ package llm
 // The decode is streaming: an image reads only its header (a few KB of base64
 // for png/gif/webp; jpeg reads to its SOF marker, after any EXIF block), not the
 // whole payload. Audio, video and PDF decode their payload in full: O(size) per
-// estimate. Not measured to matter yet; cache on the part if it does.
+// estimate. A PDF's page scan was measured at ~300 ms for 5 MiB, so its count is
+// cached by the URI's sha256 (pdfCache, bounded); audio and video decode only.
+//
+// A header is the payload's word, and the payload may be hostile (a file the
+// model read, a user upload). Every parser bounds-checks a size against the
+// bytes present before it slices, a duration is capped at maxMediaSeconds and
+// a page count at maxPDFPages before the conversion to int, and a WAV byte rate
+// is floored at wavMinByteRate: a crafted header errs high, never wraps.
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"image"
@@ -50,6 +58,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // PartTokenHints names what decides a part's price. The zero value is valid:
@@ -464,6 +473,18 @@ const (
 	// VideoURLTokenEstimate is a video given by URL, whose size the client
 	// cannot see: one minute.
 	VideoURLTokenEstimate = 60 * VideoTokensPerSecond
+
+	// maxMediaSeconds caps a duration read from a header: one day. A day of
+	// audio (2.8M tokens) or video (26M) is past every context window, so the
+	// cap still errs high; it only keeps an absurd header (2^58 s) from
+	// overflowing the conversion to int.
+	maxMediaSeconds = 24 * 60 * 60
+	// wavMinByteRate is the lowest byte rate a WAV header is believed at:
+	// 1 kB/s (8 kbps), below every real WAV codec (8 kHz GSM 6.10 is 1,625).
+	wavMinByteRate = 1000
+	// maxPDFPages caps a PDF's page count: past every provider's PDF limit
+	// (Claude's is 600 pages) and every window at PDFPageTokenEstimate each.
+	maxPDFPages = 100000
 )
 
 // audioTokens: duration from a WAV header or an mp4/m4a mvhd box when there is
@@ -479,7 +500,18 @@ func audioTokens(a *InputAudio) int {
 	} else if s, ok := mp4Seconds(raw); ok {
 		secs = s
 	}
-	return max(1, int(math.Ceil(secs*AudioTokensPerSecond)))
+	return secondsTokens(secs, AudioTokensPerSecond, 1)
+}
+
+// secondsTokens is a duration's tokens at perSec, at least floor. A duration
+// past maxMediaSeconds (a header that says 2^58 s, or NaN) counts as
+// maxMediaSeconds: converting it as is overflowed the float→int conversion and
+// came out as the floor, the one direction an estimate must not err in.
+func secondsTokens(secs float64, perSec, floor int) int {
+	if !(secs <= maxMediaSeconds) { // NaN too
+		secs = maxMediaSeconds
+	}
+	return max(floor, int(math.Ceil(secs*float64(perSec))))
 }
 
 // wavSeconds reads a RIFF/WAVE header: the data chunk's size over the fmt
@@ -506,7 +538,9 @@ func wavSeconds(b []byte) (float64, bool) {
 			}
 		}
 		if byteRate > 0 && dataLen > 0 {
-			return float64(dataLen) / float64(byteRate), true
+			// A byte rate under wavMinByteRate is no real format's: a header
+			// that says 1 B/s made a 5 MB clip two months long.
+			return float64(dataLen) / float64(max(byteRate, wavMinByteRate)), true
 		}
 		next := body + int(n) + int(n&1) // chunks are word-aligned
 		if next <= off {
@@ -546,28 +580,32 @@ func mp4Seconds(b []byte) (float64, bool) {
 }
 
 // mp4Box finds a box among b's direct children and returns its payload.
+//
+// Every size is checked against the bytes left BEFORE the type is compared or
+// a slice is cut: a 64-bit size near MaxUint64 once wrapped off+size, the
+// matching box was sliced with end < start, and the panic killed every later
+// estimate of the session the part was persisted in. A box that claims more
+// than is present is a malformed (or truncated) file: no duration, and the
+// caller falls back to the size.
 func mp4Box(b []byte, typ string) ([]byte, bool) {
 	for off := 0; off+8 <= len(b); {
+		rest := uint64(len(b) - off)
 		size := uint64(binary.BigEndian.Uint32(b[off : off+4]))
 		hdr := uint64(8)
 		switch size {
 		case 0: // to the end
-			size = uint64(len(b) - off)
+			size = rest
 		case 1: // 64-bit size follows the type
-			if off+16 > len(b) {
+			if rest < 16 {
 				return nil, false
 			}
 			size, hdr = binary.BigEndian.Uint64(b[off+8:off+16]), 16
 		}
-		if size < hdr {
+		if size < hdr || size > rest {
 			return nil, false
 		}
 		if string(b[off+4:off+8]) == typ {
-			end := min(uint64(len(b)), uint64(off)+size)
-			return b[uint64(off)+hdr : end], true
-		}
-		if size > uint64(len(b)-off) {
-			return nil, false
+			return b[off+int(hdr) : off+int(size)], true
 		}
 		off += int(size)
 	}
@@ -582,26 +620,91 @@ func videoTokens(url string) int {
 		return VideoURLTokenEstimate
 	}
 	if s, ok := mp4Seconds(raw); ok {
-		return max(VideoTokensPerSecond, int(math.Ceil(s*VideoTokensPerSecond)))
+		return secondsTokens(s, VideoTokensPerSecond, VideoTokensPerSecond)
 	}
-	return max(VideoTokensPerSecond, len(raw)*VideoTokensPerSecond/videoBytesPerSecond)
+	return secondsTokens(float64(len(raw))/videoBytesPerSecond, VideoTokensPerSecond, VideoTokensPerSecond)
 }
 
 // fileTokens: a PDF by its pages, text by its text, anything else (or a file
 // by id) as one PDF page.
 func fileTokens(h PartTokenHints, f *FileRef) int {
+	media, _, _ := strings.Cut(strings.TrimPrefix(f.FileData, "data:"), ";")
+	media = strings.ToLower(media)
+	if media == "application/pdf" && strings.HasPrefix(f.FileData, "data:") {
+		return pdfPagesOf(f.FileData) * PDFPageTokenEstimate
+	}
 	raw, ok := dataURIBytes(f.FileData)
 	if !ok {
 		return PDFPageTokenEstimate
 	}
-	media, _, _ := strings.Cut(strings.TrimPrefix(f.FileData, "data:"), ";")
-	switch media = strings.ToLower(media); {
-	case media == "application/pdf":
-		return pdfPages(raw) * PDFPageTokenEstimate
+	switch {
 	case strings.HasPrefix(media, "text/"), media == "application/json", media == "application/xml":
 		return h.text(string(raw))
 	}
 	return PDFPageTokenEstimate
+}
+
+// pdfPagesOf is a PDF data: URI's page count (pdfPages of its bytes), through
+// pdfCache: the scan is ~300 ms at 5 MiB, and one build estimates every part
+// several times (Shaper.tokens, Session.estimateTokens, the fold accounting).
+// An undecodable URI is one page, as before.
+func pdfPagesOf(uri string) int {
+	if len(uri) < pdfCacheMinBytes {
+		raw, ok := dataURIBytes(uri)
+		if !ok {
+			return 1
+		}
+		return pdfPages(raw)
+	}
+	key := sha256.Sum256([]byte(uri))
+	if n, ok := pdfCache.get(key); ok {
+		return n
+	}
+	n := 1
+	if raw, ok := dataURIBytes(uri); ok {
+		n = pdfPages(raw)
+	}
+	pdfCache.put(key, n)
+	return n
+}
+
+// pdfCacheMinBytes is the URI length below which a PDF is scanned each time:
+// the scan of a small file costs less than the hash would.
+const pdfCacheMinBytes = 64 << 10
+
+// pdfCacheSize bounds pdfCache: 32 bytes of key and an int per entry.
+const pdfCacheSize = 256
+
+// pdfCache maps sha256(data: URI) → page count, the oldest entry evicted
+// first. Keyed by the hash of the WHOLE URI, never a prefix or a length: a key
+// a crafted file could share with another would let it borrow a smaller count.
+var pdfCache = &pageCache{m: make(map[[32]byte]int, pdfCacheSize)}
+
+type pageCache struct {
+	mu    sync.Mutex
+	m     map[[32]byte]int
+	order [][32]byte // insertion order, for eviction
+}
+
+func (c *pageCache) get(k [32]byte) (int, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n, ok := c.m[k]
+	return n, ok
+}
+
+func (c *pageCache) put(k [32]byte, n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.m[k]; ok {
+		return
+	}
+	if len(c.order) >= pdfCacheSize {
+		delete(c.m, c.order[0])
+		c.order = c.order[1:]
+	}
+	c.m[k] = n
+	c.order = append(c.order, k)
 }
 
 // pdfPageObject matches a page object's type and not the page tree's
@@ -611,8 +714,9 @@ var pdfPageObject = regexp.MustCompile(`/Type\s*/Page\b`)
 // pdfPages counts page objects; none visible (object streams) falls back to
 // size.
 func pdfPages(raw []byte) int {
-	if n := len(pdfPageObject.FindAllIndex(raw, -1)); n > 0 {
-		return n
+	n := len(pdfPageObject.FindAllIndex(raw, -1))
+	if n == 0 {
+		n = max(1, len(raw)/pdfBytesPerPage)
 	}
-	return max(1, len(raw)/pdfBytesPerPage)
+	return min(n, maxPDFPages)
 }

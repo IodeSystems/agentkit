@@ -1381,7 +1381,7 @@ func (s *Session) estimateTokens(msgs []llm.Message) int {
 	}
 	t := 0
 	for _, m := range msgs {
-		t += messageTokens(est, m)
+		t = satAdd(t, messageTokens(est, m))
 	}
 	return t
 }

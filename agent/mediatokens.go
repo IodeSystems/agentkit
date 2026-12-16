@@ -49,10 +49,28 @@ func (m MediaEstimator) EstimatePart(p llm.ContentPart) int {
 	return llm.PartTokens(p, llm.PartTokenHints{Dialect: m.Dialect, Model: m.Model, Text: m.text().Estimate})
 }
 
-// partTokens is the estimated cost of one content part.
-func partTokens(est TokenEstimator, p llm.ContentPart) int {
+// partPanicTokens is a part whose estimator panicked: the largest fixed
+// estimate llm gives a part it cannot measure (a video by URL, one minute).
+const partPanicTokens = llm.VideoURLTokenEstimate
+
+// partTokens is the estimated cost of one content part, never negative.
+//
+// A panic in the estimator (llm's header parsers read hostile payloads; a
+// host's PartEstimator is the host's code) is recovered here and the part
+// counts partPanicTokens. Without it one crafted part killed the session for
+// good: the entry is persisted, so every later build estimated it again and
+// panicked again. Defense in depth: llm's parsers are fuzzed and must not
+// panic; this only keeps a missed case from being fatal.
+func partTokens(est TokenEstimator, p llm.ContentPart) (n int) {
+	defer func() {
+		if recover() != nil {
+			n = partPanicTokens
+		}
+	}()
 	if pe, ok := est.(PartEstimator); ok {
-		return pe.EstimatePart(p)
+		n = pe.EstimatePart(p)
+	} else {
+		n = llm.PartTokens(p, llm.PartTokenHints{Text: est.Estimate})
 	}
-	return llm.PartTokens(p, llm.PartTokenHints{Text: est.Estimate})
+	return max(n, 0)
 }
