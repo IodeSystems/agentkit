@@ -632,6 +632,34 @@ pins and the markers stay verbatim, and every call keeps its result. The fold
 sizes its kept band with the same render, so `FoldKeepPct` keeps more entries,
 and `TokensAfter` is that render. Off, the render is the old one.
 
+**What media costs in the budget (`llm.PartTokens`, `agent.MediaEstimator`).**
+Every estimate the Shaper and the Session make (the fold decision, LOD, the
+fold accounting, `Usage.Active`, `OutputBudget`) counts a content part through
+`llm.PartTokens(part, llm.PartTokenHints{Dialect, Model, Text})`, never by its
+base64's length:
+
+| kind | priced by |
+|---|---|
+| image | pixel size from the header (`image.DecodeConfig`, webp chunk; no pixels decoded) through the provider's published formula: Claude `ceil(w/28)·ceil(h/28)` after its downscale to the tier (Claude 4.7+: 2,576 px / 4,784 tokens; earlier: 1,568 / 1,568); OpenAI tiles (gpt-4o, gpt-4.1, gpt-5, gpt-5.1, o1, o3: base + per 512 px tile after the 2048/768 fit; `low` = base) or 32 px patches × the model's multiplier under the detail's budget (newer and -mini/-nano models). By URL or unreadable: Claude's tier cap, or OpenAI's charge for a 12 MP photo or a 2048×768 strip, whichever is more |
+| audio | duration (WAV header, mp4/m4a `mvhd`, else size at 128 kbps) × 32 tokens/s |
+| video | duration (`mvhd`, else size at 1 Mbps) × 300 tokens/s; by URL, one minute |
+| file | PDF: page objects (else one per 100 KB) × (3,000 + 1,600); text/json/xml: its text; else one page |
+
+The formula comes from the model id first (`anthropic/claude-…` on OpenRouter
+is Claude), then the dialect. A plain `TokenEstimator` names neither, so an
+image counts as the MOST any formula charges (Claude's high-resolution tier or
+OpenAI's newest row); a host that knows its endpoint sets
+`Estimate: agent.MediaEstimator{Text: agent.CharsByThree{}, Dialect: llm.DialectAnthropic, Model: "claude-haiku-4-5"}`
+and gets that provider's number.
+
+This replaced a flat 1,600 per image, a behavior change on the shared path. On
+the default estimator a large image now counts more (1568×1568: 3,136; a 4K
+screenshot: 9,792, OpenAI's newest "original" row; an image by URL: 14,364), so
+folds and LOD come SOONER on contexts of large or unsized images, and a small
+image counts its size (200×200: 64), so they come LATER on contexts of icons
+and thumbnails. With a `MediaEstimator` for Claude's standard tier a large
+image is at most 1,568, about the old number.
+
 **Old media stops riding every request (`ShaperPolicy.StubMediaOlderThan`, opt-in).**
 LOD stubs an entry by the length of its text, and a read's text is a one-line
 label, so a screenshot read once was resent whole on every later request. Set

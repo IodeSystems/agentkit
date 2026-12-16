@@ -9,35 +9,27 @@
 
 ## Media and token counting
 
-### Images in tool results
-Today only a USER entry carries `Parts`; `renderEntry` drops them on `KindToolResult`,
-and `mcpmgr/protocol.go` renders an MCP `image` block as `[image: <full base64>]`
-text. The shim already maps image parts inside a `tool` message to a Claude
-`tool_result` image; OpenAI-compatible servers reject images in a `tool` message.
-- **Resume condition:** a host needs a tool to show the model a picture.
-- **Waits on:** a decision (Carl): tool_result image on Claude + follow-up user
-  message elsewhere, vs always a follow-up user message.
-- **Evidence:** dun (`images.go`, user-side only, x/image scaling) and aw4
-  (`toolpicture`, newest-two-shown aging) each built their own; image aging is the
-  part that may belong here. The base64-as-text render is a bug to fix regardless.
-
 ### aw4 modelgate counts media parts as free
 `aw4/internal/agent/modelgate.go` `promptTokenEstimate` counts `image_url` as 85 and
 every other part by `len(p.Text)`, so an `input_audio`, `video_url` or `file` part
-counts 0.
-- **Resume condition:** aw4 sends a non-image media part to a gated model.
-- **Waits on:** aw4 (call a shared estimator or copy the per-kind rules).
-- **Evidence:** read 2026-11-06 (lines ~494–520); agentkit's own `messageTokens`
-  counts them (`agent/mediatokens.go`).
+counts 0, and an image of any size counts 85.
+- **Resume condition:** aw4 sends a media part to a gated model, or bumps agentkit
+  past the release carrying `llm.PartTokens`.
+- **Waits on:** aw4. The fix is one line in its Parts loop:
+  `n += llm.PartTokens(p, llm.PartTokenHints{Dialect: <its dialect>, Model: <model id>,
+  Text: func(s string) int { return (len(s) + 3) / 4 }})` (the KV a llama.cpp
+  server spends on an image depends on its mmproj; no dialect/model gives the most
+  of Claude's and OpenAI's formulas).
+- **Evidence:** read 2026-12-15 (lines 767–789, still the 85 constant); agentkit's own
+  estimate goes through `llm.PartTokens` (`llm/parttokens.go`).
 
-### shim `EstimateTokens` counts base64 as text
-It adds `len(content JSON)/4`, so a 1 MB PDF or image counts ~350k tokens where
-Claude bills a few thousand.
-- **Resume condition:** a Messages-API front end (corrallm `count_tokens`) answers
-  for requests carrying media.
-- **Waits on:** a system (corrallm `count_tokens`).
-- **Evidence:** `reverse.go` `EstimateTokens`, read 2026-11-06; it errs high, so it
-  is a cost of folding early, not a refusal.
+### shim `EstimateTokens` media fix is untagged
+Fixed on the shim's `estimate-media-tokens` branch (2000ec7, 2026-12-15): image and
+document blocks priced by pixels and pages, not base64. agentkit still requires
+v0.7.0, so a corrallm `count_tokens` built on agentkit's pin counts base64 as text.
+- **Resume condition:** Carl tags the shim; then bump agentkit's `require`.
+- **Waits on:** a decision (Carl: merge + tag).
+- **Evidence:** shim `estimate.go`, `estimate_test.go`.
 
 ## Notifications and RAG
 
