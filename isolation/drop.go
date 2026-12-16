@@ -27,6 +27,36 @@ import (
 	"time"
 )
 
+// Dropper is a Box that can be let go of as a DROP, not a close: what
+// ServeHost does to a handle still open when its link ends. Close is the
+// caller's own act and leaves the jobs running; Drop says "the caller went
+// away", so a LocalHost's box kills its jobs (Spec.Reattach off) exactly as
+// when the link it was served on ends. Optional, and checked by ServeHost
+// (DropBox): a Box that is no Dropper is Closed on a drop, which is all its
+// interface can say.
+//
+// The isolation Boxes all are: a LocalHost's handle drops itself, and a
+// RemoteHost's sends box.drop, so the host serving it drops ITS handle
+// while the link lives on. That is what carries a drop through a fleet
+// Manager (whose boxes wrap RemoteHost ones and forward Drop) to the
+// member. A Box wrapper (one that embeds a Box) forwards it with DropBox
+// on what it wraps, or a drop through it becomes a close.
+//
+// No ctx and no reason, as Close: it is called from a link's teardown,
+// whose caller is gone, and the receiving host already records the drop
+// (job.drop-kill, box.orphan).
+type Dropper interface {
+	Drop() error
+}
+
+// DropBox drops b if it is a Dropper, else closes it.
+func DropBox(b Box) error {
+	if d, ok := b.(Dropper); ok {
+		return d.Drop()
+	}
+	return b.Close()
+}
+
 // dropKillTimeout bounds one drop kill. A SIGKILLed job is gone in
 // milliseconds; what can stall is the box agent's link, and Release (the
 // orphan timer's) kills everything anyway.

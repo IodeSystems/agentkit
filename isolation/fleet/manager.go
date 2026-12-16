@@ -1877,6 +1877,9 @@ type rootBox struct {
 
 func (b *rootBox) ID() string { return b.id }
 
+// Drop forwards a drop to the member (isolation.Dropper), as fleetBox's.
+func (b *rootBox) Drop() error { return isolation.DropBox(b.Box) }
+
 // mcpAccess is mcp.open's Access for server on member's root box, as a
 // LocalHost builds it: Sideways for every identity but the owner.
 func mcpAccess(ctx context.Context, member, server string) isolation.Access {

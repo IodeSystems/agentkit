@@ -8,6 +8,23 @@
 > kept as written. Slice-level "Not done (icebox)" / "Known limits" notes stay inside
 > their entries below.
 
+### ✅ A client drop through a fleet Manager (2026-12-15)
+- A client drop at a ServeHost serving a fleet Manager is now a drop at the member, exactly as for a client of
+  the member's LocalHost: jobs killed unless Spec.Reattach, the box kept for its orphan timer. A clean Close is
+  still a close. Design §8 "As built (Reattach)"; findings N22.
+- `isolation.Dropper{Drop() error}` (drop.go), optional on a Box, and `DropBox` (Drop, else Close), which
+  ServeHost's teardown calls. LocalHost handle: `dropLink` became `Drop`. RemoteHost box: `Drop` sends `box.drop`,
+  served as the link ending under that handle. fleetBox and the fleet's member root box forward Drop.
+  dun and aw4 need no change (neither wraps a Box it serves).
+- The member losing the Manager was a drop already; unchanged.
+- Tests (fleet/clientdrop_test.go, a served Manager and a directly served LocalHost side by side), mutation-checked.
+- The icebox entry, as it was:
+
+> ### ⏸ A client drop through a fleet Manager
+> - **what:** a client drop at a ServeHost serving a fleet Manager reaches the member as a Close, so its jobs run on
+>   (the Box interface has no drop; design §8 "Known limit"). Needs drop propagation through fleetBox.
+> - **resume condition:** a consumer serves a Manager through ServeHost and relies on a drop killing jobs.
+
 ### ✅ Key rotation by a signed key list, in two phases (2026-12-15)
 - Carl scheduled it for 2026-12-15, after v0.50 (not on the release branch). docs/trust.md "Rotating keys".
 - `trust/keylist.go`: `KeyList` (`{v,kind "keys",version,keys,issued_at,key}`, canonical, strict `ParseKeyList`) signed under `DomainKeys` ("trust keys v1\n"); scope kind `keys` (never covered by `*`; not in any default scope or DomainSigner default); `Pin.NotAfter` + `Pins.At(now)`; `Pins.Accept(canon, sig, after, now)` (signer pinned for keys, strict, version > held: `ErrRollback`); `KeyRing` (bootstrap + accepted list, persist-before-take); `PinReport`/`PinsHash`.

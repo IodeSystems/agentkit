@@ -34,7 +34,7 @@ Hosts pin a versioned, monotonic key list signed by a key with a `keys` permissi
 - **blocking decisions:** none.
 
 ### ◐ Closing the v0.50 icebox deferrals
-The deferrals of the release gate fail closed today (refused, `ErrNotImplemented`, or no claim). They are being closed one by one: `plan/icebox.md` "isolation v0.50 deferrals" (fleet forwarding of `host.profile`/`host.move`, the typed grant denial across a link, broker follow-ups, paranoid on Linux and its file secrets, expiry timers at release, a move's push record across a handover, a client drop through a fleet Manager, `SecretRef.Broker`) and "trust" (`trust exec --grant`, `ExecProposal`, a stock product-signing agent, the ruby `ReservedEnvName` check). Each closed item moves to `done.md` and its findings-ledger row is updated.
+The deferrals of the release gate fail closed today (refused, `ErrNotImplemented`, or no claim). They are being closed one by one: `plan/icebox.md` "isolation v0.50 deferrals" (fleet forwarding of `host.profile`/`host.move`, the typed grant denial across a link, broker follow-ups, paranoid on Linux and its file secrets, expiry timers at release, a move's push record across a handover, `SecretRef.Broker`) and "trust" (`trust exec --grant`, `ExecProposal`, a stock product-signing agent, the ruby `ReservedEnvName` check). Each closed item moves to `done.md` and its findings-ledger row is updated.
 - Not v0.50 (Carl, 2026-12-14), parked with resume conditions: the AWS provider (design §10c), `WorkspaceSpec.Parent`, `KindSeatbelt`; per-box GPU caps (MPS).
 
 ### ◐ Capability record: open gaps (2026-11-07)
