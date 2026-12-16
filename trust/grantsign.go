@@ -95,11 +95,11 @@ func (a *Authority) runTTL(pre Request, d Decision) (time.Duration, error) {
 // grantAt is run pre's grant for window start from and nonce, lasting
 // ttl, signed by the narrowest key that covers it (keys.go: server-held
 // first). No key covers it: ErrNoKey.
-func (a *Authority) grantAt(pre Request, from time.Time, nonce string, ttl time.Duration) (grantDraft, error) {
+func (a *Authority) grantAt(ctx context.Context, pre Request, from time.Time, nonce string, ttl time.Duration) (grantDraft, error) {
 	g := RunGrant{V: 2, Kind: "run", ID: pre.ID, ScriptSHA256: pre.Run.ScriptSHA256, Host: pre.Run.Host, RunAs: pre.Run.RunAs,
 		Args: pre.Run.Args, Secrets: pre.Run.Secrets, NotBefore: from.UTC().Format(time.RFC3339),
 		NotAfter: from.Add(ttl).UTC().Format(time.RFC3339), Nonce: nonce}
-	k, err := a.pick(g.subject(), false)
+	k, err := a.pick(ctx, g.subject())
 	if err != nil {
 		return grantDraft{}, err
 	}
@@ -110,7 +110,7 @@ func (a *Authority) grantAt(pre Request, from time.Time, nonce string, ttl time.
 // draft is the grant approving pre with d would sign at now: the stored
 // window and nonce while the window is open for d's ttl, else a window
 // from now (and a nonce, the first time).
-func (a *Authority) draft(pre Request, d Decision, now time.Time) (grantDraft, error) {
+func (a *Authority) draft(ctx context.Context, pre Request, d Decision, now time.Time) (grantDraft, error) {
 	ttl, err := a.runTTL(pre, d)
 	if err != nil {
 		return grantDraft{}, err
@@ -122,7 +122,7 @@ func (a *Authority) draft(pre Request, d Decision, now time.Time) (grantDraft, e
 	if from.IsZero() || now.Before(from) || !now.Before(from.Add(ttl)) {
 		from, fresh = now, true
 	}
-	dr, err := a.grantAt(pre, from, nonce, ttl)
+	dr, err := a.grantAt(ctx, pre, from, nonce, ttl)
 	dr.fresh = fresh
 	return dr, err
 }
@@ -161,7 +161,7 @@ func (a *Authority) runDraft(ctx context.Context, id string, d Decision) (grantD
 			return grantDraft{}, err
 		}
 		now := a.now()
-		dr, err := a.draft(pre, d, now)
+		dr, err := a.draft(ctx, pre, d, now)
 		if err != nil {
 			return grantDraft{}, err
 		}
@@ -297,7 +297,7 @@ func (a *Authority) ApproveSigned(ctx context.Context, id string, d Decision, ca
 // checkGranted is ApproveSigned's check of gs against run pre approved
 // with d at now, run in decide before the Store's Update (outside its
 // lock).
-func (a *Authority) checkGranted(pre Request, d Decision, gs *grantedSig, now time.Time) (grantDraft, error) {
+func (a *Authority) checkGranted(ctx context.Context, pre Request, d Decision, gs *grantedSig, now time.Time) (grantDraft, error) {
 	if pre.GrantFrom.IsZero() || pre.GrantNonce == "" {
 		return grantDraft{}, fmt.Errorf("%w: no grant was drafted for %s (Draft first)", ErrDraftStale, pre.ID)
 	}
@@ -305,7 +305,7 @@ func (a *Authority) checkGranted(pre Request, d Decision, gs *grantedSig, now ti
 	if err != nil {
 		return grantDraft{}, err
 	}
-	want, err := a.grantAt(pre, pre.GrantFrom, pre.GrantNonce, ttl)
+	want, err := a.grantAt(ctx, pre, pre.GrantFrom, pre.GrantNonce, ttl)
 	if err != nil {
 		return grantDraft{}, err
 	}

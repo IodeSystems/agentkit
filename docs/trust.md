@@ -430,7 +430,10 @@ For each object to sign, trust takes the keys whose scope covers it and
 picks a SERVER-HELD one first (a signer that is not external), the narrowest
 (the fewest kinds its scope can sign; ties in `Keys.Signing` order, so list
 narrower keys first). Only if no server-held key covers it, an EXTERNAL one
-(same order). None: `ErrNoKey`.
+(same order; never for permits and profile grants). None: `ErrNoKey`. Once a
+key list is published, a key is a candidate only if that list pins it with a
+scope covering the object too ("Rotating keys": trust signs only with keys
+the list pins).
 
 - **Runs:** the drafted grant names the chosen key. If it is external,
   `Decide(Approve)` answers `ErrExternal` and the approval goes through the
@@ -719,8 +722,11 @@ on a miss, only the one at `New`. One refresh is bounded at 30s.
 **trust must hold what the list keeps** (`heldCover`, no override). For
 every kind a key of trust's may sign (its own scope) and today's pins let it
 sign (the current list's; no list yet, trust's own pins), the new list must
-pin, at now, a key trust HOLDS (`Keys.Signing`, server-held or external)
-whose own scope and pin both let it sign that kind. Else `ErrRotation`,
+pin, at now, a key trust HOLDS (`Keys.Signing`) whose own scope and pin both
+let it sign that kind and that the pick would choose for it: server-held or
+external for runs, proposals and keys, server-held only for permits and
+profile grants (signed at the claim, where no ceremony runs: a list that
+leaves permit to a device key leaves trust no permit key). Else `ErrRotation`,
 naming the kinds, from `KeyListDraft` and `PublishKeyList` alike, and
 `Override` does not take it. The case: trust signs runs with k1 alone, hosts
 pin {k1, k2}, and a list of {k2} passes the guard (every host pins k2), but
@@ -732,6 +738,27 @@ seen, and break-glass accepts leaving some behind; this is about trust
 itself, and every host that took the list. The way through is to start
 trust holding the new key first (`NewAuthority`'s guard, with its own
 override), then publish.
+
+**trust signs only with keys the list pins.** Once a list is published,
+the pick (keys.go `pick`, "How trust picks a key") takes as candidates only
+the keys of trust's that the CURRENT list pins, at now (`Pins.At`), with a
+pin scope covering the object as well as their own; among those, the same
+order: server-held first, the narrowest, then an external one where the
+kind allows it. So when trust holds k1 (server) and k2 and the list keeps
+only k2, runs are signed by k2 (a device k2: `Decide` answers `ErrExternal`
+and `Draft` names k2, for `ApproveSigned`), never by k1, which every host on
+the list refuses. No candidate: `ErrNoKey`, naming the kind and the list's
+version ("run: no key of trust's is pinned by key list version 3 with a
+scope covering ..."), and nothing is signed. `heldCover` judges kinds, so a
+list can pass it and still cover no key for one object: a pin narrowed to
+`run_as: ["deploy"]` refuses a root run here; a pin past its `not_after`
+refuses every object it signed. With no list published the pick is trust's
+own scopes alone, as before (the hosts' bootstrap pins are the embedder's
+to keep in step). A `RotationStore` that cannot answer fails the pick. The
+start guard is unchanged: it is conservative under this pick (a new key the
+list does not pin signs nothing, and the guard still asks the hosts to pin
+it), and a restart that leaves trust no listed key for a kind is not
+refused: that kind's asks answer `ErrNoKey` as above.
 
 **The two-phase guard.** iodesystems/trust's lockout (2026-12-14): trust
 started a new external root key and, at the same restart, denied root to the

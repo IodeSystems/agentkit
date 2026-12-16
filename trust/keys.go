@@ -6,6 +6,7 @@ package trust
 // verifiers' half are scope.go.
 
 import (
+	"context"
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -98,9 +99,31 @@ func (a *Authority) Pins() Pins {
 }
 
 // pick is the key trust signs o with: a covering server-held key first,
-// the narrowest (fewest kinds; ties in list order), then, unless
-// serverOnly, a covering external one. None: ErrNoKey, with why.
-func (a *Authority) pick(o subject, serverOnly bool) (heldKey, error) {
+// the narrowest (fewest kinds of its own scope; ties in list order), then,
+// unless o's kind is signed by server-held keys only (serverOnly: permits
+// and profile grants, signed at the claim with no ceremony), a covering
+// external one. None: ErrNoKey, with why.
+//
+// Once a key list is published (rotation.go), "covering" is the list's
+// word as well as trust's: a key is a candidate only if the current list
+// pins it, at now, with a scope that covers o too. Every host on the list
+// verifies by those pins, so a key it leaves out (or narrows past o) signs
+// objects every such host refuses: the lockout of 2026-12-14, one level
+// down. No candidate is ErrNoKey naming the kind and the list's version,
+// never a signature by an unpinned key. With no list published, trust's
+// own scopes decide alone (each host's bootstrap pins are the embedder's
+// to keep in step). A store that cannot answer fails the pick: trust does
+// not guess which pins the hosts hold.
+func (a *Authority) pick(ctx context.Context, o subject) (heldKey, error) {
+	_, l, listed, err := a.KeyList(ctx)
+	if err != nil {
+		return heldKey{}, fmt.Errorf("trust: choosing a signing key: %w", err)
+	}
+	var pins Pins
+	if listed {
+		pins = l.Keys.At(a.now())
+	}
+	serverOnly := serverOnlyKind(o.kind)
 	var best *heldKey
 	for _, ext := range []bool{false, true} {
 		if ext && serverOnly {
@@ -110,6 +133,11 @@ func (a *Authority) pick(o subject, serverOnly bool) (heldKey, error) {
 			k := &a.keys[i]
 			if k.ext != ext || k.Scope.covers(o) != nil {
 				continue
+			}
+			if listed {
+				if p, ok := pins.find(k.id); !ok || p.Scope.covers(o) != nil {
+					continue
+				}
 			}
 			if best == nil || len(k.Scope.kinds()) < len(best.Scope.kinds()) {
 				best = k
@@ -123,8 +151,20 @@ func (a *Authority) pick(o subject, serverOnly bool) (heldKey, error) {
 	if serverOnly {
 		held = "server-held key"
 	}
+	if listed {
+		return heldKey{}, fmt.Errorf("%w: %s: no %s of trust's is pinned by key list version %d with a scope covering %s (trust holds %s; the list pins %s). "+
+			"Refused rather than signed with a key every host on the list refuses: publish a list that pins one of trust's keys for %s, or start trust holding a key the list pins",
+			ErrNoKey, o.kind, held, l.Version, o.describe, keyIDs(a.Pins()), keyIDs(pins), o.kind)
+	}
 	return heldKey{}, fmt.Errorf("%w: no %s's scope covers %s", ErrNoKey, held, o.describe)
 }
+
+// serverOnlyKind reports whether objects of kind are signed by
+// server-held keys only: a permit and a profile grant are signed at the
+// claim, where no ceremony runs. pick and heldCover both read it, so
+// what the rotation checks count as "a key trust signs kind with" is
+// what pick would choose.
+func serverOnlyKind(kind string) bool { return kind == ScopePermit || kind == ScopeProfile }
 
 // key is trust's key with id kid.
 func (a *Authority) key(kid string) (heldKey, bool) {
@@ -225,24 +265,24 @@ func (a *Authority) claimSubject(pre Request, d Decision) (subject, error) {
 
 // claimKey is the server-held key a claim of pre approved with d would be
 // signed by; none is ErrNoKey (an approval that could never be claimed).
-func (a *Authority) claimKey(pre Request, d Decision) (heldKey, error) {
+func (a *Authority) claimKey(ctx context.Context, pre Request, d Decision) (heldKey, error) {
 	o, err := a.claimSubject(pre, d)
 	if err != nil {
 		return heldKey{}, err
 	}
-	return a.pick(o, true)
+	return a.pick(ctx, o)
 }
 
 // standingCannotSign reports whether a standing approval d of r would
 // need a key trust does not hold: standing approvals sign with
 // server-held keys only.
-func (a *Authority) standingCannotSign(r Request, d Decision) bool {
+func (a *Authority) standingCannotSign(ctx context.Context, r Request, d Decision) bool {
 	switch r.Kind {
 	case KindRun:
-		dr, err := a.draft(r, d, a.now())
+		dr, err := a.draft(ctx, r, d, a.now())
 		return err != nil || dr.key.ext
 	case KindPermit, KindGrant:
-		_, err := a.claimKey(r, d)
+		_, err := a.claimKey(ctx, r, d)
 		return err != nil
 	}
 	return false

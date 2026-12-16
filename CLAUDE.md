@@ -78,7 +78,8 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  trustisolation refreshes Options.Keys itself (keys.go: at New, on a *NotPinnedError, rate-limited).
                  SCOPED keys (scope.go, docs/trust.md "Keys and their scopes"):
                  Keys.Signing() is []SigningKey{Signer, Scope}; trust signs with the
-                 narrowest server-held key covering the ask, else an ExternalSigner via
+                 narrowest server-held key covering the ask (once a key list is published,
+                 only keys it pins with a covering scope, else ErrNoKey), else an ExternalSigner via
                  Draft/ApproveSigned (wire `request.draft`/`request.approve_signed`).
                  Every VERIFIER checks the body's key id against its OWN Pins and that
                  pin's Scope (ErrNotPinned/ErrOutOfScope), never the signer's word. Bodies

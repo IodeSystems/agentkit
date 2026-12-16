@@ -584,7 +584,8 @@ func (a *Authority) followers(ctx context.Context, l KeyList, now time.Time) (fu
 // may sign (its own scope) and today's pins let it sign (cur, the current
 // list; no list yet: trust's own pins, the bootstrap hosts were given),
 // keys must pin, at now, a key trust holds whose own scope and pin both
-// let it sign that kind.
+// let it sign that kind, and that pick would choose for it (holdsFor: a
+// device key does not count for a kind signed server-held only).
 //
 // Why no override, unlike the guard: the guard is about hosts trust has
 // seen, and break-glass accepts leaving some behind. This one is about
@@ -613,10 +614,18 @@ func (a *Authority) heldCover(cur, keys Pins, now time.Time) error {
 		ErrRotation, strings.Join(miss, ", "), keyIDs(a.Pins()))
 }
 
-// holdsFor reports whether p pins, for kind, a key trust holds whose own
-// scope may sign kind too.
+// holdsFor reports whether p pins, for kind, a key trust holds that pick
+// would choose for that kind under p: its own scope and its pin in p both
+// may sign kind, and, for a kind signed by server-held keys only
+// (serverOnlyKind: permits and profile grants), it is server-held. A
+// device key pinned for permit is no key trust signs permits with: a list
+// whose only permit key is one would leave every permit unsignable, so it
+// counts for neither today nor the new list.
 func (a *Authority) holdsFor(p Pins, kind string) bool {
 	return slices.ContainsFunc(a.keys, func(k heldKey) bool {
+		if k.ext && serverOnlyKind(kind) {
+			return false
+		}
 		pin, ok := p.find(k.id)
 		return ok && k.Scope.MaySign(kind) && pin.Scope.MaySign(kind)
 	})

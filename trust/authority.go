@@ -575,7 +575,7 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 	if r.Kind == KindProposal {
 		// the admission's bytes, and the key that signs them, fixed
 		// before any person sees it: an ask no key covers is refused here
-		if err := a.fixProposal(&r); err != nil {
+		if err := a.fixProposal(ctx, &r); err != nil {
 			return r, false, err
 		}
 	}
@@ -613,7 +613,7 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request) (R
 	// Nor does it ever admit a proposal (proposal.go): each one reaches a
 	// person, whatever the embedder's Policy says; a standing Deny holds.
 	if r.Kind != KindEnroll && r.Kind != KindReplace && r.Kind != KindSign {
-		if d, ok := a.h.Policy.Standing(ctx, r); ok && !(d.Verdict == Approve && (r.Kind == KindProposal || a.standingCannotSign(r, d))) {
+		if d, ok := a.h.Policy.Standing(ctx, r); ok && !(d.Verdict == Approve && (r.Kind == KindProposal || a.standingCannotSign(ctx, r, d))) {
 			if d.By == "" {
 				d.By = "policy"
 			}
@@ -913,12 +913,12 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 					// ceremony signed it already (ApproveSigned), and its
 					// bytes and signature are checked here instead.
 					if granted != nil {
-						if dr, err = a.checkGranted(pre, d, granted, now); err != nil {
+						if dr, err = a.checkGranted(ctx, pre, d, granted, now); err != nil {
 							return fmt.Errorf("trust: %s's grant: %w", id, err)
 						}
 						sig = granted.sig
 					} else {
-						if dr, err = a.draft(pre, d, now); err != nil {
+						if dr, err = a.draft(ctx, pre, d, now); err != nil {
 							return err
 						}
 						if sig, err = dr.key.sign(DomainGrant, dr.canon); err != nil {
@@ -928,7 +928,7 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 				case KindPermit, KindGrant:
 					// Signed at the claim, by a server-held key only: an
 					// approval no such key covers would never be claimable.
-					if _, err := a.claimKey(pre, d); err != nil {
+					if _, err := a.claimKey(ctx, pre, d); err != nil {
 						return fmt.Errorf("trust: approving %s: %w", id, err)
 					}
 				case KindSign:
@@ -1209,7 +1209,7 @@ func (a *Authority) AskPermit(ctx context.Context, who Requester, q PermitAsk, r
 	}
 	b := PermitBody{V: 2, Kind: "permit", ID: randomHex(16), Aud: r.Aud, Method: r.Method, Path: path, Box: r.Ctx.Box,
 		For: r.Ctx.For, NotBefore: now.UTC().Format(time.RFC3339), NotAfter: now.Add(ttl).UTC().Format(time.RFC3339), Nonce: randomHex(16)}
-	k, err := a.pick(b.subject(), true)
+	k, err := a.pick(ctx, b.subject())
 	if err != nil {
 		return Permit{}, Pending{}, err
 	}
@@ -1264,7 +1264,7 @@ func (a *Authority) AskGrant(ctx context.Context, who Requester, q GrantAsk, req
 	// Signed at the claim, as a permit is: the host that asked, the box,
 	// who it is for, what was approved and the window, under DomainProfile.
 	b := profileBody(r, changes, exp)
-	k, err := a.pick(b.subject(), true)
+	k, err := a.pick(ctx, b.subject())
 	if err != nil {
 		return Grant{}, Pending{}, err
 	}

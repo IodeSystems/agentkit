@@ -180,6 +180,8 @@ type KindWaitingLimiter interface {
 // fewest kinds its scope signs; ties in this list's order, so list
 // narrower keys first), else a covering external one (the approval is
 // then Authority.ApproveSigned over Authority.Draft), else ErrNoKey.
+// Once a key list is published, "covering" needs the list's pin of the
+// key to cover the object too: a key the list leaves out signs nothing.
 type Keys interface {
 	// X25519 is trust's securelink identity: the static key clients pin.
 	X25519() securelink.Identity
