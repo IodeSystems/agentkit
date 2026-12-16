@@ -29,7 +29,7 @@ keeps for itself is a tool, not orchestration: optional `taskgraph`.)
 go get github.com/iodesystems/agentkit
 ```
 
-Requires Go 1.26+.
+Requires Go 1.27.5+.
 
 ## Packages
 
