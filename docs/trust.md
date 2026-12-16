@@ -742,7 +742,7 @@ on a miss, only the one at `New`. One refresh is bounded at 30s.
   (`RotationStore.PutKeyList`; `ErrRollback` when the version is not above
   the stored one), which prunes the history to `Hooks.KeyListHistory`.
   Audited `keylist.published` (`Event.Kind` `keys`).
-- Wire, owner only: `trust.keylist.draft {keys}` → Draft,
+- Wire, owner only: `trust.keylist.draft {keys, key?}` → Draft,
   `trust.keylist.publish {list, signature?, override?}` → `{version}` (no
   signature: trust signs with the server-held key the draft names),
   `trust.keylist.status` → `KeyStatus`. Errors `rollback`, `rotation` (409).
@@ -752,7 +752,7 @@ on a miss, only the one at `New`. One refresh is bounded at 30s.
   newest `keep`), each host's reported pins and the signing keys trust last
   started with (nil: `NewMemRotation`, lost at a restart, and with it the
   guard's memory and the history: an embedder that rotates keeps it where it
-  keeps requests).
+  keeps requests, or in `NewFileRotation(path)`, "Embedding the Authority").
 
 **trust must hold what the list keeps** (`heldCover`, no override). For
 every kind a key of trust's may sign (its own scope) and today's pins let it
@@ -1443,6 +1443,22 @@ What an embedder (iodesystems/trust is the first) can rely on and set:
   (`ExternalSigner`) goes through `Draft`/`ApproveSigned` ("Keys and their
   scopes", "The external signer" above). `Authority.Pins` and `KeysInfo`
   are what consumers pin.
+- **A durable Store with no database: `NewFileStore(path)`** (filestore.go;
+  `NewFileRotation(path)` is the same for `Hooks.Rotation`). `MemStore`'s
+  semantics exactly (the conformance suite, filestore_test.go, runs both),
+  and every `CreateIf`/`Update`/`DeleteMany` is saved before it returns: the
+  whole state as JSON, 0600, an atomic write (temp file, fsync, rename,
+  fsync the directory). A save that fails changes nothing in memory either.
+  **One process per file:** open takes an exclusive flock on `path.lock`
+  and holds it until `Close`; a second opener (this process or another) is
+  refused at once with `ErrStoreBusy`, not queued (serializing processes
+  would mean re-reading the file before every call; two trusts on one store
+  is a mistake to report). A crashed owner's flock dies with it. A damaged
+  file (not JSON, an unknown format version, an entry with no id or one id
+  twice) is refused at open and left as it is; a missing one is created
+  empty at once. After `Close` a change is `ErrGone`. Unix only (flock);
+  elsewhere open is an error. The cost is a whole-file write per change:
+  `Sweep` keeps it bounded, and a busier trust wants a database Store.
 - **No hook runs under the Store's lock.** Decide reads the request,
   runs every hook it needs (Policy.NeedsFresh, a signing key, Hosts for an
   enrollment) outside `Store.Update`, then applies the result in an

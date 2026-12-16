@@ -45,6 +45,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -74,7 +75,7 @@ const DefaultKeyListHistory = 256
 // before it), the hosts' reported pins, and the signing keys the
 // Authority last started with. Hooks.Rotation; NewMemRotation when nil
 // (lost at a restart, which forgets the guard's memory too: an embedder
-// that rotates keeps it where it keeps requests).
+// that rotates keeps it where it keeps requests, or in NewFileRotation).
 type RotationStore interface {
 	// KeyList is the newest list, or ErrNotFound.
 	KeyList(ctx context.Context) (SignedKeyList, error)
@@ -110,6 +111,27 @@ type memRotation struct {
 	hosts   map[string]HostPins
 	signing Pins
 	hasSign bool
+	// save, when set (FileRotation), persists the state after a change,
+	// under mu; a failed save undoes the change (commit).
+	save func() error
+}
+
+// commit runs change under m.mu (held by the caller) and, with a save,
+// saves the result, restoring the state before it if the save fails: the
+// store in memory never holds what the file does not.
+func (m *memRotation) commit(change func() error) error {
+	if m.save == nil {
+		return change()
+	}
+	lists, version, hosts, signing, hasSign := slices.Clone(m.lists), m.version, maps.Clone(m.hosts), slices.Clone(m.signing), m.hasSign
+	if err := change(); err != nil {
+		return err
+	}
+	if err := m.save(); err != nil {
+		m.lists, m.version, m.hosts, m.signing, m.hasSign = lists, version, hosts, signing, hasSign
+		return err
+	}
+	return nil
 }
 
 type storedList struct {
@@ -145,14 +167,16 @@ func (m *memRotation) PutKeyList(_ context.Context, s SignedKeyList, version uin
 		return fmt.Errorf("%w: version %d; version %d is published", ErrRollback, version, m.version)
 	}
 	c := SignedKeyList{List: slices.Clone(s.List), Signature: slices.Clone(s.Signature)}
-	m.lists, m.version = append(m.lists, storedList{version, c}), version
-	if keep < 1 {
-		keep = 1
-	}
-	if n := len(m.lists) - keep; n > 0 {
-		m.lists = slices.Delete(m.lists, 0, n)
-	}
-	return nil
+	return m.commit(func() error {
+		m.lists, m.version = append(m.lists, storedList{version, c}), version
+		if keep < 1 {
+			keep = 1
+		}
+		if n := len(m.lists) - keep; n > 0 {
+			m.lists = slices.Delete(m.lists, 0, n)
+		}
+		return nil
+	})
 }
 
 func (m *memRotation) UpdateHost(_ context.Context, host string, f func(*HostPins)) error {
@@ -164,8 +188,7 @@ func (m *memRotation) UpdateHost(_ context.Context, host string, f func(*HostPin
 	}
 	f(&h)
 	h.Host = host
-	m.hosts[host] = h
-	return nil
+	return m.commit(func() error { m.hosts[host] = h; return nil })
 }
 
 func (m *memRotation) Hosts(context.Context) ([]HostPins, error) {
@@ -188,8 +211,7 @@ func (m *memRotation) Signing(context.Context) (Pins, bool, error) {
 func (m *memRotation) PutSigning(_ context.Context, p Pins) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.signing, m.hasSign = slices.Clone(p), true
-	return nil
+	return m.commit(func() error { m.signing, m.hasSign = slices.Clone(p), true; return nil })
 }
 
 // ── the Authority's list ──
