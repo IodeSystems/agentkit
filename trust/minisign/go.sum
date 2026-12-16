@@ -1,3 +1,5 @@
+github.com/iodesystems/agentkit v0.51.0 h1:h3YYQYoLgfzpSbPpUta67PxrubgSJX/0hle8TjDKpOo=
+github.com/iodesystems/agentkit v0.51.0/go.mod h1:55NugC69O+Jer+8pMZhpXatYsHTe7YiPJtSqJPczVMM=
 golang.org/x/crypto v0.62.0 h1:fnfBGeDTM7ALeYoo88VbAksoKfWscObCOiUvImAbwZo=
 golang.org/x/crypto v0.62.0/go.mod h1:qywgRrkk8CUzHAezvsBJWGQjrBXHTAgebh8POubonFg=
 golang.org/x/sys v0.51.0 h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=
