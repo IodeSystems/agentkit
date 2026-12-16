@@ -63,9 +63,13 @@ func TestABrokerOnlyBoxRefusesEveryOtherWayInOrOut(t *testing.T) {
 		{"Spec.Network", func(s *Spec) { s.Network = NetEgress }},
 		{"Spec.Network", func(s *Spec) { s.Network = NetFull }},
 		{"Spec.HostPorts", func(s *Spec) { s.Network, s.HostPorts = NetEgress, []int{5432} }},
-		{"Spec.Rules[1]", func(s *Spec) {
+		{"Spec.Rules[0]", func(s *Spec) {
 			s.Rules = []Rule{{Dir: "egress", Action: "deny", To: "10.0.0.0/8"}, {Dir: "egress", Action: "allow", To: "192.0.2.1/32"}}
 		}},
+		// A deny rule too (security review 5, M1): a deny DOMAIN rule
+		// moved a docker box off --network none onto the bridge.
+		{"Spec.Rules[0]", func(s *Spec) { s.Rules = []Rule{{Dir: "egress", Action: "deny", To: "example.com"}} }},
+		{"Spec.Rules[0]", func(s *Spec) { s.Rules = []Rule{{Dir: "egress", Action: "deny", To: "10.0.0.0/8"}} }},
 		{"Spec.Rules[0]", func(s *Spec) { s.Rules = []Rule{allowRule("example.com", 443)} }},
 		{"Spec.Rules[0]", func(s *Spec) { s.Rules = []Rule{{Dir: "egress", Action: "allow", To: "endpoint:db"}} }},
 		{"Spec.Uses[0]", func(s *Spec) { s.Uses = []Use{{Endpoint: "db"}} }},
@@ -94,10 +98,8 @@ func TestABrokerOnlyBoxRefusesEveryOtherWayInOrOut(t *testing.T) {
 			t.Errorf("%s: refused as unbrokered with no layer denying it", c.field)
 		}
 	}
-	// None with a deny rule only: no way out, so nothing refused.
-	spec := brokerSpec
-	spec.Rules = []Rule{{Dir: "egress", Action: "deny", To: "10.0.0.0/8"}}
-	profiled(t, spec, ProfileSecure, ProfileOptions{}, brokerOnlyLayer)
+	// None with no rule, use or exposure: nothing refused.
+	profiled(t, brokerSpec, ProfileSecure, ProfileOptions{}, brokerOnlyLayer)
 }
 
 func TestABrokerOnlyProfileWithoutRoutesIsRefusedClearly(t *testing.T) {
@@ -228,6 +230,8 @@ func TestNetBrokerIsClaimedOnlyForABoxWhoseOnlyNetworkIsItsRoutes(t *testing.T) 
 		"egress":      {Network: NetEgress, Broker: []string{"gh"}},
 		"default":     {Broker: []string{"gh"}},
 		"allow rule":  {Network: NetNone, Broker: []string{"gh"}, Rules: []Rule{{Dir: "egress", Action: "allow", To: "192.0.2.1/32"}}},
+		"deny domain": {Network: NetNone, Broker: []string{"gh"}, Rules: []Rule{{Dir: "egress", Action: "deny", To: "example.com"}}},
+		"deny rule":   {Network: NetNone, Broker: []string{"gh"}, Rules: []Rule{{Dir: "egress", Action: "deny", To: "10.0.0.0/8"}}},
 		"host port":   {Network: NetNone, Broker: []string{"gh"}, HostPorts: []int{1}},
 		"a use":       {Network: NetNone, Broker: []string{"gh"}, Uses: []Use{{Endpoint: "db"}}},
 		"an exposure": {Network: NetNone, Broker: []string{"gh"}, Expose: []Publish{{Name: "web"}}},
@@ -248,5 +252,113 @@ func TestNetBrokerIsClaimedOnlyForABoxWhoseOnlyNetworkIsItsRoutes(t *testing.T) 
 	brokerClaim(src, only)
 	if src.Provenance[GNetBroker] != "" || src.Basis[GNetBroker] != "" {
 		t.Error("the claim wrote into the cached probe's maps")
+	}
+}
+
+// Security review 5, L1: an operator's declared net.broker (or one any
+// earlier step left) is not kept where its conditions fail: a full-network
+// box is never claimed broker-only, whatever is declared.
+func TestADeclaredNetBrokerIsDroppedWhereItsConditionsFail(t *testing.T) {
+	declared := func(k Kind) Probe {
+		return Probe{Kind: k, Available: true, Guarantees: []Guarantee{GNetPolicy, GNetBroker},
+			Provenance: map[Guarantee]Provenance{GNetPolicy: Probed, GNetBroker: Declared},
+			Basis:      map[Guarantee]string{GNetBroker: "declared by ops"}}
+	}
+	for why, c := range map[string]struct {
+		k    Kind
+		spec Spec
+	}{
+		"docker full":    {KindDocker, Spec{Network: NetFull, Broker: []string{"gh"}}},
+		"bwrap full":     {KindBwrap, Spec{Network: NetFull, Broker: []string{"gh"}}},
+		"egress":         {KindBwrap, Spec{Network: NetEgress, Broker: []string{"gh"}}},
+		"no route":       {KindBwrap, Spec{Network: NetNone}},
+		"a deny rule":    {KindDocker, Spec{Network: NetNone, Broker: []string{"gh"}, Rules: []Rule{{Dir: "egress", Action: "deny", To: "example.com"}}}},
+		"host namespace": {KindHost, Spec{Network: NetNone, Broker: []string{"gh"}}},
+	} {
+		src := declared(c.k)
+		p := brokerClaim(src, c.spec)
+		if slices.Contains(p.Guarantees, GNetBroker) || p.Provenance[GNetBroker] != "" || p.Basis[GNetBroker] != "" {
+			t.Errorf("%s: a declared net.broker was kept: %+v", why, p)
+		}
+		if !slices.Contains(src.Guarantees, GNetBroker) || src.Provenance[GNetBroker] != Declared {
+			t.Errorf("%s: the drop wrote into the cached probe", why)
+		}
+	}
+	// Where the conditions hold, the claim is net.policy's, not the
+	// declaration's.
+	p := brokerClaim(declared(KindDocker), Spec{Network: NetNone, Broker: []string{"gh"}})
+	if claimedAs(p, GNetBroker) != Probed || strings.Contains(p.Basis[GNetBroker], "declared by ops") ||
+		len(slices.DeleteFunc(slices.Clone(p.Guarantees), func(g Guarantee) bool { return g != GNetBroker })) != 1 {
+		t.Errorf("a box whose only network is its routes: %+v", p)
+	}
+}
+
+// Security review 5, M1, docker's half: a none box with a domain rule is
+// fenced (the bridge, an output chain only), not the --network none its
+// probe measured, so it keeps no net.policy from that measurement.
+func TestAFencedDockerNoneBoxDoesNotInheritNetNonesClaim(t *testing.T) {
+	d := &dockerDriver{cfg: DockerConfig{NetHelper: "nft@sha256:" + strings.Repeat("b", 64)}}
+	p := Probe{Kind: KindDocker, Available: true, Guarantees: []Guarantee{GNetPolicy, GNetDomains},
+		Provenance: map[Guarantee]Provenance{GNetPolicy: Probed, GNetDomains: Probed},
+		Detail:     map[string]string{"net.none": dockerMeasured, "net.egress": dockerMeasured}}
+	base := Spec{Kind: KindDocker, Image: "busybox@sha256:" + strings.Repeat("a", 64), Network: NetNone}
+	if q := d.narrowBox(p, base); !slices.Contains(q.Guarantees, GNetPolicy) {
+		t.Fatalf("a plain none box lost net.policy: %+v", q)
+	}
+	for _, r := range []Rule{{Dir: "egress", Action: "deny", To: "example.com"}, allowRule("example.com", 443)} {
+		spec := base
+		spec.Rules, spec.Broker = []Rule{r}, []string{"gh"}
+		q := d.narrowBox(p, spec)
+		if !q.Available {
+			t.Fatalf("%s %s: %s", r.Action, r.To, q.Reason)
+		}
+		if slices.Contains(q.Guarantees, GNetPolicy) || q.Provenance[GNetPolicy] != "" {
+			t.Errorf("a fenced none box (%s %s) keeps net.policy: %+v", r.Action, r.To, q)
+		}
+		if q = brokerClaim(q, spec); slices.Contains(q.Guarantees, GNetBroker) {
+			t.Errorf("net.broker on a fenced box's probe")
+		}
+	}
+}
+
+// Security review 5, M2: Box.Expose (net.expose) and Box.Dial (net.dial)
+// are a way out of and into a box other than its broker routes, and no
+// Spec.Rules decide them: a broker-only box refuses both, by its claim
+// or by its profile now.
+func TestABrokerOnlyBoxRefusesExposeAndDial(t *testing.T) {
+	h, err := NewLocalHost(LocalHostConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	prof := brokerSpec
+	prof.Profile = &ProfileSpec{Name: ProfileBalanced, Layers: []ProfileLayer{brokerOnlyLayer}}
+	for why, b := range map[string]*localBox{
+		"the profile": {h: h, id: "b1", spec: prof},
+		"the claim":   {h: h, id: "b2", spec: brokerSpec, pv: Provided{Guarantees: []Guarantee{GNetBroker}}},
+	} {
+		x := &boxHandle{b: b}
+		if _, err := x.Expose(t.Context(), "tcp", "127.0.0.1:0", nil); !errors.Is(err, ErrDenied) {
+			t.Errorf("%s: Expose: %v", why, err)
+		}
+		if _, err := x.Dial(t.Context(), "tcp", "127.0.0.1:1"); !errors.Is(err, ErrDenied) {
+			t.Errorf("%s: Dial: %v", why, err)
+		}
+		w := &hostWorkspace{b: b}
+		if _, err := w.Expose(t.Context(), "tcp", "127.0.0.1:0", nil); !errors.Is(err, ErrDenied) {
+			t.Errorf("%s: a workspace's Expose: %v", why, err)
+		}
+		if _, err := w.Dial(t.Context(), "tcp", "127.0.0.1:1"); !errors.Is(err, ErrDenied) {
+			t.Errorf("%s: a workspace's Dial: %v", why, err)
+		}
+	}
+	// The controls: the same box with no layer, or a balanced box with no
+	// broker, is not refused.
+	plain := brokerSpec
+	plain.Profile = &ProfileSpec{Name: ProfileBalanced}
+	for _, b := range []*localBox{{h: h, id: "c1", spec: plain}, {h: h, id: "c2", spec: Spec{Kind: KindBwrap}}} {
+		if err := b.brokerOnlyRefuse(t.Context(), "expose"); err != nil {
+			t.Errorf("%s: %v", b.id, err)
+		}
 	}
 }

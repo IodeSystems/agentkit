@@ -10,6 +10,7 @@ package isolation
 import (
 	"context"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strconv"
@@ -109,8 +110,12 @@ func brokerOnlyWhy(spec Spec) string {
 		return "network " + string(netOf(spec))
 	case len(spec.HostPorts) > 0:
 		return "a host port"
-	case slices.ContainsFunc(spec.Rules, func(r Rule) bool { return r.Action == "allow" }):
-		return "an allow rule"
+	case len(spec.Rules) > 0:
+		// Every rule, a deny one too: none has no rule to refine, and a
+		// rule of any action moves a box off its preset's mechanism (a
+		// docker box's deny domain rule put it on the bridge, reachable
+		// from the other boxes there, security review 5, M1).
+		return "a network rule"
 	case len(spec.Uses) > 0:
 		return "a use of an endpoint"
 	case len(spec.Expose) > 0:
@@ -125,10 +130,14 @@ func brokerOnlyWhy(spec Spec) string {
 // enforcement of the none it rests on. The provenance is net.policy's,
 // and so is the strength: bwrap's is a mechanism check (pasta and nft,
 // each start fails closed), docker's measured per mode. Anything else:
-// p as it was, never a claim.
+// p without net.broker, whatever claimed it before: an operator's
+// declaration (LocalHostConfig.Declared) cannot make a box with a full network
+// broker-only, so a declared net.broker is dropped here and only these
+// conditions ever claim it (security review 5, L1).
 func brokerClaim(p Probe, spec Spec) Probe {
+	p = dropBroker(p)
 	pv := claimedAs(p, GNetPolicy)
-	if pv == "" || slices.Contains(p.Guarantees, GNetBroker) || brokerOnlyWhy(spec) != "" || brokerNamespace(p.Kind, spec) != "" {
+	if pv == "" || brokerOnlyWhy(spec) != "" || brokerNamespace(p.Kind, spec) != "" {
 		return p
 	}
 	p.Guarantees = append(slices.Clone(p.Guarantees), GNetBroker)
@@ -138,11 +147,25 @@ func brokerClaim(p Probe, spec Spec) Probe {
 	if p.Basis == nil {
 		p.Basis = map[Guarantee]string{}
 	}
-	basis := "network none, no allow rule, host port, use or exposed endpoint, and the broker's listener on the box's own loopback"
+	basis := "network none, no network rule, host port, use or exposed endpoint, and the broker's listener on the box's own loopback"
 	if b := p.Basis[GNetPolicy]; b != "" {
 		basis += "; the none is net.policy's: " + b
 	}
 	p.Basis[GNetBroker] = basis
+	return p
+}
+
+// dropBroker is p with no net.broker claim (its provenance and basis
+// gone with it).
+func dropBroker(p Probe) Probe {
+	if !slices.Contains(p.Guarantees, GNetBroker) {
+		return p
+	}
+	p.Guarantees = slices.DeleteFunc(slices.Clone(p.Guarantees), func(g Guarantee) bool { return g == GNetBroker })
+	p.Provenance = maps.Clone(p.Provenance)
+	delete(p.Provenance, GNetBroker)
+	p.Basis = maps.Clone(p.Basis)
+	delete(p.Basis, GNetBroker)
 	return p
 }
 
@@ -246,4 +269,61 @@ func (h *LocalHost) adoptBroker(b *localBox, bc *brokerCarry) {
 	b.scope.mux.exposes[bc.Expose] = bind.Dial
 	b.scope.mux.mu.Unlock()
 	b.broker = &boxBroker{bind: bind, x: &remoteExposure{r: b.scope, id: bc.Expose, addr: bc.Addr}}
+}
+
+// brokerOnlyRefuse refuses op (Scope.Dial, Scope.Expose) on b when b is
+// broker-only: it claims net.broker, or its profile denies network
+// unbrokered now (the profile judged at the call, so a layer that denies
+// it since the start binds too). Both are a way in or out other than the
+// broker's routes: an Expose is a listener inside the box ferried to the
+// caller (egress), a Dial a connection into the box's namespace (ingress),
+// and either carries bytes both ways. Neither goes through Spec.Rules: the
+// gate (the Authorizer) is the only other check they have, and it decides
+// who may call, not what the box's network is (security review 5, M2).
+// The broker's own listener is the host's (attachBroker: b.scope, never
+// this handle). A profile that cannot be judged now refuses too.
+func (b *localBox) brokerOnlyRefuse(ctx context.Context, op string) error {
+	if slices.Contains(b.pv.Guarantees, GNetBroker) {
+		return fmt.Errorf("isolation: %s: box %s claims net.broker (its broker routes are its only network): %w", op, b.id, ErrDenied)
+	}
+	pa, err := b.profileOf(ctx)
+	if err != nil {
+		return fmt.Errorf("isolation: %s: box %s: its profile: %w", op, b.id, err)
+	}
+	if pa != nil && slices.Contains(pa.requires, GNetBroker) {
+		return fmt.Errorf("isolation: %s: box %s's profile denies network unbrokered (its broker routes are its only network): %w", op, b.id, ErrDenied)
+	}
+	return nil
+}
+
+// Dial is the box's Scope.Dial, refused on a broker-only box.
+func (x *boxHandle) Dial(ctx context.Context, network, addr string) (Conn, error) {
+	if err := x.b.brokerOnlyRefuse(ctx, "dial"); err != nil {
+		return nil, err
+	}
+	return x.RemoteScope.Dial(ctx, network, addr)
+}
+
+// Expose is the box's Scope.Expose, refused on a broker-only box.
+func (x *boxHandle) Expose(ctx context.Context, network, addr string, dial func(context.Context) (Conn, error)) (io.Closer, error) {
+	if err := x.b.brokerOnlyRefuse(ctx, "expose"); err != nil {
+		return nil, err
+	}
+	return x.RemoteScope.Expose(ctx, network, addr, dial)
+}
+
+// Dial is the workspace's Scope.Dial: the box's network, the box's rule.
+func (w *hostWorkspace) Dial(ctx context.Context, network, addr string) (Conn, error) {
+	if err := w.b.brokerOnlyRefuse(ctx, "dial"); err != nil {
+		return nil, err
+	}
+	return w.RemoteScope.Dial(ctx, network, addr)
+}
+
+// Expose is the workspace's Scope.Expose: the box's network, the box's rule.
+func (w *hostWorkspace) Expose(ctx context.Context, network, addr string, dial func(context.Context) (Conn, error)) (io.Closer, error) {
+	if err := w.b.brokerOnlyRefuse(ctx, "expose"); err != nil {
+		return nil, err
+	}
+	return w.RemoteScope.Expose(ctx, network, addr, dial)
 }

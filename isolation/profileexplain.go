@@ -248,11 +248,13 @@ func profileUses(spec Spec, def profileDef, o ProfileOptions, defNet Network) []
 			break
 		}
 	}
-	// Every other way in or out than the broker's routes: an allow rule
-	// of any kind (an address, a name, a box, an endpoint; egress or
-	// ingress), a use of an endpoint, an exposed one. The first of each.
-	if i := slices.IndexFunc(spec.Rules, func(r Rule) bool { return r.Action == "allow" }); i >= 0 {
-		add(DimNetwork, itemNetUnbrokered, fmt.Sprintf("Spec.Rules[%d]", i))
+	// Every other way in or out than the broker's routes: a rule of any
+	// kind and action (an address, a name, a box, an endpoint; allow or
+	// deny, egress or ingress: a deny domain rule moved a docker box off
+	// --network none onto the bridge, security review 5, M1), a use of an
+	// endpoint, an exposed one. The first of each.
+	if len(spec.Rules) > 0 {
+		add(DimNetwork, itemNetUnbrokered, "Spec.Rules[0]")
 	}
 	if len(spec.Uses) > 0 {
 		add(DimNetwork, itemNetUnbrokered, "Spec.Uses[0]")

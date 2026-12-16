@@ -65,7 +65,10 @@ Since v0.51, network has an item `unbrokered`: a way in or out of the box that i
 
 - `Network` egress or full (an explicit one, or the profile's default);
 - `HostPorts`;
-- any allow `Rules` entry (an address, a name, a box or an endpoint; egress or ingress);
+- any `Rules` entry, allow or deny (an address, a name, a box or an endpoint; egress or ingress). A deny rule counts
+  too: none has nothing for it to refine, and a deny domain rule moves a docker box off `--network none` onto the
+  default bridge (fenced: an nft table with an output chain only), where another container on the bridge connects to
+  a listener inside it;
 - `Uses` and `Expose`.
 
 No profile denies it, so the box is opt-in. A layer of any source opts in with an `Add` (no table names the item,
@@ -84,15 +87,30 @@ With `unbrokered` denied:
   only network, and Spec.Broker names none`. The record's `Fix` says to name the routes.
 - The box requires `net.broker`. A kind that cannot claim it for this box is unmet (`*ProfileUnmetError`,
   dimension network), never a quiet downgrade.
+- `Box.Expose` and `Box.Dial` (`net.expose`, `net.dial`), and a workspace's, are refused with `ErrDenied`. They are a
+  way out of the box (a listener in it, ferried to the caller) and a way in (a connection into its namespace), and no
+  `Spec.Rules` entry decides either: only the link's gate (the Authorizer) does, which decides who may call, not what
+  the box's network is. The profile is judged at the call. The same refusal holds for any box that claims
+  `net.broker`. The broker's own listener is the host's and does not go through this check.
+
+What a broker-only box can still reach that is not a broker route: a pathname unix socket. A socket is reached through
+the file system, which no network namespace covers (`NetNone`'s doc in network.go). bwrap hides `/run`, `/tmp`, `$HOME`
+and the host's listed sockets, but a socket inside a `Mount`, an `Overlay` or the `Tree`, or one bound after the box
+started, stays reachable to a process that can `connect()` to it, under the socket's own mode. A mounted socket is a
+way out: do not mount one into a broker-only box (a docker socket, an ssh agent, a database's). `unbrokered` does not
+look at mounts.
 
 `net.broker` is claimed per box at the pick when all of these hold:
 
-- the Spec has a route and none of the fields above;
+- the Spec has a route and none of the fields above (no `Rules` entry of either action);
 - the kind gives the box a network namespace of its own (bwrap, docker or lima under none; never host or landlock);
-- the kind claims `net.policy` for this box, because `net.policy` enforces the none.
+- the kind claims `net.policy` for this box, because `net.policy` enforces the none. docker claims it for a none box
+  only on `--network none`: a none box with a domain rule is fenced on the bridge, and keeps no `net.policy` from the
+  `net.none` measurement.
 
 It takes `net.policy`'s provenance and names `net.policy`'s basis in its own (bwrap's is a mechanism check, docker's
-is measured per mode).
+is measured per mode). Only these conditions claim it: a `net.broker` an operator declares for the host
+(`LocalHostConfig.Declared`) is dropped for a box where they fail, a full-network box included.
 
 A v0.50 profile does not have the item. A layer naming it under `balanced@v0.50` is refused, and the error names
 v0.51. A move from a broker-only box to a box that is not broker-only, a v0.50 box included, is a network loosening,

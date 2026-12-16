@@ -8,7 +8,12 @@ package isolation
 // box: workspaces in one box share it and are kept apart by port leases.
 //
 // Host to box (Scope.Dial) is ingress; box to host (Scope.Expose) is
-// egress: the access surface goes through the same rules.
+// egress. Spec.Rules do NOT decide them: the link's gate (the Authorizer)
+// does, and a broker-only box (net.broker, or a profile denying network
+// unbrokered) refuses both. A Dial is made by the box agent inside the
+// box's namespace, so a dial of an address off the box meets the box's
+// firewall like any process there; the box's own loopback, where an
+// Expose listens, is never filtered (nft accepts lo).
 //
 // Domain rules ("github.com", "*.golang.org") are kept by a filtering
 // resolver of the box's own and an nft set per rule (dnsrules.go has the

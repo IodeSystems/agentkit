@@ -763,7 +763,9 @@ func imageRule(p Probe, spec Spec) Probe {
 
 // narrowBox: what docker cannot do for this spec makes it unavailable for
 // it (the reason names the field), and net.policy stays only for the
-// network mode the probe measured.
+// network mode the probe measured: --network none for a none box with no
+// domain rule, the egress holder for egress. A fenced none box (domain
+// rules) is neither, and gets no net.policy.
 func (d *dockerDriver) narrowBox(p Probe, spec Spec) Probe {
 	if !p.Available {
 		return p
@@ -778,6 +780,14 @@ func (d *dockerDriver) narrowBox(p Probe, spec Spec) Probe {
 		return p
 	}
 	key := map[Network]string{NetEgress: "net.egress", NetNone: "net.none"}[netOf(spec)]
+	if netOf(spec) == NetNone && hasDomainRules(spec) {
+		// A none box with a domain rule (allow or deny) is FENCED (Create's
+		// fenced): the default bridge and an nft table with an output chain
+		// only, so the other containers on the bridge reach its listeners.
+		// That is not the --network none the net.none measurement is of, and
+		// it never inherits net.none's claim (security review 5, M1).
+		key = ""
+	}
 	if key == "" || p.Detail[key] != dockerMeasured {
 		if slices.Contains(p.Guarantees, GNetPolicy) {
 			p.Guarantees = slices.DeleteFunc(slices.Clone(p.Guarantees), func(g Guarantee) bool { return g == GNetPolicy })

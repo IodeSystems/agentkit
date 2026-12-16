@@ -757,13 +757,18 @@ type Scope interface {
 
 	// Dial connects to network ("tcp" or "udp") addr inside the scope's
 	// network: host to box (a dev server in the desk's preview). It is an
-	// INGRESS to the box and goes through its rules. For udp each Write is
+	// INGRESS to the box. Spec.Rules do not decide it: the link's gate
+	// does, and a broker-only box refuses it (ErrDenied). The box agent
+	// connects from inside the box, so an address off the box meets the
+	// box's firewall; its loopback does not. For udp each Write is
 	// one datagram, each Read one datagram.
 	Dial(ctx context.Context, network, addr string) (Conn, error)
 	// Expose listens at network addr inside the box and calls dial for
 	// every connection (tcp) or peer (udp): box to host (aw4's Postgres at
-	// 127.0.0.1:5433 inside). It is an EGRESS from the box and goes through
-	// its rules. Close the returned io.Closer to stop.
+	// 127.0.0.1:5433 inside). It is an EGRESS from the box. Spec.Rules do
+	// not decide it (the listener is on the box's loopback, which no rule
+	// filters): the link's gate does, and a broker-only box refuses it
+	// (ErrDenied). Close the returned io.Closer to stop.
 	Expose(ctx context.Context, network, addr string, dial func(context.Context) (Conn, error)) (io.Closer, error)
 	// Listeners is the TCP and UDP sockets listening in the box's network
 	// namespace, with the owner when known (the desk's preview finds a dev
