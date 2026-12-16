@@ -260,7 +260,9 @@ deferred (`plan/icebox.md`).
 - **Admission slots across a keep-boxes handover** (`isolation.Slots`, design
   §6a): a slot is an flock, which belongs to the open file, and the box's slot
   descriptor is dup'd across the exec with its links, so the successor holds
-  the same lock with no gap (`BoxHandover.Slot`). A box that came with no slot
+  the same lock with no gap (`BoxHandover.Slot`). Every carried descriptor is
+  close-on-exec from the first step of the adoption, so no child the
+  successor forks inherits a slot's lock. A box that came with no slot
   (a predecessor without Admission, or another Dir or N) takes one in the
   successor; when the budget is full it is adopted anyway, on an over slot
   (`<Dir>/over-<i>`, event `box.admission-over`), and counted: every acquire
@@ -320,7 +322,11 @@ deferred (`plan/icebox.md`).
   caller's: a mover who is not the box's owner is asked every op of it
   (acquire, secrets, resources) Sideways, and may not give B a secret,
   resource, lease, named mount or broker route A did not have. B is still
-  the owner's box. What A's box wrote into a `.git`, and its escaping links,
+  the owner's box. Through a fleet Manager the same holds for manager-resolved
+  secrets, which the member never sees as refs: the Manager records a box's
+  manager refs and refuses a Sideways mover's ref the old box did not carry
+  (an adopted box's are unknown, so such a mover carries none), and asks the
+  rest Sideways as the owner's. What A's box wrote into a `.git`, and its escaping links,
   are never carried; an entry the rules refuse goes to B only when it is
   byte for byte what the host pushed (the host's own record, never the box
   agent's word). A keep-boxes handover carries that record
@@ -338,7 +344,11 @@ deferred (`plan/icebox.md`).
   profile update) is forwarded to the member that holds the box and judged
   there; its loosenings are asked of the fleet's Authorizer, as the caller,
   relayed from the member while the call is in flight (a member host with an
-  Authorizer of its own, not `fleet.ManagerDecides`, decides them itself). The
+  Authorizer of its own, not `fleet.ManagerDecides`, decides them itself). A
+  relayed ask is answered only if the kind of call in flight can produce its op
+  (a host.syscalls relays a syscalls loosening, never a move's), and carries
+  the call's own `resubmit_of` from the Manager's record, never the member's
+  word. The
   new box stays on that member: a move between members is not built, and a
   `Spec.Target` elsewhere is refused (`ErrNotImplemented`).
 

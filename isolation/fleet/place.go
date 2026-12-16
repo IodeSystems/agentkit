@@ -624,7 +624,8 @@ func (m *Manager) Acquire(ctx context.Context, spec isolation.Spec) (isolation.B
 		return nil, isolation.Resolution{}, err
 	}
 	who := isolation.IdentityFrom(ctx)
-	spec, env, files, err := m.acquireAsk(ctx, spec, "acquire")
+	mgrRefs, _ := isolation.SplitSecretRefs(spec.SecretRefs)
+	spec, env, files, err := m.acquireAsk(ctx, spec, "acquire", nil)
 	if err != nil {
 		return nil, isolation.Resolution{}, err
 	}
@@ -719,7 +720,7 @@ place:
 		return nil, isolation.Resolution{}, err
 	}
 	id := mb.id + "/" + b.ID()
-	pb := &placed{id: id, m: mb, inner: b.ID(), owner: who.ID, labels: maps.Clone(spec.Labels), after: c.after, gres: c.gres}
+	pb := &placed{id: id, m: mb, inner: b.ID(), owner: who.ID, labels: maps.Clone(spec.Labels), after: c.after, gres: c.gres, mgrRefs: mgrRefs}
 	m.mu.Lock()
 	if pb.gres != nil {
 		pb.gres.box = id
@@ -736,17 +737,42 @@ place:
 // resolved here: the Spec to send on (member refs only, as refs) and the
 // values for WithResolvedSecrets. Acquire's, and a move's new box's
 // (profilemove.go). why names the box's asks ("acquire", "move").
-func (m *Manager) acquireAsk(ctx context.Context, spec isolation.Spec, why string) (isolation.Spec, []string, map[string]string, error) {
+//
+// moved is the old box of a move, nil for an Acquire. A move by a caller
+// Sideways to it (sidewaysFor) starts a box that is the OLD BOX'S OWNER'S,
+// so its asks are Sideways with that owner (as the member's LocalHost asks
+// B's: ownerIfMoved), and its manager refs may only be ones the old box
+// carried (moved.mgrRefs): the member's own check (isolation's
+// sidewaysExtras) never sees a manager ref, which is resolved here and
+// stripped before the move is forwarded, so without this a mover the
+// fleet lets use a ref of its own could put that secret into the owner's
+// new box (security review, R5F-M1; isolation-security.md "Moving a
+// workspace": a sideways mover may not give B a secret A did not have).
+func (m *Manager) acquireAsk(ctx context.Context, spec isolation.Spec, why string, moved *placed) (isolation.Spec, []string, map[string]string, error) {
 	who, link := isolation.IdentityFrom(ctx), isolation.LinkFrom(ctx)
+	mgr, mem := isolation.SplitSecretRefs(spec.SecretRefs)
+	sideways, owner, refOwner := false, "", who.ID
+	if moved != nil && sidewaysFor(who, moved) {
+		sideways, owner, refOwner = true, moved.owner, moved.owner
+		var extra []string
+		for _, r := range mgr {
+			if !slices.ContainsFunc(moved.mgrRefs, func(x isolation.SecretRef) bool { return x.Ref == r.Ref && x.Key == r.Key }) {
+				extra = append(extra, r.Ref)
+			}
+		}
+		if len(extra) > 0 {
+			return spec, nil, nil, fmt.Errorf("fleet: %s %s: a move by %s, not the box's owner (%s), cannot give the new box a manager secret the old one does not have: %s: %w",
+				why, moved.id, who.ID, moved.owner, strings.Join(extra, ", "), isolation.ErrDenied)
+		}
+	}
 	asked := spec.Redacted()
 	if err := authorize(ctx, m.cfg.Authorizer, m.cfg.Decisions, isolation.Access{Who: who, Link: link, Op: isolation.OpAcquire,
-		Policy: spec.Policy, TargetLabels: spec.Labels, Spec: &asked}); err != nil {
+		Owner: owner, Sideways: sideways, Policy: spec.Policy, TargetLabels: spec.Labels, Spec: &asked}); err != nil {
 		return spec, nil, nil, err
 	}
-	mgr, mem := isolation.SplitSecretRefs(spec.SecretRefs)
 	for _, r := range spec.SecretRefs {
 		if err := authorize(ctx, m.cfg.Authorizer, m.cfg.Decisions, isolation.Access{Who: who, Link: link, Op: isolation.OpSecretUse,
-			Target: r.Ref, Owner: who.ID, TargetLabels: spec.Labels}); err != nil {
+			Target: r.Ref, Owner: refOwner, Sideways: sideways, TargetLabels: spec.Labels}); err != nil {
 			return spec, nil, nil, err
 		}
 	}

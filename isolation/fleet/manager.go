@@ -232,8 +232,13 @@ type placed struct {
 	// caller but the fleet's owner (sidewaysFor), never ownerless-open.
 	unverified bool
 	labels     map[string]string
-	after      isolation.AfterPolicy // effective: Ephemeral and KindHost force destroy
-	ended      bool
+	// mgrRefs are the manager SecretRefs the box was started with
+	// (resolved here, never sent to the member as refs): what a Sideways
+	// mover may carry into a move's new box (acquireAsk). An adopted box's
+	// are not known (nil): a Sideways mover carries none.
+	mgrRefs []isolation.SecretRef
+	after   isolation.AfterPolicy // effective: Ephemeral and KindHost force destroy
+	ended   bool
 	// releasing: a Release through the Manager is in flight; a
 	// member.box-ended meanwhile is kept in endRep and applied by it, so
 	// the after-policy never closes the link under the Release's reply.

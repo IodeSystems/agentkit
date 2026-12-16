@@ -794,6 +794,14 @@ func AdoptLocalHost(cfg LocalHostConfig, ho *Handover) (*LocalHost, error) {
 	if ho == nil {
 		return NewLocalHost(cfg)
 	}
+	// Before anything else, every carried descriptor is close-on-exec:
+	// the steps below (newLocalHost's probes, a box's resume, the next
+	// box's adoption) fork children, and a descriptor still inheritable
+	// then (a box's slot fd was marked only at that box's adoptSlot) went
+	// to each of them, holding the slot's flock past the box (security
+	// review, R5F-L3). adoptBox, adoptSlot and hostFd mark them again:
+	// harmless.
+	cloexecCarried(ho)
 	if ho.Version != handoverVersion {
 		return nil, fmt.Errorf("isolation: a handover of version %d, this build reads %d", ho.Version, handoverVersion)
 	}
@@ -814,6 +822,26 @@ func AdoptLocalHost(cfg LocalHostConfig, ho *Handover) (*LocalHost, error) {
 		}
 	}
 	return h, nil
+}
+
+// cloexecCarried marks every descriptor ho carries close-on-exec: the
+// host's, each box's, each box's slot.
+func cloexecCarried(ho *Handover) {
+	for _, fd := range ho.Host.Fds {
+		if fd >= 0 {
+			syscall.CloseOnExec(fd)
+		}
+	}
+	for _, bh := range ho.Boxes {
+		for _, fd := range bh.Fds {
+			if fd >= 0 {
+				syscall.CloseOnExec(fd)
+			}
+		}
+		if bh.Slot != nil && bh.Slot.Fd >= 0 {
+			syscall.CloseOnExec(bh.Slot.Fd)
+		}
+	}
 }
 
 func closeFds(ho *Handover) {

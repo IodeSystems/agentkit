@@ -63,6 +63,29 @@ var relayedOps = map[string]bool{
 	isolation.OpMoveLoosen:     true,
 }
 
+// relayKind is the kind of forwarded call a relay is in flight for, and
+// relayKindOps the asks each can produce at the member's host: a
+// host.profile asks box.profile and the live loosenings of its
+// dimensions (profilehost.go), a host.syscalls only OpSyscallsLoosen
+// (seccomphost.go), a host.move its liveOps and OpMoveLoosen (move.go's
+// moveLoosenings), never box.profile. relayAt refuses a relayed ask its
+// in-flight call cannot produce: a compromised member could otherwise show
+// the fleet's approver a move-loosen ask, attributed to an honest caller,
+// while that caller's host.syscalls ran (security review, R5F-L2).
+type relayKind string
+
+const (
+	relayProfile  relayKind = "profile"
+	relaySyscalls relayKind = "syscalls"
+	relayMove     relayKind = "move"
+)
+
+var relayKindOps = map[relayKind]map[string]bool{
+	relayProfile:  {"box.profile": true, isolation.OpRaiseLimits: true, isolation.OpSecretsLoosen: true, isolation.OpSyscallsLoosen: true},
+	relaySyscalls: {isolation.OpSyscallsLoosen: true},
+	relayMove:     {isolation.OpMoveLoosen: true, isolation.OpRaiseLimits: true, isolation.OpSecretsLoosen: true, isolation.OpSyscallsLoosen: true},
+}
+
 // relayKey carries a session's relay (sessionHost.relaying).
 type relayKey struct{}
 
@@ -198,15 +221,20 @@ func (h sessionHost) MoveWorkspace(ctx context.Context, from isolation.Workspace
 // ---- the manager's side ---------------------------------------------
 
 // relayCall is a forwarded call in flight on a member's box, for the asks
-// the member relays (member.authorize).
+// the member relays (member.authorize): its caller, its kind (the asks it
+// can produce, relayKindOps) and the denied request it refines
+// (isolation.ResubmitOf of the Manager's own ctx for the call: the member's
+// relayed ask does not carry it, and is not trusted to name one).
 type relayCall struct {
 	who, link isolation.Identity
 	pb        *placed
+	kind      relayKind
+	resubmit  string
 }
 
-// relayBegin records a forwarded call on pb at mb; the func ends it.
-func (m *Manager) relayBegin(ctx context.Context, mb *member, pb *placed) func() {
-	rc := &relayCall{who: isolation.IdentityFrom(ctx), link: isolation.LinkFrom(ctx), pb: pb}
+// relayBegin records a forwarded call of kind on pb at mb; the func ends it.
+func (m *Manager) relayBegin(ctx context.Context, mb *member, pb *placed, kind relayKind) func() {
+	rc := &relayCall{who: isolation.IdentityFrom(ctx), link: isolation.LinkFrom(ctx), pb: pb, kind: kind, resubmit: isolation.ResubmitOf(ctx)}
 	m.mu.Lock()
 	if mb.relays == nil {
 		mb.relays = map[string][]*relayCall{}
@@ -258,16 +286,33 @@ func (m *Manager) relayAt(ctx context.Context, mb *member, raw json.RawMessage) 
 	m.mu.Lock()
 	rs := mb.relays[in.From]
 	var rc *relayCall
+	fits, resubmit := false, ""
 	for _, r := range rs {
 		if rc != nil && (r.who != rc.who || r.link != rc.link) {
 			m.mu.Unlock()
 			return relayResp{Decision: isolation.Decision{Verdict: isolation.Deny, Reason: "two callers' forwarded calls are in flight on the box: the ask is not one caller's"}}, nil
 		}
 		rc = r
+		if relayKindOps[r.kind][a.Op] {
+			// The refined request is the one call's that can ask this
+			// op; two such calls naming different ones name neither.
+			if !fits {
+				resubmit = r.resubmit
+			} else if resubmit != r.resubmit {
+				resubmit = ""
+			}
+			fits = true
+		}
 	}
 	m.mu.Unlock()
 	if rc == nil {
 		return relayResp{}, fmt.Errorf("fleet: member.authorize: no forwarded call on box %s is in flight to member %s: %w", in.From, mb.id, isolation.ErrDenied)
+	}
+	if !fits {
+		return relayResp{}, fmt.Errorf("fleet: member.authorize: %s is not an op the forwarded call in flight on box %s can ask: %w", a.Op, in.From, isolation.ErrDenied)
+	}
+	if resubmit != "" {
+		ctx = isolation.Resubmitting(ctx, resubmit)
 	}
 	pb := rc.pb
 	labels := map[string]string{}
@@ -326,7 +371,7 @@ func (m *Manager) UpdateProfile(ctx context.Context, id string, u isolation.Prof
 		member, _, _ := splitID(id)
 		return &mcpmgr.HostUnavailableError{Host: member, Err: isolation.ErrClosed}
 	}
-	defer m.relayBegin(ctx, mb, pb)()
+	defer m.relayBegin(ctx, mb, pb, relayProfile)()
 	return mb.rh.UpdateProfile(ctx, pb.inner, u)
 }
 
@@ -358,7 +403,8 @@ func (m *Manager) MoveWorkspace(ctx context.Context, from isolation.WorkspaceRef
 	}
 	spec.Target = ""
 	who := isolation.IdentityFrom(ctx)
-	spec, env, files, err := m.acquireAsk(ctx, spec, "move")
+	mgrRefs, _ := isolation.SplitSecretRefs(spec.SecretRefs)
+	spec, env, files, err := m.acquireAsk(ctx, spec, "move", pa)
 	if err != nil {
 		return nil, isolation.MoveReport{}, err
 	}
@@ -405,7 +451,7 @@ func (m *Manager) MoveWorkspace(ctx context.Context, from isolation.WorkspaceRef
 	if len(env) > 0 || len(files) > 0 {
 		actx = isolation.WithResolvedSecrets(ctx, env, files)
 	}
-	done := m.relayBegin(ctx, mb, pa)
+	done := m.relayBegin(ctx, mb, pa, relayMove)
 	b, rep, err := mb.rh.MoveWorkspace(actx, isolation.WorkspaceRef{Box: pa.inner, Workspace: from.Workspace}, c.fwd, opts)
 	done()
 	m.mu.Lock()
@@ -454,7 +500,7 @@ func (m *Manager) MoveWorkspace(ctx context.Context, from isolation.WorkspaceRef
 		return nil, rep, errors.Join(err, fmt.Errorf("fleet: member %s named its box %q: a box id with a / is refused", mb.id, b.ID()))
 	}
 	id := mb.id + "/" + b.ID()
-	pb := &placed{id: id, m: mb, inner: b.ID(), owner: pa.owner, labels: maps.Clone(spec.Labels), after: c.after, gres: c.gres}
+	pb := &placed{id: id, m: mb, inner: b.ID(), owner: pa.owner, labels: maps.Clone(spec.Labels), after: c.after, gres: c.gres, mgrRefs: mgrRefs}
 	m.mu.Lock()
 	if pb.gres != nil {
 		pb.gres.box = id
