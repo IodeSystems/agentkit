@@ -394,7 +394,11 @@ type StreamChunk struct {
 	// output reached the caller (see StallError). Not retried: a resend would
 	// regenerate the reply. Nil otherwise.
 	Stall *StallError
-	Usage *Usage
+	// RouteMismatch is set, with Error, when the reply names a provider
+	// outside the request's pin (ChatOpts.Provider Only, or Order without
+	// fallbacks). It is the stream's last chunk. Nil otherwise.
+	RouteMismatch *RouteMismatchError
+	Usage         *Usage
 
 	// PartialToolCalls carries whatever tool-call arguments had accumulated
 	// when an Error chunk was produced. Providers stream tool arguments
@@ -555,6 +559,14 @@ type Usage struct {
 	// (false) on the standard chat path, so a real-time Usage and a batch
 	// Usage are distinguishable by this field alone.
 	Batch bool `json:"batch,omitempty"`
+
+	// Route is what the response said about the route that served it
+	// (route.go): provider, served lane, model, generation id, every id
+	// header, system_fingerprint, the data policy asked, and when. Set on the
+	// Usage OnUsage gets; nil on the usage chunks a stream forwards (the
+	// route is complete only at the stream's end). A pointer so Usage stays
+	// comparable.
+	Route *Route `json:"route,omitempty"`
 }
 
 // Timings is llama.cpp's per-request compute report. Milliseconds are floats on
@@ -785,6 +797,31 @@ type Client struct {
 	// the client.
 	OnUsage func(Usage)
 
+	// OnRoute, when set, is called once per chat response received, success
+	// or failure, with what it said about its route (Route) and the error that
+	// response ended in (nil on success): a refusal, each 429/5xx/402 attempt
+	// the retry loop consumed, a stream that failed, a pin mismatch. It is the
+	// audit hook: OnUsage fires on success only, and a host that records which
+	// provider saw its data needs the failures too. Same rules as OnUsage.
+	OnRoute func(Route, error)
+
+	// DataPolicy is the data policy every request this client makes carries
+	// (datapolicy.go); ChatOpts.DataPolicy can only tighten it. Unset sends
+	// exactly what it sent before. Set, it also gates the non-chat requests
+	// that carry data (Embed, Transcribe, CountTokens/CountPrompt,
+	// DiscoverContext): no endpoint takes a flag on those, so they go only with
+	// AccountZDR.
+	DataPolicy DataPolicy
+
+	// AccountZDR is the host vouching that this account has zero data
+	// retention (an OpenAI or Anthropic ZDR arrangement, a Bedrock account, an
+	// OpenRouter account set to ZDR). Without it a request with a data policy
+	// is refused before sending on every dialect but OpenRouter, since no other
+	// provider has a request flag for it. With it on the openai dialect, chat
+	// requests under a policy also send store:false. It does not lift the ZDR
+	// refusal of Batch and file_id parts.
+	AccountZDR bool
+
 	// OnLearn, when set, is called once per capability fact that was added or
 	// whose value or source changed (see Capabilities). The host stores what it
 	// hears and passes it back through SetCapabilities on the next run.
@@ -907,6 +944,9 @@ func (c *Client) embedURL() string {
 func (c *Client) Embed(ctx context.Context, model string, input []string) ([][]float32, error) {
 	if len(input) == 0 {
 		return nil, nil
+	}
+	if err := c.checkAuxPolicy("embeddings"); err != nil {
+		return nil, err
 	}
 	payload, err := json.Marshal(map[string]any{"model": model, "input": input})
 	if err != nil {
@@ -1190,6 +1230,22 @@ type callIdent struct {
 	// headers are ChatOpts.Headers: set after the client's own headers, minus
 	// the keys in reservedHeaders.
 	headers http.Header
+	// onResponse, when set, hears every response the retry loop reads and does
+	// not return (429, 5xx, 402, a billing refusal), with the body it read and
+	// the error that response stands for. The chat path reports routes by it.
+	onResponse func(status int, h http.Header, body []byte, err error)
+}
+
+// heard reports a response the retry loop consumed to onResponse. err nil
+// stands for the status itself.
+func (ident callIdent) heard(resp *http.Response, body []byte, err error) {
+	if ident.onResponse == nil {
+		return
+	}
+	if err == nil {
+		err = statusErrorBody(resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	ident.onResponse(resp.StatusCode, resp.Header, body, err)
 }
 
 // reservedHeaders are the headers ChatOpts.Headers may not set: the ones that
@@ -1364,6 +1420,7 @@ func (c *Client) postTypedWithRetry(ctx context.Context, url, contentType string
 			bp, _ := backpressureFrom(resp.Header, head)
 			bp = fundsBackpressure(bp, head)
 			spent := &BudgetSpentError{Status: status, BP: bp, Body: string(head)}
+			ident.heard(resp, head, spent)
 			c.emitRetry(RetryEvent{Kind: RetryGiveUp, Attempt: attempt + 1, Status: status,
 				Body:    strings.TrimSpace(firstLineOfBody(string(head))),
 				Elapsed: time.Since(start), Budget: budget, BP: &bp,
@@ -1385,6 +1442,7 @@ func (c *Client) postTypedWithRetry(ctx context.Context, url, contentType string
 			bp, _ := backpressureFrom(resp.Header, bodyBytes)
 			bp = spentWait(bp, resp.Header, bodyBytes)
 			spent := &BudgetSpentError{Status: status, BP: bp, Body: string(bodyBytes)}
+			ident.heard(resp, bodyBytes, spent)
 			c.emitRetry(RetryEvent{Kind: RetryGiveUp, Attempt: attempt + 1, Status: status,
 				Body:    strings.TrimSpace(firstLineOfBody(string(bodyBytes))),
 				Elapsed: time.Since(start), Budget: budget, BP: &bp,
@@ -1404,6 +1462,7 @@ func (c *Client) postTypedWithRetry(ctx context.Context, url, contentType string
 			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
+			ident.heard(resp, bodyBytes, nil)
 			// The queue detail (slots busy, requests ahead, why) comes back with the
 			// same parse that yields the delay, so reporting it costs nothing — and
 			// it is the difference between "429" and "4/4 busy, 2 ahead of you".
@@ -1505,6 +1564,7 @@ func (c *Client) postTypedWithRetry(ctx context.Context, url, contentType string
 			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
+			ident.heard(resp, bodyBytes, nil)
 			d, serverAsked := retryAfterFrom(resp.Header, bodyBytes)
 			if serverAsked {
 				sleep = d
@@ -1851,6 +1911,14 @@ type ChatOpts struct {
 	// record applies, narrowest wins (capabilities_provider.go).
 	Provider *ProviderRouting
 
+	// DataPolicy asks for zero data retention or no training for this
+	// request, tightening Client.DataPolicy (never loosening it). OpenRouter:
+	// merged into `provider` as zdr / data_collection "deny". Every other
+	// dialect has no request flag and refuses it before sending with
+	// ErrDataPolicyUnsupported unless Client.AccountZDR. Unset is byte-identical
+	// to before. See datapolicy.go.
+	DataPolicy DataPolicy
+
 	// Batch routes the completion to the provider's batch endpoint at the batch
 	// token price, instead of the real-time Chat endpoint. With Batch unset the
 	// request is byte-identical to today — same URL, same body, same Usage — so
@@ -1974,6 +2042,8 @@ func (c *Client) chatBody(ctx context.Context, messages []Message, tools []ToolD
 	if opts != nil && opts.Provider != nil && !c.usesMessagesAPI() {
 		body["provider"] = opts.Provider
 	}
+	// After the caller's routing, which it tightens; a raw probe carries it too.
+	c.applyDataPolicy(body, opts)
 	if len(tools) > 0 {
 		body["tools"] = tools
 	}
@@ -2178,7 +2248,24 @@ func (c *Client) sendChat(ctx context.Context, messages []Message, tools []ToolD
 		bm = batchMode{batch: opts.Batch, window: opts.CompletionWindow}
 	}
 	callStart := time.Now()
+	// The data policy is decided before a body is built: a refusal sends
+	// nothing (datapolicy.go).
+	if err := c.checkChatPolicy(messages, opts); err != nil {
+		return nil, sentRequest{}, callStart, err
+	}
+	ask := routeAsk{policy: c.policyFor(opts), at: callStart}
+	var pin []string
+	if opts != nil && !c.usesMessagesAPI() {
+		pin = opts.Provider.pinned()
+	}
+	// Every response the retry loop consumes is a route the request reached.
+	if c.OnRoute != nil {
+		ident.onResponse = func(status int, h http.Header, b []byte, err error) {
+			c.emitRoute(newRoute(status, h, routeFieldsOf(b), ask), err)
+		}
+	}
 	body, trs := c.chatBody(ctx, messages, tools, opts, stream)
+	ask.model, _ = body["model"].(string)
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, sentRequest{}, callStart, fmt.Errorf("llm: marshal: %w", err)
@@ -2199,12 +2286,25 @@ func (c *Client) sendChat(ctx context.Context, messages []Message, tools []ToolD
 			sent := sentFrom(body)
 			sent.raw = raw
 			sent.maxTokens = c.wireMaxTokens(body)
+			sent.ask, sent.pin = ask, pin
 			return resp, sent, callStart, nil
 		}
-		if raw {
-			return nil, sentRequest{}, callStart, statusErrorBody(resp.StatusCode, readErrorBody(resp))
+		msg := readErrorBody(resp)
+		route := newRoute(resp.StatusCode, resp.Header, routeFieldsOf([]byte(msg)), ask)
+		// No endpoint matches the data policy: never learned from, never
+		// resent (a resend could only be looser).
+		if isDataPolicyRefusal(resp.StatusCode, msg) {
+			err := &DataPolicyError{Status: resp.StatusCode, Body: msg, Asked: ask.policy, Route: &route}
+			c.emitRoute(route, err)
+			return nil, sentRequest{}, callStart, err
 		}
-		taught, err := c.chatRefusal(resp, body)
+		if raw {
+			err := statusErrorBody(resp.StatusCode, msg)
+			c.emitRoute(route, err)
+			return nil, sentRequest{}, callStart, err
+		}
+		taught, err := c.chatRefusal(resp, msg, body)
+		c.emitRoute(route, err)
 		if !taught || c.NoResendOnRefusal || resent {
 			return nil, sentRequest{}, callStart, err
 		}
@@ -2273,6 +2373,9 @@ func (c *Client) chatBodyBytes(ctx context.Context, messages []Message, tools []
 		}
 		raw, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
+		if err != nil {
+			c.emitRoute(newRoute(resp.StatusCode, resp.Header, routeFields{}, sent.ask), err)
+		}
 		if err == nil {
 			if attempt > 1 {
 				c.emitRetry(RetryEvent{Kind: RetryRecovered, Attempt: attempt, Elapsed: time.Since(first), Budget: budget})
@@ -2380,14 +2483,28 @@ func (c *Client) ChatWithOpts(ctx context.Context, messages []Message, tools []T
 	// this point is about the body, not the request.
 	sent.provider = providerOf(resp.Header, raw)
 	c.observeAccepted(sent)
+	// The route, from the body as the provider sent it (before the shim).
+	route := newRoute(resp.StatusCode, resp.Header, routeFieldsOf(raw), sent.ask)
 	if c.usesMessagesAPI() {
 		if raw, err = shim.Response(raw, shim.StreamOptions{Prices: c.ClaudePrices}); err != nil {
-			return nil, fmt.Errorf("llm: messages reply: %w", err)
+			err = fmt.Errorf("llm: messages reply: %w", err)
+			c.emitRoute(route, err)
+			return nil, err
 		}
 	}
 	if err := json.Unmarshal(raw, &result); err != nil {
-		return nil, fmt.Errorf("llm: decode: %w", err)
+		err = fmt.Errorf("llm: decode: %w", err)
+		c.emitRoute(route, err)
+		return nil, err
 	}
+	// A reply from outside the pin is delivered to OnUsage and OnRoute like
+	// any other (the host's audit needs it most), then returned as an error.
+	var mismatch error
+	if m := routeMismatch(sent.pin, route.Provider); m != nil {
+		m.Route = &route
+		mismatch = m
+	}
+	defer c.emitRoute(route, mismatch)
 	if c.OnUsage != nil {
 		meta := c.metaFromCall(resp.Header, ctx, opts)
 		if result.Usage != nil || meta.reported() {
@@ -2404,8 +2521,13 @@ func (c *Client) ChatWithOpts(ctx context.Context, messages []Message, tools []T
 				u.NativeFinishReason = result.Choices[0].NativeFinishReason
 			}
 			u.MaxTokens = sent.maxTokens
+			r := route
+			u.Route = &r
 			c.OnUsage(u)
 		}
+	}
+	if mismatch != nil {
+		return nil, mismatch
 	}
 	if len(result.Choices) == 0 {
 		return &ChatResult{Citations: citations}, nil
@@ -2457,8 +2579,14 @@ func (c *Client) streamAttempt(ctx context.Context, body io.ReadCloser, rawCh ch
 	// forwarded: something reached the caller, so a resend can no longer be
 	// invisible. Every send in this function goes through send.
 	forwarded := false
+	// endErr is the error the stream ended in, for OnRoute: the first error
+	// chunk sent.
+	var endErr error
 	send := func(sc StreamChunk) {
 		forwarded = true
+		if endErr == nil {
+			endErr = sc.Err()
+		}
 		rawCh <- sc
 	}
 
@@ -2480,8 +2608,26 @@ func (c *Client) streamAttempt(ctx context.Context, body io.ReadCloser, rawCh ch
 	// itself acts only on "length" and "content_filter", but a host needs the
 	// rest to tell an empty reply from a refused or malformed one.
 	var lastFinish, lastNative string
+	// fingerprint is the first non-empty system_fingerprint any chunk carried.
+	var fingerprint string
+	// obs is what this stream showed about the endpoint, read by the route
+	// below and learned by the defer after it.
+	obs := streamObservation{served: meta.served}
+	streamRoute := func() Route {
+		return Route{Provider: obs.provider, Served: obs.served, Lane: meta.lane,
+			RequestedModel: sent.ask.model, Model: lastModel, GenerationID: streamID,
+			RequestIDs: meta.ids, Fingerprint: fingerprint, DataPolicy: sent.ask.policy, Status: http.StatusOK,
+			Requested: sent.ask.at, Completed: time.Now()}
+	}
 	defer func() {
-		if retry != nil || c.OnUsage == nil {
+		route := streamRoute()
+		if retry != nil {
+			// A response was received and refused; the resend is another.
+			c.emitRoute(route, retry)
+			return
+		}
+		defer c.emitRoute(route, endErr)
+		if c.OnUsage == nil {
 			return
 		}
 		if lastUsage != nil {
@@ -2493,6 +2639,7 @@ func (c *Client) streamAttempt(ctx context.Context, body io.ReadCloser, rawCh ch
 			u := *lastUsage
 			u.FinishReason, u.NativeFinishReason = lastFinish, lastNative
 			u.MaxTokens = sent.maxTokens
+			u.Route = &route
 			c.OnUsage(u)
 		} else if meta.reported() {
 			u := Usage{LatencyMS: time.Since(callStart).Milliseconds()}
@@ -2501,13 +2648,12 @@ func (c *Client) streamAttempt(ctx context.Context, body io.ReadCloser, rawCh ch
 			u.ResponseID = streamID
 			u.FinishReason, u.NativeFinishReason = lastFinish, lastNative
 			u.MaxTokens = sent.maxTokens
+			u.Route = &route
 			c.OnUsage(u)
 		}
 	}()
-	// obs is what this stream showed about the endpoint. Learned in a defer
-	// registered after the others so it runs BEFORE close(ch): a consumer that
-	// sees the channel close also sees the facts.
-	obs := streamObservation{served: meta.served}
+	// obs is learned in a defer registered after the others so it runs BEFORE
+	// close(ch): a consumer that sees the channel close also sees the facts.
 	defer func() {
 		if retry == nil {
 			c.observeStream(sent, obs)
@@ -2695,13 +2841,32 @@ func (c *Client) streamAttempt(ctx context.Context, body io.ReadCloser, rawCh ch
 			Timings *Timings        `json:"timings"`
 			Error   json.RawMessage `json:"error"`
 			// Provider is OpenRouter's upstream that served the chunk.
-			Provider string `json:"provider"`
+			Provider          string `json:"provider"`
+			SystemFingerprint string `json:"system_fingerprint"`
 		}
 		if err := json.Unmarshal([]byte(data), &event); err != nil {
 			continue
 		}
+		if fingerprint == "" {
+			fingerprint = event.SystemFingerprint
+		}
 		if obs.provider == "" {
 			obs.provider = strings.TrimSpace(event.Provider)
+			// A provider outside the pin ends the stream at its first word:
+			// nothing more from it reaches the caller as a reply.
+			if m := routeMismatch(sent.pin, obs.provider); m != nil {
+				if streamID == "" {
+					streamID = event.ID
+				}
+				if event.Model != "" {
+					lastModel = event.Model
+				}
+				r := streamRoute()
+				m.Route = &r
+				obs.failed = true
+				send(StreamChunk{Error: m.Error(), RouteMismatch: m})
+				return nil
+			}
 		}
 		if se := parseStreamError(event.Error); se != nil {
 			if obs.provider == "" {

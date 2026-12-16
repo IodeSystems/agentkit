@@ -1,4 +1,6 @@
-# Asking for ZDR, and recording the route (research, 2026-12-15)
+# Asking for ZDR, and recording the route (research, 2026-12-15; BUILT 2026-12-15)
+
+**Built:** `ChatOpts.DataPolicy`/`Client.DataPolicy`/`Client.AccountZDR`, `*DataPolicyError`, `Usage.Route` + `Client.OnRoute`, `Client.Generation`, `*RouteMismatchError` (llm/datapolicy.go, route.go, generation.go; docs/features.md "Data policy (ZDR) and the route record"). The proposal below is kept as written.
 
 Carl: "We want to be able to proactively request ZDR, and to also know what
 provider was used so we can back research compromised routers."
@@ -33,7 +35,7 @@ provider was used so we can back research compromised routers."
 - `Usage` has `ResponseID`, `TraceID`, `RequestID` (the first header only) and `ServedModel`, but no provider and no generation-stats call.
 - Dialect detection is by URL, so a proxy in front of OpenRouter detects as llamacpp.
 
-## Proposal (not built)
+## Proposal (built)
 
 - **`ChatOpts.DataPolicy`** {Unset, NoTrain, ZDR}.
   - OpenRouter: merge `zdr:true` and `data_collection:"deny"` into `provider`.

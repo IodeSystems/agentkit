@@ -310,6 +310,10 @@ type responseMeta struct {
 	// traceID is the X-Trace-Id the request carried; set by the caller, since
 	// no response header holds it.
 	traceID string
+	// ids is every id header (Route.RequestIDs).
+	ids map[string]string
+	// lane is corrallm's X-Corrallm-Requested (Route.Lane).
+	lane string
 }
 
 // requestIDHeaders are the headers that name one request, in precedence order.
@@ -351,6 +355,8 @@ func (c *Client) metaFrom(h http.Header) responseMeta {
 		cost:      costFromHeader(h),
 		limits:    rateLimitsFrom(h, time.Now()),
 		budget:    keyBudgetFromHeader(h),
+		ids:       requestIDsFrom(h),
+		lane:      strings.TrimSpace(h.Get(HeaderRequested)),
 	}
 	switch {
 	case isLiteLLM(h):
