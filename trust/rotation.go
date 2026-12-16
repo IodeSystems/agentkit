@@ -268,6 +268,9 @@ func (a *Authority) listPins(ctx context.Context) (Pins, uint64, error) {
 // submits it (PublishKeyList); a server-held one signs with SignKeyList.
 // No such key: ErrNoKey. The owner's call.
 func (a *Authority) KeyListDraft(ctx context.Context, keys Pins) (Draft, error) {
+	if a.noKeyLists != nil {
+		return Draft{}, a.noKeyLists
+	}
 	if len(keys) == 0 {
 		return Draft{}, fmt.Errorf("%w: a key list needs keys", ErrInvalid)
 	}
@@ -296,6 +299,13 @@ func (a *Authority) KeyListDraft(ctx context.Context, keys Pins) (Draft, error) 
 	if err := l.check(); err != nil {
 		return Draft{}, err
 	}
+	var cur Pins
+	if after > 0 {
+		cur = pins
+	}
+	if err := a.heldCover(cur, l.Keys, now); err != nil {
+		return Draft{}, err
+	}
 	return Draft{Kind: KindKeys, Key: signer.id, Domain: DomainKeys, Canon: l.Canonical()}, nil
 }
 
@@ -303,6 +313,9 @@ func (a *Authority) KeyListDraft(ctx context.Context, keys Pins) (Draft, error) 
 // (ErrExternal for an external one: its ceremony signs it). The owner's
 // call; the docs say a keys key belongs on a device.
 func (a *Authority) SignKeyList(ctx context.Context, canon []byte) ([]byte, error) {
+	if a.noKeyLists != nil {
+		return nil, a.noKeyLists
+	}
 	l, err := ParseKeyList(canon)
 	if err != nil {
 		return nil, err
@@ -333,6 +346,9 @@ type Override struct {
 // compare-and-swap. The owner's call. It is served from then on by
 // trust.keylist and with every run claim.
 func (a *Authority) PublishKeyList(ctx context.Context, canon, sig []byte, ov Override) (KeyList, error) {
+	if a.noKeyLists != nil {
+		return KeyList{}, a.noKeyLists
+	}
 	pins, after, err := a.listPins(ctx)
 	if err != nil {
 		return KeyList{}, err
@@ -350,6 +366,13 @@ func (a *Authority) PublishKeyList(ctx context.Context, canon, sig []byte, ov Ov
 	var cur Pins
 	if after > 0 {
 		cur = pins
+	}
+	// Not the guard's, and no override: a list that leaves a kind trust
+	// signs with no key trust holds locks out every host that takes it,
+	// and the claim delivering it first (exec accepts the list, then
+	// checks the grant by it).
+	if err := a.heldCover(cur, l.Keys, now); err != nil {
+		return KeyList{}, err
 	}
 	follow, err := a.followers(ctx, l, now)
 	if err != nil {
@@ -554,6 +577,49 @@ func (a *Authority) followers(ctx context.Context, l KeyList, now time.Time) (fu
 		i := slices.IndexFunc(steps, func(s step) bool { return s.version == r.Version+1 })
 		return i >= 0 && steps[i].ok && r.pins(steps[i].signer, ScopeKeys)
 	}, nil
+}
+
+// heldCover refuses a list keys that would leave a kind trust signs today
+// with no key in it that trust holds: for every kind some key of trust's
+// may sign (its own scope) and today's pins let it sign (cur, the current
+// list; no list yet: trust's own pins, the bootstrap hosts were given),
+// keys must pin, at now, a key trust holds whose own scope and pin both
+// let it sign that kind.
+//
+// Why no override, unlike the guard: the guard is about hosts trust has
+// seen, and break-glass accepts leaving some behind. This one is about
+// trust itself: every host that took the list would refuse every object
+// of that kind trust signs from then on, the claim that delivered the
+// list first (2026-12-14). The way through is never "publish anyway": it
+// is to start trust holding the new key (NewAuthority's guard decides
+// that one, with its own override), then publish.
+func (a *Authority) heldCover(cur, keys Pins, now time.Time) error {
+	today := cur
+	if today == nil {
+		today = a.Pins()
+	}
+	today, keys = today.At(now), keys.At(now)
+	var miss []string
+	for _, kind := range scopeKinds {
+		if a.holdsFor(today, kind) && !a.holdsFor(keys, kind) {
+			miss = append(miss, kind)
+		}
+	}
+	if len(miss) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w: the list pins no key trust holds that may sign %s, which trust signs today: every host that took it would refuse those from then on, the claim delivering it first. "+
+		"No override: keep a key of trust's for each kind in the list, or start trust holding the new key first, then publish (trust holds %s)",
+		ErrRotation, strings.Join(miss, ", "), keyIDs(a.Pins()))
+}
+
+// holdsFor reports whether p pins, for kind, a key trust holds whose own
+// scope may sign kind too.
+func (a *Authority) holdsFor(p Pins, kind string) bool {
+	return slices.ContainsFunc(a.keys, func(k heldKey) bool {
+		pin, ok := p.find(k.id)
+		return ok && k.Scope.MaySign(kind) && pin.Scope.MaySign(kind)
+	})
 }
 
 // listNeeds is what publishing l over the current list cur needs.

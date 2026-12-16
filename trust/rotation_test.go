@@ -67,10 +67,18 @@ func (w *rotWorld) reportPins(t *testing.T, a *Authority, p Pins, version uint64
 	}
 }
 
+// held is k1 server-held and k2 a device key of trust's, both run+keys:
+// trust holds the key a rotation moves to BEFORE a list drops the old
+// one (a list leaving trust with no key of its own is refused outright:
+// TestAListLeavingAKindWithNoKeyTrustHoldsIsRefusedWithNoOverride).
+func held(k1, k2 ed25519.PrivateKey) []SigningKey {
+	return []SigningKey{{Signer: k1, Scope: runKeys}, {Signer: ExternalSigner(pubOf(k2)), Scope: runKeys}}
+}
+
 func TestTheGuardRefusesDroppingTheOldKeyUntilRecentHostsReportTheNewOne(t *testing.T) {
 	w := newRotWorld(t)
 	k1, k2 := newKey(t), newKey(t)
-	a := w.mustStart(t, SigningKey{Signer: k1, Scope: runKeys})
+	a := w.mustStart(t, held(k1, k2)...)
 	v1 := Pins{{Pub: pubOf(k1), Scope: runKeys}}
 	if _, err := publish(t, a, k1, Override{}, v1); err != nil {
 		t.Fatal(err)
@@ -108,7 +116,7 @@ func TestTheGuardRefusesDroppingTheOldKeyUntilRecentHostsReportTheNewOne(t *test
 func TestAnAddAndDropInOneListIsRefusedAndAHostPastTheWindowDoesNotBlock(t *testing.T) {
 	w := newRotWorld(t)
 	k1, k2 := newKey(t), newKey(t)
-	a := w.mustStart(t, SigningKey{Signer: k1, Scope: runKeys})
+	a := w.mustStart(t, held(k1, k2)...)
 	v1 := Pins{{Pub: pubOf(k1), Scope: runKeys}}
 	publish(t, a, k1, Override{}, v1)
 	w.reportPins(t, a, v1, 1)
@@ -125,7 +133,7 @@ func TestAnAddAndDropInOneListIsRefusedAndAHostPastTheWindowDoesNotBlock(t *test
 func TestARecentHostWithNoPinReportBlocksANarrowingButNotAnAddition(t *testing.T) {
 	w := newRotWorld(t)
 	k1, k2 := newKey(t), newKey(t)
-	a := w.mustStart(t, SigningKey{Signer: k1, Scope: runKeys})
+	a := w.mustStart(t, held(k1, k2)...)
 	publish(t, a, k1, Override{}, Pins{{Pub: pubOf(k1), Scope: runKeys}})
 	a.noteClaim(t.Context(), "old-exec")
 	if _, err := publish(t, a, k1, Override{}, Pins{{Pub: pubOf(k1), Scope: runKeys}, {Pub: pubOf(k2), Scope: runKeys}}); err != nil {
@@ -140,7 +148,7 @@ func TestARecentHostWithNoPinReportBlocksANarrowingButNotAnAddition(t *testing.T
 func TestARotationOverrideIsAudited(t *testing.T) {
 	w := newRotWorld(t)
 	k1, k2 := newKey(t), newKey(t)
-	a := w.mustStart(t, SigningKey{Signer: k1, Scope: runKeys})
+	a := w.mustStart(t, held(k1, k2)...)
 	v1 := Pins{{Pub: pubOf(k1), Scope: runKeys}}
 	publish(t, a, k1, Override{}, v1)
 	w.reportPins(t, a, v1, 1)
@@ -168,6 +176,80 @@ func TestARotationOverrideIsAudited(t *testing.T) {
 	}
 	if !w.audit.has("rotation.override", "device lost") || !w.audit.has("rotation.override", KeyID(pubOf(k3))) {
 		t.Fatalf("%v", w.audit.actions())
+	}
+}
+
+// The lockout of 2026-12-14 by a list: trust signs with k1 only, hosts
+// pin {k1, k2}, and a list of {k2} would leave trust no key any host
+// takes. exec accepts the list before it checks the grant, so the claim
+// delivering it is refused, and every one after. The guard passes it (hz
+// pins k2); this check refuses it, and no override takes it.
+func TestAListLeavingAKindWithNoKeyTrustHoldsIsRefusedWithNoOverride(t *testing.T) {
+	w := newRotWorld(t)
+	k1, k2 := newKey(t), newKey(t)
+	a := w.mustStart(t, SigningKey{Signer: k1, Scope: runKeys})
+	v1 := Pins{{Pub: pubOf(k1), Scope: runKeys}}
+	if _, err := publish(t, a, k1, Override{}, v1); err != nil {
+		t.Fatal(err)
+	}
+	v2 := Pins{{Pub: pubOf(k1), Scope: runKeys}, {Pub: pubOf(k2), Scope: runKeys}}
+	if _, err := publish(t, a, k1, Override{}, v2); err != nil {
+		t.Fatal(err)
+	}
+	w.reportPins(t, a, v2, 2)
+	v3 := Pins{{Pub: pubOf(k2), Scope: runKeys}}
+	// The draft refuses it, and so does a publish of bytes signed without
+	// one, override or not.
+	if _, err := a.KeyListDraft(t.Context(), v3); !errors.Is(err, ErrRotation) || !strings.Contains(err.Error(), "no key trust holds that may sign run, keys") {
+		t.Fatalf("the draft: %v", err)
+	}
+	raw := func(keys Pins, ov Override) error {
+		canon, sig, err := SignKeyList(k1, NewKeyList(3, keys, w.clk.now()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = a.PublishKeyList(t.Context(), canon, sig, ov)
+		return err
+	}
+	for _, ov := range []Override{{}, {Reason: "break-glass", By: "carl"}} {
+		if err := raw(v3, ov); !errors.Is(err, ErrRotation) || !strings.Contains(err.Error(), "no key trust holds that may sign run, keys") || !strings.Contains(err.Error(), "No override") {
+			t.Fatalf("override %q: %v", ov.Reason, err)
+		}
+	}
+	// Narrowing k1 to keys leaves runs to k2 alone: refused for run.
+	keysOnly := Pins{{Pub: pubOf(k1), Scope: KindScope(ScopeKeys)}, {Pub: pubOf(k2), Scope: runKeys}}
+	if err := raw(keysOnly, Override{}); !errors.Is(err, ErrRotation) || !strings.Contains(err.Error(), "may sign run,") {
+		t.Fatalf("k1 narrowed to keys: %v", err)
+	}
+	// So is a list in which k1 has expired already.
+	gone := Pins{{Pub: pubOf(k1), Scope: runKeys, NotAfter: w.clk.now().Add(-time.Hour).UTC().Truncate(time.Second)}, {Pub: pubOf(k2), Scope: runKeys}}
+	if err := raw(gone, Override{}); !errors.Is(err, ErrRotation) {
+		t.Fatalf("k1 expired in the list: %v", err)
+	}
+	// A not_after still ahead is a key trust signs with today: allowed
+	// (k2 is the keys key that never expires, keylist.go check).
+	w.clk.add(time.Minute)
+	expiring := Pins{{Pub: pubOf(k1), Scope: runKeys, NotAfter: w.clk.now().Add(time.Hour).UTC().Truncate(time.Second)}, {Pub: pubOf(k2), Scope: runKeys}}
+	if _, err := publish(t, a, k1, Override{}, expiring); err != nil {
+		t.Fatalf("k1 expiring in an hour (k2 never does, and trust signs today): %v", err)
+	}
+	if st, _ := a.KeyStatus(t.Context()); st.Version != 3 {
+		t.Fatalf("version %d", st.Version)
+	}
+	// The first list counts trust's own keys as today's: a first list
+	// without trust's run key is refused too.
+	w2 := newRotWorld(t)
+	srv, dev := newKey(t), newKey(t)
+	a2 := w2.mustStart(t, SigningKey{Signer: srv, Scope: KindScope(ScopeRun)}, SigningKey{Signer: ExternalSigner(pubOf(dev)), Scope: KindScope(ScopeKeys)})
+	if _, err := a2.KeyListDraft(t.Context(), Pins{{Pub: pubOf(dev), Scope: KindScope(ScopeKeys)}}); !errors.Is(err, ErrRotation) || !strings.Contains(err.Error(), "may sign run,") {
+		t.Fatalf("a first list without the run key: %v", err)
+	}
+	// The way through: trust starts holding k2 (the start guard: hz pins
+	// it for both kinds), and the same list goes through.
+	w.reportPins(t, a, Pins{{Pub: pubOf(k1), Scope: runKeys}, {Pub: pubOf(k2), Scope: runKeys}}, 3)
+	a = w.mustStart(t, held(k1, k2)...)
+	if _, err := publish(t, a, k1, Override{}, v3); err != nil {
+		t.Fatalf("once trust holds k2: %v", err)
 	}
 }
 

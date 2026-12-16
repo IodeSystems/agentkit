@@ -426,3 +426,31 @@ func TestASocketPathPastTheMacLimitIsRefusedByName(t *testing.T) {
 		t.Fatalf("Dial: %v", err)
 	}
 }
+
+// The local agent's rotation state would be memory only (each unlock a
+// fresh NewMemRotation): a list published under one unlock would be gone
+// after a relock and the next draft version 1 again, which hosts refuse as
+// a rollback. It refuses key lists instead, across a relock too, with the
+// reason; the status (hosts' reports) still answers.
+func TestTheAgentRefusesKeyListsAcrossARelock(t *testing.T) {
+	aw := newAgentWorld(t, nil)
+	for round := range 2 {
+		oc, _ := aw.owner(t)
+		keys := aw.ag.auth.Pins()
+		if _, err := oc.KeyListDraft(t.Context(), keys); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "the local agent does not publish key lists") {
+			t.Fatalf("round %d: the draft: %v", round, err)
+		}
+		l := NewKeyList(1, keys, aw.clk.now())
+		if _, err := oc.PublishKeyList(t.Context(), l.Canonical(), make([]byte, 64), Override{}); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "the local agent does not publish key lists") {
+			t.Fatalf("round %d: the publish: %v", round, err)
+		}
+		if _, err := oc.PublishKeyList(t.Context(), l.Canonical(), nil, Override{}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("round %d: a publish trust would sign: %v", round, err)
+		}
+		if _, err := oc.KeyStatus(t.Context()); err != nil {
+			t.Fatalf("round %d: the status: %v", round, err)
+		}
+		aw.ag.Lock()
+		aw.clk.add(31 * time.Second) // the next TOTP step: a code is good once
+	}
+}

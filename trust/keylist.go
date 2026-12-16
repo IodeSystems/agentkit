@@ -134,9 +134,17 @@ func (l KeyList) check() error {
 		return fmt.Errorf("key list: %w", err)
 	}
 	// A list no key of which may sign keys is the last list a host would
-	// ever accept: every later rotation would be a hand edit again.
+	// ever accept: every later rotation would be a hand edit again. So is
+	// one whose every keys key has a not_after: past that date the hosts'
+	// effective pins hold no keys key (Pins.At), and no list reaches them
+	// again. At least one keys key never expires; the others, and every
+	// key of another kind, may (a keys key is retired by a list without
+	// it, signed while it is still pinned).
 	if !slices.ContainsFunc(l.Keys, func(p Pin) bool { return p.Scope.MaySign(ScopeKeys) }) {
 		return fmt.Errorf("%w: key list: no key may sign keys: no later list could ever replace it", ErrInvalid)
+	}
+	if !slices.ContainsFunc(l.Keys, func(p Pin) bool { return p.Scope.MaySign(ScopeKeys) && p.NotAfter.IsZero() }) {
+		return fmt.Errorf("%w: key list: every key that may sign keys has a not_after: past it no later list could ever replace this one (leave one keys key without not_after; retire it by a later list)", ErrInvalid)
 	}
 	return nil
 }
@@ -346,6 +354,36 @@ func NewKeyRing(bootstrap Pins, accepted *SignedKeyList, persist func(SignedKeyL
 		r.list, r.parsed = &c, l
 	}
 	return r, nil
+}
+
+// Adopt takes stored, the verifier's own stored copy of a list it (or
+// another process of it, sharing the store) accepted, when its version is
+// above the one held: parsed strictly, its signature NOT re-checked, as
+// NewKeyRing's accepted list. It is how a ring loaded before a network
+// round trip catches up with a list another process stored meanwhile
+// (trust exec, under the key list's lock), so it is checked by, and
+// reports, the newest. The list held is no change (false); another list of
+// the same version is ErrRollback (two lists of one version); an older one
+// is no change (the ring never goes back). persist is not called: the
+// copy is the store's already.
+func (r *KeyRing) Adopt(stored SignedKeyList) (bool, error) {
+	l, err := ParseKeyList(stored.List)
+	if err != nil {
+		return false, fmt.Errorf("the stored key list: %w", err)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case r.list != nil && bytes.Equal(r.list.List, stored.List):
+		return false, nil
+	case r.list != nil && l.Version == r.parsed.Version:
+		return false, fmt.Errorf("%w: the stored key list is another list of version %d than the one held", ErrRollback, l.Version)
+	case l.Version < r.parsed.Version:
+		return false, nil
+	}
+	c := SignedKeyList{List: slices.Clone(stored.List), Signature: slices.Clone(stored.Signature)}
+	r.list, r.parsed = &c, l
+	return true, nil
 }
 
 // Pins is the effective pins at now: the accepted list's keys, else the

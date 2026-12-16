@@ -272,17 +272,20 @@ func TestTheDefaultScopesAndDomainSignerDoNotSignKeyLists(t *testing.T) {
 
 func TestAStoredKeyListRoundTripsAndANewRingReadsIt(t *testing.T) {
 	k1, k2 := newKey(t), newKey(t)
-	l := signedList(t, k1, 4, Pins{{Pub: pubOf(k2), Scope: runKeys, NotAfter: t0.Add(time.Hour)}})
+	l := signedList(t, k1, 4, Pins{{Pub: pubOf(k1), Scope: KindScope(ScopeKeys)}, {Pub: pubOf(k2), Scope: KindScope(ScopeRun), NotAfter: t0.Add(time.Hour)}})
 	s, pl, err := ParseSignedKeyList(l.JSON())
 	if err != nil || !bytes.Equal(s.List, l.List) || pl.Version != 4 {
 		t.Fatal(err)
 	}
 	r, err := NewKeyRing(Pins{{Pub: pubOf(k1), Scope: runKeys}}, &s, nil)
-	if err != nil || r.Version() != 4 || KeyID(r.Pins(t0)[0].Pub) != KeyID(pubOf(k2)) {
+	if err != nil || r.Version() != 4 || len(r.Pins(t0)) != 2 {
 		t.Fatal(err)
 	}
-	if !r.Pins(t0)[0].NotAfter.Equal(t0.Add(time.Hour)) {
+	if p, ok := r.Pins(t0).find(KeyID(pubOf(k2))); !ok || !p.NotAfter.Equal(t0.Add(time.Hour)) {
 		t.Fatal("not_after lost")
+	}
+	if len(r.Pins(t0.Add(time.Hour))) != 1 {
+		t.Fatal("k2 honoured past its not_after")
 	}
 }
 
@@ -292,4 +295,38 @@ func jsonCompact(v any) ([]byte, error) {
 	enc.SetEscapeHTML(false)
 	err := enc.Encode(v)
 	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), err
+}
+
+// A list whose every keys key has a not_after is the last list a host
+// takes once that date passes (its effective pins hold no keys key):
+// refused, by the signer, the draft and the verifier alike.
+func TestAListWhoseOnlyKeysKeyExpiresIsRefused(t *testing.T) {
+	k1, k2 := newKey(t), newKey(t)
+	exp := t0.Add(24 * time.Hour)
+	only := Pins{{Pub: pubOf(k1), Scope: runKeys, NotAfter: exp}}
+	if _, _, err := SignKeyList(k1, NewKeyList(1, only, t0)); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "not_after") {
+		t.Fatalf("signing: %v", err)
+	}
+	// Bytes made around the check: a ring refuses them.
+	l := NewKeyList(1, only, t0)
+	l.Key = KeyID(pubOf(k1))
+	canon := l.Canonical()
+	sig := ed25519.Sign(k1, append([]byte(DomainKeys), canon...))
+	if took, err := ring(t, Pins{{Pub: pubOf(k1), Scope: runKeys}}).Accept(SignedKeyList{List: canon, Signature: sig}, t0); took || !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a ring took it: %v", err)
+	}
+	// The draft too.
+	w := newRotWorld(t)
+	a := w.mustStart(t, SigningKey{Signer: k1, Scope: runKeys})
+	if _, err := a.KeyListDraft(t.Context(), only); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("the draft: %v", err)
+	}
+	// Every keys key expiring, two of them: refused all the same.
+	if _, _, err := SignKeyList(k1, NewKeyList(1, Pins{{Pub: pubOf(k1), Scope: runKeys, NotAfter: exp}, {Pub: pubOf(k2), Scope: KindScope(ScopeKeys), NotAfter: exp.Add(time.Hour)}}, t0)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("two expiring keys keys: %v", err)
+	}
+	// One keys key without a not_after: fine, and the other may expire.
+	if _, _, err := SignKeyList(k1, NewKeyList(1, Pins{{Pub: pubOf(k1), Scope: runKeys, NotAfter: exp}, {Pub: pubOf(k2), Scope: KindScope(ScopeKeys)}}, t0)); err != nil {
+		t.Fatal(err)
+	}
 }
