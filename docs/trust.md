@@ -162,8 +162,10 @@ running, and finished once (run). The rules (lessons from trust):
   `Draft`, `ApproveSigned`, and the agent's `agent.decide` / `sign.signed`
   / `request.approve_signed` before the TOTP code is spent. The error does
   not repeat the text. A hex hash and a key ID pass (one case); a long
-  mixed-case token that is not a secret (a JWT as an example) is refused
-  too, and the error says to rephrase. The rules are iodesystems/trust's
+  mixed-case token that is not a secret is refused too (a minisign public
+  key line `RWQ…`, a base64 fingerprint, a JWT), and the error says to
+  rephrase: a page offering a free-text reason (a Deny note) should say so
+  on `reason_secret`. The rules are iodesystems/trust's
   `looksSecret`; `trust/testdata/looks-secret-vectors.json` is the shared
   set. **Decisions only:** an ask's reason goes from the requester to the
   approver, the keys' owner, and does not leave, so it is not checked (as
