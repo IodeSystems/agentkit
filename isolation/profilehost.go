@@ -217,6 +217,9 @@ func (h *LocalHost) profileOptions(ctx context.Context, spec Spec, box string) P
 // what Acquire judged (a grant for another instance's box-N, say).
 func (h *LocalHost) applySpecProfile(ctx context.Context, spec, bound Spec, hr *hostRules, box string) (Spec, Spec, *profileApplied, error) {
 	if spec.Profile == nil {
+		if err := h.floor.check(nil, "the Spec"); err != nil {
+			return Spec{}, Spec{}, nil, err
+		}
 		return spec, bound, nil, nil
 	}
 	pa, err := applyProfile(spec, h.profileOptions(ctx, spec, box))
@@ -232,6 +235,11 @@ func (h *LocalHost) applySpecProfile(ctx context.Context, spec, bound Spec, hr *
 	pa.refused = append(pa.refused, pa.st.decideUses(resolvedSecretUses(fenv, ffiles), spec.Profile.Reason)...)
 	if len(pa.refused) > 0 {
 		return Spec{}, Spec{}, nil, &ProfileRefusedError{Profile: pa.st.stamp, Records: pa.st.finish(pa.refused)}
+	}
+	// The host's minimum, on the box as resolved: every layer and every
+	// spec-layer loosening counted (profilefloor.go).
+	if err := h.floor.check(pa, "the Spec"); err != nil {
+		return Spec{}, Spec{}, nil, err
 	}
 	rw := pa.spec
 	bound.Profile, bound.Network, bound.Syscalls, bound.Policy = rw.Profile, rw.Network, rw.Syscalls, rw.Policy
@@ -1034,6 +1042,15 @@ func (h *LocalHost) judgeProfileUpdate(ctx context.Context, b *localBox, old *pr
 	}
 	if j.bad == nil && len(nw.refused) > 0 {
 		j.bad = &ProfileRefusedError{Profile: nw.st.stamp, Records: nw.st.finish(nw.refused)}
+	}
+	// The host's minimum binds the update as it binds the Acquire, on the
+	// whole new resolution: the asked layers here, an approver's answer
+	// when UpdateProfile judges that (its bad is returned the same way).
+	// Who asked or approved does not matter (profilefloor.go).
+	if j.bad == nil {
+		if err := h.floor.check(nw, "box "+b.id+": UpdateProfile"); err != nil {
+			j.bad = err
+		}
 	}
 	for _, dim := range []string{DimLimits, DimSecrets} {
 		if j.changes.loosens(dim) {

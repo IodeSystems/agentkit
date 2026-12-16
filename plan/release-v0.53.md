@@ -81,3 +81,34 @@ Each is self-contained; another branch's entries may be merged beside them.
   the exec-link.json the setup writes, and set the path unit's service to `ExecStart=/usr/local/bin/trust exec
   --drain QUEUE` (or a long-running `--watch QUEUE` service), dropping trust-drain.sh. The drain script's checks
   are a subset of exec's. *Who:* dun. `--serve` is deferred (plan/plan.md).
+- **`ProfileStamp.Ref()`, `VerifyStamp`, typed ref refusals** (branch `isolation-profile-gaps`; dun profile gap 2).
+  `Ref()` is `name@revision` (what `ParseProfileRef`/`LookupProfile` read back). `VerifyStamp(s)` recomputes the
+  hash of `s.Name` at `s.Revision` here (16 hex of sha256 over the revision's canonical JSON: its tables, the
+  syscall preset of the same name, and from v0.51 its item vocabulary) and refuses a mismatch
+  (`*ProfileHashError{Stamp, Want}`, `ErrProfileHashMismatch`); an empty revision is refused, not read as this
+  release's. *Behaviour change:* `ParseProfileRef` and `LookupProfile` now return `*ProfileRefError` matching
+  `ErrUnknownProfile` or `ErrUnknownProfileRevision` (same text as before); both cross a host link typed. *Do
+  (dun):* replace `isoprofile.Verify` and `Ref` with `VerifyStamp` and `Stamp.Ref()`. *Who:* dun.
+- **`isolation.CompareProfiles(a, b) (ProfileComparison, error)`** (branch `isolation-profile-gaps`; dun profile gap
+  1). Per dimension (`Dimensions`, in `ProfileDimensions` order): `Direction` (`DirectionLoosen`,
+  `DirectionTighten`, `DirectionSame`, the strings the update labels already use), `Loosened`/`Tightened` items;
+  `Loosens`/`Tightens` overall; `Dimension(name)`, `LoosenedDimensions()`. By content, not the ladder:
+  `balanced@v0.50 -> balanced@v0.51` is `same` everywhere. Symmetric by construction. Both stamps verified
+  first (an unknown name, revision or hash is the error above). *Internal change:* the per-item loop is now one
+  (`itemChanges`, used by the update's labels too), and `syscallChanges` also marks a differing filter default as
+  the item `default` (a live update never changes it, so no label changes). *Do (dun):* replace
+  `isoprofile.Direction`'s rule "two revisions of one name count as a loosening" with `CompareProfiles(...).Loosens`.
+  *Who:* dun.
+- **`HostPolicy.MinimumProfile`: the host's floor** (branch `isolation-profile-gaps`; dun profile gap 3). A ref
+  (`"balanced"`, `"balanced@v0.50"`), checked at `NewLocalHost` (`*ProfileRefError` otherwise). Every box's whole
+  resolution (all layers, the Spec's reasons, its filter's preset and mode) is compared with the minimum's tables
+  (`CompareProfiles`' logic): looser on any item is `*ProfileFloorError{Minimum, Profile, Dimensions, Where}`
+  (`ErrDenied`; crosses a link typed), at Acquire/Resolve (so a `MoveWorkspace`'s new box, the old box running on,
+  and a fleet member's boxes), at `UpdateProfile` (after `box.profile`, before any loosening op, and again on an
+  approver's `Decision.Layers`), and at `UpdateSyscalls` (a call the minimum denies beyond what the box's profile
+  runs, or observe; on the asked and on the stored policy). The host owner's own update, an honoured trust grant
+  and a fleet approver's Allow are refused alike: trust is never asked. *Behaviour change (only when set):* a Spec
+  with no profile is refused; a host layer (`HostPolicy.Profiles`) that loosens a profile below the minimum makes
+  that profile's boxes refused. Unset is no floor. A box adopted by a handover successor is not re-judged. *Do
+  (dun):* set `MinimumProfile` from the host's minimum instead of (or beside) checking it in dun; show
+  `*ProfileFloorError`'s dimensions. *Who:* dun, aw4 (opt-in), any host that wants a floor.

@@ -365,6 +365,10 @@ type LocalHost struct {
 	// (dnsprobe.go: measured with the host's agent).
 	bwrap *bwrapHost
 
+	// floor is HostPolicy.MinimumProfile resolved (nil: none):
+	// profilefloor.go.
+	floor *profileFloor
+
 	mu     sync.Mutex
 	boxes  map[string]*localBox
 	next   int
@@ -474,6 +478,7 @@ func newLocalHost(cfg LocalHostConfig, ho *Handover) (*LocalHost, error) {
 		docker: newDockerDriver(cfg.Docker, cfg.AgentPath), lima: newLimaDriver(cfg.Lima),
 		bwrap:    &bwrapHost{agent: cfg.AgentPath},
 		instance: crand.Text()[:16], clk: realClock{}, rq: map[string]*resQueue{}, gpu: hostGPUs}
+	h.floor, _ = floorOf(cfg.Policy.MinimumProfile) // checked by checkHostPolicy
 	if ho != nil {
 		h.next = ho.Next
 		if cfg.Taints == nil {

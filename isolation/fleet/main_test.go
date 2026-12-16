@@ -361,6 +361,8 @@ type memberOpt struct {
 	// Version.
 	upgrade *UpgradePolicy
 	version string
+	// policy is the member host's HostPolicy (its MinimumProfile).
+	policy isolation.HostPolicy
 }
 
 // testMember is one running member.
@@ -534,7 +536,7 @@ func (f *fixture) startMember(o memberOpt) *testMember {
 		f.t.Fatal(err)
 	}
 	h, err := isolation.NewLocalHost(isolation.LocalHostConfig{AgentPath: self, Authorizer: ManagerDecides,
-		Declared: o.declared, Secrets: o.secrets, Taints: o.taints, Disk: o.disk,
+		Declared: o.declared, Secrets: o.secrets, Taints: o.taints, Disk: o.disk, Policy: o.policy,
 		// The member's scratch (and its reaper and disk floor) is the
 		// test's, never the user's real cache dir.
 		ScratchDir: f.t.TempDir(),

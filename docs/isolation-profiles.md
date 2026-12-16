@@ -168,7 +168,8 @@ The rules do not depend on layer order:
 - **Over a link.** Both errors cross a `ServeHost`/`RemoteHost` link with their type and every field (stamp,
   dimension, item, reason, missing tokens, records, and a typed cause in `Err`), so `errors.As` and `errors.Is` give
   a remote caller the same answers as an in-process one. So do `*UnavailableError` (with its `Err`),
-  `*UnmetError`, `*AtCapacityError`, `*RefusedChangesError`, `*HostPolicyError`, `*GPUBusyError`,
+  `*UnmetError`, `*AtCapacityError`, `*RefusedChangesError`, `*HostPolicyError`, `*ProfileFloorError`,
+  `*ProfileRefError`, `*GPUBusyError`,
   `*mcpmgr.HostUnavailableError`, `*ConflictError`, `*BootstrapError` and `*ApprovalDeniedError` (an Authorizer's
   refine-and-resubmit, found under an implementor's type such as trustisolation's `GrantDeniedError`;
   `Resubmitting(ctx, Request)` crosses back as the call's `resubmit_of`). Only a host peer's: on a box agent's link (a
@@ -287,6 +288,51 @@ func authorize(ctx context.Context, a isolation.Access) (isolation.Decision, err
 An update reconciles the box's filter with the profile, call by call. If the host owner denied a call directly
 (`UpdateSyscalls`) that the profile allows, the update allows it again. That is asked as `OpSyscallsLoosen`, even
 though the labels say `tighten` (they describe the profile's change, not the filter's).
+
+## Stamps, comparisons and the host's minimum
+
+**A stamp** (`ProfileStamp`: name, revision, hash) names a profile exactly. `Ref()` is `balanced@v0.51`;
+`ParseProfileRef` and `LookupProfile` read it back (a bare name is this release's revision). The hash is 16 hex
+digits of sha256 over the canonical JSON of the revision's content: its tables, the syscall preset of the same
+name, and from v0.51 the revision's item vocabulary. `VerifyStamp(s)` looks the stamp's name up at its revision
+here and compares the hash, so a stamp saved by another release, or edited by hand, is refused rather than read as
+its name alone. Each refusal is typed:
+
+| Error | Matches | When |
+|---|---|---|
+| `*ProfileRefError` | `ErrUnknownProfile` | the name is not a profile |
+| `*ProfileRefError` | `ErrUnknownProfileRevision` | this release has no such revision (a stamp with no revision is one) |
+| `*ProfileHashError` | `ErrProfileHashMismatch` | the hash is not that revision's here (`Want` is) |
+
+**`CompareProfiles(a, b)`** says, per dimension, whether `b` loosens, tightens or keeps `a`
+(`ProfileComparison.Dimensions[i].Direction`: `DirectionLoosen`, `DirectionTighten`, `DirectionSame`, with the
+items in `Loosened` and `Tightened`), and whether `b` loosens at all (`Loosens`). It reads the profiles' content,
+not the ladder: every item's verdict over both revisions' vocabularies (an item a revision lacks is allowed there),
+the composed filters call by call (`default` for the calls neither names: paranoid's allowlist), and paranoid's
+tight bounds. So `balanced@v0.50` to `balanced@v0.51` is `same` on every dimension, although the hashes differ. It
+is symmetric: what `b` loosens past `a` is exactly what `a` tightens past `b`. An errno change between two
+denials is neither. Both stamps are verified first, and either refusal above is its error. It is the same
+per-item judgement an update's direction labels use.
+
+**`HostPolicy.MinimumProfile`** is the host's floor: a ref (`"balanced"`, or `"balanced@v0.50"` to pin a
+revision), checked and resolved at `NewLocalHost`. Every box is compared with it on content, its whole resolution
+counted (host, grant, user, project and spec layers, its filter's preset and mode). A box looser than the minimum
+on any item is refused with `*ProfileFloorError` (`ErrDenied`), naming the dimensions and the items
+(`LoosenedDimensions()`, `Dimensions`):
+
+- at `Acquire` and `Resolve`, so also a `MoveWorkspace` into a looser box (the old box runs on) and a fleet
+  member's boxes. A Spec that names no profile is refused under a minimum;
+- at `UpdateProfile`, on the new resolution and again on an approver's answer (`Decision.Layers`), after
+  `box.profile` and before any loosening op is asked, so nobody is asked to approve what the floor refuses. The
+  host owner's own update included: the minimum is the host's, not the box owner's, and no approval, grant or
+  owner op lifts it. A fleet's forwarded update is judged on the member, so the member's minimum binds it;
+- at `UpdateSyscalls`: a loosening that allows a call the minimum denies (beyond what the box's profile already
+  runs), or observe, is refused, on the policy as asked and on the policy it would store.
+
+A loosening that stays at or above the minimum is decided as before (a secure box can loosen its secrets to env
+under a `balanced` minimum). A host layer (`HostPolicy.Profiles`) that loosens a profile below the minimum makes
+every box of that profile refused: the owner's two rules contradict each other, and the refusal says so. Unset
+(`""`) is no floor.
 
 ## Safe readings
 
