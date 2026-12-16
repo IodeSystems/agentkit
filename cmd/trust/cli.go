@@ -585,7 +585,7 @@ func execCmd() *command {
 			var cfgPath string
 			var asJSON, initKey bool
 			fs.StringVar(&cfgPath, "config", "", "the exec config (not as root; default "+defaultExecConfig+", or TRUST_EXEC_CONFIG)")
-			fs.BoolVar(&asJSON, "json", false, "print the outcome as JSON")
+			fs.BoolVar(&asJSON, "json", false, "print the outcome as JSON (with --init: the host's identity, one object)")
 			fs.BoolVar(&initKey, "init", false, "make this host's link key and print it, to enroll with trust")
 			return func(pos []string) error {
 				if initKey {
@@ -600,10 +600,11 @@ func execCmd() *command {
 					return usage("exec: %v", err)
 				}
 				if initKey {
-					if err := initHostKey(cfg, a.stdout); err != nil {
+					in, err := initHostKey(cfg)
+					if err != nil {
 						return usage("exec --init: %v", err)
 					}
-					return nil
+					return writeInit(a.stdout, in, asJSON)
 				}
 				d := realDeps()
 				if a.execDeps != nil {

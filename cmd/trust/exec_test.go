@@ -374,19 +374,18 @@ func TestExecInitNeverWritesThroughALinkOrOverAKey(t *testing.T) {
 	cfg := trust.ExecConfig{HostKey: filepath.Join(dir, "host.key"), Names: []string{"h"}}
 	victim := filepath.Join(dir, "victim")
 	os.Symlink(victim, cfg.HostKey)
-	var out strings.Builder
-	if err := initHostKey(cfg, &out); err == nil || !strings.Contains(err.Error(), "a link;") {
+	if _, err := initHostKey(cfg); err == nil || !strings.Contains(err.Error(), "a link;") {
 		t.Fatalf("init wrote through a link: %v", err)
 	}
 	if _, err := os.Stat(victim); err == nil {
 		t.Fatal("the link's target was created")
 	}
 	os.Remove(cfg.HostKey)
-	if err := initHostKey(cfg, &out); err != nil {
+	if _, err := initHostKey(cfg); err != nil {
 		t.Fatal(err)
 	}
 	first, _ := os.ReadFile(cfg.HostKey)
-	if err := initHostKey(cfg, &out); err != nil {
+	if _, err := initHostKey(cfg); err != nil {
 		t.Fatal(err)
 	}
 	if again, _ := os.ReadFile(cfg.HostKey); string(again) != string(first) {
@@ -397,7 +396,7 @@ func TestExecInitNeverWritesThroughALinkOrOverAKey(t *testing.T) {
 	os.Remove(cfg.HostKey)
 	beforeCreate = func() { os.WriteFile(cfg.HostKey, []byte("planted\n"), 0o600) }
 	defer func() { beforeCreate = func() {} }()
-	if err := initHostKey(cfg, &out); err == nil {
+	if _, err := initHostKey(cfg); err == nil {
 		t.Fatal("init wrote over a key created meanwhile")
 	}
 	if b, _ := os.ReadFile(cfg.HostKey); string(b) != "planted\n" {
@@ -405,7 +404,7 @@ func TestExecInitNeverWritesThroughALinkOrOverAKey(t *testing.T) {
 	}
 	beforeCreate = func() {}
 	os.WriteFile(cfg.HostKey, []byte("garbage\n"), 0o600)
-	if err := initHostKey(cfg, &out); err == nil {
+	if _, err := initHostKey(cfg); err == nil {
 		t.Fatal("init replaced an unreadable key")
 	}
 	if fi, _ := os.Stat(cfg.HostKey); fi.Mode().Perm() != 0o600 {

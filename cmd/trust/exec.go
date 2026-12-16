@@ -60,6 +60,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -978,28 +979,28 @@ func readHostKey(path string) (securelink.Keypair, error) {
 	return securelink.KeypairFromPrivate(priv)
 }
 
-// initHostKey makes the host key (or reads the one there) and prints its
+// initHostKey makes the host key (or reads the one there) and returns its
 // identity, to enroll with trust. O_EXCL: a key (or a link planted where
 // it goes) is never written through or replaced.
-func initHostKey(cfg trust.ExecConfig, w io.Writer) error {
+func initHostKey(cfg trust.ExecConfig) (trust.ExecInit, error) {
 	k, err := readHostKey(cfg.HostKey)
 	if errors.Is(err, os.ErrNotExist) {
 		// The key is made only in a directory that is root's own all the
 		// way up: one another user can write could hold their key next.
 		if err := owned(filepath.Dir(cfg.HostKey), false); err != nil {
-			return err
+			return trust.ExecInit{}, err
 		}
 		if err := ancestorsSafe(filepath.Dir(filepath.Dir(cfg.HostKey))); err != nil {
-			return err
+			return trust.ExecInit{}, err
 		}
 		beforeCreate()
 		k, err = securelink.GenerateKeypair()
 		if err != nil {
-			return err
+			return trust.ExecInit{}, err
 		}
 		f, ferr := os.OpenFile(cfg.HostKey, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if ferr != nil {
-			return ferr
+			return trust.ExecInit{}, ferr
 		}
 		_, err = f.WriteString(hostKeyHeader + hex.EncodeToString(k.Private) + "\n")
 		if err == nil {
@@ -1010,10 +1011,26 @@ func initHostKey(cfg trust.ExecConfig, w io.Writer) error {
 		}
 	}
 	if err != nil {
-		return err
+		return trust.ExecInit{}, err
 	}
 	pub := k.PublicKey()
-	fmt.Fprintf(w, "host key %s\nhost %s, link key %s\nfingerprint %s\nenroll it: trust enroll --name %s (with this key), or approve its host.enroll\n",
-		cfg.HostKey, cfg.Names[0], hex.EncodeToString(pub[:]), securelink.Fingerprint(pub[:]), cfg.Names[0])
-	return nil
+	return trust.ExecInit{HostKey: cfg.HostKey, Host: cfg.Names[0], Names: slices.Clone(cfg.Names),
+		LinkKey: hex.EncodeToString(pub[:]), Fingerprint: securelink.Fingerprint(pub[:])}, nil
+}
+
+// writeInit prints in: one JSON object (a line) with asJSON, else the text
+// form, unchanged since before --json (a person reads it, and a script that
+// parsed it still can).
+func writeInit(w io.Writer, in trust.ExecInit, asJSON bool) error {
+	if asJSON {
+		b, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(append(b, '\n'))
+		return err
+	}
+	_, err := fmt.Fprintf(w, "host key %s\nhost %s, link key %s\nfingerprint %s\nenroll it: trust enroll --name %s (with this key), or approve its host.enroll\n",
+		in.HostKey, in.Host, in.LinkKey, in.Fingerprint, in.Host)
+	return err
 }

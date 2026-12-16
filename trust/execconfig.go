@@ -258,3 +258,19 @@ func (a ExecAllow) Check(g RunGrant, life time.Duration) error {
 	}
 	return nil
 }
+
+// ExecInit is what `trust exec --init` reports, to enroll the host with
+// trust: --json prints it as one object, the text form says the same in
+// lines. HostKey is the key FILE's path (its private half never leaves
+// it); LinkKey is the public X25519 key trust pins this host by, in hex;
+// Fingerprint is securelink.Fingerprint of it, the text a person compares;
+// Host is the name to enroll it as (Names[0]), Names all it answers to.
+// dun's setup parsed the text form ("host …, link key …"); the object is
+// the form to parse.
+type ExecInit struct {
+	HostKey     string   `json:"host_key"`
+	Host        string   `json:"host"`
+	Names       []string `json:"names"`
+	LinkKey     string   `json:"link_key"`
+	Fingerprint string   `json:"fingerprint"`
+}
