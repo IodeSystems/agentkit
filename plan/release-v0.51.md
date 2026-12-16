@@ -139,6 +139,25 @@ above or additively). isolation, securelink and trust are new since v0.49.0: sec
     `ErrFrameTooLarge`; stdio closes the connection, HTTP fails that request. *Do:* raise `MCPConfig.MaxFrameBytes`
     (or `Manager.SetMaxFrameBytes`) for a server that returns more.
 
+From the pre-release security review (Review 5 in plan/v0.50-findings.md):
+
+26. **A docker `none` box with any domain rule (allow or deny) no longer claims `net.policy`** (50e40db): it runs
+    fenced on the bridge, not under `--network none`. *Do:* a policy requiring `net.policy` there picks bwrap or
+    drops the rule.
+27. **`Dial` and `Expose` are refused on a box that claims `net.broker` or denies `unbrokered`** (50e40db), with
+    or without a profile. *Do:* a preview that dials into such a box must route through the broker instead.
+28. **Every `Spec.Rules` entry, deny included, is refused under `unbrokered` denied** (50e40db).
+29. **A key list must keep, for each kind trust signs today, a key trust holds, and one keys key without
+    `not_after`** (a0ebcc7). `Override` cannot pass the first. *Do:* start trust holding the new key before
+    publishing a list that drops the old one. The local Agent tier refuses key lists (`ErrForbidden`).
+30. **`trust exec` locks the key list's directory** (a0ebcc7): it refuses the claim if the directory fails the
+    ownership checks, and never writes over a newer stored list (`ErrRollback`).
+31. **A ring `Client` checks permits, and hand-placed pins expire at `not_after`** (a0ebcc7).
+32. **ZDR is recognized only on the real OpenRouter host** (3925e0a): `openrouter.ai`, or `*.openrouter.ai`, or
+    `SetReasoningDialect(DialectOpenRouter)`. A proxy URL containing "openrouter" is now refused under a policy.
+33. **A sideways fleet move is placed, and asked about, as the old box's owner** (5911c7c, bfa7a15). A sideways
+    mover may not add a manager secret ref the old box did not carry.
+
 ## 1. What v0.51 is
 
 Everything below in this section was planned as v0.50.0; section 2 is what came in from `dev`.
