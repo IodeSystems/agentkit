@@ -2094,7 +2094,7 @@ func (sh *Shaper) summaryCallWithTools(ctx context.Context, msgs []llm.Message, 
 func (sh *Shaper) tokens(msgs []llm.Message) int {
 	t := 0
 	for _, m := range msgs {
-		t += messageTokens(sh.Estimate, m)
+		t = satAdd(t, messageTokens(sh.Estimate, m))
 	}
 	return t
 }

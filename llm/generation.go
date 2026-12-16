@@ -103,12 +103,13 @@ func (c *Client) generationURL(id string) string {
 }
 
 // Generation fetches OpenRouter's stats for one generation (Route.GenerationID,
-// the reply body's "gen-…" id). OpenRouter dialect only (ErrNotOpenRouter
-// otherwise). One GET with the client's key and headers, under the stall
+// the reply body's "gen-…" id). OpenRouter only, by host or by
+// SetReasoningDialect(DialectOpenRouter) (openRouterVerified; ErrNotOpenRouter
+// otherwise): the GET carries the client's key. One GET with the client's key and headers, under the stall
 // watchdog, no retry loop; the body is capped at 4 MiB. A non-2xx is an error
 // carrying the status and the body's first line.
 func (c *Client) Generation(ctx context.Context, id string) (GenerationStats, error) {
-	if c.dialect() != DialectOpenRouter || c.usesMessagesAPI() {
+	if !c.openRouterVerified() || c.usesMessagesAPI() {
 		return GenerationStats{}, ErrNotOpenRouter
 	}
 	if strings.TrimSpace(id) == "" {

@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strings"
 )
 
@@ -51,6 +52,35 @@ func (c *Client) dialect() string {
 		return DialectOpenRouter
 	}
 	return DialectLlamaCpp
+}
+
+// openRouterVerified says this endpoint is OpenRouter on better evidence than
+// dialect(): SetReasoningDialect(DialectOpenRouter), or a base URL whose HOST
+// is openrouter.ai or a subdomain of it. dialect() matches "openrouter"
+// anywhere in the address, which is fine for choosing a reasoning field (a
+// wrong guess costs a dropped field) and not for what rests on OpenRouter
+// honoring `provider.zdr`: http://127.0.0.1/litellm/openrouter/v1 and
+// https://openrouter.ai.evil.example both contain it. The DataPolicy gate and
+// Client.Generation use this.
+func (c *Client) openRouterVerified() bool {
+	switch c.reasoningDialect {
+	case DialectOpenRouter:
+		return true
+	case DialectAuto:
+		return isOpenRouterHost(c.baseURL)
+	}
+	return false
+}
+
+// isOpenRouterHost: the URL's host is openrouter.ai or ends in .openrouter.ai
+// (case and a trailing dot ignored). Userinfo, path and port do not count.
+func isOpenRouterHost(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	h := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	return h == "openrouter.ai" || strings.HasSuffix(h, ".openrouter.ai")
 }
 
 func (c *Client) anthropicDialect() bool { return c.dialect() == DialectAnthropic }

@@ -317,7 +317,16 @@ plan/     living plan. plan.md = current state + active work + decisions;
   family before the dialect; none known = the MOST of both (default estimator,
   errs high). A host names its endpoint with `Estimate: agent.MediaEstimator{…}`
   (any `PartEstimator`). The shim's `EstimateTokens` carries the Claude half
-  (shim branch estimate-media-tokens, past v0.7.0).
+  (shim branch estimate-media-tokens, past v0.7.0). Payloads are hostile: every
+  header size is bounds-checked against the bytes present BEFORE a type match or
+  slice (`mp4Box`: a 64-bit size near MaxUint64 once wrapped and panicked, for
+  good, since the entry persists), durations cap at `maxMediaSeconds` (1 day)
+  and pages at `maxPDFPages` before the int conversion, a WAV byte rate floors at
+  `wavMinByteRate` (1 kB/s); `FuzzPartTokens*` guard it. agent's `partTokens`
+  still recovers an estimator panic as `partPanicTokens` (one minute of video)
+  and `messageTokens`/`Shaper.tokens`/`estimateTokens` sum with `satAdd`
+  (saturate, negatives = 0). A PDF's page count is cached by sha256 of the whole
+  data: URI (`pdfCache`, 256 entries, FIFO; the scan is ~300 ms at 5 MiB).
 - **Old media is stubbed, and recoverable by ref (`ShaperPolicy.StubMediaOlderThan`,
   0 = old render).** LOD keys on TEXT length, so a short-text read with a big
   image rode every request. `render` passes a COPY of the entries through
@@ -486,7 +495,7 @@ plan/     living plan. plan.md = current state + active work + decisions;
   only under `DomainGrant`/`DomainPermit`/`DomainProfile`/`DomainProposal` (DomainSigner), checked before each
   signature (`checkKey`). `Decision.Fresh` is the embedder's word (the agent: a TOTP
   code); TOTP gates the running agent, never the vault file (the KDF does).
-- **Data policy and route (llm/datapolicy.go, route.go, generation.go).** `ChatOpts.DataPolicy` (NoTrain/ZDR; `Client.DataPolicy` a default it only tightens; Unset = old bytes, golden-tested) merges `provider.data_collection:"deny"` (+`zdr:true`) on the OpenRouter dialect only, tightening a host's `provider`. Every other dialect refuses before send (`ErrDataPolicyUnsupported`) unless `Client.AccountZDR`; openai then sends `store:false`. ZDR refuses `Batch` and `file_id` parts even with AccountZDR. Non-chat requests under `Client.DataPolicy` need AccountZDR. Dialect is by URL: a proxy fails closed until named. OpenRouter's 404 "no endpoints … data policy" is `*DataPolicyError`, checked in sendChat BEFORE chatRefusal: never learned, resent or transient. `Route` (provider, requested/body model, served, served digest (`X-Corrallm-Served-Digest`, late SSE comment wins as for served; opaque, not a content hash; audit by corrallm's admin `GET /api/v1/activity/by-request?id=<request id>`), lane, gen id, every id header, fingerprint, policy, status, times) rides on `Usage.Route` (OnUsage, success only, unchanged) and `OnRoute(Route, error)` per response received (`callIdent.onResponse` hears the retry loop's 429/5xx/402s). A reply outside a no-fallback pin is `*RouteMismatchError` (a stream stops at the first naming chunk). `Client.Generation` = OpenRouter's GET /generation stats, Raw kept, never automatic; nothing proves ZDR was honoured.
+- **Data policy and route (llm/datapolicy.go, route.go, generation.go).** `ChatOpts.DataPolicy` (NoTrain/ZDR; `Client.DataPolicy` a default it only tightens; Unset = old bytes, golden-tested) merges `provider.data_collection:"deny"` (+`zdr:true`) on the OpenRouter dialect only, tightening a host's `provider`. Every other dialect refuses before send (`ErrDataPolicyUnsupported`) unless `Client.AccountZDR`; openai then sends `store:false`. ZDR refuses `Batch` and `file_id` parts even with AccountZDR. Non-chat requests under `Client.DataPolicy` need AccountZDR. The gate and `Client.Generation` trust OpenRouter by HOST (`openRouterVerified`: `openrouter.ai`/`*.openrouter.ai`, or `SetReasoningDialect(DialectOpenRouter)`), not by the reasoning dialect's "openrouter" substring (which still picks reasoning fields): a proxy fails closed until named. OpenRouter's 404 "no endpoints … data policy" is `*DataPolicyError`, checked in sendChat BEFORE chatRefusal: never learned, resent or transient. `Route` (provider, requested/body model, served, served digest (`X-Corrallm-Served-Digest`, late SSE comment wins as for served; opaque, not a content hash; audit by corrallm's admin `GET /api/v1/activity/by-request?id=<request id>`), lane, gen id, every id header, fingerprint, policy, status, times) rides on `Usage.Route` (OnUsage, success only, unchanged) and `OnRoute(Route, error)` per response received (`callIdent.onResponse` hears the retry loop's 429/5xx/402s). A reply outside a no-fallback pin is `*RouteMismatchError` (a stream stops at the first naming chunk). `Client.Generation` = OpenRouter's GET /generation stats, Raw kept, never automatic; nothing proves ZDR was honoured.
 - **`AGENTKIT_WIRE_DUMP=<dir>` captures raw wire bytes** (wiredump.go), read per
   request in `Client.do`, so every request (chat, probes, embed, transcribe) is
   covered. One text file per HTTP attempt (`<UTC>-<seq>-<trace>-a<N>.txt`): request

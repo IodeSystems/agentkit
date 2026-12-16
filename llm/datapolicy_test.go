@@ -373,3 +373,45 @@ func TestDataPolicyRefusalIsTypedNotRetriedNotLearned(t *testing.T) {
 		t.Fatal("isDataPolicyRefusal matched wrongly")
 	}
 }
+
+// ZDR rests on OpenRouter honoring `provider.zdr`, so the gate trusts the
+// address's HOST, not a substring: a proxy whose path or hostname merely
+// contains "openrouter" is refused before a byte is sent; openrouter.ai and its
+// subdomains, or a dialect named by the host, pass.
+func TestZDRGateTrustsTheOpenRouterHostNotASubstring(t *testing.T) {
+	msgs := []Message{{Role: "user", Content: "hi"}}
+	zdr := &ChatOpts{DataPolicy: DataPolicyZDR}
+	for _, u := range []string{
+		"http://127.0.0.1/litellm/openrouter/v1",
+		"https://openrouter.ai.evil.example/api/v1",
+		"https://evilopenrouter.ai/api/v1",
+		"https://openrouter.ai@evil.example/api/v1",
+		"https://evil.example/openrouter.ai/api/v1",
+	} {
+		c := NewClient(u, "k", "some/model")
+		if c.dialect() != DialectOpenRouter {
+			t.Errorf("%s: reasoning dialect %q; detection was meant to stay as it was", u, c.dialect())
+		}
+		if err := c.checkChatPolicy(msgs, zdr); !errors.Is(err, ErrDataPolicyUnsupported) {
+			t.Errorf("%s: err %v, want refused", u, err)
+		}
+		if _, err := c.Generation(t.Context(), "gen-1"); !errors.Is(err, ErrNotOpenRouter) {
+			t.Errorf("%s: Generation err %v, want ErrNotOpenRouter", u, err)
+		}
+	}
+	for _, u := range []string{"https://openrouter.ai/api/v1", "https://OpenRouter.AI./api/v1", "https://eu.openrouter.ai:443/api/v1"} {
+		if err := NewClient(u, "k", "some/model").checkChatPolicy(msgs, zdr); err != nil {
+			t.Errorf("%s: err %v, want allowed", u, err)
+		}
+	}
+	c := NewClient("http://127.0.0.1/litellm/v1", "k", "some/model")
+	c.SetReasoningDialect(DialectOpenRouter)
+	if err := c.checkChatPolicy(msgs, zdr); err != nil {
+		t.Errorf("named dialect: err %v, want allowed", err)
+	}
+	c = NewClient("https://openrouter.ai/api/v1", "k", "some/model")
+	c.SetReasoningDialect(DialectLlamaCpp)
+	if err := c.checkChatPolicy(msgs, zdr); !errors.Is(err, ErrDataPolicyUnsupported) {
+		t.Errorf("openrouter host named llamacpp: err %v, want refused", err)
+	}
+}
