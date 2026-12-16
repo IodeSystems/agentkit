@@ -126,7 +126,8 @@ func ParseExecConfig(b []byte) (ExecConfig, error) {
 // names from hostname (full and short) when none are given. hostname is
 // the caller's: exec passes os.Hostname, a setup checking a file for
 // another machine passes that machine's, or "" to leave names empty (then
-// Validate refuses it). It reads nothing.
+// Validate refuses it). It reads nothing, and running it twice changes
+// nothing more. Validate applies it to a copy itself.
 func (c *ExecConfig) Defaults(hostname string) {
 	if c.Keys == nil && c.TrustPub == "" {
 		c.TrustPub = ExecDefaultTrustPub
@@ -152,15 +153,33 @@ func (c *ExecConfig) Defaults(hostname string) {
 	}
 }
 
+// ExecValidation is how Validate checks a config. The zero value is the
+// file as exec would run it on a host whose names are all in the file.
+type ExecValidation struct {
+	// Hostname is what Defaults derives names from when the file gives none
+	// (exec: os.Hostname; a setup: the target's name; "": names required).
+	Hostname string
+	// RequireQueue refuses a config with no "queue": for a setup whose host
+	// is driven by `trust exec --drain`/`--watch`, which refuse such a
+	// config as root, so it fails when written, not at the first drain. Off,
+	// a config without one is valid: sudo-only use needs none.
+	RequireQueue bool
+}
+
 // Validate refuses a config exec could not run by, or that could not mean
 // what it says: no url; trust_link not a hex X25519 key; both pin forms or
 // an empty key list (PinsShape); a timeout that is not a positive duration;
-// no names; a queue that is not an absolute path; a bad allow block
-// (ExecAllow.Validate). It checks the config as exec runs by it, so call
-// Defaults first (a missing timeout is "15m" only once Defaults said so).
-// It does not read the legacy trust_pub file nor check who owns anything:
-// cmd/trust does.
-func (c ExecConfig) Validate() error {
+// no names; a queue that is not an absolute path (or none, with
+// RequireQueue); a bad allow block (ExecAllow.Validate).
+//
+// It checks a COPY with Defaults(v.Hostname) applied and never changes c:
+// a writer validates exactly the bytes it will write, defaults left out of
+// the file, and it holds the same whether or not Defaults ran before
+// (Defaults is idempotent), so there is no order to get wrong. It does not
+// read the legacy trust_pub file nor check who owns anything: cmd/trust
+// does.
+func (c ExecConfig) Validate(v ExecValidation) error {
+	c.Defaults(v.Hostname) // c is a copy; Defaults writes no shared slice or pointer
 	if c.URL == "" {
 		return errors.New("url: trust's link address")
 	}
@@ -178,6 +197,9 @@ func (c ExecConfig) Validate() error {
 	}
 	if len(c.Names) == 0 || slices.Contains(c.Names, "") {
 		return errors.New("names: this host's names (none given, and no hostname to default to), none empty")
+	}
+	if c.Queue == "" && v.RequireQueue {
+		return errors.New(`queue: none, and this host is driven by trust exec --drain/--watch, which as root take exec-link.json's "queue" only`)
 	}
 	if c.Queue != "" && !filepath.IsAbs(c.Queue) {
 		return fmt.Errorf("queue %q: an absolute path", c.Queue)
@@ -276,10 +298,15 @@ func (a ExecAllow) Check(g RunGrant, life time.Duration) error {
 // Host is the name to enroll it as (Names[0]), Names all it answers to.
 // dun's setup parsed the text form ("host …, link key …"); the object is
 // the form to parse.
+//
+// Queue is exec-link.json's "queue" ("" when it names none: sudo-only, and
+// --drain/--watch refuse it as root), so a setup that relies on the drain
+// sees the gap at enrollment.
 type ExecInit struct {
 	HostKey     string   `json:"host_key"`
 	Host        string   `json:"host"`
 	Names       []string `json:"names"`
 	LinkKey     string   `json:"link_key"`
 	Fingerprint string   `json:"fingerprint"`
+	Queue       string   `json:"queue,omitempty"`
 }

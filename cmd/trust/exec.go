@@ -287,8 +287,11 @@ func loadExecConfig(path string) (trust.ExecConfig, error) {
 			return c, err
 		}
 	}
+	if err := c.Validate(trust.ExecValidation{Hostname: hostname}); err != nil {
+		return c, err
+	}
 	c.Defaults(hostname)
-	return c, c.Validate()
+	return c, nil
 }
 
 // ── the key list ──
@@ -1021,13 +1024,18 @@ func initHostKey(cfg trust.ExecConfig) (trust.ExecInit, error) {
 	}
 	pub := k.PublicKey()
 	return trust.ExecInit{HostKey: cfg.HostKey, Host: cfg.Names[0], Names: slices.Clone(cfg.Names),
-		LinkKey: hex.EncodeToString(pub[:]), Fingerprint: securelink.Fingerprint(pub[:])}, nil
+		LinkKey: hex.EncodeToString(pub[:]), Fingerprint: securelink.Fingerprint(pub[:]), Queue: cfg.Queue}, nil
 }
 
 // writeInit prints in: one JSON object (a line) with asJSON, else the text
 // form, unchanged since before --json (a person reads it, and a script that
-// parsed it still can).
-func writeInit(w io.Writer, in trust.ExecInit, asJSON bool) error {
+// parsed it still can). With no queue it says so on errw, once, in either
+// form: not an error (sudo-only use needs none), but a setup that meant
+// the drain learns it here and not at the first drain.
+func writeInit(w, errw io.Writer, in trust.ExecInit, asJSON bool) error {
+	if in.Queue == "" {
+		fmt.Fprintf(errw, "trust exec --init: %s names no \"queue\": runs come by `sudo trust exec ID` only (as root, --drain and --watch take that directory only)\n", defaultExecConfig)
+	}
 	if asJSON {
 		b, err := json.Marshal(in)
 		if err != nil {
