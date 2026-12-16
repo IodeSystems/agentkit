@@ -81,6 +81,10 @@ type RepetitionInfo struct {
 	// sample cannot. Empty from RepetitionGuard.
 	First string `json:"first,omitempty"`
 	Last  string `json:"last,omitempty"`
+	// Script and Expected are for KindScript: the Unicode script the reply
+	// drifted into ("Han") and what the policy allowed ("en (Latin)").
+	Script   string `json:"script,omitempty"`
+	Expected string `json:"expected,omitempty"`
 }
 
 // KindTool is RepetitionInfo.Kind for the same tool call returning the same
@@ -93,6 +97,13 @@ const KindTool = "tool"
 // less its first 200 bytes (Sample), so a trim keeps the loop's start.
 const KindCompress = "compress"
 
+// KindScript is RepetitionInfo.Kind for a reply that drifted out of the
+// allowed languages: package loopdetector's script kind (opt-in). Reps is the
+// off-policy letters in its window, Period 0, Trailing the bytes from the
+// first letter of the drift, so a trim keeps the reply before it; Script and
+// Expected say what it drifted into and what was allowed.
+const KindScript = "script"
+
 // String renders the finding for a log line or a message to the model.
 func (r *RepetitionInfo) String() string {
 	if r == nil {
@@ -101,6 +112,10 @@ func (r *RepetitionInfo) String() string {
 	if r.Kind == KindCompress {
 		return "collapsed into output that compresses " + strconv.Itoa(r.Reps) + "x in " +
 			r.Where + ", starting: " + strconv.Quote(r.Sample)
+	}
+	if r.Kind == KindScript {
+		return "switched to " + r.Script + " script in " + r.Where + " (allowed: " + r.Expected +
+			"), starting: " + strconv.Quote(r.Sample)
 	}
 	if r.Period == 0 {
 		return "went round a " + r.Kind + " loop " + strconv.Itoa(r.Reps) + " times in " +

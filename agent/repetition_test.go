@@ -273,3 +273,100 @@ func TestCompressCutKeepsTheAnswerAndTheLoopsStart(t *testing.T) {
 		})
 	}
 }
+
+// A reply that drifts out of the allowed languages (loopdetector's script
+// kind) is cut at the switch: the English before it is persisted, the drift is
+// not, the model is told under its own tag which language to answer in, and
+// the round runs again.
+func TestLanguageDriftIsCutAtTheSwitchAndRetried(t *testing.T) {
+	const answer = "The migration moves the session table to the new schema and keeps every row. "
+	const drift = "迁移会把会话表移到新的模式中，并保留每一行数据。请在维护窗口期间运行它，然后在删除旧表之前检查行数是否一致。"
+	for _, tc := range []struct{ name, prefix string }{
+		{"mid-reply", answer},
+		{"from the first word", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := loopdetector.NewLanguagePolicy([]string{"en"}, nil, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := loopdetector.New(loopdetector.Config{Languages: p}).Begin(nil)
+			reply := tc.prefix + drift
+			var info *llm.RepetitionInfo
+			sent := ""
+			for i := 0; i < len(reply) && info == nil; i += 6 {
+				d := reply[i:min(i+6, len(reply))]
+				sent += d
+				info = w.Watch(llm.ChannelContent, d)
+			}
+			if info == nil || info.Kind != llm.KindScript {
+				t.Fatalf("loopdetector finding %+v, want a script cut", info)
+			}
+			store := &memStore{}
+			runner := &scriptRunner{turns: [][]llm.StreamChunk{
+				{{Content: sent}, {Done: true, StopReason: llm.StopReasonRepetition, Repetition: info}},
+				{{Content: "Run it in the maintenance window."}},
+			}}
+			s := &Session{SessionID: "s", Store: store, Runner: runner, MaxTurns: 5}
+			res, err := s.Turn(context.Background())
+			if err != nil {
+				t.Fatalf("Turn: %v", err)
+			}
+			if res.Reply != "Run it in the maintenance window." {
+				t.Errorf("Reply = %q, want the retried round", res.Reply)
+			}
+			var persisted []string
+			var notice string
+			for _, e := range store.entries {
+				switch {
+				case e.Kind == KindAssistant:
+					persisted = append(persisted, e.Content)
+				case e.Kind == KindNotification && e.Tag == LanguageDriftTag:
+					notice = e.Content
+				}
+			}
+			want := []string{"Run it in the maintenance window."}
+			if tc.prefix != "" {
+				want = append([]string{tc.prefix}, want...)
+			}
+			if strings.Join(persisted, "|") != strings.Join(want, "|") {
+				t.Errorf("persisted %q, want %q: the drift must not enter the context", persisted, want)
+			}
+			if !strings.Contains(notice, "Han") || !strings.Contains(notice, "en (Latin)") {
+				t.Errorf("notice does not name the drift and the allowed language: %q", notice)
+			}
+			if strings.Contains(notice, "迁移") {
+				t.Errorf("notice quotes the drift back to the model: %q", notice)
+			}
+			if len(runner.seen) != 2 {
+				t.Fatalf("%d chat rounds, want the cut round and one retry", len(runner.seen))
+			}
+			var carried bool
+			for _, m := range runner.seen[1] {
+				carried = carried || strings.Contains(m.Content, "["+LanguageDriftTag+"]")
+			}
+			if !carried {
+				t.Error("the retry round did not carry the language-drift notice")
+			}
+		})
+	}
+}
+
+// Drift shares the streak of consecutive cut rounds with the loop cuts, and
+// gives up with an error that names it.
+func TestRepeatedLanguageDriftGivesUp(t *testing.T) {
+	drifted := func() []llm.StreamChunk {
+		return []llm.StreamChunk{{Content: "迁移会把会话表移到新的模式中"}, {Done: true, StopReason: llm.StopReasonRepetition,
+			Repetition: &llm.RepetitionInfo{Where: "content", Kind: llm.KindScript, Reps: 24,
+				Trailing: len("迁移会把会话表移到新的模式中"), Script: "Han", Expected: "en (Latin)"}}}
+	}
+	runner := &scriptRunner{turns: [][]llm.StreamChunk{drifted(), loopedTurn("a", 6), drifted(), drifted()}}
+	s := &Session{SessionID: "s", Store: &memStore{}, Runner: runner, MaxTurns: 20}
+	_, err := s.Turn(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "allowed languages") {
+		t.Fatalf("err = %v, want a give-up naming the language drift", err)
+	}
+	if len(runner.seen) != 3 {
+		t.Errorf("made %d chat rounds, want 3: a loop cut between drifts does not reset the streak", len(runner.seen))
+	}
+}

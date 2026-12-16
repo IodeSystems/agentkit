@@ -19,6 +19,7 @@ type Session struct {
 	tracks   map[string]*track
 	compress map[string]*compressBuf
 	short    map[string]*shortBuf
+	script   scriptState
 	calls    map[uint64]*callState
 	recent   []mark // tool calls
 	loops    int
@@ -88,7 +89,11 @@ func (d *LoopDetector) Begin(history []llm.Message) *Session {
 	// The turn starts at the last message from a person. A person who asks again
 	// gets the same answer again, and that is not a loop. The cost is a loop that
 	// goes on only across their messages, which this does not see.
-	turn := history[lastPerson(history)+1:]
+	person := lastPerson(history)
+	if person >= 0 {
+		s.script.person = history[person].Content
+	}
+	turn := history[person+1:]
 	results := map[string]string{}
 	for _, m := range turn {
 		if m.Role == "tool" {
@@ -235,6 +240,13 @@ func (s *Session) Watch(channel, delta string) *llm.RepetitionInfo {
 	// A short block repeated with whitespace anywhere (short.go). Content and
 	// reasoning only.
 	if info := s.watchShort(channel, delta); info != nil {
+		if out := s.report(info); out != nil {
+			return out
+		}
+	}
+	// Drift out of the allowed languages (script.go). Content, and reasoning
+	// when opted in.
+	if info := s.watchScript(channel, delta); info != nil {
 		if out := s.report(info); out != nil {
 			return out
 		}

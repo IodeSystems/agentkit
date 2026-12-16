@@ -384,7 +384,17 @@ plan/     living plan. plan.md = current state + active work + decisions;
   kind (short.go, on by default): whitespace dropped, a period of 1..48 bytes
   covering `ShortMinBytes` (2048), per-byte run counters per period; exempt
   blocks with `|` or a digit, or letters with < 2 distinct or no space in the
-  run (tables of zeros, hex, base64). Reps = copies; Trailing as compress.
+  run (tables of zeros, hex, base64). Reps = copies; Trailing as compress. The opt-in `script` kind
+  (script.go, language.go) cuts a reply that drifts out of `Config.Languages`
+  (a `LanguagePolicy`: allow/deny ISO 639-1 codes or script names, deny wins,
+  Latin rides along with any allowed script, `Auto` adds the latest person
+  message's `ScriptsOf`; same-script pairs like en/fr are refused at parse):
+  >= `ScriptRatio` (0.5) of the last `ScriptWindow` (64) letters off-policy and
+  >= `ScriptMinLetters` (24), code skipped, content only unless
+  `ScriptReasoning`, never tool args; Trailing = from the drift's first letter,
+  agent notifies under `LanguageDriftTag` on the same consecutive streak as
+  `MaxRepetitionRetries`. `SetLanguages` is an atomic swap for a harness
+  `/lang` (`ParseLanguageCommand`).
 - **429 retry honors `retry_after` from header OR body, bounded by a budget.**
   corrallm's fair-share proxy returns the hint in a JSON backpressure body
   (`{"error":{"reason":"queue-timeout","retry_after":10}}`), not the

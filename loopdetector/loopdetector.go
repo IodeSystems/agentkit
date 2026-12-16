@@ -23,7 +23,7 @@
 // loops is counted, but a reply is cut only once it continues the loop: a model
 // told to stop must be given the reply in which to stop.
 //
-// Seven detectors feed the count:
+// Eight detectors feed the count:
 //
 //	exact   the same block back to back: llm.RepetitionGuard's period rule.
 //	compress  output that says almost nothing: a recent window that deflates
@@ -43,6 +43,26 @@
 //	short   a block under 48 bytes repeated over 2 KB, whitespace ignored, so
 //	        a run of "." broken by newlines anywhere, or a short phrase said
 //	        1500 times. Not table markup, numbers or base64/hex (short.go).
+//	script  a reply that drifts out of the allowed languages (Chinese in an
+//	        English answer). Opt-in: Config.Languages. By Unicode script, so
+//	        en and fr cannot be told apart; fenced and inline code skipped;
+//	        content only unless Config.ScriptReasoning (script.go, language.go).
+//
+// A HARNESS /lang COMMAND. The script kind's policy is an atomic swap read at
+// each delta, so a command can change it between (or during) replies. The
+// command belongs to the harness; the parsing is here:
+//
+//	base, _ := loopdetector.NewLanguagePolicy([]string{"en"}, nil, true)
+//	d := loopdetector.New(loopdetector.Config{Languages: base})
+//	d.Install(client)
+//	// on "/lang <arg>", e.g. "+zh -ru", "allow ja", "deny ar", "auto", "reset", "off":
+//	p, err := loopdetector.ParseLanguageCommand(d.Languages(), base, arg)
+//	if err != nil {
+//		show(err.Error()) // unknown names listed; "allow en, deny fr" refused
+//		return
+//	}
+//	d.SetLanguages(p)
+//	show(p.String()) // "allow en, zh (Han, Latin); auto (...)"
 package loopdetector
 
 import (
@@ -61,6 +81,7 @@ const (
 	KindCompress   = llm.KindCompress
 	KindLetterless = "letterless"
 	KindShort      = "short"
+	KindScript     = llm.KindScript
 )
 
 // Config is the detector's settings. The zero value is usable.
@@ -141,6 +162,21 @@ type Config struct {
 	// a result that has not changed is the waste this finds. A host waits on an
 	// event instead.
 	ToolWindow int
+
+	// Languages is the policy the script kind starts with (script.go,
+	// language.go): which languages a reply may be written in. The zero value
+	// turns the kind off. LoopDetector.SetLanguages replaces it at runtime.
+	Languages LanguagePolicy
+	// ScriptReasoning makes the script kind read reasoning too. Off by default:
+	// a model reasoning in Chinese and answering in English is often fine.
+	ScriptReasoning bool
+	// ScriptWindow is how many recent letters the script kind looks at (default
+	// 64), ScriptRatio the share of them that must be off-policy (default 0.5)
+	// and ScriptMinLetters the fewest off-policy letters that count (default
+	// 24). Negative in any turns the kind off. Why these: script.go.
+	ScriptWindow     int
+	ScriptRatio      float64
+	ScriptMinLetters int
 }
 
 func (c Config) resolve() Config {
@@ -177,6 +213,15 @@ func (c Config) resolve() Config {
 	if c.ShortMinBytes == 0 {
 		c.ShortMinBytes = 2048
 	}
+	if c.ScriptWindow == 0 {
+		c.ScriptWindow = 64
+	}
+	if c.ScriptRatio == 0 {
+		c.ScriptRatio = 0.5
+	}
+	if c.ScriptMinLetters == 0 {
+		c.ScriptMinLetters = 24
+	}
 	if c.ToolWindow <= 0 {
 		c.ToolWindow = 12
 	}
@@ -190,13 +235,18 @@ func (d *LoopDetector) toleranceFor(kind string) int {
 	if kind == KindLetterless {
 		return d.cfg.Letterless
 	}
+	if kind == KindScript && d.cfg.Tolerance > 0 {
+		// A count of letters, not of loops: it cuts on detection.
+		return 1
+	}
 	return d.cfg.Tolerance
 }
 
 // LoopDetector holds the settings and the counters. It is safe for concurrent
 // use; each reply gets its own Session from Begin.
 type LoopDetector struct {
-	cfg Config
+	cfg  Config
+	lang atomic.Pointer[LanguagePolicy] // the script kind's live policy
 
 	sessions, bytes, sentences, repeats atomic.Int64
 	detected, interrupted               [len(kinds)]atomic.Int64 // by kind, see kindIndex
@@ -204,7 +254,24 @@ type LoopDetector struct {
 
 // New returns a detector with cfg's settings.
 func New(cfg Config) *LoopDetector {
-	return &LoopDetector{cfg: cfg.resolve()}
+	d := &LoopDetector{cfg: cfg.resolve()}
+	if cfg.Languages.On() {
+		d.SetLanguages(cfg.Languages)
+	}
+	return d
+}
+
+// SetLanguages replaces the script kind's policy, for a harness command such
+// as /lang. It is an atomic swap: a reply being watched reads it at its next
+// delta. The zero policy turns the kind off.
+func (d *LoopDetector) SetLanguages(p LanguagePolicy) { d.lang.Store(&p) }
+
+// Languages returns the live policy, the zero one when none was set.
+func (d *LoopDetector) Languages() LanguagePolicy {
+	if p := d.lang.Load(); p != nil {
+		return *p
+	}
+	return LanguagePolicy{}
 }
 
 // Install makes the detector watch every stream of c, in place of c.Repetition.
@@ -222,7 +289,7 @@ type Counters struct {
 	Detected, Interrupted map[string]int64
 }
 
-var kinds = [...]string{KindExact, KindCycle, KindPhrase, KindTool, KindCompress, KindLetterless, KindShort}
+var kinds = [...]string{KindExact, KindCycle, KindPhrase, KindTool, KindCompress, KindLetterless, KindShort, KindScript}
 
 func kindIndex(kind string) int {
 	for i, k := range kinds {
