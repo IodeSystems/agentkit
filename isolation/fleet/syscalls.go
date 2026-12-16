@@ -84,7 +84,7 @@ func (m *Manager) UpdateSyscalls(ctx context.Context, id string, u isolation.Sys
 		member, _, _ := splitID(id)
 		return &mcpmgr.HostUnavailableError{Host: member, Err: isolation.ErrClosed}
 	}
-	defer m.relayBegin(ctx, mb, pb)()
+	defer m.relayBegin(ctx, mb, pb, relaySyscalls)()
 	return mb.rh.UpdateSyscalls(ctx, pb.inner, u)
 }
 

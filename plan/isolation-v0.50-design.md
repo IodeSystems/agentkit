@@ -896,7 +896,10 @@ carried (no Admission before, another Dir/N) takes one at adoption, never waitin
 anyway on an OVER slot (`<Dir>/over-<i>`, `SlotHolder.Over`, `box.admission-over`): an upgrade never fails a running
 box for admission. Over slots are counted: `try` holds k+1 free slots at once (k = over slots held) before it keeps
 one, so a new acquire waits until slots used + over < N; holding them (not probing) keeps two racing acquirers from
-filling past N. Status lists over slots after the N. Tests: slots_test.go,
+filling past N. Every carried descriptor (the host's locks, each box's links, each slot) is made close-on-exec at
+the top of AdoptLocalHost (`cloexecCarried`), before any probe, resume or adoption forks a child: a slot fd marked
+only at its box's adoptSlot was inherited by every child forked before it, holding the flock past the box
+(R5F-L3, TestAdoptMarksEveryCarriedFdCloseOnExecBeforeAnyOtherStep). Status lists over slots after the N. Tests: slots_test.go,
 TestAnAdoptedBoxHoldsItsAdmissionSlotInTheSuccessor (mutation: the fd not dup'd → adopted on an over slot),
 TestABoxAdoptedOverAFullBudgetIsCountedSoNewAcquiresWait (mutation: over not counted → an acquire succeeds).
 
@@ -1485,6 +1488,30 @@ type Event struct { // member.enroll|refuse|drain|taint|preempt|terminate, pool.
   - Mutation-checked (each fails its test, reverted): no forward; no relay in sessionHost; no sideways ask; no
     relayBegin; `Denied` not sent; not put back as Decision.Err; the fleet's Decision.Err dropped; the
     Ceiling asked again in the relay.
+
+- As built (v0.51 security review of the fleet move and relay, 2026-12-15; findings R5F-*;
+  fleet/review051_test.go):
+  - **A Sideways mover gives B no manager secret A lacked.** The member's `sidewaysExtras` compares the two
+    Specs it sees, and a manager ref is resolved at the Manager and stripped before host.move is forwarded,
+    so a mover the fleet let use a ref of its own put that value into B, the OWNER's box. `placed.mgrRefs`
+    records a box's manager refs at Acquire (and a move's new box's); `acquireAsk(…, moved)` refuses, for a
+    caller `sidewaysFor` the old box, any manager ref (Ref+Key) the old box did not carry, before asking the
+    approver anything, and asks OpAcquire and each OpSecretUse Sideways with `Owner` the old box's owner (as
+    the member's LocalHost asks B's, `ownerIfMoved`). An adopted box's manager refs are unknown: a Sideways
+    mover carries none.
+  - **The relay is bound to the forwarded call's kind.** `relayBegin(…, kind)` records `profile`, `syscalls`
+    or `move`; `relayAt` answers only an op some in-flight call on the box can produce (`relayKindOps`:
+    profile → box.profile + OpRaiseLimits/OpSecretsLoosen/OpSyscallsLoosen; syscalls → OpSyscallsLoosen;
+    move → OpMoveLoosen + those three, never box.profile), else ErrDenied with no ask: a compromised member
+    could otherwise show the approver a move-loosen, as an honest caller, during that caller's host.syscalls.
+  - **A refinement links to its denial across the relay.** relayBegin keeps `isolation.ResubmitOf` of the
+    Manager's own ctx for the call; relayAt sets it (`Resubmitting`) on the ctx the fleet's Authorizer is
+    asked under, so trustisolation names the denied request (resubmit_of) instead of opening a fresh one.
+    It is never read from the member's ask; two in-flight calls that could ask the op and name different
+    requests name none.
+  - Mutation-checked (each fails its test, reverted): the extra-ref refusal; the asks not Sideways; the
+    secret ask's owner the mover; A's refs not recorded; B's refs not recorded; the resubmit not set; not
+    captured; the kind check.
 
 ### 10c. isolation-provider-aws (nested module, opt-in; Carl OK'd the SDK)
 
