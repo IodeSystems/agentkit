@@ -8,6 +8,18 @@
 > kept as written. Slice-level "Not done (icebox)" / "Known limits" notes stay inside
 > their entries below.
 
+### ✅ Broker-only boxes: `network: broker` as a profile item, `net.broker` as a guarantee (2026-12-15)
+- From the icebox's "Broker follow-ups" (the rest stays there: the lima run, per-route rates, HostPolicy routes).
+  Profile revision v0.51: v0.50's tables, plus the network item `unbrokered`. A layer's `add.network.deny:
+  [unbrokered]` makes a box broker-only: its default network is none, every other way out is refused, a Spec with
+  no route is refused, and `net.broker` is required. The guarantee is claimed per box (`brokerClaim`, the last step of
+  `forBox`) with net.policy's provenance. The vocabulary is a revision's and is in the hash from v0.51 on; v0.50's
+  hashes are unchanged. A bare name now means v0.51.
+- docs/isolation-profiles.md "The broker-only network", docs/isolation-profiles-changelog.md v0.51,
+  docs/isolation-broker.md "Broker-only boxes", design §21c "Broker-only boxes".
+- Tests mutation-checked: isolation/profilebroker_test.go, isolation/profilebroker_bwrap_linux_test.go,
+  TestProfileRevisionHashesAreStable (both revisions pinned).
+
 ### ✅ Key rotation by a signed key list, in two phases (2026-12-15)
 - Carl scheduled it for 2026-12-15, after v0.50 (not on the release branch). docs/trust.md "Rotating keys".
 - `trust/keylist.go`: `KeyList` (`{v,kind "keys",version,keys,issued_at,key}`, canonical, strict `ParseKeyList`) signed under `DomainKeys` ("trust keys v1\n"); scope kind `keys` (never covered by `*`; not in any default scope or DomainSigner default); `Pin.NotAfter` + `Pins.At(now)`; `Pins.Accept(canon, sig, after, now)` (signer pinned for keys, strict, version > held: `ErrRollback`); `KeyRing` (bootstrap + accepted list, persist-before-take); `PinReport`/`PinsHash`.

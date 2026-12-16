@@ -78,7 +78,7 @@ func profileChanges(old, nw *profileApplied) profileDelta {
 		if dim == DimSyscalls {
 			continue
 		}
-		for _, it := range profileItems[dim] {
+		for _, it := range nw.st.def.items(dim) { // one stamp: judgeProfileUpdate refuses a changed one
 			if dir := itemDirection(dim, it, old.st.items[dim][it].Verdict, nw.st.items[dim][it].Verdict); dir != "" {
 				d[dim][it] = dir
 			}

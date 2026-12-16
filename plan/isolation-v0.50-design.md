@@ -2432,7 +2432,9 @@ docs/isolation-profiles.md; revisions: docs/isolation-profiles-changelog.md.
   profile denies every item a weaker one does (`TestEachDimensionOfAStrongerProfileDeniesEveryItemAWeakerOneDenies`).
 - **Versioning.** `name@vX.Y`; a bare name is `ProfileRevision`. A revision's hash is 16 hex of sha256 of its tables
   and the syscall preset of the same name. Released revisions are frozen (`TestProfileRevisionHashesAreStable` pins
-  v0.50's); a change is a new revision in the changelog (`TestTheChangelogListsEveryRevisionAndHash`).
+  v0.50's); a change is a new revision in the changelog (`TestTheChangelogListsEveryRevisionAndHash`). v0.51 (after
+  v0.50; §21c "Broker-only boxes") adds the network item `unbrokered`: the vocabulary is a revision's, and from
+  v0.51 it is in the hash too.
 - **Layers and the rules** (order-free): classification Override/Add is against the PROFILE, never another layer.
   (1) a deny from any source stands, and a deny of what the profile denies is a pin; (2) an allow loosens only the
   profile's denial: a layer's deny is a ceiling, the host's for every source; (3) a reason is required only for a
@@ -2765,9 +2767,32 @@ docs/isolation-broker.md. Hunks elsewhere:
 - Test: TestABwrapBoxsBrokerWorksAfterAHandover (successor and thaw, the call recorded under the same box, then a
   fresh Expose that must not collide).
 
+**Broker-only boxes (after v0.50: profile revision v0.51).**
+- `GNetBroker` "net.broker" (guarantee.go): the box's only network is its routes. `brokerClaim` (brokerhost.go)
+  is the last step of `forBox`, after the driver's own narrowing. It claims net.broker when `brokerOnlyWhy(spec)`
+  is "" (a route; network none; no allow rule, host port, Uses or Expose), `brokerNamespace` is "" and net.policy is
+  claimed for the box. Its provenance is net.policy's, and its Basis names net.policy's. kindCan: bwrap, docker,
+  lima.
+- The network item `unbrokered` (profile.go) is new in v0.51's vocabulary. Every profile allows it, so it is
+  opt-in: a layer's `add.network.deny`. Its sense is allow-looser like every item's (the inverse, "broker" allowed
+  = tighter, is what the direction audit forbids). It is a use: profileUses asks it for Network egress or full, the
+  profile's default included, HostPorts, the first allow Rule of any kind, Uses and Expose. It is also a property
+  (`requiresOf`: net.broker, dimension network). Denied, applyProfile defaults the network to none and refuses a
+  Spec with no Broker (Field `Spec.Broker`, its own sentence). The spec layer never passes it, because no preset
+  denies it.
+- Vocabulary per revision: `profileDef.vocab` (unexported, so not in the table JSON); `items(dim)`, `known`,
+  `itemSince` (an older revision's error names the first that has the item), `profileState.verdictOf` (an item
+  the revision lacks reads allow: the move judge takes the union of A's and B's items). From v0.51 the hash covers
+  the vocabulary (`hashVocab`). v0.50's does not, and its pinned hashes are unchanged. `ProfileRevision` = v0.51.
+- Tests: profilebroker_test.go (default none and the require; every other way out refused, with the control; no
+  route refused through Resolve; v0.50 lacks the word; the direction in and out, the move across revisions; the
+  claim's conditions) and profilebroker_bwrap_linux_test.go (a real box reaches its route, has only `lo`, the upstream
+  direct fails, an egress box as the control; an UpdateProfile into broker-only is network tighten and refused as
+  fixed; on a v0.50 box it is refused naming v0.51, the gate not asked). TestProfileRevisionHashesAreStable pins
+  both revisions.
+
 **Not in it.**
-- `net.broker` as a guarantee or profile item waits for the next profile revision, since v0.50's hashes are frozen.
-- Docker and lima are unmeasured, there are no per-route rate limits, and routes do not come from HostPolicy.
+- Lima is unmeasured, there are no per-route rate limits, and routes do not come from HostPolicy.
 
 ## 22. Moving a workspace into a new box (as built; Carl, v0.50.0, trust-integration's "its own item")
 

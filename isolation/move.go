@@ -1172,13 +1172,18 @@ func moveLoosenings(as, bs moveSide) ([]MoveLoosening, []limitChange, error) {
 			if dim == DimSyscalls {
 				continue
 			}
-			for _, it := range profileItems[dim] {
+			// A and B may be of different revisions (balanced@v0.51 and
+			// @v0.50). A loosening is an item A denies, so A's items are
+			// the ones judged; an item B's revision lacks is one B never
+			// denied (v0.50 has no unbrokered: its boxes reach out as their
+			// Spec says), so it reads allow there (verdictOf).
+			for _, it := range pa.st.def.items(dim) {
 				// No profile on B denies nothing: every item is allowed there.
 				to := verdictAllow
 				if pb != nil {
-					to = pb.st.items[dim][it].Verdict
+					to = pb.st.verdictOf(dim, it)
 				}
-				if itemDirection(dim, it, pa.st.items[dim][it].Verdict, to) != dirLoosen {
+				if itemDirection(dim, it, pa.st.verdictOf(dim, it), to) != dirLoosen {
 					continue
 				}
 				op := liveOps[dim]

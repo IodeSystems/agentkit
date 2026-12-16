@@ -307,10 +307,12 @@ deferred (`plan/icebox.md`).
   headers than those dropped (docs/isolation-broker.md lists them) should
   not be given a route.
 
-  Two v0.50 gaps: no profile judges `Spec.Broker` (a `network: broker` item
-  waits for the profiles' next revision, since v0.50's hashes are frozen),
-  so a paranoid box can be given a route: the host's route table and its
-  Authorizer's `box.acquire` decide which boxes get which routes. And lima
+  No profile denies `Spec.Broker`, so a paranoid box can be given a route:
+  the host's route table and its Authorizer's `box.acquire` decide which
+  boxes get which routes. Since profile revision v0.51 a layer can make a
+  box broker-only (network `unbrokered` denied: its routes are its only
+  network, and `net.broker` is required; docs/isolation-profiles.md "The
+  broker-only network"). And lima
   boxes take the broker by the same path as bwrap and docker, but its test
   (`broker_lima_test.go`) has not been run on a real instance yet; docker
   is measured (docs/isolation-broker.md's kind table).

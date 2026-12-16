@@ -546,7 +546,9 @@ func forBox(d Driver, p Probe, spec Spec, hr *hostRules) Probe {
 	if bn, ok := d.(boxNarrower); ok {
 		p = bn.narrowBox(p, spec)
 	}
-	return p
+	// Last: net.broker rests on the net.policy the box keeps after every
+	// narrowing (docker's per mode included).
+	return brokerClaim(p, spec)
 }
 
 // pick resolves spec's provider and re-probes it: what Create and Command

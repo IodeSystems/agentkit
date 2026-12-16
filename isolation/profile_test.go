@@ -95,7 +95,7 @@ func TestEveryProfileItemIsDecidedWithAReason(t *testing.T) {
 					t.Errorf("%s %s %v: no reason", d.Name, dim, e.Items)
 				}
 				for _, it := range e.Items {
-					if !knownItem(dim, it) || seen[it] {
+					if !d.known(dim, it) || seen[it] {
 						t.Errorf("%s %s: %q unknown or named twice", d.Name, dim, it)
 					}
 					seen[it] = true
@@ -116,16 +116,37 @@ var v050Hashes = map[string]string{
 	ProfileParanoid: "0e909a54a30f1883",
 }
 
+// v051Hashes are revision v0.51's (v0.50's tables, the vocabulary with
+// network unbrokered, hashed): pinned as v0.50's are.
+var v051Hashes = map[string]string{
+	ProfileOpen:     "55e53db930859be1",
+	ProfileLoose:    "f7796602d3763831",
+	ProfileBalanced: "a6751b977114b712",
+	ProfileSecure:   "c5cfa5d7bc3a408d",
+	ProfileParanoid: "48caf9300f3fd27c",
+}
+
 func TestProfileRevisionHashesAreStable(t *testing.T) {
-	for name, want := range v050Hashes {
-		st, err := LookupProfile(name + "@v0.50")
-		if err != nil || st.Hash != want || st.Revision != "v0.50" {
-			t.Errorf("%s@v0.50: %+v %v, want hash %s: a released revision changed", name, st, err, want)
+	pinned := map[string]map[string]string{"v0.50": v050Hashes, "v0.51": v051Hashes}
+	if got := ProfileRevisions(); !slices.Equal(got, []string{"v0.50", "v0.51"}) {
+		t.Errorf("revisions %v: pin a new one's hashes here", got)
+	}
+	for rev, hashes := range pinned {
+		for name, want := range hashes {
+			st, err := LookupProfile(name + "@" + rev)
+			if err != nil || st.Hash != want || st.Revision != rev {
+				t.Errorf("%s@%s: %+v %v, want hash %s: a released revision changed", name, rev, st, err, want)
+			}
 		}
+	}
+	for name := range v050Hashes {
 		bare, _ := LookupProfile(name)
 		if bare.Revision != ProfileRevision {
 			t.Errorf("a bare %s resolved to %s, not this release's %s", name, bare.Revision, ProfileRevision)
 		}
+	}
+	if v051Hashes[ProfileBalanced] == v050Hashes[ProfileBalanced] {
+		t.Error("v0.51's vocabulary is not in its hash")
 	}
 	if _, err := LookupProfile("balanced@v0.1"); err == nil {
 		t.Error("an unknown revision resolved")

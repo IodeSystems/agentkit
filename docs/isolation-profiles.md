@@ -11,7 +11,8 @@ a graded setting of every dimension of the box:
 
 Each stronger profile denies everything a weaker one denies, dimension by dimension. Layers adjust a profile per
 box, and every decision can be explained as data. The design is §20 of plan/isolation-v0.50-design.md, and the
-revisions are listed in docs/isolation-profiles-changelog.md.
+revisions are listed in docs/isolation-profiles-changelog.md. A bare name means this release's revision, `v0.51`;
+`balanced@v0.50` names the first one.
 
 A Spec that names no profile behaves exactly as it did before profiles existed.
 
@@ -30,7 +31,10 @@ box, res, err := host.Acquire(ctx, spec)
 // res.Profile and the BoxInfo's Profile carry "balanced", "v0.50", the hash and each dimension's setting.
 ```
 
-## The table (revision v0.50)
+## The table (revisions v0.50 and v0.51)
+
+v0.51 has v0.50's tables. It adds one network item, `unbrokered`, which every profile allows and a layer may deny
+("The broker-only network", below).
 
 | Dimension | open | loose | balanced | secure | paranoid |
 |---|---|---|---|---|---|
@@ -53,6 +57,48 @@ These rules bind every profiled box, `open` included, and no layer can loosen th
 - no secret value in an exec's argv.
 
 Explain reports each of these as "never allowed", with no patch.
+
+## The broker-only network
+
+Since v0.51, network has an item `unbrokered`: a way in or out of the box that is not one of its egress broker routes
+(docs/isolation-broker.md). These Spec fields ask for it:
+
+- `Network` egress or full (an explicit one, or the profile's default);
+- `HostPorts`;
+- any allow `Rules` entry (an address, a name, a box or an endpoint; egress or ingress);
+- `Uses` and `Expose`.
+
+No profile denies it, so the box is opt-in. A layer of any source opts in with an `Add` (no table names the item,
+so an `Override` is refused as the wrong part). A deny is a tightening, so it needs no reason:
+
+```json
+{"source": "user", "add": {"network": {"deny": ["unbrokered"]}}}
+```
+
+With `unbrokered` denied:
+
+- The box's default network is `none`, whatever the profile's default is.
+- Each Spec field above is refused (`*ProfileRefusedError`), naming the field. `Spec.Profile.Reason` cannot pass
+  it, because a layer's deny stands.
+- A Spec with no `Broker` route is refused too: `<layer> denies network unbrokered: the box's broker routes are its
+  only network, and Spec.Broker names none`. The record's `Fix` says to name the routes.
+- The box requires `net.broker`. A kind that cannot claim it for this box is unmet (`*ProfileUnmetError`,
+  dimension network), never a quiet downgrade.
+
+`net.broker` is claimed per box at the pick when all of these hold:
+
+- the Spec has a route and none of the fields above;
+- the kind gives the box a network namespace of its own (bwrap, docker or lima under none; never host or landlock);
+- the kind claims `net.policy` for this box, because `net.policy` enforces the none.
+
+It takes `net.policy`'s provenance and names `net.policy`'s basis in its own (bwrap's is a mechanism check, docker's
+is measured per mode).
+
+A v0.50 profile does not have the item. A layer naming it under `balanced@v0.50` is refused, and the error names
+v0.51. A move from a broker-only box to a box that is not broker-only, a v0.50 box included, is a network loosening,
+asked as `OpMoveLoosen`. Network is fixed at Acquire, so a live `UpdateProfile` that denies `unbrokered` is labelled
+`profile.network=tighten` and `profile.network.unbrokered=tighten`, and it is then refused as a change to a fixed
+dimension. To get a broker-only box, acquire a new one.
 
 ## Layers
 
