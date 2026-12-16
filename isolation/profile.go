@@ -71,7 +71,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"slices"
 	"sort"
 	"strings"
@@ -425,8 +424,13 @@ type ProfileStamp struct {
 // String is "balanced@v0.50 sha256:<hash>".
 func (s ProfileStamp) String() string { return s.Name + "@" + s.Revision + " sha256:" + s.Hash }
 
+// Ref is "balanced@v0.50": the stamp as a ref ParseProfileRef and
+// LookupProfile read back, its hash left out (VerifyStamp checks it).
+func (s ProfileStamp) Ref() string { return s.Name + "@" + s.Revision }
+
 // ParseProfileRef splits "secure@v0.50" (or a bare "secure": this
-// release's revision) and checks both exist.
+// release's revision) and checks both exist: a *ProfileRefError otherwise,
+// matching ErrUnknownProfileRevision or ErrUnknownProfile.
 func ParseProfileRef(ref string) (name, revision string, err error) {
 	name, revision, _ = strings.Cut(ref, "@")
 	if revision == "" {
@@ -434,10 +438,10 @@ func ParseProfileRef(ref string) (name, revision string, err error) {
 	}
 	defs, ok := profileRevisions[revision]
 	if !ok {
-		return "", "", fmt.Errorf("isolation: profile %q: no revision %s here (%s)", ref, revision, strings.Join(ProfileRevisions(), ", "))
+		return "", "", &ProfileRefError{Ref: ref, Name: name, Revision: revision, Err: ErrUnknownProfileRevision}
 	}
 	if _, ok := defs[name]; !ok {
-		return "", "", fmt.Errorf("isolation: profile %q: %q is not a profile (%s)", ref, name, strings.Join(ProfileNames, ", "))
+		return "", "", &ProfileRefError{Ref: ref, Name: name, Revision: revision, Err: ErrUnknownProfile}
 	}
 	return name, revision, nil
 }
