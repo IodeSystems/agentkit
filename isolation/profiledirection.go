@@ -40,13 +40,21 @@ package isolation
 // one place that sense lives, so an item with the other sense changes it
 // here, never in each caller.
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
-// The directions.
+// The directions: a profile update's labels and a ProfileComparison's
+// ProfileDimensionChange.Direction.
 const (
-	dirTighten = "tighten"
-	dirLoosen  = "loosen"
-	dirSame    = "same"
+	DirectionTighten = "tighten"
+	DirectionLoosen  = "loosen"
+	DirectionSame    = "same"
+
+	dirTighten = DirectionTighten
+	dirLoosen  = DirectionLoosen
+	dirSame    = DirectionSame
 )
 
 // profileLabelPrefix is the TargetLabels namespace of a profile update.
@@ -72,22 +80,45 @@ type profileDelta map[string]map[string]string
 // verdict, the syscalls by their composed filters (each call's base
 // verdict and its argument rules).
 func profileChanges(old, nw *profileApplied) profileDelta {
+	d := itemChanges(old.st, nw.st)
+	for n, dir := range syscallChanges(old.st.sysR, nw.st.sysR) {
+		d[DimSyscalls][n] = dir
+	}
+	return d
+}
+
+// itemChanges is every dimension's changed items from a to b (syscalls
+// left empty: its items are calls, syscallChanges'), over both
+// revisions' vocabularies: an item one revision lacks is allowed there
+// (profileState.verdictOf), so a move between revisions of one name
+// (balanced@v0.50 to @v0.51) is judged by content, never by the stamp.
+// A live update has one stamp (judgeProfileUpdate refuses a changed
+// one), so there the two vocabularies are one.
+func itemChanges(a, b *profileState) profileDelta {
 	d := profileDelta{}
 	for _, dim := range ProfileDimensions {
 		d[dim] = map[string]string{}
 		if dim == DimSyscalls {
 			continue
 		}
-		for _, it := range nw.st.def.items(dim) { // one stamp: judgeProfileUpdate refuses a changed one
-			if dir := itemDirection(dim, it, old.st.items[dim][it].Verdict, nw.st.items[dim][it].Verdict); dir != "" {
+		for _, it := range unionItems(a.def.items(dim), b.def.items(dim)) {
+			if dir := itemDirection(dim, it, a.verdictOf(dim, it), b.verdictOf(dim, it)); dir != "" {
 				d[dim][it] = dir
 			}
 		}
 	}
-	for n, dir := range syscallChanges(old.st.sysR, nw.st.sysR) {
-		d[DimSyscalls][n] = dir
-	}
 	return d
+}
+
+// unionItems is a's items, then b's that a lacks.
+func unionItems(a, b []string) []string {
+	out := slices.Clone(a)
+	for _, it := range b {
+		if !slices.Contains(out, it) {
+			out = append(out, it)
+		}
+	}
+	return out
 }
 
 // layerLoosens marks in d every item one of layers allows that old (the
@@ -128,10 +159,15 @@ func layerLoosens(d profileDelta, old *profileApplied, layers []ProfileLayer) {
 	}
 }
 
+// sysDefaultItem is syscallChanges' name for the filters' default: the
+// decision of every call neither names. No system call has that name.
+const sysDefaultItem = "default"
+
 // syscallChanges is each call whose decision differs between two filters,
 // by name: loosen when its base or any of its argument rules allowed what
-// was denied, else tighten. An errno change among denials is a tighten:
-// the call is denied either way.
+// was denied, else tighten; and sysDefaultItem when their defaults differ.
+// An errno change among denials is a tighten: the call is denied either
+// way.
 func syscallChanges(a, b *sysResolved) map[string]string {
 	out := map[string]string{}
 	if a == nil || b == nil {
@@ -147,6 +183,10 @@ func syscallChanges(a, b *sysResolved) map[string]string {
 			out[n] = dirTighten
 		}
 	}
+	// The default decides every call neither filter names: two presets'
+	// (paranoid's allowlist against secure's denials) differ there and
+	// nowhere else. A live update never changes it (a layer names calls).
+	mark(sysDefaultItem, a.def, b.def)
 	names := map[string]bool{}
 	for n := range a.names {
 		names[n] = true
