@@ -353,6 +353,11 @@ type sentRequest struct {
 	forced      string // tool_choice when it forces a call: "required" or "function:<name>"
 	raw         bool   // a probe request: observe nothing (see withRawProbe)
 	maxTokens   int    // the output cap on the wire (Usage.MaxTokens); 0 = none sent
+	// ask is the data policy, model and send time a Route reports; pin is the
+	// routes a `provider` that went on the wire pins the reply to
+	// (RouteMismatchError).
+	ask routeAsk
+	pin []string
 }
 
 // rawProbeKey marks a request made by ProbeCapabilities. A probe must see the
@@ -513,12 +518,12 @@ func (c *Client) learnFromChatError(err error, served string) bool {
 	return c.apply(provider, factUpdate{Key: CapLimitsContext, Value: strconv.Itoa(big.ContextTokens), Evidence: ev}, SourceObserved)
 }
 
-// chatRefusal turns a non-200 chat response into the same error statusError
+// chatRefusal turns a non-200 chat response (msg: its body, read by the caller) into the same error statusError
 // returns, and learns from its body on the way, into the record of the route
 // that refused (providerOf). taught reports whether any fact was added or
 // changed.
-func (c *Client) chatRefusal(resp *http.Response, sent map[string]any) (taught bool, err error) {
-	status, msg := resp.StatusCode, readErrorBody(resp)
+func (c *Client) chatRefusal(resp *http.Response, msg string, sent map[string]any) (taught bool, err error) {
+	status := resp.StatusCode
 	err = statusErrorBody(status, msg)
 	provider := providerOf(resp.Header, []byte(msg))
 	for _, u := range refusalFacts(status, msg, sent) {

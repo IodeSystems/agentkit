@@ -74,6 +74,9 @@ func (c *Client) DiscoverContext(ctx context.Context) (int, error) {
 	// The probe body is an OpenAI chat request posted straight to the chat URL.
 	// A Messages API endpoint would answer it with a schema error that reads as
 	// a probe failure, so refuse up front and say why.
+	if err := c.checkAuxPolicy("the context probe"); err != nil {
+		return 0, err
+	}
 	if c.usesMessagesAPI() {
 		return 0, errors.New("llm: DiscoverContext probes with an OpenAI chat body and does not support a Messages API client")
 	}

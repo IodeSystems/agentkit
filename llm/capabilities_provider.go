@@ -33,6 +33,12 @@ type ProviderRouting struct {
 	Order          []string `json:"order,omitempty"`           // try these first, in order
 	Only           []string `json:"only,omitempty"`            // allow only these
 	AllowFallbacks *bool    `json:"allow_fallbacks,omitempty"` // false: never leave Order
+	// DataCollection is "deny" (only endpoints that do not store data and
+	// train on it) or "allow". ZDR true limits routing to zero-data-retention
+	// endpoints. Both are ORed by OpenRouter with the account's settings, so
+	// they tighten, never loosen. ChatOpts.DataPolicy sets them (datapolicy.go).
+	DataCollection string `json:"data_collection,omitempty"`
+	ZDR            *bool  `json:"zdr,omitempty"`
 }
 
 // pinned is the routes this request can be served by, nil when any route can.

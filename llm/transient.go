@@ -38,6 +38,13 @@ func TransientUpstream(err error) bool {
 	if errors.As(err, &spent) {
 		return false
 	}
+	// A data-policy refusal or a reply from outside a pin is the same answer
+	// on every resend.
+	var dp *DataPolicyError
+	var rm *RouteMismatchError
+	if errors.As(err, &dp) || errors.As(err, &rm) || errors.Is(err, ErrDataPolicyUnsupported) {
+		return false
+	}
 	// The caller's own ctx ending arrives wrapped in *url.Error, which is also a
 	// net.Error: without this a cancelled run reads as the server going away and
 	// is retried.

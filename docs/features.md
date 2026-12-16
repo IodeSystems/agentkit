@@ -56,6 +56,24 @@ Correlation ids. `llm.WithTraceID(ctx, id)` sets the `X-Trace-Id` for calls that
 
 Cost currency. `Usage.Cost.Currency` for a `usage.cost` in the body, first match wins: `cost_estimated` true gives `"USD estimate"`; else `usage.cost_currency` (trimmed; `usd` in any case is `USD`, other codes kept as sent); else a `usage.cost_source` field (corrallm only; stopgap until it sends `cost_currency`) gives `USD`; else the LiteLLM header gives `USD`; else an `openrouter.ai` base URL gives `USD` (OpenRouter credits are dollars, per its FAQ); else `""`. OpenRouter key budgets are USD too.
 
+### Data policy (ZDR) and the route record
+
+**Only OpenRouter accepts a per-request flag.** `ChatOpts.DataPolicy` (or a client-wide `Client.DataPolicy` that `ChatOpts` can only tighten) is `DataPolicyNoTrain` or `DataPolicyZDR`. On the OpenRouter dialect it is merged into `provider` as `data_collection: "deny"` (and `zdr: true` for ZDR), tightening the host's own routing, never loosening it. OpenRouter ORs these with the account's settings. On every other provider (OpenAI, Anthropic, Azure, Bedrock and the rest), ZDR is an account or org arrangement with no request field. So the openai, llamacpp, anthropic-compat and Messages API dialects refuse a policy with `ErrDataPolicyUnsupported` before a byte is sent, unless the host sets `Client.AccountZDR` to vouch for its account. With it, the openai dialect also sends `store: false` (this does not remove OpenAI's 30-day abuse logs; only the account's ZDR does).
+
+- **Fail closed behind a proxy.** Dialect detection is by URL, so a proxy in front of OpenRouter is refused until the host names it with `SetReasoningDialect(DialectOpenRouter)`.
+- **Features that keep data.** Under ZDR, `ChatOpts.Batch` and a file part by `file_id` are refused even with `AccountZDR`.
+- **Requests that are not chat.** Under `Client.DataPolicy`, embeddings, transcription, tokenize and `DiscoverContext` go only with `AccountZDR`: no endpoint takes a flag on them.
+- **When no endpoint matches.** OpenRouter's refusal (404 "No endpoints found matching your data policy") is `*DataPolicyError`. It is not retried, not resent without the flag and not learned.
+
+**No response proves ZDR was honoured.** `Usage.Route.DataPolicy` records what was asked. The evidence is `Client.Generation(ctx, Route.GenerationID)`, OpenRouter's own record: `provider_name`, `upstream_id`, `router`, `data_region`, `request_id`, and `provider_responses[]` with `endpoint_id`, `model_permaslug` and `status`, one entry per fallback attempt. The raw JSON is kept in `Raw`. Check those endpoint ids against `GET /api/v1/endpoints/zdr` at the time. Fetch soon after the call and store the result: retention and the delay before it is available are undocumented. agentkit never calls it itself.
+
+**Route.** Every chat response says what it can about the route: `Provider` (the body `provider`), `RequestedModel` (what was sent), `Model` (the body `model`), `Served` (corrallm's `X-Corrallm-Served`; a stream's late comment wins), `Lane` (`X-Corrallm-Requested`), `GenerationID` (the body `id`), `RequestIDs` (every id header by name: `X-Request-Id`, `Request-Id`, `X-Corrallm-Request-Id`, `X-Litellm-Call-Id`, `Cf-Ray`, any `*-Request-Id`/`*-Call-Id`/`*-Generation-Id`), `Fingerprint` (`system_fingerprint`), `DataPolicy`, `Status`, `Requested`, `Completed`.
+
+- **How it is delivered.** On success it rides on `Usage.Route` through `OnUsage`. `Client.OnRoute(Route, error)` fires once per response received, failures included: a refusal, each 429/5xx/402 the retry loop consumed, a failed stream, a pin mismatch. `OnUsage` still fires on success only, so spend totals are unchanged.
+- **A pinned route.** A request pinned with `Provider.Only`, or `Order` with `AllowFallbacks: false`, whose reply names another provider is returned as `*RouteMismatchError`, with the Route. A stream ends at the first chunk that names that provider.
+- **Which model answered.** For an OpenRouter alias (`~…-latest`), the body `model` names the concrete version per OpenRouter's latest-resolution docs. `GenerationStats.Model` and `model_permaslug` are OpenRouter's own record of it. Behind corrallm, `Served` is the configured member's model name, never a build or weights hash, and the body `model` is the upstream's own. No response says which build served: corrallm's activity record, grouped by ticket (`X-Corrallm-Request-Id`), is at `/api/v1/activity/journeys`.
+- **It is the response's word.** The body fields are OpenRouter's word, and any proxy in the path can rewrite them.
+
 ## 2. The tool-call loop — `tools`
 
 `Session.Turn` runs chat → tool_calls → dispatch → feed back → repeat. You

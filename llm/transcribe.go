@@ -25,6 +25,9 @@ func (c *Client) transcribeURL() string {
 // model). filename carries the container type to servers that sniff it from the
 // extension (e.g. "memo.m4a"). Honors the same auth + retry policy as Chat.
 func (c *Client) Transcribe(ctx context.Context, model, filename string, audio []byte) (string, error) {
+	if err := c.checkAuxPolicy("transcription"); err != nil {
+		return "", err
+	}
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	if err := mw.WriteField("model", model); err != nil {

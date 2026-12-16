@@ -164,6 +164,9 @@ func (c *Client) tokenizeCandidates() []tokenizeRoute {
 var probeMessages = []map[string]any{{"role": "user", "content": "."}}
 
 func (c *Client) countAt(ctx context.Context, r *tokenizeRoute, text string) (int, error) {
+	if err := c.checkAuxPolicy("tokenize"); err != nil {
+		return 0, err
+	}
 	var payload map[string]any
 	if r.anthropic {
 		return c.countPromptAt(ctx, r, text, nil)
@@ -295,6 +298,9 @@ func (c *Client) CountPrompt(ctx context.Context, system string, tools []ToolDef
 // on, so passing one unconditionally would put ~497 tokens into a measurement
 // of a prompt that declares no tools.
 func (c *Client) countPromptAt(ctx context.Context, r *tokenizeRoute, system string, tools []ToolDef) (int, error) {
+	if err := c.checkAuxPolicy("token counting"); err != nil {
+		return 0, err
+	}
 	payload := map[string]any{"model": c.model, "messages": probeMessages}
 	if system != "" {
 		payload["system"] = system

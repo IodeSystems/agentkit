@@ -173,6 +173,9 @@ func scalarText(raw json.RawMessage) string {
 // carries no error. Consumers that return the failure should use this, so
 // errors.As(err, &*StreamError) works for the caller of a Turn.
 func (c StreamChunk) Err() error {
+	if c.RouteMismatch != nil {
+		return c.RouteMismatch
+	}
 	if c.InputTooLarge != nil {
 		return c.InputTooLarge
 	}
