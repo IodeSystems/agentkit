@@ -87,6 +87,11 @@ func (e *StreamError) Error() string {
 // as a proxy's "JSON error injected") is NOT retried: the same bytes would
 // fail the same way, and a wrong guess costs a whole regenerated reply.
 func (e *StreamError) Retryable() bool {
+	// A data-policy refusal ("zdr_unavailable" holds "unavailable") would
+	// ask for the same policy again.
+	if e.isDataPolicy() {
+		return false
+	}
 	var n int
 	if _, err := fmt.Sscanf(e.Code, "%d", &n); err != nil {
 		n = e.Status
@@ -178,6 +183,9 @@ func (c StreamChunk) Err() error {
 	}
 	if c.InputTooLarge != nil {
 		return c.InputTooLarge
+	}
+	if c.DataPolicy != nil {
+		return c.DataPolicy
 	}
 	if c.StreamErr != nil {
 		return c.StreamErr

@@ -74,7 +74,9 @@ func (c *Client) DiscoverContext(ctx context.Context) (int, error) {
 	// The probe body is an OpenAI chat request posted straight to the chat URL.
 	// A Messages API endpoint would answer it with a schema error that reads as
 	// a probe failure, so refuse up front and say why.
-	if err := c.checkAuxPolicy("the context probe"); err != nil {
+	// A chat request, so it carries the data-policy fields where they are
+	// honoured (checkProbePolicy) and is refused where a chat would be.
+	if err := c.checkProbePolicy(); err != nil {
 		return 0, err
 	}
 	if c.usesMessagesAPI() {
@@ -82,12 +84,14 @@ func (c *Client) DiscoverContext(ctx context.Context) (int, error) {
 	}
 	// probe reports whether ~nTokens of prompt is accepted (no overflow).
 	probe := func(nTokens int) (fits bool, err error) {
-		body, _ := json.Marshal(map[string]any{
+		req := map[string]any{
 			"model":      c.model,
 			"messages":   []Message{{Role: "user", Content: strings.Repeat("word ", nTokens)}},
 			"max_tokens": 1,
 			"stream":     false,
-		})
+		}
+		c.applyDataPolicy(req, nil)
+		body, _ := json.Marshal(req)
 		resp, err := c.postWithRetry(ctx, c.chatURL(), body, callIdent{})
 		if err != nil {
 			// postWithRetry recognises an over-large request itself and returns
@@ -107,6 +111,9 @@ func (c *Client) DiscoverContext(ctx context.Context) (int, error) {
 			return true, nil
 		}
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+		if reason, ok := dataPolicyRefusal(resp.StatusCode, string(b)); ok {
+			return false, &DataPolicyError{Status: resp.StatusCode, Body: string(b), Asked: c.DataPolicy, Reason: reason}
+		}
 		if bodyIsContextOverflow(string(b)) {
 			return false, nil
 		}

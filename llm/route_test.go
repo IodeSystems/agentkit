@@ -242,7 +242,7 @@ func TestGenerationParsesTheDocShapeAndKeepsRaw(t *testing.T) {
 func TestGenerationIsOpenRouterOnly(t *testing.T) {
 	srv := newWireServer(t, func(w http.ResponseWriter, _ *http.Request, _ []byte) { _, _ = io.WriteString(w, generationDoc) })
 	c := NewClient(srv.URL, "k", "m")
-	if _, err := c.Generation(t.Context(), "gen-1"); !errors.Is(err, ErrNotOpenRouter) || srv.count() != 0 {
+	if _, err := c.Generation(t.Context(), "gen-1"); !errors.Is(err, ErrNoGenerationAPI) || srv.count() != 0 {
 		t.Fatalf("err %v, %d requests", err, srv.count())
 	}
 }

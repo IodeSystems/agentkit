@@ -92,9 +92,21 @@ func providerMatches(key string, pin []string) bool {
 
 // joinProvider is the route key: "served/provider" when both are known,
 // either alone, "" for a direct endpoint.
+//
+// A provider equal to served (case ignored) is corrallm's own stamp, not an
+// upstream's word: since corrallm v0.4.0-13 every reply body carries
+// `provider` = the member that answered, the X-Corrallm-Served value, unless
+// the upstream named its own (corrallm in front of OpenRouter keeps
+// OpenRouter's). Joining it would turn a direct corrallm route's key from
+// "member" into "member/member", and every record a host stored under
+// "member" would stop matching. So the key is served alone, as it was before
+// corrallm sent the field; served/provider still holds for an upstream that
+// names a provider of its own.
 func joinProvider(served, provider string) string {
 	served, provider = strings.TrimSpace(served), strings.TrimSpace(provider)
 	switch {
+	case served != "" && strings.EqualFold(served, provider):
+		return served
 	case served != "" && provider != "":
 		return served + "/" + provider
 	case served != "":

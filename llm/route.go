@@ -31,7 +31,9 @@ import (
 type Route struct {
 	// Provider is the upstream the body names: OpenRouter's top-level
 	// `provider` (reply body or stream chunk), else an error's
-	// metadata.provider_name. Empty from a direct endpoint.
+	// metadata.provider_name. Empty from a direct endpoint. Verbatim: from a
+	// direct corrallm (v0.4.0-13+) it is the member, equal to Served, since
+	// corrallm stamps it on every reply an upstream did not name itself in.
 	Provider string `json:"provider,omitempty"`
 	// Served is corrallm's X-Corrallm-Served (on a stream, its late SSE
 	// comment wins), the lane that answered.
@@ -196,7 +198,10 @@ func (c *Client) emitRoute(r Route, err error) {
 // data already reached that provider; the error says so instead of passing the
 // reply on as if the pin held. Compared without case, as the capability record
 // does (providerMatches). A reply that names no provider is not a mismatch:
-// there is nothing to compare.
+// there is nothing to compare. Nor is one whose provider is only corrallm's
+// stamp of its own member (equal to Served, as joinProvider reads it): the
+// pin names OpenRouter's providers, and before corrallm stamped the field
+// that reply named none.
 type RouteMismatchError struct {
 	Pin      []string
 	Provider string
@@ -208,11 +213,12 @@ func (e *RouteMismatchError) Error() string {
 		e.Pin, e.Provider)
 }
 
-// routeMismatch is the error for a provider outside pin, nil when it is inside
-// or either is empty.
-func routeMismatch(pin []string, provider string) *RouteMismatchError {
+// routeMismatch is the error for a provider outside pin, nil when it is inside,
+// either is empty, or provider is the served member (corrallm's stamp).
+func routeMismatch(pin []string, served, provider string) *RouteMismatchError {
 	provider = strings.TrimSpace(provider)
-	if len(pin) == 0 || provider == "" || providerMatches(provider, pin) {
+	if len(pin) == 0 || provider == "" || strings.EqualFold(provider, strings.TrimSpace(served)) ||
+		providerMatches(provider, pin) {
 		return nil
 	}
 	return &RouteMismatchError{Pin: append([]string(nil), pin...), Provider: provider}
