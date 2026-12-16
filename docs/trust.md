@@ -1297,11 +1297,20 @@ of the JSON:
   clamped to 64 KiB, and `names` from the hostname given (full and short).
   It reads nothing of the machine: a setup checking a file for another host
   passes that host's name.
-- `(ExecConfig).Validate()`, after Defaults: `url`; `trust_link` a 32-byte
-  hex key; the pin shape (not both `keys` and `trust_pub`, not an empty
-  `keys`); `timeout` a positive duration; `names` non-empty; `queue`
-  absolute; `allow` (`ExecAllow.Validate`). exec runs it at load, so a bad
-  `trust_link` or `timeout` now fails the config instead of the first grant.
+- `(ExecConfig).Validate(trust.ExecValidation{Hostname, RequireQueue})`:
+  `url`; `trust_link` a 32-byte hex key; the pin shape (not both `keys`
+  and `trust_pub`, not an empty `keys`); `timeout` a positive duration;
+  `names` non-empty; `queue` absolute; `allow` (`ExecAllow.Validate`). It
+  checks a COPY with `Defaults(Hostname)` applied and never changes the
+  config: a writer validates the exact file it will write, defaults left
+  out, and the answer is the same before Defaults and after (there is no
+  order to get wrong). `Hostname` "" means the file must give `names`.
+  `RequireQueue` refuses a config with no `queue`, for a host driven by
+  `--drain`/`--watch` (as root they refuse one), so the setup fails when it
+  writes the file, not at the first drain; off (the zero value), no queue
+  is valid: sudo-only use needs none. exec runs it at load (with
+  os.Hostname, no RequireQueue), so a bad `trust_link` or `timeout` fails
+  the config instead of the first grant.
 - What stays in cmd/trust is what makes the file root's word: the file and
   every directory above it owned and not writable by others, the root-only
   config path, reading the legacy trust.pub (`execPins`).
@@ -1313,13 +1322,16 @@ prints its identity. With `--json` it prints one `trust.ExecInit` object on
 one line:
 
 ```json
-{"host_key":"/etc/trust/host.key","host":"web1.example.com","names":["web1.example.com","web1"],"link_key":"<hex X25519>","fingerprint":"<securelink.Fingerprint>"}
+{"host_key":"/etc/trust/host.key","host":"web1.example.com","names":["web1.example.com","web1"],"link_key":"<hex X25519>","fingerprint":"<securelink.Fingerprint>","queue":"/var/lib/dun-acp-trust/queue"}
 ```
 
 `host_key` is the key FILE's path; `link_key` is the public key trust pins
-the host by; `host` is `names[0]`, the name to enroll it as. Without
-`--json` the text is what it always was (`host key …`, `host H, link key
-K`, `fingerprint F`, the enroll hint).
+the host by; `host` is `names[0]`, the name to enroll it as; `queue` is
+exec-link.json's (absent when it names none). Without `--json` the text is
+what it always was (`host key …`, `host H, link key K`, `fingerprint F`,
+the enroll hint). With no queue, either form adds one line on stderr
+(`… names no "queue": runs come by sudo trust exec ID only …`): not an
+error, but a setup that meant the drain learns it at enrollment.
 
 ### The queue: `trust exec --drain DIR`, `--watch DIR`
 
