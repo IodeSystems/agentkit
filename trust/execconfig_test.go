@@ -72,7 +72,7 @@ func TestExecConfigDefaultsTakeTheHostnameAndReadNothing(t *testing.T) {
 		strings.Join(c.Names, ",") != "web1.example.com,web1" {
 		t.Fatalf("%+v", c)
 	}
-	if err := c.Validate(); err != nil {
+	if err := c.Validate(ExecValidation{}); err != nil {
 		t.Fatal(err)
 	}
 	keys := Pins{}
@@ -83,7 +83,7 @@ func TestExecConfigDefaultsTakeTheHostnameAndReadNothing(t *testing.T) {
 	}
 	n := ExecConfig{URL: "u", TrustLink: testLink}
 	n.Defaults("")
-	if err := n.Validate(); err == nil || !strings.Contains(err.Error(), "names") {
+	if err := n.Validate(ExecValidation{}); err == nil || !strings.Contains(err.Error(), "names") {
 		t.Fatalf("no names: %v", err)
 	}
 }
@@ -98,7 +98,7 @@ func TestExecConfigValidateNamesTheBadField(t *testing.T) {
 		c.Defaults("h")
 		return c
 	}
-	if err := ok().Validate(); err != nil {
+	if err := ok().Validate(ExecValidation{}); err != nil {
 		t.Fatal(err)
 	}
 	for want, f := range map[string]func(*ExecConfig){
@@ -118,8 +118,63 @@ func TestExecConfigValidateNamesTheBadField(t *testing.T) {
 	} {
 		c := ok()
 		f(&c)
-		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), strings.TrimSpace(want)) {
+		if err := c.Validate(ExecValidation{}); err == nil || !strings.Contains(err.Error(), strings.TrimSpace(want)) {
 			t.Errorf("%s: %v", want, err)
 		}
+	}
+}
+
+// A writer validates the file it will write, defaults left out: Validate
+// checks a defaulted COPY, changes nothing in c (no field, no shared
+// slice), and gives the same answer before Defaults as after it.
+func TestExecConfigValidateChangesNothingAndHoldsBeforeAndAfterDefaults(t *testing.T) {
+	raw := `{"url":"unix:///run/trust.sock","trust_link":"` + testLink + `","allow":{"run_as":["root"]}}`
+	c, err := ParseExecConfig([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Validate(ExecValidation{Hostname: "web1.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := json.Marshal(c); string(b) != raw {
+		t.Fatalf("Validate changed the config: %s", b)
+	}
+	if err := c.Validate(ExecValidation{}); err == nil || !strings.Contains(err.Error(), "names") {
+		t.Fatalf("no names and no hostname: %v", err)
+	}
+	bad := c
+	bad.Timeout = "soon"
+	d := bad
+	d.Defaults("h")
+	for _, x := range []ExecConfig{bad, d} {
+		if err := x.Validate(ExecValidation{Hostname: "h"}); err == nil || !strings.Contains(err.Error(), "timeout") {
+			t.Fatalf("a bad timeout, defaulted or not: %v", err)
+		}
+	}
+	d = c
+	d.Defaults("h")
+	if err := d.Validate(ExecValidation{}); err != nil {
+		t.Fatalf("after Defaults: %v", err)
+	}
+}
+
+// RequireQueue refuses a config with no queue (a host driven by --drain);
+// without it, no queue is valid (sudo-only), and a relative one is refused
+// either way.
+func TestExecConfigRequireQueueRefusesAConfigWithNone(t *testing.T) {
+	c := ExecConfig{URL: "u", TrustLink: testLink, Names: []string{"h"}}
+	if err := c.Validate(ExecValidation{}); err != nil {
+		t.Fatalf("sudo-only, no queue: %v", err)
+	}
+	if err := c.Validate(ExecValidation{RequireQueue: true}); err == nil || !strings.Contains(err.Error(), "queue: none") {
+		t.Fatalf("RequireQueue with none: %v", err)
+	}
+	c.Queue = "/var/lib/dun-acp-trust/queue"
+	if err := c.Validate(ExecValidation{RequireQueue: true}); err != nil {
+		t.Fatal(err)
+	}
+	c.Queue = "queue"
+	if err := c.Validate(ExecValidation{RequireQueue: true}); err == nil || !strings.Contains(err.Error(), "absolute") {
+		t.Fatalf("a relative queue: %v", err)
 	}
 }

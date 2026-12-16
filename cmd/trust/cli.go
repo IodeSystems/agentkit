@@ -617,7 +617,7 @@ func execCmd() *command {
 					if err != nil {
 						return usage("exec --init: %v", err)
 					}
-					return writeInit(a.stdout, in, asJSON)
+					return writeInit(a.stdout, a.stderr, in, asJSON)
 				}
 				d := realDeps()
 				if a.execDeps != nil {

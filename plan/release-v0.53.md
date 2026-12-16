@@ -43,17 +43,23 @@ Each is self-contained; another branch's entries may be merged beside them.
 - **`trust.ExecConfig`: exec-link.json is a type in package trust** (branch `trust-gaps-exec`; dun gap 3).
   `ExecConfig` and `ExecAllow` moved from cmd/trust into trust/execconfig.go, with `trust.ParseExecConfig(b)`
   (strict, `DisallowUnknownFields`, one JSON value, no defaults), `(*ExecConfig).Defaults(hostname)` (the same
-  defaults exec fills; reads nothing of the machine, names from the hostname given) and `(ExecConfig).Validate()`
-  (after Defaults: url, trust_link a 32-byte hex key, the pin shape, timeout, names, queue, allow).
+  defaults exec fills; reads nothing of the machine, names from the hostname given) and
+  `(ExecConfig).Validate(trust.ExecValidation{Hostname, RequireQueue})` (url, trust_link a 32-byte hex key, the
+  pin shape, timeout, names, queue, allow). Validate checks a COPY with `Defaults(Hostname)` applied and never
+  changes the config, so a writer validates the file it writes with the defaults left out, before or after
+  Defaults alike. `RequireQueue: true` refuses a config with no `queue` (for a host driven by `--drain`/`--watch`,
+  which refuse one as root); the zero value accepts it (sudo-only).
   `ExecAllow.Validate`/`Check`, `ExecConfig.PinsShape`/`KeyListPath` and the `ExecDefault*` constants are exported.
   The JSON is unchanged. *Behaviour change:* exec now refuses AT LOAD a `trust_link` that is not 64 hex characters
   and a `timeout` that is not a positive duration (before, the config loaded and the first grant failed), and
   that includes `trust exec --init`. *Do (dun):* replace `hosttrust.ExecLink` with `trust.ExecConfig`, and check
-  the file it writes with `ParseExecConfig` + `Defaults(host)` + `Validate` before root installs it. *Who:* dun;
+  the file it writes with `ParseExecConfig` + `Validate(trust.ExecValidation{Hostname: host, RequireQueue: true})`
+  before root installs it (no Defaults call needed; keep the defaults out of the file). *Who:* dun;
   anyone that writes exec-link.json.
 - **`trust exec --init --json`** (dun gap 4). Prints one `trust.ExecInit` object on one line:
-  `{"host_key","host","names","link_key","fingerprint"}` (`host_key` is the key file's path). The text form is
-  unchanged. *Do (dun):* parse the object instead of "host …, link key …". *Who:* dun's setup.
+  `{"host_key","host","names","link_key","fingerprint","queue"}` (`host_key` is the key file's path; `queue`
+  omitted when exec-link.json names none). The text form on stdout is unchanged; with no queue, either form adds
+  one notice line on stderr (exit 0). *Do (dun):* parse the object instead of "host …, link key …". *Who:* dun's setup.
 - **`trust exec --drain DIR` and `--watch DIR`: a root-side claimer with no sudo caller** (dun gap 5).
   An entry is a file in DIR named by the grant id (`[0-9a-f]{16,64}`), empty or holding that id, at most 128
   bytes; dun's gateway already writes that. exec checks each (Lstat regular, `O_NOFOLLOW|O_NONBLOCK`, fstat the

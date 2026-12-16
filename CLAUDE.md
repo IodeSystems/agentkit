@@ -86,7 +86,8 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  are v2 (they name their key). exec-link.json `keys` (legacy `trust_pub` = one
                  run-only pin, with a notice). exec-link.json is `trust.ExecConfig`
                  (execconfig.go: ParseExecConfig strict, Defaults(hostname) reads nothing,
-                 Validate; `ExecInit` is `exec --init --json`); ownership and root paths stay
+                 Validate(ExecValidation{Hostname, RequireQueue}) checks a defaulted COPY, never
+                 mutates; `ExecInit` is `exec --init --json`); ownership and root paths stay
                  in cmd/trust.
                  Revoke (owner, approved+unclaimed run/secret/permit/grant -> revoked, wire
                  `run.revoke`) and Withdraw (requester's own pending or unclaimed -> withdrawn,

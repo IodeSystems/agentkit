@@ -70,7 +70,7 @@ func TestAnExecConfigWithBothKeysAndTrustPubIsRefused(t *testing.T) {
 	if o := execGrant(tg.cfg, id, tg.deps()); tg.ran != 0 || !strings.Contains(o.Error, "both") {
 		t.Fatalf("%+v", o)
 	}
-	if err := tg.cfg.Validate(); err == nil || !strings.Contains(err.Error(), "both") {
+	if err := tg.cfg.Validate(trust.ExecValidation{}); err == nil || !strings.Contains(err.Error(), "both") {
 		t.Fatalf("Validate: %v", err)
 	}
 	empty := trust.Pins{}

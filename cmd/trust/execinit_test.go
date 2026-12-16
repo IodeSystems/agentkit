@@ -66,6 +66,9 @@ func TestExecInitJSONPrintsOneObjectWithTheHostsIdentity(t *testing.T) {
 	if fmt.Sprint(in) != fmt.Sprint(want) {
 		t.Fatalf("got %+v\nwant %+v", in, want)
 	}
+	if !strings.Contains(e, `names no "queue"`) {
+		t.Fatalf("no queue, no notice: %q", e)
+	}
 	if _, again, _ := runApp(t, nil, "exec", "--init", "--json", "--config", cfgPath); again != out {
 		t.Fatalf("a second --init --json: %q, then %q", out, again)
 	}
@@ -87,5 +90,22 @@ func TestExecInitTextFormIsUnchanged(t *testing.T) {
 		"enroll it: trust enroll --name web1.example.com (with this key), or approve its host.enroll\n"
 	if out != want {
 		t.Fatalf("got\n%s\nwant\n%s", out, want)
+	}
+}
+
+// A config with a queue: --init --json records it, and says nothing on
+// stderr; the text form's stdout is unchanged either way.
+func TestExecInitRecordsTheQueueAndWarnsOnlyWithoutOne(t *testing.T) {
+	cfgPath, _ := initConfig(t)
+	b, _ := os.ReadFile(cfgPath)
+	q := "/var/lib/dun-acp-trust/queue"
+	os.WriteFile(cfgPath, []byte(strings.TrimSuffix(string(b), "}")+`,"queue":"`+q+`"}`), 0o644)
+	code, out, e := runApp(t, nil, "exec", "--init", "--json", "--config", cfgPath)
+	var in trust.ExecInit
+	if code != 0 || json.Unmarshal([]byte(out), &in) != nil || in.Queue != q || e != "" {
+		t.Fatalf("%d %q %q", code, out, e)
+	}
+	if code, out, e := runApp(t, nil, "exec", "--init", "--config", cfgPath); code != 0 || strings.Contains(out, "queue") || e != "" {
+		t.Fatalf("text: %d %q %q", code, out, e)
 	}
 }
