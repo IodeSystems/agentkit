@@ -25,24 +25,24 @@ func TestExecAllowRefusesAGrantPastEachFieldAndPermitsOneWithinIt(t *testing.T) 
 	me := func(tg *target) string { return tg.me.Username }
 	for _, c := range []struct {
 		name    string
-		allow   func(tg *target) ExecAllow
+		allow   func(tg *target) trust.ExecAllow
 		secrets []string
 		refused string // "" = runs
 	}{
-		{"run_as not listed", func(tg *target) ExecAllow { return ExecAllow{RunAs: []string{"nobody-else"}} }, nil, "allow.run_as"},
-		{"run_as listed", func(tg *target) ExecAllow { return ExecAllow{RunAs: []string{"nobody-else", me(tg)}} }, nil, ""},
-		{"a secret not listed", func(*target) ExecAllow { return ExecAllow{Secrets: []string{"OTHER"}} }, []string{"TOKEN"}, "does not allow secret TOKEN"},
-		{"the secret listed", func(*target) ExecAllow { return ExecAllow{Secrets: []string{"OTHER", "TOKEN"}} }, []string{"TOKEN"}, ""},
-		{"no secret under a secrets list", func(*target) ExecAllow { return ExecAllow{Secrets: []string{"OTHER"}} }, nil, ""},
-		{"a life over max_grant_life", func(*target) ExecAllow { return ExecAllow{MaxGrantLife: "9m59s"} }, nil, "allows at most 9m59s"},
-		{"a life at max_grant_life", func(*target) ExecAllow { return ExecAllow{MaxGrantLife: trust.GrantTTL.String()} }, nil, ""},
-		{"an empty allow", func(*target) ExecAllow { return ExecAllow{} }, []string{"TOKEN"}, ""},
+		{"run_as not listed", func(tg *target) trust.ExecAllow { return trust.ExecAllow{RunAs: []string{"nobody-else"}} }, nil, "allow.run_as"},
+		{"run_as listed", func(tg *target) trust.ExecAllow { return trust.ExecAllow{RunAs: []string{"nobody-else", me(tg)}} }, nil, ""},
+		{"a secret not listed", func(*target) trust.ExecAllow { return trust.ExecAllow{Secrets: []string{"OTHER"}} }, []string{"TOKEN"}, "does not allow secret TOKEN"},
+		{"the secret listed", func(*target) trust.ExecAllow { return trust.ExecAllow{Secrets: []string{"OTHER", "TOKEN"}} }, []string{"TOKEN"}, ""},
+		{"no secret under a secrets list", func(*target) trust.ExecAllow { return trust.ExecAllow{Secrets: []string{"OTHER"}} }, nil, ""},
+		{"a life over max_grant_life", func(*target) trust.ExecAllow { return trust.ExecAllow{MaxGrantLife: "9m59s"} }, nil, "allows at most 9m59s"},
+		{"a life at max_grant_life", func(*target) trust.ExecAllow { return trust.ExecAllow{MaxGrantLife: trust.GrantTTL.String()} }, nil, ""},
+		{"an empty allow", func(*target) trust.ExecAllow { return trust.ExecAllow{} }, []string{"TOKEN"}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tg := newTarget(t)
 			id := tg.approved(t, c.secrets...)
 			tg.cfg.Allow = c.allow(tg)
-			if err := tg.cfg.Allow.validate(); err != nil {
+			if err := tg.cfg.Allow.Validate(); err != nil {
 				t.Fatal(err)
 			}
 			o := execGrant(tg.cfg, id, tg.deps())
@@ -82,7 +82,7 @@ func TestABadAllowFailsAtLoad(t *testing.T) {
 		`{"secrets":["X"],"bogus":true}`:        "unknown field",
 	} {
 		p := filepath.Join(tdir(t), "exec-link.json")
-		os.WriteFile(p, []byte(`{"url":"unix:///x","trust_link":"00","names":["h"],"allow":`+allow+`}`), 0o644)
+		os.WriteFile(p, []byte(`{"url":"unix:///x","trust_link":"0000000000000000000000000000000000000000000000000000000000000000","names":["h"],"allow":`+allow+`}`), 0o644)
 		if _, err := loadExecConfig(p); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v (want %q)", allow, err, want)
 		}
@@ -117,11 +117,11 @@ func TestHzShapedExecLinkConfigLoads(t *testing.T) {
 		!(*c.Keys)[0].Pub.Equal((*tg.cfg.Keys)[0].Pub) || c.Used != "/var/lib/trust/used" || c.KeyList != "/etc/trust/keylist.json" {
 		t.Fatalf("%+v", c)
 	}
-	if want := (ExecAllow{RunAs: []string{"root", "deploy"}, Secrets: []string{"ZITADEL_ADMIN_PAT", "NPM_TOKEN"}, MaxGrantLife: "15m"}); fmt.Sprint(c.Allow) != fmt.Sprint(want) {
+	if want := (trust.ExecAllow{RunAs: []string{"root", "deploy"}, Secrets: []string{"ZITADEL_ADMIN_PAT", "NPM_TOKEN"}, MaxGrantLife: "15m"}); fmt.Sprint(c.Allow) != fmt.Sprint(want) {
 		t.Fatalf("allow %+v", c.Allow)
 	}
 	// The same block round-trips in trust's JSON shape (omitzero: no allow, no key).
-	b, _ := json.Marshal(ExecConfig{})
+	b, _ := json.Marshal(trust.ExecConfig{})
 	if strings.Contains(string(b), "allow") {
 		t.Fatalf("an empty allow is written: %s", b)
 	}
@@ -137,7 +137,7 @@ func TestAsRootOnlyExecLinkJSONIsAccepted(t *testing.T) {
 		t.Fatalf("the root path is %s", defaultExecConfig)
 	}
 	other := filepath.Join(tdir(t), "exec-link.json")
-	os.WriteFile(other, []byte(`{"url":"unix:///x","trust_link":"00","names":["h"]}`), 0o644)
+	os.WriteFile(other, []byte(`{"url":"unix:///x","trust_link":"0000000000000000000000000000000000000000000000000000000000000000","names":["h"]}`), 0o644)
 	for _, p := range []string{"/etc/trust/exec.json", other} {
 		if _, err := loadExecConfig(p); err == nil || err.Error() != "as root, the config is /etc/trust/exec-link.json only" {
 			t.Errorf("%s as root: %v", p, err)
@@ -180,7 +180,7 @@ func TestTheUsedRecordSharedWithTrustsExecRefusesBySameIDOrNonce(t *testing.T) {
 	}
 	// The same claim again: refused by id.
 	replay := tg.deps()
-	replay.dial = func(context.Context, ExecConfig, securelink.Identity, trust.TrustKeys) (claimer, error) {
+	replay.dial = func(context.Context, trust.ExecConfig, securelink.Identity, trust.TrustKeys) (claimer, error) {
 		return replayed{first}, nil
 	}
 	if o := execGrant(tg.cfg, a, replay); o.State != "error" || !strings.Contains(o.Error, errUsed.Error()) || tg.ran != 1 {

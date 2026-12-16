@@ -38,7 +38,7 @@ func TestALegacyTrustPubVerifiesARunGrantSaysSoOnceAndRefusesEveryOtherKind(t *t
 	if n := strings.Count(errb.String(), "legacy"); n != 1 || !strings.Contains(errb.String(), "trust pubkey") || !strings.Contains(errb.String(), `"keys"`) {
 		t.Fatalf("the notice (%d): %q", n, errb.String())
 	}
-	pins, legacy, err := tg.cfg.pins()
+	pins, legacy, err := execPins(tg.cfg)
 	if err != nil || !legacy || len(pins) != 1 || pins[0].Scope.String() != `{"allow":[{"kind":"run"}]}` {
 		t.Fatalf("%+v %v %v", pins, legacy, err)
 	}
@@ -70,8 +70,8 @@ func TestAnExecConfigWithBothKeysAndTrustPubIsRefused(t *testing.T) {
 	if o := execGrant(tg.cfg, id, tg.deps()); tg.ran != 0 || !strings.Contains(o.Error, "both") {
 		t.Fatalf("%+v", o)
 	}
-	if err := tg.cfg.defaults(); err == nil || !strings.Contains(err.Error(), "both") {
-		t.Fatalf("defaults: %v", err)
+	if err := tg.cfg.Validate(); err == nil || !strings.Contains(err.Error(), "both") {
+		t.Fatalf("Validate: %v", err)
 	}
 	empty := trust.Pins{}
 	tg.cfg.TrustPub, tg.cfg.Keys = "", &empty
@@ -84,8 +84,8 @@ func TestAnExecConfigWithBothKeysAndTrustPubIsRefused(t *testing.T) {
 func TestExecJSONKeysAreThePinFormatAndAreStrict(t *testing.T) {
 	_, k, _ := ed25519.GenerateKey(rand.Reader)
 	pins := trust.Pins{{Pub: k.Public().(ed25519.PublicKey), Scope: trust.KindScope(trust.ScopeRun)}}
-	var c ExecConfig
-	if err := json.Unmarshal([]byte(`{"url":"unix:///x","trust_link":"00","keys":`+string(mustJSON(t, pins))+`}`), &c); err != nil || c.Keys == nil || len(*c.Keys) != 1 {
+	var c trust.ExecConfig
+	if err := json.Unmarshal([]byte(`{"url":"unix:///x","trust_link":"0000000000000000000000000000000000000000000000000000000000000000","keys":`+string(mustJSON(t, pins))+`}`), &c); err != nil || c.Keys == nil || len(*c.Keys) != 1 {
 		t.Fatalf("%+v %v", c, err)
 	}
 	if err := json.Unmarshal([]byte(`{"keys":[{"pub":"`+base64.StdEncoding.EncodeToString(pins[0].Pub)+`","scope":{"allow":[{"kind":"run","sudo":true}]}}]}`), &c); err == nil {

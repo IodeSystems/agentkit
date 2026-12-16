@@ -24,12 +24,19 @@ Packages: `llm`, `mcpmgr` (+ `mcpmgr/mcpauth`; stdlib only, standalone), `agent`
 
 ## Active work
 
-### ◐ trust gaps for dun, phase A (2026-12-16, branch `trust-gaps-lib` off `dev`)
+### ◐ trust gaps for dun, phase A lib (2026-12-16, merged to `dev`)
 Phase A of the keypart design (dun's gap list, dun `docs/decisions.md` ~8505-8519), root only, no new deps.
 - **built:** A1 `trust.LooksSecret` + `CheckDecisionReason` (`ErrReasonSecret`, wire `reason_secret`) on every decision path and the agent's handlers before the code is spent; decisions only, not asks (iodesystems/trust does the same); vectors `trust/testdata/looks-secret-vectors.json`. A2 `Decision.Key` through `pick(ctx, o, want)`, Draft/ApproveSigned/Decide, proposals (fixed at the ask), `KeyListDraft(ctx, keys, signer)`, the wire. A3 `NewFileStore` / `NewFileRotation` (flock on `path.lock`, second opener refused: `ErrStoreBusy`), with a Store conformance suite over MemStore and FileStore. A6 `DialOptions.Conn` (rawURL may be "" with it). Docs: docs/trust.md; notes: `plan/release-v0.53.md` §0.
 - **next:** review; merge to `dev`; the other phase A items (A4 ExecConfig export, A5 `--init --json`, A7 `--drain`/`--watch`) are a parallel branch in cmd/trust.
 - **risks:** LooksSecret refuses a legitimate reason with a long mixed-case token (accepted; the error says to rephrase). FileStore writes the whole file per change (O(requests); Sweep bounds it).
 - **blocking decisions:** none (design §5 Q5 `Decision.Key` and Q6 decisions-only taken as recommended).
+### ◐ dun's trust gaps 3/4/5: exec config, init JSON, the queue (2026-12-16, branch `trust-gaps-exec` off `dev`)
+dun `docs/decisions.md` "agentkit gaps"; design `keypart-design.md` §4 gaps 3/4/5.
+- **built:** `trust.ExecConfig`/`ExecAllow` moved into package trust (trust/execconfig.go) with `ParseExecConfig` (strict), `Defaults(hostname)` (reads nothing), `Validate` (now also `trust_link` hex and `timeout` at load); ownership/root-path/legacy pin read stay in cmd/trust. `trust exec --init --json` prints one `trust.ExecInit`. `trust exec --drain DIR` / `--watch DIR` (cmd/trust/queue.go; inotify on Linux, poll elsewhere): an entry is a file named by the grant id, empty or holding it, ≤128 B; Lstat + O_NOFOLLOW|O_NONBLOCK + fstat match, removed before execGrant; as root DIR = exec-link.json's new `queue` field only. Security argument: docs/trust.md "The queue". Call-outs: `plan/release-v0.53.md` §0.
+- **next:** merge to `dev`; dun replaces trust-drain.sh with `trust exec --drain` (adding `"queue"` to the exec-link.json it writes), its `ExecLink` mirror with `trust.ExecConfig`, its text parse with `--init --json`.
+- **deferred:** `trust exec --serve` (trust pushes approved runs over the link, no queue): needs a new RPC (a host-side subscription on the link) and a decision on who holds the connection open; not started.
+- **risks:** a config that loaded with a bad `trust_link` or `timeout` (exec refused at the first grant) now fails at load, `--init` included.
+- **blocking decisions:** none.
 
 ### ◐ corrallm generation lookup + reply identity (2026-12-15, branch `corrallm-generation` off `dev`)
 corrallm v0.4.0-13-g12f88be stamps `provider` (= the served member) on every reply body and answers `GET /api/v1/generation?id=` (body id or ticket) on its root.
