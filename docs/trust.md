@@ -61,6 +61,19 @@ no state, and never a 3xx: the health check for a proxy in front of `/link`.
 `https://` only, unless `DialOptions.AllowInsecure`: a `ws://` link is still
 Noise end to end, but its upgrade is visible to the network.
 
+**Any byte stream: `DialOptions.Conn`.** `Conn func(ctx) (io.ReadWriteCloser,
+error)`, set, is the transport: `Dial` calls it instead of dialing a URL, and
+calls it AGAIN for every reconnect after a drop (the reconnect loop is the
+same one). The stream is framed with `securelink.FrameConn` (a 2-byte length
+per message), as a unix socket is, so the server side is `Server.ServeConn(ctx,
+securelink.FrameConn(stream), nil)`. The stream is not trusted: the handshake
+pins trust's key over it as over any other. `rawURL` is then only trust's
+name in errors, and may be `""` (with no `Conn`, `""` is refused).
+`AllowInsecure` and `WS` do not apply; `PeerUID` is checked when the stream
+is a socket that carries credentials, and refuses any other (a pipe has no
+uid to give). For dun: a relay channel or a pipe to a process, with no
+listener of trust's own.
+
 ## Requests
 
 Every ask becomes a `Request` in the `Store`: pending, then approved and
