@@ -680,7 +680,9 @@ func (s *Session) Turn(ctx context.Context) (result TurnResult, err error) {
 			// will be re-prompted from, or the next round is primed to continue
 			// it. The single copy stays because the text before the loop is
 			// usually the answer the model was part-way through giving.
-			if rep.Trailing > 0 && rep.Trailing < len(resp) {
+			// A language drift (llm.KindScript) can start at the first byte, so
+			// Trailing may be the whole reply: then nothing is persisted.
+			if rep.Trailing > 0 && rep.Trailing <= len(resp) {
 				resp = resp[:len(resp)-rep.Trailing]
 			}
 		}
@@ -797,7 +799,7 @@ func (s *Session) Turn(ctx context.Context) (result TurnResult, err error) {
 			if e := s.Store.Append(ctx, s.SessionID, Entry{
 				ID:        NewID(),
 				Kind:      KindNotification,
-				Tag:       "repetition",
+				Tag:       repetitionTag(rep),
 				Content:   repetitionNotice(rep),
 				CreatedAt: now(),
 			}); e != nil {
@@ -808,6 +810,11 @@ func (s *Session) Turn(ctx context.Context) (result TurnResult, err error) {
 				// recover. Past that it is the same 30 minutes, paid in
 				// installments — so fail with the evidence instead.
 				endReason = TurnRepetition
+				if rep.Kind == llm.KindScript {
+					return result, fmt.Errorf(
+						"agent: model left the allowed languages %d rounds in a row (last: %s); giving up "+
+							"rather than re-prompting it again", repTrips, rep)
+				}
 				return result, fmt.Errorf(
 					"agent: model looped %d times in a row (last: %s); giving up rather than "+
 						"re-prompting a generation that keeps collapsing", repTrips, rep)
@@ -1261,9 +1268,37 @@ func (s *Session) Turn(ctx context.Context) (result TurnResult, err error) {
 	return result, fmt.Errorf("agent: max turns (%d) exceeded", maxTurns)
 }
 
+// LanguageDriftTag is the notification tag for a round cut because the reply
+// left the allowed languages (loopdetector's script kind, llm.KindScript).
+// Other cuts are tagged "repetition".
+//
+// It shares MaxRepetitionRetries with the loop cuts, as one streak of
+// CONSECUTIVE cut rounds: each is a re-prompt of a generation that went wrong
+// in a way the model was told about, and a model that drifts, is told, and
+// drifts again on the next two rounds is not going to answer in the language
+// this round either. A budget of its own would let a model that alternates
+// between a loop and a drift run twice as many cut rounds in a row.
+const LanguageDriftTag = "language-drift"
+
+func repetitionTag(rep *llm.RepetitionInfo) string {
+	if rep.Kind == llm.KindScript {
+		return LanguageDriftTag
+	}
+	return "repetition"
+}
+
 // repetitionNotice tells the model why its reply was cut. A tool loop has no text
 // to resume, and its calls were not run: told to reword, it makes the same call.
+// A language drift is told which language to answer in, and is not shown the
+// drifted text: quoting it back would prime the round to continue it.
 func repetitionNotice(rep *llm.RepetitionInfo) string {
+	if rep.Kind == llm.KindScript {
+		return fmt.Sprintf(
+			"Your previous response was CUT OFF because it switched language: it began writing "+
+				"in %s script, and this conversation allows %s. The text after the switch was "+
+				"discarded. Continue from where it switched, in the language the user wrote in.",
+			rep.Script, rep.Expected)
+	}
 	if rep.Kind == llm.KindTool {
 		return fmt.Sprintf(
 			"Your previous response was CUT OFF and its tool calls were NOT run: you made the "+

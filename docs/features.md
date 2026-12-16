@@ -326,7 +326,7 @@ loops, kind := s.Loops()
 d.Counters() // totals, for metrics
 ```
 
-It finds seven kinds: `exact` (the guard's period rule), `compress` (`CompressWindow`/`CompressRatio`; content and reasoning only; negative turns it off), `short` (a block under 48 bytes repeated over `ShortMinBytes`, 2048, non-whitespace bytes with whitespace ignored, so irregular newlines do not hide it; not table markup, digits, or base64/hex; `Period` is the block's length without whitespace, `Reps` its copies; content and reasoning only; negative turns it off), `letterless`
+It finds eight kinds: `exact` (the guard's period rule), `compress` (`CompressWindow`/`CompressRatio`; content and reasoning only; negative turns it off), `short` (a block under 48 bytes repeated over `ShortMinBytes`, 2048, non-whitespace bytes with whitespace ignored, so irregular newlines do not hide it; not table markup, digits, or base64/hex; `Period` is the block's length without whitespace, `Reps` its copies; content and reasoning only; negative turns it off), `letterless`
 (opt-in, `Letterless: N`: N assistant replies in a row with no letter or digit, such
 as "....", counted over the whole history; a reply built now is cut once it has 32
 non-space bytes and still none), `cycle` (the same sentences recurring),
@@ -343,6 +343,38 @@ stream was cut. A proxy that found a loop and let the stream pass sends it on th
 final event, where it arrives as `StreamChunk.Repetition` with no `StopReason`:
 nothing was cut, and what it means is the caller's to judge. Random data inside every copy
 of a line, and real churn that is new text each time, are not found.
+
+**Language drift: the `script` kind.** Opt-in. Models trained mostly on Chinese
+switch into Chinese part-way through an English answer. `Config.Languages` (a
+`LanguagePolicy`) names the languages a reply may use; a reply that leaves them is
+cut at the switch, the text before it is persisted, and the agent re-prompts under
+`agent.LanguageDriftTag` with the allowed language named (the drifted text is not
+quoted back). It shares `MaxRepetitionRetries`' streak of consecutive cut rounds.
+
+```go
+p, err := loopdetector.NewLanguagePolicy([]string{"en"}, nil, true) // allow, deny, auto
+d := loopdetector.New(loopdetector.Config{Languages: p})
+
+// a harness /lang command: "+zh -ru", "allow ja", "deny ar", "auto", "reset", "off"
+p, err = loopdetector.ParseLanguageCommand(d.Languages(), base, arg)
+d.SetLanguages(p) // atomic; a reply being watched reads it at its next delta
+fmt.Println(p)    // "allow en, zh (Han, Latin); auto (the user's own language is allowed)"
+```
+
+It sees Unicode **scripts**, not languages: names are ISO 639-1 codes (mapped:
+`zh` Han, `ja` Han + Hiragana + Katakana, `ko` Hangul + Han, `ru` Cyrillic, ...) or
+script names. en, fr and de are all Latin, so "allow en, deny fr" is refused with an
+error (`ErrIndistinguishable`); unknown names are `ErrUnknownLanguage`, listing the
+valid ones. Deny wins over allow; Latin is allowed beside any allowed script unless
+denied (a Chinese user reads identifiers and English terms); Common/Inherited letters
+are neutral. `Auto` allows the scripts of the latest person message
+(`loopdetector.ScriptsOf`, scripts with a fifth of its letters). It trips when
+`ScriptRatio` (0.5) of the last `ScriptWindow` (64) letters are off-policy and at
+least `ScriptMinLetters` (24) are: a quoted name, term or 25-character line in an
+English answer is not cut, a switch is cut within a sentence. Fenced and inline code
+are skipped; content only unless `ScriptReasoning`; tool arguments never. A host that
+asks for a translation allows the target language first. `Tolerance: -1` counts it
+without cutting.
 
 ## 3. Schema validation + fix loop — `schema`
 
