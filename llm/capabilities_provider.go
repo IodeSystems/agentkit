@@ -149,13 +149,22 @@ func metadataProvider(md json.RawMessage) string {
 // lateServed reads corrallm's late header from an SSE comment line,
 // ": x-corrallm-served: <model>". corrallm sends it as a comment because the
 // served lane is known only after the response headers went out.
-func lateServed(line string) (string, bool) {
+func lateServed(line string) (string, bool) { return lateHeader(line, HeaderServed) }
+
+// lateServedDigest reads ": x-corrallm-served-digest: sha256:<hex>", which
+// corrallm sends beside ": x-corrallm-served:" for the same reason.
+func lateServedDigest(line string) (string, bool) { return lateHeader(line, HeaderServedDigest) }
+
+// lateHeader reads the SSE comment line ": <header>: <value>" for one header
+// name (any case). The value is split at the FIRST colon after the name, so a
+// value that holds colons ("sha256:…") is kept whole.
+func lateHeader(line, header string) (string, bool) {
 	rest, ok := strings.CutPrefix(line, ":")
 	if !ok {
 		return "", false
 	}
 	name, val, ok := strings.Cut(strings.TrimSpace(rest), ":")
-	if !ok || !strings.EqualFold(strings.TrimSpace(name), HeaderServed) {
+	if !ok || !strings.EqualFold(strings.TrimSpace(name), header) {
 		return "", false
 	}
 	val = strings.TrimSpace(val)

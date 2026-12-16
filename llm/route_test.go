@@ -257,3 +257,122 @@ func TestGenerationErrorsCarryTheStatus(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 }
+
+const (
+	digestEarly = "sha256:00112233445566aa"
+	digestLate  = "sha256:ffeeddccbbaa9988"
+)
+
+// digestServer answers with X-Corrallm-Served-Digest set to header (none when
+// ""), and on a stream with the late comment set to late (none when "").
+func digestServer(t *testing.T, header, late string) *wireServer {
+	return newWireServer(t, func(w http.ResponseWriter, _ *http.Request, body []byte) {
+		w.Header().Set(HeaderServed, "local-qwen4-35b-a3b")
+		if header != "" {
+			w.Header().Set(HeaderServedDigest, header)
+		}
+		if strings.Contains(string(body), `"stream":true`) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			sse := "data: {\"id\":\"gen-1\",\"choices\":[{\"delta\":{\"content\":\"o\"}}]}\n\n" +
+				": x-corrallm-served: local-qwen4-35b-a3b\n\n"
+			if late != "" {
+				sse += ": x-corrallm-served-digest: " + late + "\n\n"
+			}
+			sse += "data: {\"id\":\"gen-1\",\"choices\":[{\"delta\":{\"content\":\"k\"},\"finish_reason\":\"stop\"}]}\n\n" +
+				"data: {\"id\":\"gen-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n" +
+				"data: [DONE]\n\n"
+			_, _ = io.WriteString(w, sse)
+			return
+		}
+		_, _ = io.WriteString(w, routedBody)
+	})
+}
+
+// digestsOf sends one request and returns the ServedDigest on the Usage route
+// and on the OnRoute route.
+func digestsOf(t *testing.T, srv *wireServer, stream bool) (usage, route string) {
+	t.Helper()
+	c := openrouterClient(srv.URL)
+	var usages []Usage
+	c.OnUsage = func(u Usage) { usages = append(usages, u) }
+	var routes []Route
+	c.OnRoute = func(r Route, _ error) { routes = append(routes, r) }
+	if err := send(t, c, nil, stream); err != nil {
+		t.Fatalf("stream=%v: %v", stream, err)
+	}
+	if len(usages) != 1 || usages[0].Route == nil || len(routes) != 1 {
+		t.Fatalf("stream=%v: usages %+v routes %+v", stream, usages, routes)
+	}
+	return usages[0].Route.ServedDigest, routes[0].ServedDigest
+}
+
+func TestServedDigestIsReadFromTheHeaderOnAChat(t *testing.T) {
+	u, r := digestsOf(t, digestServer(t, digestEarly, ""), false)
+	if u != digestEarly || r != digestEarly {
+		t.Errorf("usage %q, OnRoute %q, want %q", u, r, digestEarly)
+	}
+}
+
+func TestServedDigestLateSSECommentOverridesTheHeader(t *testing.T) {
+	u, r := digestsOf(t, digestServer(t, digestEarly, digestLate), true)
+	if u != digestLate || r != digestLate {
+		t.Errorf("usage %q, OnRoute %q, want the late comment %q", u, r, digestLate)
+	}
+	// With no late comment the stream keeps the header's.
+	u, r = digestsOf(t, digestServer(t, digestEarly, ""), true)
+	if u != digestEarly || r != digestEarly {
+		t.Errorf("no late comment: usage %q, OnRoute %q, want the header %q", u, r, digestEarly)
+	}
+	// A late comment alone (headers went first, without it) is read too.
+	u, r = digestsOf(t, digestServer(t, "", digestLate), true)
+	if u != digestLate || r != digestLate {
+		t.Errorf("late only: usage %q, OnRoute %q, want %q", u, r, digestLate)
+	}
+}
+
+func TestServedDigestIsEmptyWhenNotSent(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		u, r := digestsOf(t, digestServer(t, "", ""), stream)
+		if u != "" || r != "" {
+			t.Errorf("stream=%v: usage %q, OnRoute %q, want none", stream, u, r)
+		}
+	}
+}
+
+func TestServedDigestIsOnTheErrorPathRoute(t *testing.T) {
+	srv := newWireServer(t, func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+		w.Header().Set(HeaderServed, "local-qwen4-35b-a3b")
+		w.Header().Set(HeaderServedDigest, digestEarly)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"bad thing"}}`)
+	})
+	c := openrouterClient(srv.URL)
+	var routes []Route
+	var errs []error
+	c.OnRoute = func(r Route, err error) { routes, errs = append(routes, r), append(errs, err) }
+	if err := send(t, c, nil, false); err == nil {
+		t.Fatal("no error")
+	}
+	if len(routes) != 1 || errs[0] == nil || routes[0].Status != 400 || routes[0].ServedDigest != digestEarly {
+		t.Errorf("OnRoute %+v %v, want the 400's route with digest %q", routes, errs, digestEarly)
+	}
+}
+
+func TestServedDigestIsOnAFailedStreamRoute(t *testing.T) {
+	srv := newWireServer(t, func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+		w.Header().Set(HeaderServedDigest, digestEarly)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"gen-1\",\"choices\":[{\"delta\":{\"content\":\"o\"}}]}\n\n"+
+			": x-corrallm-served-digest: "+digestLate+"\n\n"+
+			"data: {\"error\":{\"message\":\"bad request thing\",\"code\":400}}\n\n")
+	})
+	c := openrouterClient(srv.URL)
+	var routes []Route
+	c.OnRoute = func(r Route, _ error) { routes = append(routes, r) }
+	if err := send(t, c, nil, true); err == nil {
+		t.Fatal("no error")
+	}
+	if len(routes) == 0 || routes[len(routes)-1].ServedDigest != digestLate {
+		t.Errorf("OnRoute %+v, want the failed stream's route with digest %q", routes, digestLate)
+	}
+}
