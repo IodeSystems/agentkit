@@ -1251,7 +1251,7 @@ file.
 
 ### Known gaps / allowances
 
-What v0.50 leaves open on purpose, each with why and what closes it. The
+What v0.51.0 leaves open on purpose, each with why and what closes it. The
 ledger of every review finding is `plan/v0.50-findings.md`.
 
 - **A server-held key signs whatever its scope allows, with no person.**

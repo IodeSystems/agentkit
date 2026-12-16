@@ -227,6 +227,9 @@ parallel agent sessions on one machine take turns instead of loading it to
 
 Pre-release. Module path `github.com/iodesystems/agentkit` is final; nothing
 else is, and there are no compatibility shims — things get edited in place.
+The next release is v0.51.0 (v0.50.0 was never tagged; its content ships in
+v0.51.0): release notes, consumer call-outs and upgrade checklists in
+[plan/release-v0.51.md](plan/release-v0.51.md).
 
 Extracted from **autowork3**, which drives `Session` over Postgres event
 streams. **dun**, a coding-agent harness, is the second consumer and the more

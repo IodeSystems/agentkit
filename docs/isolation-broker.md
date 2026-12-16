@@ -131,8 +131,8 @@ agent link to the host agent, which hands it to that box's
 
   Both mean more than the existing ferry does.
 
-| Kind  | v0.50 |
-|-------|-------|
+| Kind  | v0.51.0 |
+|-------|---------|
 | bwrap | none, egress, domain rules: supported, measured end to end (`broker_bwrap_test.go`). full: refused (`ErrUnavailable`): the host's namespace |
 | docker-rootless | every mode, by the same path (the agent in the container's namespace); measured end to end in none, full and (with a NetHelper) egress (`broker_docker_test.go`: the box's route answers; a box without the broker, a full box at the broker box's bridge address, and the host reach no listener; only the box's calls are recorded as its). Only `$ISOLATION_BROKER` names it: no `/etc/hosts` entry |
 | lima  | none, egress: supported by the same path (the guest's bwrap box, its agent over the lima link). The test is written (`broker_lima_test.go`, behind the real-instance switch `ISOLATION_LIMA_INSTANCE`/`_AGENT`/`_MOUNT`) but not yet run: no lima where it was written; the Mac run measures it. full: refused: the guest's namespace |
@@ -216,7 +216,7 @@ that id, and `ExposeNext` carries the link's last exposure number, so a later
 - **When the successor has no broker,** or no longer has the box's routes,
   it records `box.broker-lost` and the box runs on without one.
 
-## Follow-ups (not in v0.50)
+## Follow-ups (not in v0.51.0)
 
 - **A measured lima run.** `broker_lima_test.go` is written; it runs on a
   Mac with a real instance (docker is measured: `broker_docker_test.go`).
