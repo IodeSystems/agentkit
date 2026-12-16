@@ -61,18 +61,22 @@ no state, and never a 3xx: the health check for a proxy in front of `/link`.
 `https://` only, unless `DialOptions.AllowInsecure`: a `ws://` link is still
 Noise end to end, but its upgrade is visible to the network.
 
-**Any byte stream: `DialOptions.Conn`.** `Conn func(ctx) (io.ReadWriteCloser,
+**Any transport: `DialOptions.Conn`.** `Conn func(ctx) (securelink.Conn,
 error)`, set, is the transport: `Dial` calls it instead of dialing a URL, and
 calls it AGAIN for every reconnect after a drop (the reconnect loop is the
-same one). The stream is framed with `securelink.FrameConn` (a 2-byte length
-per message), as a unix socket is, so the server side is `Server.ServeConn(ctx,
-securelink.FrameConn(stream), nil)`. The stream is not trusted: the handshake
-pins trust's key over it as over any other. `rawURL` is then only trust's
-name in errors, and may be `""` (with no `Conn`, `""` is refused).
-`AllowInsecure` and `WS` do not apply; `PeerUID` is checked when the stream
-is a socket that carries credentials, and refuses any other (a pipe has no
-uid to give). For dun: a relay channel or a pipe to a process, with no
-listener of trust's own.
+same one). It is message-framed, the shape `Server.ServeConn(ctx, c, nil)`
+takes on the other side, so a transport that carries whole messages already
+(dun's relay: read a message, write a message, close) is passed as it is, and
+a byte stream is wrapped by the caller: `securelink.FrameConn(stream)` (a
+2-byte length per message, as a unix socket gets). One form, not two: a
+byte-stream option would be `FrameConn` moved inside Dial, and a
+message-framed transport forced through it would need a pipe and a second
+framing. The link is not trusted: the handshake pins trust's key over it as
+over any other. `rawURL` is then only trust's name in errors, and may be
+`""` (with no `Conn`, `""` is refused). `AllowInsecure` and `WS` do not
+apply, and `PeerUID` with `Conn` is refused at `Dial` (`ErrInvalid`): a
+`securelink.Conn` has no socket to ask, so a caller that wants the check
+runs it on its own socket before returning the Conn.
 
 ## Requests
 

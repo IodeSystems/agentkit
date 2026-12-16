@@ -34,12 +34,13 @@ Each is self-contained; another branch's entries may be merged beside them.
    is created empty. Unix only. *Internal change:* `MemStore` and the in-memory rotation store now apply each change
    through one `commit` (no behaviour change; the conformance suite guards it). *Who:* dun (replace its own store
    with `NewFileStore`, and set `Hooks.Rotation` to `NewFileRotation` if it publishes key lists).
-4. **`DialOptions.Conn`: Dial over any byte stream** (A6). `Conn func(ctx) (io.ReadWriteCloser, error)`, set, is
-   the transport, called again for every reconnect; the stream is framed by `securelink.FrameConn` (server side:
-   `Server.ServeConn(ctx, securelink.FrameConn(stream), nil)`), and the handshake still pins trust's key. `rawURL`
-   only names trust in errors and may be `""` with `Conn` (without it, `""` is now refused up front). `PeerUID`
-   refuses a stream that is not a credential-carrying socket. *Who:* dun (a relay channel or a pipe instead of a
-   listener).
+4. **`DialOptions.Conn`: Dial over any transport** (A6; reshaped on branch `trust-gaps-lib-2` after dun's check).
+   `Conn func(ctx) (securelink.Conn, error)`, set, is the transport, called again for every reconnect. It is
+   message-framed, the shape `Server.ServeConn` takes: a message transport (dun's relay) is passed as it is; a byte
+   stream is wrapped by the caller with `securelink.FrameConn`. The handshake still pins trust's key. `rawURL` only
+   names trust in errors and may be `""` with `Conn` (without it, `""` is now refused up front). `PeerUID` with
+   `Conn` is `ErrInvalid` at Dial (no socket to ask; check your own before returning the Conn). *Who:* dun (its
+   relay channel, with no listener of trust's own).
 - **`trust.ExecConfig`: exec-link.json is a type in package trust** (branch `trust-gaps-exec`; dun gap 3).
   `ExecConfig` and `ExecAllow` moved from cmd/trust into trust/execconfig.go, with `trust.ParseExecConfig(b)`
   (strict, `DisallowUnknownFields`, one JSON value, no defaults), `(*ExecConfig).Defaults(hostname)` (the same
