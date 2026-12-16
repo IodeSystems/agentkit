@@ -552,3 +552,85 @@ func TestAnAuthorityOnAReadOnlyFileStoreAnswersReadsAndRefusesDecisions(t *testi
 		t.Fatalf("a decision through a read-only store: %v", err)
 	}
 }
+
+type importer interface {
+	Store
+	Import(context.Context, []Request) error
+}
+
+func TestImportRepeatedExactlyIsANoOpAndAnythingElseIsAConflict(t *testing.T) {
+	for name, mk := range storeImpls() {
+		t.Run(name, func(t *testing.T) {
+			s, ctx := mk(t).(importer), t.Context()
+			orig, ref := storeReq("a1", 0, StateResubmit), storeReq("a2", 1, StatePending)
+			orig.Version, ref.ResubmitOf, ref.Version = 4, "a1", 0 // a2's Version normalises to 1
+			seed := []Request{orig, ref}
+			if err := s.Import(ctx, seed); err != nil {
+				t.Fatal(err)
+			}
+			var before os.FileInfo
+			if fs, ok := s.(*FileStore); ok {
+				before, _ = os.Stat(fs.f.path)
+			}
+			// The same import again (a crash before the old file went), in
+			// another order and with the Version as given: nothing to do.
+			if err := s.Import(ctx, []Request{ref, orig}); err != nil {
+				t.Fatalf("the same import again: %v", err)
+			}
+			if fs, ok := s.(*FileStore); ok {
+				if after, _ := os.Stat(fs.f.path); !os.SameFile(before, after) {
+					t.Fatal("a repeated import wrote the file")
+				}
+			}
+			// Not exactly: fewer, more, other content.
+			changed := ref
+			changed.Reason = "other"
+			for what, rs := range map[string][]Request{
+				"fewer":         {orig},
+				"more":          {orig, ref, storeReq("a3", 2, StatePending)},
+				"other content": {orig, changed},
+			} {
+				if err := s.Import(ctx, rs); !errors.Is(err, ErrConflict) {
+					t.Errorf("%s: %v", what, err)
+				}
+			}
+			// Decided after the import: the repeat is a conflict, and the
+			// decision stays.
+			if err := s.Update(ctx, "a2", func(r *Request) error { r.State = StateApproved; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Import(ctx, seed); !errors.Is(err, ErrConflict) {
+				t.Fatalf("a re-import after a decision: %v", err)
+			}
+			if r, _ := s.Get(ctx, "a2"); r.State != StateApproved || r.Version != 2 {
+				t.Fatalf("the re-import overwrote: %s v%d", r.State, r.Version)
+			}
+		})
+	}
+}
+
+// A FileStore reopened after the crash: the loaded requests compare equal
+// to the same import.
+func TestImportRepeatedAfterAReopenIsANoOp(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "requests.json")
+	ctx := t.Context()
+	s, err := NewFileStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := storeReq("a1", 0, StatePending)
+	r.Ctx = ctxBox
+	r.Expires = storeT0.Add(30 * time.Minute)
+	if err := s.Import(ctx, []Request{r}); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s2, err := NewFileStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	if err := s2.Import(ctx, []Request{r}); err != nil {
+		t.Fatalf("the same import after a restart: %v", err)
+	}
+}
