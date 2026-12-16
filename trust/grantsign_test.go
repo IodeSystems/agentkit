@@ -141,7 +141,7 @@ func TestGrantedRefusesOtherBytesTheWrongKeyOrDomainAndTheRunStaysPending(t *tes
 func TestGrantedBeforeAnyDraftIsStale(t *testing.T) {
 	w, dev := extWorld(t)
 	r := w.askRun(t)
-	g, err := w.a.grantAt(r, w.clk.now(), randomHex(16), GrantTTL)
+	g, err := w.a.grantAt(t.Context(), r, w.clk.now(), randomHex(16), GrantTTL)
 	if err != nil {
 		t.Fatal(err)
 	}

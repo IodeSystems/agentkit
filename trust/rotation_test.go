@@ -2,6 +2,7 @@ package trust
 
 import (
 	"context"
+	"crypto"
 	"crypto/ed25519"
 	"errors"
 	"strings"
@@ -582,3 +583,193 @@ func TestTheGuardLetsARecentHostFollowTheChainButNotPastTheHistory(t *testing.T)
 }
 
 func slicesClone(p Pins) Pins { return append(Pins{}, p...) }
+
+// askRunAs asks a run as runAs on hz, as hz.
+func (w *rotWorld) askRunAs(t *testing.T, a *Authority, runAs string) Request {
+	t.Helper()
+	r, err := a.RequestRun(t.Context(), HostRequester(w.hz), LiftAsk{Host: "hz", RunAs: runAs, Script: "true\n", Ctx: ctxBox})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// grantKey is the key id the approved run r's stored grant names, after
+// checking it verifies under pins.
+func grantKey(t *testing.T, a *Authority, r Request, pins Pins) string {
+	t.Helper()
+	got, err := a.Get(t.Context(), r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != StateApproved {
+		t.Fatalf("run %s is %s", r.ID, got.State)
+	}
+	g, err := ParseRunGrant(pins, got.GrantCanon, got.GrantSig)
+	if err != nil {
+		t.Fatalf("the grant does not verify under the hosts' pins: %v", err)
+	}
+	return g.Key
+}
+
+// The lockout one level below heldCover: trust holds k1 (server) and k2,
+// and the published list keeps only k2. A picker blind to the list takes
+// k1 (server-held first) and every host on the list refuses the grant. It
+// must take k2: server-held, it signs at the approval; a device key, the
+// approval goes external (Draft names k2, ApproveSigned takes its
+// ceremony's signature).
+func TestAfterTheListKeepsOnlyK2RunsAreSignedByK2NotTheUnpinnedK1(t *testing.T) {
+	for _, device := range []bool{false, true} {
+		t.Run(map[bool]string{false: "k2 server-held", true: "k2 a device key"}[device], func(t *testing.T) {
+			w := newRotWorld(t)
+			k1, k2 := newKey(t), newKey(t)
+			var s2 crypto.Signer = k2
+			if device {
+				s2 = ExternalSigner(pubOf(k2))
+			}
+			a := w.mustStart(t, SigningKey{Signer: k1, Scope: runKeys}, SigningKey{Signer: s2, Scope: runKeys})
+			v1 := Pins{{Pub: pubOf(k1), Scope: runKeys}}
+			v2 := Pins{{Pub: pubOf(k1), Scope: runKeys}, {Pub: pubOf(k2), Scope: runKeys}}
+			v3 := Pins{{Pub: pubOf(k2), Scope: runKeys}}
+			for i, v := range []Pins{v1, v2} {
+				if _, err := publish(t, a, k1, Override{}, v); err != nil {
+					t.Fatal(err)
+				}
+				w.reportPins(t, a, v, uint64(i+1))
+			}
+			// On v2 both are pinned: k1, server-held and first, signs.
+			r := w.askRunAs(t, a, "root")
+			if err := a.Decide(t.Context(), r.ID, Decision{Verdict: Approve}); err != nil {
+				t.Fatal(err)
+			}
+			if got := grantKey(t, a, r, v2); got != KeyID(pubOf(k1)) {
+				t.Fatalf("on v2: signed by %s, want k1", got)
+			}
+			if _, err := publish(t, a, k1, Override{}, v3); err != nil {
+				t.Fatal(err)
+			}
+			r = w.askRunAs(t, a, "root")
+			d := Decision{Verdict: Approve, By: "carl"}
+			if !device {
+				if err := a.Decide(t.Context(), r.ID, d); err != nil {
+					t.Fatal(err)
+				}
+				if got := grantKey(t, a, r, v3); got != KeyID(pubOf(k2)) {
+					t.Fatalf("on v3: signed by %s, want k2 (k1 is not pinned)", got)
+				}
+				return
+			}
+			if err := a.Decide(t.Context(), r.ID, d); !errors.Is(err, ErrExternal) {
+				t.Fatalf("a run only the device key may sign, approved without its ceremony: %v", err)
+			}
+			dr, err := a.Draft(t.Context(), r.ID, d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dr.Key != KeyID(pubOf(k2)) {
+				t.Fatalf("the draft names %s, want k2", dr.Key)
+			}
+			if err := a.ApproveSigned(t.Context(), r.ID, d, dr.Canon, ed25519.Sign(k2, append([]byte(dr.Domain), dr.Canon...))); err != nil {
+				t.Fatal(err)
+			}
+			if got := grantKey(t, a, r, v3); got != KeyID(pubOf(k2)) {
+				t.Fatalf("on v3: signed by %s, want k2", got)
+			}
+		})
+	}
+}
+
+// With no list published the choice is trust's own scopes alone, as
+// before key lists: server-held first, the narrowest, ties in order.
+func TestWithNoListPublishedThePickIsUnchanged(t *testing.T) {
+	w := newRotWorld(t)
+	k1, k2, k3 := newKey(t), newKey(t), newKey(t)
+	a := w.mustStart(t, SigningKey{Signer: ExternalSigner(pubOf(k3)), Scope: KindScope(ScopeRun)},
+		SigningKey{Signer: k1, Scope: runKeys}, SigningKey{Signer: k2, Scope: KindScope(ScopeRun)})
+	r := w.askRunAs(t, a, "root")
+	if err := a.Decide(t.Context(), r.ID, Decision{Verdict: Approve}); err != nil {
+		t.Fatal(err)
+	}
+	if got := grantKey(t, a, r, a.Pins()); got != KeyID(pubOf(k2)) {
+		t.Fatalf("signed by %s, want k2 (server-held, narrowest)", got)
+	}
+}
+
+// A list that pins trust's keys, but none with a scope covering the ask,
+// is refused at the pick by name (the kind, the list's version), never
+// signed with a key the hosts do not pin for it. heldCover passes such a
+// list: it judges kinds, and the list may still sign some runs.
+func TestAListPinningNoCoveringKeyRefusesTheSignatureClearly(t *testing.T) {
+	w := newRotWorld(t)
+	k1 := newKey(t)
+	a := w.mustStart(t, SigningKey{Signer: k1, Scope: runKeys})
+	deployOnly := Scope{Allow: []Rule{{Kind: ScopeRun, RunAs: []string{"deploy"}}, {Kind: ScopeKeys}}}
+	v1 := Pins{{Pub: pubOf(k1), Scope: deployOnly}}
+	if _, err := publish(t, a, k1, Override{}, v1); err != nil {
+		t.Fatal(err)
+	}
+	r := w.askRunAs(t, a, "root")
+	for name, err := range map[string]error{
+		"Decide": a.Decide(t.Context(), r.ID, Decision{Verdict: Approve}),
+		"Draft": func() error {
+			_, err := a.Draft(t.Context(), r.ID, Decision{Verdict: Approve})
+			return err
+		}(),
+	} {
+		if !errors.Is(err, ErrNoKey) || !strings.Contains(err.Error(), "run: no key of trust's is pinned by key list version 1") ||
+			!strings.Contains(err.Error(), "Refused rather than signed") {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if got, _ := a.Get(t.Context(), r.ID); got.State != StatePending || got.GrantSig != nil {
+		t.Fatalf("the refused run is %s", got.State)
+	}
+	// A run the list's pin covers is signed as ever.
+	ok := w.askRunAs(t, a, "deploy")
+	if err := a.Decide(t.Context(), ok.ID, Decision{Verdict: Approve}); err != nil {
+		t.Fatal(err)
+	}
+	if got := grantKey(t, a, ok, v1); got != KeyID(pubOf(k1)) {
+		t.Fatalf("signed by %s", got)
+	}
+
+	// A pin past its not_after is no pin: the hosts drop it at use, and
+	// so does the pick.
+	w2 := newRotWorld(t)
+	kk, kr := newKey(t), newKey(t)
+	a2 := w2.mustStart(t, SigningKey{Signer: kk, Scope: runKeys}, SigningKey{Signer: kr, Scope: KindScope(ScopeRun)})
+	until := w2.clk.now().Add(time.Hour).UTC().Truncate(time.Second)
+	v := Pins{{Pub: pubOf(kk), Scope: KindScope(ScopeKeys)}, {Pub: pubOf(kr), Scope: KindScope(ScopeRun), NotAfter: until}}
+	if _, err := publish(t, a2, kk, Override{}, v); err != nil {
+		t.Fatal(err)
+	}
+	r2 := w2.askRunAs(t, a2, "root")
+	if err := a2.Decide(t.Context(), r2.ID, Decision{Verdict: Approve}); err != nil {
+		t.Fatal(err)
+	}
+	if got := grantKey(t, a2, r2, v); got != KeyID(pubOf(kr)) {
+		t.Fatalf("signed by %s, want the run key", got)
+	}
+	w2.clk.add(2 * time.Hour)
+	r2 = w2.askRunAs(t, a2, "root")
+	if err := a2.Decide(t.Context(), r2.ID, Decision{Verdict: Approve}); !errors.Is(err, ErrNoKey) || !strings.Contains(err.Error(), "run: no key of trust's is pinned") {
+		t.Fatalf("the run key's pin expired: %v", err)
+	}
+}
+
+// heldCover counts only keys pick would choose: permits are signed at the
+// claim by server-held keys only, so a list that leaves permit to a device
+// key leaves trust no permit key, and is refused like a list with none.
+func TestAListLeavingPermitToADeviceKeyAloneIsRefused(t *testing.T) {
+	w := newRotWorld(t)
+	k1, k2 := newKey(t), newKey(t)
+	all := KindScope(ScopeRun, ScopePermit, ScopeKeys)
+	a := w.mustStart(t, SigningKey{Signer: k1, Scope: all}, SigningKey{Signer: ExternalSigner(pubOf(k2)), Scope: all})
+	if _, err := publish(t, a, k1, Override{}, Pins{{Pub: pubOf(k1), Scope: all}, {Pub: pubOf(k2), Scope: all}}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := a.KeyListDraft(t.Context(), Pins{{Pub: pubOf(k1), Scope: runKeys}, {Pub: pubOf(k2), Scope: all}})
+	if !errors.Is(err, ErrRotation) || !strings.Contains(err.Error(), "may sign permit,") {
+		t.Fatalf("permit left to the device key: %v", err)
+	}
+}
