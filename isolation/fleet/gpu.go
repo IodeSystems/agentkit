@@ -76,14 +76,14 @@ func gpuBusyLocked(mb *member, holds []isolation.GPUHold) string {
 	return ""
 }
 
-// gpuTenantLocked is why who's box may not follow another owner's GPU box
-// on mb ("" when it may).
-func (m *Manager) gpuTenantLocked(mb *member, rec *MachineRecord, who isolation.Identity) string {
+// gpuTenantLocked is why a box of tenant's may not follow another owner's
+// GPU box on mb ("" when it may).
+func (m *Manager) gpuTenantLocked(mb *member, rec *MachineRecord, tenant string) string {
 	if rec == nil || m.pools[mb.pool].GPUScrub {
 		return ""
 	}
 	for _, t := range rec.GPUTenants {
-		if t.Owner != who.ID {
+		if t.Owner != tenant {
 			return fmt.Sprintf("member %s ran another owner's GPU box, and GPU memory is not scrubbed between boxes (its pool declares no GPUScrub)", mb.id)
 		}
 	}

@@ -410,7 +410,13 @@ func (m *Manager) MoveWorkspace(ctx context.Context, from isolation.WorkspaceRef
 	}
 
 	// The new box takes the old one's slot: checked as if it were free,
-	// then reserved (a use, a tenant) as an Acquire's.
+	// then reserved (a use, a tenant) as an Acquire's. The tenant is the
+	// old box's owner, not the mover: the new box is the owner's (its asks
+	// are made with that owner, acquireAsk), so Reuse is the owner's to
+	// meet, on this member only, and the record names the owner as the
+	// box's tenant. Judged by the mover, a Sideways move with ReuseOwner
+	// was refused on the member that ran the owner's box, and one that got
+	// through recorded a tenant that never owned a box there.
 	var c candidate
 	for tries := 0; ; tries++ {
 		m.mu.Lock()
@@ -423,13 +429,13 @@ func (m *Manager) MoveWorkspace(ctx context.Context, from isolation.WorkspaceRef
 			return nil, isolation.MoveReport{}, fmt.Errorf("fleet: this manager handed over: %w", isolation.ErrDraining)
 		}
 		mb.used--
-		cc, r := m.checkLocked(mb, spec, who)
+		cc, r := m.checkLocked(mb, spec, pa.owner)
 		mb.used++
 		if r != nil {
 			m.mu.Unlock()
 			return nil, isolation.MoveReport{}, &PlacementError{Spec: "member:" + mb.id, Reasons: []string{r.reason}}
 		}
-		err := m.useLocked(ctx, mb, spec, who)
+		err := m.useLocked(ctx, mb, spec, pa.owner)
 		if errors.Is(err, errRetry) && tries < 3 {
 			m.mu.Unlock()
 			continue

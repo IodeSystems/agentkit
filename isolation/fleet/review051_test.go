@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -60,22 +61,42 @@ func TestASidewaysMoverCannotGiveTheOwnersNewBoxAManagerSecretTheOldOneLacked(t 
 		}
 	}
 
-	// The ref A carried passes the check, asked Sideways as the owner's.
-	// (The move then stops at placement: ReuseOwner is judged by the
-	// mover's tenancy, and the member ran alice's box.)
+	// The ref A carried passes the check, asked Sideways as the owner's,
+	// and the move completes: placement judges ReuseOwner by the new box's
+	// owner (alice, whose box the member ran), not the mover's tenancy.
+	// A member the owner could not use is refused to the mover too: with
+	// another owner's box in the member's record, alice's ReuseOwner fails
+	// there, and so does mallory's move of her box.
+	_, mb := fleetBoxFor(t, f, a.ID())
+	f.m.mu.Lock()
+	rec := f.m.records[mb.id]
+	kept := rec.Tenants
+	rec.Tenants = append(slices.Clone(kept), Tenant{Owner: "bob"})
+	f.m.mu.Unlock()
 	carry := wipeSpec("")
 	carry.SecretRefs = []isolation.SecretRef{{Ref: "op://mgr/x", Env: "X"}}
 	_, _, err = f.m.MoveWorkspace(mallory, isolation.WorkspaceRef{Box: a.ID()}, carry, isolation.MoveOptions{Release: isolation.ReleaseOptions{Discard: true}})
-	if err != nil && strings.Contains(err.Error(), "manager secret") {
-		t.Fatalf("a Sideways mover carrying the old box's own ref: %v", err)
+	var pe *PlacementError
+	if !errors.As(err, &pe) || !strings.Contains(err.Error(), "another owner's box") {
+		t.Fatalf("a Sideways move onto a member the owner's ReuseOwner cannot use: %v", err)
 	}
+	f.m.mu.Lock()
+	f.m.records[mb.id].Tenants = kept
+	f.m.mu.Unlock()
+	suBefore, acqBefore := len(fleetLog.of(isolation.OpSecretUse)), len(fleetLog.of(isolation.OpAcquire))
+
+	b, _, err := f.m.MoveWorkspace(mallory, isolation.WorkspaceRef{Box: a.ID()}, carry, isolation.MoveOptions{Release: isolation.ReleaseOptions{Discard: true}})
+	if err != nil {
+		t.Fatalf("a Sideways move with ReuseOwner carrying the old box's own ref: %v", err)
+	}
+	defer b.Close()
 	var su, acq []isolation.Access
-	for _, s := range fleetLog.of(isolation.OpSecretUse) {
+	for _, s := range fleetLog.of(isolation.OpSecretUse)[suBefore:] {
 		if s.Who.ID == "mallory" {
 			su = append(su, s)
 		}
 	}
-	for _, s := range fleetLog.of(isolation.OpAcquire) {
+	for _, s := range fleetLog.of(isolation.OpAcquire)[acqBefore:] {
 		if s.Who.ID == "mallory" {
 			acq = append(acq, s)
 		}
@@ -86,30 +107,42 @@ func TestASidewaysMoverCannotGiveTheOwnersNewBoxAManagerSecretTheOldOneLacked(t 
 	if len(acq) != 1 || !acq[0].Sideways || acq[0].Owner != "alice" {
 		t.Errorf("the new box's acquire ask: %+v", acq)
 	}
-
-	// The owner's own move carries its ref (and the value reaches B).
-	b, _, err := f.m.MoveWorkspace(alice, isolation.WorkspaceRef{Box: a.ID()}, carry, isolation.MoveOptions{Release: isolation.ReleaseOptions{Discard: true}})
-	if err != nil {
-		t.Fatalf("the owner's move carrying its own ref: %v", err)
+	pb, bmb := fleetBoxFor(t, f, b.ID())
+	if pb.owner != "alice" || bmb.id != mb.id {
+		t.Errorf("the moved box is %s's on member %s, want alice's on %s", pb.owner, bmb.id, mb.id)
 	}
-	defer b.Close()
-	if code, _ := run(t, alice, b, isolation.ExecSpec{Argv: []string{"sh", "-c", `test "$X" = owners`}, Env: testEnv}); code != 0 {
-		t.Errorf("the owner's moved box did not get its carried secret: exit %d", code)
+	if len(pb.mgrRefs) != 1 || pb.mgrRefs[0].Ref != "op://mgr/x" {
+		t.Errorf("the moved box's manager refs: %+v, want only the old box's op://mgr/x", pb.mgrRefs)
+	}
+	f.m.mu.Lock()
+	for _, tn := range f.m.records[mb.id].Tenants {
+		if tn.Owner != "alice" {
+			t.Errorf("the member's record names tenant %s after the Sideways move, want alice only", tn.Owner)
+		}
+	}
+	f.m.mu.Unlock()
+	if code, _ := run(t, alice, b, isolation.ExecSpec{Argv: []string{"sh", "-c", `test "$X" = owners && test -z "$Y"`}, Env: testEnv}); code != 0 {
+		t.Errorf("the Sideways mover's new box did not get the carried secret (or got another): exit %d", code)
 	}
 
 	// The new box records the ref it carried: a Sideways mover may carry
-	// it on (past the check), not add to it; the owner may.
-	if _, _, err := f.m.MoveWorkspace(mallory, isolation.WorkspaceRef{Box: b.ID()}, carry, isolation.MoveOptions{Release: isolation.ReleaseOptions{Discard: true}}); err != nil && strings.Contains(err.Error(), "manager secret") {
-		t.Fatalf("a Sideways mover carrying the moved box's ref: %v", err)
-	}
+	// it on, not add to it; the owner may (and the value reaches the box).
 	if _, _, err := f.m.MoveWorkspace(mallory, isolation.WorkspaceRef{Box: b.ID()}, inject, isolation.MoveOptions{Release: isolation.ReleaseOptions{Discard: true}}); !errors.Is(err, isolation.ErrDenied) {
 		t.Fatalf("a Sideways mover's injected ref, from the moved box: %v", err)
 	}
-	c, _, err := f.m.MoveWorkspace(alice, isolation.WorkspaceRef{Box: b.ID()}, inject, isolation.MoveOptions{Release: isolation.ReleaseOptions{Discard: true}})
+	c, _, err := f.m.MoveWorkspace(mallory, isolation.WorkspaceRef{Box: b.ID()}, carry, isolation.MoveOptions{Release: isolation.ReleaseOptions{Discard: true}})
+	if err != nil {
+		t.Fatalf("a Sideways mover carrying the moved box's ref: %v", err)
+	}
+	defer c.Close()
+	d, _, err := f.m.MoveWorkspace(alice, isolation.WorkspaceRef{Box: c.ID()}, inject, isolation.MoveOptions{Release: isolation.ReleaseOptions{Discard: true}})
 	if err != nil {
 		t.Fatalf("the owner's own move with a new ref: %v", err)
 	}
-	c.Close()
+	defer d.Close()
+	if code, _ := run(t, alice, d, isolation.ExecSpec{Argv: []string{"sh", "-c", `test "$X" = owners && test "$Y" = movers`}, Env: testEnv}); code != 0 {
+		t.Errorf("the owner's moved box did not get its secrets: exit %d", code)
+	}
 }
 
 // relayAsk is member.authorize's request as the member sends it.
