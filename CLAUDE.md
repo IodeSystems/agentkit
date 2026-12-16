@@ -77,7 +77,7 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  Draft/ApproveSigned (wire `request.draft`/`request.approve_signed`).
                  Every VERIFIER checks the body's key id against its OWN Pins and that
                  pin's Scope (ErrNotPinned/ErrOutOfScope), never the signer's word. Bodies
-                 are v2 (they name their key). exec.json `keys` (legacy `trust_pub` = one
+                 are v2 (they name their key). exec-link.json `keys` (legacy `trust_pub` = one
                  run-only pin, with a notice).
                  Revoke (owner, approved+unclaimed run/secret/permit/grant -> revoked, wire
                  `run.revoke`) and Withdraw (requester's own pending or unclaimed -> withdrawn,
@@ -100,7 +100,9 @@ isolation/trustisolation/  the glue of isolation and trust (imports both; neithe
                  checked by VerifyGrant; expiry tightens at the time) and opt-in host lifts
                  (HostPolicy.Remedy: static-table root rows by key, singleflight, 3/hour). Design §21.
 cmd/trust/       the trust program: `trust exec` (iodesystems/trust's exec.go ported
-                 line by line, over the link), the requester CLI (cli.go's flags and
+                 line by line, over the link; root reads /etc/trust/exec-link.json only, beside
+                 trust's exec.json; its `allow` block is trust's host caps, checked after the pin's
+                 scope), the requester CLI (cli.go's flags and
                  exit codes 0-6, stdlib flag), the agent's commands.
 cmd/box-agent/   isolation's agent binary: `box-agent box`, the first process in a
                  box, serving its Scope on stdio.

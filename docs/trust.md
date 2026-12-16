@@ -487,7 +487,7 @@ kind, replacing `GrantBytes`/`Granted` and `Admit`:
   keep it from the claim that delivers the list without it. `ClaimProposal` verifies by
   `TrustKeys.Keys` (`ErrNoProposalPin` when empty); in process, by
   `Authority.Pins`.
-- The pin file format, shared by exec.json and `trust pubkey`:
+- The pin file format, shared by exec-link.json and `trust pubkey`:
 
   ```json
   {"keys": [
@@ -498,7 +498,7 @@ kind, replacing `GrantBytes`/`Granted` and `Admit`:
 
   `ParsePins` is strict (unknown fields, a bad key, a duplicate key id, an
   invalid scope: refused); `Pins.JSON` is its canonical form.
-- **exec.json** gets `"keys": [...]` (that list, inline: the file is root's
+- **exec-link.json** gets `"keys": [...]` (that list, inline: the file is root's
   and checked as before) in place of `trust_pub`. **Migration for deployed
   hosts** (iodesystems/trust has them): a file with no `keys` still loads
   its `trust_pub` file (default `/etc/trust/trust.pub`, the old trust.pub
@@ -533,7 +533,7 @@ Both are server-held (the agent's server is the person's own machine).
 then the link key and fingerprint. `trust pubkey [--kind run|permit|profile|
 proposal|all]` (default `run`) prints the pin file of trust's keys whose
 scope can sign that kind, with trust's scopes: paste its `keys` into
-exec.json, narrowing each scope to what the host should accept (the pin is
+exec-link.json, narrowing each scope to what the host should accept (the pin is
 the host's choice, not trust's).
 
 ### iodesystems/trust's keys, mapped
@@ -556,7 +556,7 @@ keys it should honour, each with its own scope.
 
 ### What existing hosts must change
 
-- **Targets (exec.json):** nothing at once (the legacy `trust_pub` loads as a
+- **Targets (exec-link.json):** nothing at once (the legacy `trust_pub` loads as a
   run-only pin), but the grant format is v2: exec and the trust server
   move together (an old exec refuses a v2 grant, an old server signs v1,
   which a new exec refuses). Then replace `trust_pub` with `trust pubkey`'s
@@ -570,7 +570,7 @@ keys it should honour, each with its own scope.
 
 ### Rotating keys
 
-Before key lists, a rotation was a hand edit of every host's exec.json
+Before key lists, a rotation was a hand edit of every host's exec-link.json
 `keys` and every consumer's `TrustKeys.Keys`. Now the pins are one signed,
 versioned object, and a host picks up a new one at its next claim.
 
@@ -589,7 +589,7 @@ seconds, `version` 1..2^53-1, 1..64 keys, no key id twice, and at least one
 key whose scope may sign `keys` (a list with none could never be replaced:
 the next rotation would be a hand edit again); the bytes must be its
 canonical encoding exactly. `not_after` is optional per key (a hand-placed
-pin in exec.json may carry it too).
+pin in exec-link.json may carry it too).
 
 **A verifier accepts a list** (`Pins.Accept(canon, sig, after, now)`, held by
 a `KeyRing`) only when:
@@ -602,7 +602,7 @@ a `KeyRing`) only when:
   refused the same way, the list held sent again is no change).
 
 Its effective pins are then the list's keys, REPLACING the hand-placed
-bootstrap pins (exec.json `keys`, or the legacy `trust_pub`), less every key
+bootstrap pins (exec-link.json `keys`, or the legacy `trust_pub`), less every key
 past its `not_after`, dropped at use time (`Pins.At(now)`): an expired key
 verifies nothing and signs no next list. The bootstrap is where the first
 list's signer comes from, and nothing after. A ring's stored list is read
@@ -713,7 +713,7 @@ with the public key UNCHANGED: no pin changes anywhere, so no list is
 needed and no host notices. Rotate by key list only when the public key
 changes (a new device group, a leaked server key, a scope change).
 
-**On a host:** `trust keys show [--config exec.json] [--json]` prints the
+**On a host:** `trust keys show [--config exec-link.json] [--json]` prints the
 effective pins (key id, key, scope, `until` for an expiring key), their hash,
 and the accepted version (or which bootstrap pins are in force); expired
 keys are listed as not honoured. `trust pubkey --kind keys` prints trust's
@@ -850,7 +850,7 @@ device, which should parse and show the object, not only sign it), two
 FROST rounds over `Domain ‖ canon` (Ed25519 pure, no prehash), then
 `ApproveSigned(ctx, id, decision, canon, sig)` with the SAME decision;
 `Decide` for everything else. Its hosts pin each key they honour with its
-scope (`trust pubkey`'s pin file into exec.json's `keys`).
+scope (`trust pubkey`'s pin file into exec-link.json's `keys`).
 
 The local agent's vault holds both its keys (`VaultData.GrantSeed`): a
 vault from before the split gets a run key on its next open, derived from
@@ -926,7 +926,7 @@ reported", so a consumer that crashed mid-action is visible.
 **The consumer's side is two calls, and all the checking is trust's.**
 `trust.ClaimProposal(ctx, link, id)` claims once and verifies the admission
 by the keys the LINK pins (`Dial(..., TrustKeys{..., Keys: pins}, ...)`,
-configured once, as exec.json pins its keys; in process,
+configured once, as exec-link.json pins its keys; in process,
 `Authority.ProposalLink(who)` uses `Authority.Pins`): its signature by the
 pinned key it names, within that pin's scope (a consumer pins its
 proposal key with the names it accepts), over its canonical bytes, its id, and that the claimed name, args and
@@ -1025,8 +1025,8 @@ NAME]...` files a run. When it is approved, the target host runs `sudo trust
 exec ID` (one sudoers line), which is iodesystems/trust's exec.go, line by
 line:
 
-- root reads only `/etc/trust/exec.json`; `--config` is for unprivileged
-  use; every file it names (config and its directory, a legacy trust.pub, the host
+- root reads only `/etc/trust/exec-link.json` (not `exec.json`: see "The
+  config path" below); `--config` is for unprivileged use; every file it names (config and its directory, a legacy trust.pub, the host
   key, the used file and its directory, secret files) must be the effective
   user's, not group- or world-writable, not a symlink;
 - every directory ABOVE those files is checked too: the file's own
@@ -1037,12 +1037,12 @@ line:
   `trust_link` and `keys`, the signing keys this target honours with their
   scopes), as the host's own key (`host_key`, made by
   `trust exec --init` with O_EXCL);
-- the pins are exec.json's REPLACED by the newest key list it accepted
+- the pins are exec-link.json's REPLACED by the newest key list it accepted
   (`key_list`, default `/etc/trust/keylist.json`): a claim's newer list is
   accepted and stored BEFORE the grant is checked, and the claim and report
   carry the host's pin report ("Rotating keys");
 - the grant's signature, ID, script sha256, host, time window and run_as
-  are checked; the claim's secret NAMES must be the grant's exactly (a
+  are checked, then the host's own `allow` (below); the claim's secret NAMES must be the grant's exactly (a
   server cannot add `LD_PRELOAD`);
 - the ID and nonce go into `/var/lib/trust/used` (`<id> <nonce> <RFC3339>`,
   flock LOCK_EX, fsync, a directory fsync on first create) BEFORE the script
@@ -1235,7 +1235,7 @@ ledger of every review finding is `plan/v0.50-findings.md`.
   nothing. trustisolation does not refresh its ring by itself (the host
   calls `RefreshKeys`, at start and on `ErrNotPinned`).
 - **Lists are global.** One list for every host: a host's own narrowing of
-  a pin (exec.json's "narrow each scope to what this host should run") is
+  a pin (exec-link.json's "narrow each scope to what this host should run") is
   replaced by the list's scope; express per-host limits in the list's
   scopes (`hosts` in a run rule).
 - **The local agent cannot sign key lists.** Its vault keys never have
@@ -1327,14 +1327,56 @@ What an embedder (iodesystems/trust is the first) can rely on and set:
   for a run whose claim rests on the host's own key: claimed over
   securelink, or unclaimed with an enrolled host answering to its name.
 
+### `allow`: the host's own caps
+
+exec-link.json may carry iodesystems/trust's `allow` block, the same JSON
+and meaning, so a host's block moves over unchanged:
+
+```json
+"allow": {"run_as": ["root", "deploy"], "secrets": ["ZITADEL_ADMIN_PAT"], "max_grant_life": "15m"}
+```
+
+- It is checked AFTER the signature and the pin's scope: the pin says what
+  trust's key may sign for this host, `allow` is the host's own word, in
+  root's file. A valid grant still cannot go past it.
+- An empty (or absent) list allows any, as before `allow` existed; a set
+  list allows only what it lists. `run_as`: the grant's user is one of
+  them. `secrets`: every secret the grant names is one of them (a grant
+  with none passes). `max_grant_life`: not_after minus not_before is at
+  most this.
+- A refusal is trust's: state `error`, exit code 2, `refused: ...` naming
+  the field (`exec-link.json allow.run_as`, `allow.secrets`,
+  `allow.max_grant_life`), before the used record or the script.
+- At load, a duration that is not one (or not positive), a user or secret
+  name that is not one (or a reserved secret name), and a name listed twice
+  fail the config (`ExecAllow.validate`). Duplicates are agentkit's addition;
+  trust's exec takes them.
+
+### The config path
+
+agentkit's exec reads `/etc/trust/exec-link.json`, not `/etc/trust/exec.json`,
+so it can run side by side with iodesystems/trust's own exec on one host
+(hz's cut-over: a week of both, then the switch). The two files do not
+mean the same thing: `url` is trust's HTTP base there and the link
+(`wss://.../link`) here, this one requires `trust_link`, and its
+`host_key` is an X25519 link key, not trust's Ed25519 seed (give it its
+own path, e.g. `/etc/trust/host-link.key`, beside trust's `host.key`).
+Defaults that derive from a location are unchanged (`key_list`: keylist.json
+beside the host key). The used record is shared: both execs read and append
+`/var/lib/trust/used` in the same format (`<id> <nonce> <RFC3339>\n`), under
+the same `flock(LOCK_EX)`, fsynced before the script runs, so a grant used
+by one is used for the other. When trust's exec is deleted, the path moves
+back to `exec.json` (one constant, `defaultExecConfig`; plan/icebox.md).
+
 ## The hz cut-over
 
 hz's trust (iodesystems/trust) claims grants over HTTPS today; agentkit's
 `trust exec` claims them over securelink. During the switch the trust
 server accepts BOTH claim proofs (its signed HTTP claim, and a securelink
 peer that is the host's enrolled key): that is the trust server's job, not
-exec's. A target moves when its exec.json gains `url` (the link),
-`trust_link` and a link `host_key`; its used file stays where it is, so a
+exec's. A target moves when it gains an `/etc/trust/exec-link.json` (trust's
+exec.json stays for trust's exec) with `url` (the link), `trust_link`, a
+link `host_key` and its `allow` copied over; its used file stays where it is, so a
 grant used under one exec is used under the other. `secrets_dir` stays
 configured until trust sends secrets with the claim, then goes.
 
@@ -1372,7 +1414,7 @@ func (a *Authority) ReportRunVouched(ctx context.Context, name, how, id, token s
 
 TODO(cut-over): delete `ClaimRunVouched`, `ReportRunVouched`,
 `RunClaim.SecretsOutOfBand` and `Request.Vouched` once hz runs agentkit's
-`cmd/trust` (its exec.json has `url`, `trust_link` and a link `host_key`).
+`cmd/trust` (its exec-link.json has `url`, `trust_link` and a link `host_key`).
 
 ## isolation
 

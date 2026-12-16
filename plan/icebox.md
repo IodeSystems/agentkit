@@ -249,6 +249,14 @@ docs/isolation-security.md.
 - **resume condition:** a machine with ruby (and its man page) is at hand; diff its ENVIRONMENT section and
   RubyGems' and Bundler's documented variables against the list.
 
+### ⏸ `trust exec`'s root config back to `/etc/trust/exec.json` (2026-12-15)
+- **what:** agentkit's exec reads `/etc/trust/exec-link.json` as root (cmd/trust/exec.go `defaultExecConfig`),
+  so it runs beside iodesystems/trust's exec, which keeps `exec.json` (its `url` is trust's HTTP base, and it
+  has no `trust_link`). Moving back is that one constant, then the doc and help texts that name the file
+  (docs/trust.md "The config path"; `grep -rn exec-link.json`), and each host renames its file.
+- **status:** Carl approved the separate path for hz's side-by-side week (2026-12-15).
+- **resume condition:** iodesystems/trust's exec is deleted (consolidation phase 1, step 5).
+
 ## isolation-provider-aws (design §10c)
 
 A nested module providing fleet machines on AWS (its own go.mod, like
