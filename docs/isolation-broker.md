@@ -139,6 +139,31 @@ agent link to the host agent, which hands it to that box's
 | host, landlock | refused (`ErrUnavailable`, from the pick): no namespace of their own, so the listener would be the host's loopback |
 | `Command` (one-shot) | refused: no box agent |
 
+## Broker-only boxes: `net.broker` and the profile item
+
+A box whose broker routes are its **only** network claims the guarantee
+`net.broker`. The box must have network none with at least one route, and
+no allow rule, host port, use of an endpoint or exposed endpoint. Its kind
+must give it a network namespace of its own and claim `net.policy` for it.
+`net.broker` takes `net.policy`'s provenance. A `Policy` can require it
+like any guarantee.
+
+Under a profile (revision v0.51 on), a layer opts a box in by denying the
+network item `unbrokered`:
+
+```go
+spec.Profile = &isolation.ProfileSpec{Name: "balanced", Layers: []isolation.ProfileLayer{{
+    Source: isolation.SourceUser,
+    Layer:  isolation.Layer[isolation.ProfileSet]{Add: isolation.ProfileSet{Network: isolation.ProfileItems{Deny: []string{"unbrokered"}}}},
+}}}
+```
+
+The box then defaults to network none and requires `net.broker`. Every
+other way out is refused, naming its Spec field, and so is a Spec with no
+`Broker` route. docs/isolation-profiles.md "The broker-only network" has
+the details. No profile denies the item by default. Without the layer,
+`Spec.Broker` is gated only by the host's route table, as before.
+
 ## What it checks
 
 Each check refuses a request. None repairs it: a request that needs cleaning
@@ -193,10 +218,6 @@ that id, and `ExposeNext` carries the link's last exposure number, so a later
 
 ## Follow-ups (not in v0.50)
 
-- **`net.broker` as a guarantee or a profile item.** §20's v0.50 revision
-  hashes are frozen, so a `network: broker` item belongs to the next
-  revision. Under a profile, `Spec.Broker` is not gated beyond the host's
-  route table.
 - **A measured lima run.** `broker_lima_test.go` is written; it runs on a
   Mac with a real instance (docker is measured: `broker_docker_test.go`).
 - **Per-route rate limits.**

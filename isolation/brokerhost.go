@@ -10,6 +10,7 @@ package isolation
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 )
@@ -94,6 +95,54 @@ func brokerRule(p Probe, spec Spec) Probe {
 		p.Available = false
 		p.Reason = "Spec.Broker: " + why
 	}
+	return p
+}
+
+// brokerOnlyWhy is why spec's box has a way in or out other than its
+// broker routes, "" when it has none: what net.broker claims, the Spec
+// side of it (profileUses asks network unbrokered for the same fields).
+func brokerOnlyWhy(spec Spec) string {
+	switch {
+	case len(spec.Broker) == 0:
+		return "no Spec.Broker route"
+	case netOf(spec) != NetNone:
+		return "network " + string(netOf(spec))
+	case len(spec.HostPorts) > 0:
+		return "a host port"
+	case slices.ContainsFunc(spec.Rules, func(r Rule) bool { return r.Action == "allow" }):
+		return "an allow rule"
+	case len(spec.Uses) > 0:
+		return "a use of an endpoint"
+	case len(spec.Expose) > 0:
+		return "an exposed endpoint"
+	}
+	return ""
+}
+
+// brokerClaim is p with net.broker claimed for a box with spec: its
+// broker routes are its only network (brokerOnlyWhy), its namespace is
+// its own (brokerNamespace), and p claims net.policy for it, the
+// enforcement of the none it rests on. The provenance is net.policy's,
+// and so is the strength: bwrap's is a mechanism check (pasta and nft,
+// each start fails closed), docker's measured per mode. Anything else:
+// p as it was, never a claim.
+func brokerClaim(p Probe, spec Spec) Probe {
+	pv := claimedAs(p, GNetPolicy)
+	if pv == "" || slices.Contains(p.Guarantees, GNetBroker) || brokerOnlyWhy(spec) != "" || brokerNamespace(p.Kind, spec) != "" {
+		return p
+	}
+	p.Guarantees = append(slices.Clone(p.Guarantees), GNetBroker)
+	p.Provenance = maps.Clone(p.Provenance)
+	p.Provenance[GNetBroker] = pv
+	p.Basis = maps.Clone(p.Basis)
+	if p.Basis == nil {
+		p.Basis = map[Guarantee]string{}
+	}
+	basis := "network none, no allow rule, host port, use or exposed endpoint, and the broker's listener on the box's own loopback"
+	if b := p.Basis[GNetPolicy]; b != "" {
+		basis += "; the none is net.policy's: " + b
+	}
+	p.Basis[GNetBroker] = basis
 	return p
 }
 

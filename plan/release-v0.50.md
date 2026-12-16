@@ -388,10 +388,9 @@ Each fails closed (refused, `ErrNotImplemented`, or no claim made).
   profile or moves a workspace on a fleet box.
 - ~~**The typed grant denial across a link**~~: done after the RC (`*isolation.ApprovalDeniedError`,
   `isolation.Resubmitting`; findings N2).
-- **Broker follow-ups** (a `network: broker` profile item and `net.broker` guarantee, a lima measurement (docker is
-  measured; the lima test is written and waits for the Mac run),
-  per-route rates, routes in HostPolicy): at the next profile revision; when a consumer runs a route in docker or
-  lima; when an owner asks for routes in the policy file.
+- **Broker follow-ups** (a lima measurement (docker is measured; the lima test is written and waits for the Mac
+  run), per-route rates, routes in HostPolicy): when a consumer runs a route in lima; when an owner asks for routes
+  in the policy file. The profile item and `net.broker` are done, as profile revision v0.51.
 - **paranoid on Linux, and paranoid's file secrets**: when a Linux VM kind exists or a consumer asks; for files,
   when a consumer needs a secret in a paranoid box.
 - **`SecretRef.Broker`**: when a consumer wants a route's credential named by a SecretRef.

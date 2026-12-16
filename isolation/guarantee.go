@@ -70,6 +70,16 @@ const (
 	// GNetTCPPorts: TCP connect and bind are confined to the ports the rules
 	// name (landlock ABI 4+). Not net.policy: no address rules, no UDP.
 	GNetTCPPorts Guarantee = "net.tcp-ports"
+	// GNetBroker: the box's only network is its egress broker routes
+	// (Spec.Broker, broker.go): it runs in a network namespace of its own
+	// with network none, no allow rule (address, name, box or endpoint),
+	// no host port, no use of an endpoint and none exposed, and the
+	// broker's listener is on that namespace's loopback (brokerNamespace:
+	// never a shared one). Claimed per box, for a Spec that is so, where
+	// net.policy is claimed for it (the none it rests on), with
+	// net.policy's provenance; its Basis says so. Required by a profile
+	// whose network denies unbrokered (v0.51, profile.go).
+	GNetBroker Guarantee = "net.broker"
 	// GLimitsCgroup: memory, cpu and pids limits apply.
 	GLimitsCgroup Guarantee = "limits.cgroup"
 	// GEnvClean: the environment starts empty.
@@ -146,7 +156,7 @@ func accepts(accept []Provenance, pv Provenance) bool {
 }
 
 // AllGuarantees is the vocabulary, in the model's table order.
-var AllGuarantees = []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GNetDomains, GNetTCPPorts, GLimitsCgroup, GEnvClean, GLinuxSame, GDevGPU, GDevGPUScoped, GProcSyscalls}
+var AllGuarantees = []Guarantee{GFSWriteScoped, GFSHideHostData, GFSGitRO, GCacheNoPoison, GProcPidNS, GProcReap, GNetPolicy, GNetDomains, GNetTCPPorts, GNetBroker, GLimitsCgroup, GEnvClean, GLinuxSame, GDevGPU, GDevGPUScoped, GProcSyscalls}
 
 // Policy is what a project asks of the box its code runs in (dun.json,
 // .dun/isolation.json, aw4's config).

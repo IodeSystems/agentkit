@@ -184,13 +184,13 @@ docs/isolation-security.md.
   machine, a GPU one).
 
 ### ⏸ Broker follow-ups
-- **what:** `network: broker` as a profile item and `net.broker` as a guarantee (v0.50's profile hashes are frozen,
-  so the next revision); a lima run of `broker_lima_test.go` (written, behind the real-instance switch, not run:
-  no lima where it was written; docker is measured by `broker_docker_test.go`); per-route rate limits; routes from `HostPolicy` (the host owner's file) as well as
-  `LocalHostConfig.Broker` (docs/isolation-broker.md "Follow-ups").
-- **resume condition:** the next profile revision (for the item); the next Mac run with a real lima instance, or
-  a consumer runs a broker route in lima (for the measurement, before that consumer relies on it); a host owner asks to configure routes in the policy
-  file.
+- **what:** a lima run of `broker_lima_test.go` (written, behind the real-instance switch, not run: no lima where
+  it was written; docker is measured by `broker_docker_test.go`); per-route rate limits; routes from `HostPolicy`
+  (the host owner's file) as well as `LocalHostConfig.Broker` (docs/isolation-broker.md "Follow-ups"). Done: the
+  profile item and the guarantee (revision v0.51: network `unbrokered` denied by a layer = broker-only, `net.broker`
+  claimed per box; docs/isolation-profiles.md "The broker-only network").
+- **resume condition:** the next Mac run with a real lima instance, or a consumer runs a broker route in lima (for
+  the measurement, before that consumer relies on it); a host owner asks to configure routes in the policy file.
 
 ### ⏸ paranoid on Linux, and paranoid's file secrets
 - **what:** paranoid needs a VM kind, and lima is the only one, so paranoid is unavailable on every Linux host

@@ -185,9 +185,14 @@ var liveOps = map[string]string{DimSyscalls: OpSyscallsLoosen, DimLimits: OpRais
 
 // requiresOf is the guarantee a denied property item requires.
 var requiresOf = map[string]map[string]Guarantee{
+	DimNetwork:    {itemNetUnbrokered: GNetBroker},
 	DimFilesystem: {itemFSHostData: GFSHideHostData, itemFSGitWritable: GFSGitRO},
 	DimLimits:     {itemLimUnmeasured: GLimitsCgroup},
 }
+
+// fieldNoBroker is the Field of a broker-only box's refusal for naming no
+// route.
+const fieldNoBroker = "Spec.Broker"
 
 // profileUse is one item a Spec's explicit field asks for.
 type profileUse struct {
@@ -197,10 +202,17 @@ type profileUse struct {
 // profileUses is every item spec asks for, in a fixed order. o.Mounts
 // says whether a named mount is writable; cache paths are this host's
 // (narrow's: XDG cache, GOCACHE, GOMODCACHE, …), and a record names the
-// Spec field, never the host path behind a name.
-func profileUses(spec Spec, def profileDef, o ProfileOptions) []profileUse {
+// Spec field, never the host path behind a name. defNet is the network a
+// Spec that leaves it "" gets (the profile's, or none when the box is
+// broker-only). An item def's revision does not have is never asked: it
+// was not a word then (v0.50 has no unbrokered).
+func profileUses(spec Spec, def profileDef, o ProfileOptions, defNet Network) []profileUse {
 	var us []profileUse
-	add := func(dim, item, field string) { us = append(us, profileUse{dim, item, field}) }
+	add := func(dim, item, field string) {
+		if def.known(dim, item) {
+			us = append(us, profileUse{dim, item, field})
+		}
+	}
 	if spec.Kind != "" {
 		add(DimKinds, string(spec.Kind), "Spec.Kind")
 	}
@@ -216,22 +228,37 @@ func profileUses(spec Spec, def profileDef, o ProfileOptions) []profileUse {
 	}
 	net := spec.Network
 	if net == "" {
-		net = def.Network
+		net = defNet
 	}
 	switch net {
 	case NetFull:
 		add(DimNetwork, itemNetFull, "Spec.Network")
+		add(DimNetwork, itemNetUnbrokered, "Spec.Network")
 	case NetEgress:
 		add(DimNetwork, itemNetEgress, "Spec.Network")
+		add(DimNetwork, itemNetUnbrokered, "Spec.Network")
 	}
 	if len(spec.HostPorts) > 0 {
 		add(DimNetwork, itemNetHostPorts, "Spec.HostPorts")
+		add(DimNetwork, itemNetUnbrokered, "Spec.HostPorts")
 	}
 	for i, r := range spec.Rules {
 		if r.Action == "allow" && isDomainTo(r.To) {
 			add(DimNetwork, itemNetDomainRules, fmt.Sprintf("Spec.Rules[%d]", i))
 			break
 		}
+	}
+	// Every other way in or out than the broker's routes: an allow rule
+	// of any kind (an address, a name, a box, an endpoint; egress or
+	// ingress), a use of an endpoint, an exposed one. The first of each.
+	if i := slices.IndexFunc(spec.Rules, func(r Rule) bool { return r.Action == "allow" }); i >= 0 {
+		add(DimNetwork, itemNetUnbrokered, fmt.Sprintf("Spec.Rules[%d]", i))
+	}
+	if len(spec.Uses) > 0 {
+		add(DimNetwork, itemNetUnbrokered, "Spec.Uses[0]")
+	}
+	if len(spec.Expose) > 0 {
+		add(DimNetwork, itemNetUnbrokered, "Spec.Expose[0]")
 	}
 	home, _ := os.UserHomeDir()
 	caches := cachePaths(home)
@@ -455,9 +482,25 @@ func applyProfile(spec Spec, o ProfileOptions) (*profileApplied, error) {
 	}
 	pa.refused = append(pa.refused, st.sysRefused...)
 	// Every other use: allowed, allowed by the spec layer, or refused.
-	pa.refused = append(pa.refused, st.decideUses(profileUses(spec, def, o), ps.Reason)...)
+	// A broker-only box (network unbrokered denied) gets none for its
+	// default network: its broker routes are all it reaches.
+	brokerOnly := st.items[DimNetwork][itemNetUnbrokered].Verdict == verdictDeny
+	defNet := def.Network
+	if brokerOnly {
+		defNet = NetNone
+	}
+	pa.refused = append(pa.refused, st.decideUses(profileUses(spec, def, o, defNet), ps.Reason)...)
+	if brokerOnly && len(spec.Broker) == 0 {
+		// Not a use: the absence of the one network the box may have. A
+		// box with no route and no other network is not what anyone asks
+		// for by "broker only", and net.broker would be claimed of nothing.
+		d := st.items[DimNetwork][itemNetUnbrokered]
+		pa.refused = append(pa.refused, ProfileRecord{Dimension: DimNetwork, Item: itemNetUnbrokered, Verdict: "refused", Layer: d.Layer,
+			Source: string(d.Source), Kind: d.Kind, Reason: d.Reason, Field: fieldNoBroker,
+			Fix: "name the box's routes in Spec.Broker (the host's LocalHostConfig.Broker): under network unbrokered denied they are its only network"})
+	}
 	// The property items: a denial is a guarantee the box must have.
-	for _, dim := range []string{DimFilesystem, DimLimits} {
+	for _, dim := range []string{DimNetwork, DimFilesystem, DimLimits} {
 		for item, g := range requiresOf[dim] {
 			if d := st.items[dim][item]; d.Verdict == verdictDeny && !slices.Contains(pa.requires, g) {
 				pa.requires = append(pa.requires, g)
@@ -470,7 +513,7 @@ func applyProfile(spec Spec, o ProfileOptions) (*profileApplied, error) {
 		pa.reqDim[GProcSyscalls] = DimSyscalls
 	}
 	sort.Slice(pa.requires, func(i, j int) bool { return pa.requires[i] < pa.requires[j] })
-	for _, k := range profileItems[DimKinds] {
+	for _, k := range def.items(DimKinds) {
 		if st.items[DimKinds][k].Verdict == verdictAllow {
 			pa.kinds = append(pa.kinds, Kind(k))
 		}
@@ -484,7 +527,7 @@ func applyProfile(spec Spec, o ProfileOptions) (*profileApplied, error) {
 	cp.Layers = slices.Clone(ps.Layers)
 	out.Profile = &cp
 	if out.Network == "" {
-		out.Network = def.Network
+		out.Network = defNet
 	}
 	out.Syscalls = &SyscallPolicy{Preset: base, Layers: st.sys.Layers, Mode: mode}
 	pol := Policy{}
@@ -545,7 +588,7 @@ func (st *profileState) settings() []ProfileSetting {
 			continue
 		}
 		var allowed, denied, basis []string
-		for _, it := range profileItems[dim] {
+		for _, it := range st.def.items(dim) {
 			d := st.items[dim][it]
 			if d.Verdict == verdictAllow {
 				allowed = append(allowed, it)
@@ -649,7 +692,7 @@ func (st *profileState) askRecord(a ProfileAsk) ProfileRecord {
 		if d.Source == sourcePreset {
 			r.Layer = "preset " + st.sys.Preset
 		}
-	case knownItem(a.Dimension, a.Item):
+	case st.def.known(a.Dimension, a.Item):
 		d := st.items[a.Dimension][a.Item]
 		r.Verdict, r.Layer, r.Source, r.Kind, r.Reason = d.Verdict, d.Layer, string(d.Source), d.Kind, d.Reason
 	default:
@@ -793,7 +836,10 @@ func (st *profileState) complete(r *ProfileRecord) {
 	} else {
 		r.Sentence = fmt.Sprintf("%s %s %s (%s); loosening needs %s", p, verb, s, shortLayer(r.Layer, r.Source), r.Loosen)
 	}
-	if r.Verdict == "refused" && r.Field != "" {
+	switch {
+	case r.Verdict == "refused" && r.Field == fieldNoBroker && r.Dimension == DimNetwork && r.Item == itemNetUnbrokered:
+		r.Sentence = fmt.Sprintf("%s denies %s: the box's broker routes are its only network, and Spec.Broker names none", shortLayer(r.Layer, r.Source), s)
+	case r.Verdict == "refused" && r.Field != "":
 		r.Sentence += " (asked by " + r.Field + ")"
 	}
 	// The patch: the profile's own denial is loosened by a (trusted)
@@ -864,6 +910,12 @@ func fixFor(dim, item, field string) string {
 	case DimNetwork:
 		if item == itemNetEgress || item == itemNetFull {
 			return "Network none with allow rules"
+		}
+		if item == itemNetUnbrokered {
+			if field == "Spec.Network" {
+				return "Network none: the box's broker routes (Spec.Broker) are its only network"
+			}
+			return "drop " + field + ": the box's broker routes (Spec.Broker) are its only network"
 		}
 	}
 	return ""

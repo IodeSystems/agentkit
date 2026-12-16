@@ -1026,7 +1026,7 @@ func (h *LocalHost) judgeProfileUpdate(ctx context.Context, b *localBox, old *pr
 	j := profileJudged{nw: nw, changes: profileChanges(old, nw)}
 	layerLoosens(j.changes, old, layers)
 	for _, dim := range fixedDims {
-		for _, it := range profileItems[dim] {
+		for _, it := range nw.st.def.items(dim) {
 			if j.bad == nil && j.changes[dim][it] != "" {
 				j.bad = fmt.Errorf("isolation: box %s: the update changes %s %s, and a running box's %s is fixed at Acquire: acquire a new box: %w", b.id, dim, it, dim, ErrNotImplemented)
 			}
@@ -1084,7 +1084,7 @@ func approvedWithin(asked, got *profileApplied, answer []ProfileLayer) error {
 		if dim == DimSyscalls {
 			continue
 		}
-		for _, it := range profileItems[dim] {
+		for _, it := range asked.st.def.items(dim) {
 			if itemDirection(dim, it, asked.st.items[dim][it].Verdict, got.st.items[dim][it].Verdict) == dirLoosen {
 				return fmt.Errorf("it allows %s %s, which the update did not ask", dim, it)
 			}

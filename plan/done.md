@@ -35,6 +35,17 @@
 - Guard: the signer rule is met by a recent host that can follow the chain after this publish's prune (`Authority.followers`); the replacement rule never relaxes (a list is not trust's signing keys). hz lockout test unchanged and passing.
 - trustisolation (keys.go): `Options.KeySource` (default: the Trust if it is one), refresh at New, on a `*NotPinnedError` (one per key id per `KeyRefreshEvery`, one per `KeyRefreshEvery/6` overall, singleflighted), never on `ErrOutOfScope`; `OnKeyRefresh`.
 - Wire change for iodesystems/trust: `trust.keylist {pins?, after}` → `{lists, more}` (was `{list}`); `run.claim`'s `key_list` → `key_lists: {lists, more}`; publish refuses a version other than current+1.
+### ✅ Broker-only boxes: `network: broker` as a profile item, `net.broker` as a guarantee (2026-12-15)
+- From the icebox's "Broker follow-ups" (the rest stays there: the lima run, per-route rates, HostPolicy routes).
+  Profile revision v0.51: v0.50's tables, plus the network item `unbrokered`. A layer's `add.network.deny:
+  [unbrokered]` makes a box broker-only: its default network is none, every other way out is refused, a Spec with
+  no route is refused, and `net.broker` is required. The guarantee is claimed per box (`brokerClaim`, the last step of
+  `forBox`) with net.policy's provenance. The vocabulary is a revision's and is in the hash from v0.51 on; v0.50's
+  hashes are unchanged. A bare name now means v0.51.
+- docs/isolation-profiles.md "The broker-only network", docs/isolation-profiles-changelog.md v0.51,
+  docs/isolation-broker.md "Broker-only boxes", design §21c "Broker-only boxes".
+- Tests mutation-checked: isolation/profilebroker_test.go, isolation/profilebroker_bwrap_linux_test.go,
+  TestProfileRevisionHashesAreStable (both revisions pinned).
 
 ### ✅ Key rotation by a signed key list, in two phases (2026-12-15)
 - Carl scheduled it for 2026-12-15, after v0.50 (not on the release branch). docs/trust.md "Rotating keys".

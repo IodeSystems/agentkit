@@ -13,11 +13,12 @@ package isolation
 // syscall preset entry carries its reason: Explain reads the sentence this
 // file was reviewed with.
 //
-// A profile is DATA and it is versioned: "balanced@v0.50" names this
-// file's balanced, a bare "balanced" names this release's revision
-// (ProfileRevision), and every revision has a canonical content hash
+// A profile is DATA and it is versioned: "balanced@v0.50" names the first
+// revision's balanced, a bare "balanced" names this release's revision
+// (ProfileRevision, v0.51: v0.50's tables plus the network item
+// unbrokered), and every revision has a canonical content hash
 // (ProfileStamp.Hash: 16 hex digits of sha256 of the revision's tables,
-// its syscall preset included). A box's Resolution, its BoxInfo and its
+// its syscall preset included, and from v0.51 its item vocabulary). A box's Resolution, its BoxInfo and its
 // events carry name, revision and hash, so two boxes made months apart
 // under "balanced" compare by one string, and a revision is FROZEN: a
 // change to its tables is a new revision, listed in
@@ -90,7 +91,7 @@ var ProfileNames = []string{ProfileOpen, ProfileLoose, ProfileBalanced, ProfileS
 
 // ProfileRevision is this release's revision of every profile: what a bare
 // name means.
-const ProfileRevision = "v0.50"
+const ProfileRevision = "v0.51"
 
 // The dimensions, in the table's order.
 const (
@@ -118,7 +119,12 @@ const (
 // calls, decided by its preset and SyscallSet layers). An item is what a
 // box can USE (a Spec field that asks for it) or, for a few, a property
 // every box has, whose denial becomes a guarantee the box must be
-// delivered with (profileRequires).
+// delivered with (requiresOf).
+//
+// The vocabulary is a revision's (profileDef.items): an item is added in a
+// revision and is not an item of an older one, so "balanced@v0.50" never
+// learns a word it was released without. profileItems is v0.50's, the
+// first; profileItemsV051 adds network unbrokered.
 var profileItems = map[string][]string{
 	DimKinds:      {string(KindHost), string(KindLandlock), string(KindSeatbelt), string(KindBwrap), string(KindDocker), string(KindLima)},
 	DimNetwork:    {itemNetFull, itemNetEgress, itemNetHostPorts, itemNetDomainRules},
@@ -130,12 +136,34 @@ var profileItems = map[string][]string{
 	DimSecrets:    {itemSecretEnv, itemSecretFile},
 }
 
+// profileItemsV051 is v0.51's vocabulary: v0.50's, and network
+// unbrokered (the broker-only network, below).
+func profileItemsV051() map[string][]string {
+	m := make(map[string][]string, len(profileItems))
+	for dim, its := range profileItems {
+		m[dim] = slices.Clone(its)
+	}
+	m[DimNetwork] = append(m[DimNetwork], itemNetUnbrokered)
+	return m
+}
+
 // Item names.
 const (
-	itemNetFull         = "full"         // Spec.Network full: the host's namespace
-	itemNetEgress       = "egress"       // Spec.Network egress: the internet
-	itemNetHostPorts    = "host-ports"   // Spec.HostPorts: the host's loopback services
-	itemNetDomainRules  = "domain-rules" // an allow rule by name, not address
+	itemNetFull        = "full"         // Spec.Network full: the host's namespace
+	itemNetEgress      = "egress"       // Spec.Network egress: the internet
+	itemNetHostPorts   = "host-ports"   // Spec.HostPorts: the host's loopback services
+	itemNetDomainRules = "domain-rules" // an allow rule by name, not address
+	// itemNetUnbrokered (v0.51) is a way in or out of the box that is NOT
+	// one of its broker routes (Spec.Broker): Network egress or full, a
+	// host port, any allow rule, a use of an endpoint, an exposed one.
+	// Denied, the box's only network is its broker routes ("network:
+	// broker"): its default network is none, every Spec field that asks
+	// for it is refused, a Spec.Broker with no route is refused, and
+	// net.broker is required. No profile denies it: a layer opts in (a
+	// deny is a tightening, so any source may). It is not the inverse
+	// sense ("broker" allowed = tighter): allow is the looser verdict, as
+	// for every item (profiledirection.go).
+	itemNetUnbrokered   = "unbrokered"
 	itemFSHostData      = "host-data"    // the host's data visible (denied: fs.hide-host-data required)
 	itemFSGitWritable   = "git-writable" // the tree's git config writable (denied: fs.git-ro required)
 	itemFSRWOutsideTree = "rw-outside-tree"
@@ -204,6 +232,14 @@ type profileDef struct {
 	VMFirst bool `json:"vm_first,omitempty"`
 	// Tight is over-tight's bounds (0: none on that field).
 	Tight Limits `json:"tight,omitzero"`
+
+	// vocab is the revision's items per dimension (profileItems,
+	// profileItemsV051): unexported, so not in a table's JSON. From v0.51
+	// on it is hashed beside the tables (hashVocab): an item added is a
+	// change of hash. v0.50's hash was cut before the vocabulary was a
+	// revision's, so it is not in it, and the frozen hash stands.
+	vocab     map[string][]string
+	hashVocab bool
 }
 
 // The shared reasons, so a sentence reads the same in every profile.
@@ -341,11 +377,30 @@ func profilesV050() map[string]profileDef {
 	}
 }
 
+// profilesV051 is revision v0.51: v0.50's tables, unchanged, under a
+// vocabulary that adds network unbrokered (the broker-only network:
+// docs/isolation-profiles.md "The broker-only network"). Every profile's
+// network default allows it, so a v0.51 box with no layer naming it is a
+// v0.50 box under another stamp; a layer's deny (an addition: no table
+// names it) makes the box's broker routes its only network. FROZEN once
+// released, as v0.50.
+func profilesV051() map[string]profileDef { return profilesV050() }
+
+// revisionOf is defs under vocab: each profile's items, hashed or not.
+func revisionOf(defs map[string]profileDef, vocab map[string][]string, hashed bool) map[string]profileDef {
+	for n, d := range defs {
+		d.vocab, d.hashVocab = vocab, hashed
+		defs[n] = d
+	}
+	return defs
+}
+
 // profileRevisions is every revision this release can resolve, by name.
 // An old one stays as it was released, so "secure@v0.50" means the same
 // box in every later release.
 var profileRevisions = map[string]map[string]profileDef{
-	"v0.50": profilesV050(),
+	"v0.50": revisionOf(profilesV050(), profileItems, false),
+	"v0.51": revisionOf(profilesV051(), profileItemsV051(), true),
 }
 
 // ProfileRevisions is the revisions, oldest first.
@@ -408,11 +463,16 @@ func LookupProfile(ref string) (ProfileStamp, error) {
 // syscall preset of the same name, so a change to either is a change of
 // hash. 16 hex digits of sha256, as SyscallPolicy.Hash.
 func profileHash(rev string, d profileDef) string {
+	var items map[string][]string
+	if d.hashVocab {
+		items = d.vocab
+	}
 	b, err := json.Marshal(struct {
-		Revision string     `json:"revision"`
-		Profile  profileDef `json:"profile"`
-		Syscalls sysPreset  `json:"syscalls"`
-	}{rev, d, sysPresets[d.Name]})
+		Revision string              `json:"revision"`
+		Profile  profileDef          `json:"profile"`
+		Syscalls sysPreset           `json:"syscalls"`
+		Items    map[string][]string `json:"items,omitempty"`
+	}{rev, d, sysPresets[d.Name], items})
 	if err != nil {
 		panic(err)
 	}
@@ -432,21 +492,41 @@ func (d profileDef) itemOf(dim, item string) (string, *profileEntry) {
 	return pd.Default, nil
 }
 
+// items is d's revision's items of dim.
+func (d profileDef) items(dim string) []string {
+	if d.vocab == nil {
+		return profileItems[dim]
+	}
+	return d.vocab[dim]
+}
+
+// known reports whether item is one of dim's in d's revision.
+func (d profileDef) known(dim, item string) bool { return slices.Contains(d.items(dim), item) }
+
+// itemSince is the oldest revision whose dim has item, "" if none does:
+// what an error names for an item a box's older revision lacks.
+func itemSince(dim, item string) string {
+	for _, rev := range ProfileRevisions() {
+		for _, d := range profileRevisions[rev] {
+			if d.known(dim, item) {
+				return rev
+			}
+			break
+		}
+	}
+	return ""
+}
+
 // denied is the items d denies in dim, sorted: what the ladder compares.
 func (d profileDef) denied(dim string) []string {
 	var out []string
-	for _, it := range profileItems[dim] {
+	for _, it := range d.items(dim) {
 		if v, _ := d.itemOf(dim, it); v == verdictDeny {
 			out = append(out, it)
 		}
 	}
 	sort.Strings(out)
 	return out
-}
-
-// knownItem reports whether item is one of dim's.
-func knownItem(dim, item string) bool {
-	return slices.Contains(profileItems[dim], item)
 }
 
 // profileIndex is name's place in ProfileNames (weakest first), -1 if none.

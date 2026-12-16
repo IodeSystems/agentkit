@@ -50,7 +50,8 @@ func TestEveryProfileItemsAllowIsItsLooserVerdict(t *testing.T) {
 	mechanism := map[string]map[string]string{
 		DimKinds: {string(KindHost): "use", string(KindLandlock): "use", string(KindSeatbelt): "use", string(KindBwrap): "use",
 			string(KindDocker): "use", string(KindLima): "use"},
-		DimNetwork:    {itemNetFull: "use", itemNetEgress: "use", itemNetHostPorts: "use", itemNetDomainRules: "use"},
+		DimNetwork: {itemNetFull: "use", itemNetEgress: "use", itemNetHostPorts: "use", itemNetDomainRules: "use",
+			itemNetUnbrokered: "opt-in"},
 		DimFilesystem: {itemFSHostData: "requires", itemFSGitWritable: "requires", itemFSRWOutsideTree: "use", itemFSTreeWritable: "use"},
 		DimCaches:     {itemCacheSharedRW: "use", itemCacheOwnerRW: "use", itemCacheSharedRO: "use"},
 		DimLimits: {itemLimMemoryMax: "cap", itemLimPids: "cap", itemLimCPUWeight: "cap", itemLimMemoryHigh: "cap", itemLimScratch: "cap",
@@ -63,9 +64,15 @@ func TestEveryProfileItemsAllowIsItsLooserVerdict(t *testing.T) {
 		if dim == DimSyscalls {
 			continue
 		}
-		for _, it := range profileItems[dim] {
+		for _, it := range profileRevisions[ProfileRevision][ProfileOpen].items(dim) {
 			m := mechanism[dim][it]
 			switch m {
+			case "opt-in":
+				// A use AND, denied, a required guarantee, denied by no
+				// profile: a layer's deny opts in (the broker-only network).
+				if _, ok := requiresOf[dim][it]; !ok {
+					t.Errorf("%s %s: no guarantee is required when it is denied", dim, it)
+				}
 			case "requires":
 				if _, ok := requiresOf[dim][it]; !ok {
 					t.Errorf("%s %s: no guarantee is required when it is denied", dim, it)
@@ -79,7 +86,7 @@ func TestEveryProfileItemsAllowIsItsLooserVerdict(t *testing.T) {
 			}
 		}
 		for it := range mechanism[dim] {
-			if !knownItem(dim, it) {
+			if !profileRevisions[ProfileRevision][ProfileOpen].known(dim, it) {
 				t.Errorf("%s %s: a row for no item", dim, it)
 			}
 		}
@@ -89,6 +96,14 @@ func TestEveryProfileItemsAllowIsItsLooserVerdict(t *testing.T) {
 	defs := profileRevisions[ProfileRevision]
 	for dim, items := range mechanism {
 		for it, m := range items {
+			if m == "opt-in" {
+				for _, d := range defs {
+					if v, _ := d.itemOf(dim, it); v != verdictAllow {
+						t.Errorf("%s %s (opt-in): %s denies it by default", dim, it, d.Name)
+					}
+				}
+				continue
+			}
 			if m == "use" {
 				continue
 			}

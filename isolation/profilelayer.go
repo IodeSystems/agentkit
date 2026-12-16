@@ -500,7 +500,7 @@ func resolveProfile(ps *ProfileSpec, o ProfileOptions, execLayers []ProfileLayer
 			continue
 		}
 		st.items[dim] = map[string]itemDecision{}
-		for _, it := range profileItems[dim] {
+		for _, it := range def.items(dim) {
 			st.items[dim][it] = st.decideItem(dim, it)
 		}
 	}
@@ -547,8 +547,12 @@ func checkProfileLayer(def profileDef, r layerRef) error {
 						}
 						return profileErr(where, "%s %s is never allowed already: a deny changes nothing", dim, it)
 					}
-					if !knownItem(dim, it) {
-						return profileErr(where, "%q is not a %s item (%s)", it, dim, strings.Join(profileItems[dim], ", "))
+					if !def.known(dim, it) {
+						if since := itemSince(dim, it); since != "" {
+							return profileErr(where, "%q is not a %s item of this profile's revision (%s): it is from revision %s on (name the profile %s@%s)",
+								it, dim, strings.Join(def.items(dim), ", "), since, def.Name, since)
+						}
+						return profileErr(where, "%q is not a %s item (%s)", it, dim, strings.Join(def.items(dim), ", "))
 					}
 					if seen[it] {
 						return profileErr(where, "%s %s is named twice", dim, it)
@@ -1039,13 +1043,23 @@ func (st *profileState) sysDecision(name string) itemDecision {
 	return d
 }
 
+// verdictOf is dim/item's verdict in st, allow for an item st's revision
+// does not have: a revision older than an item never denied it. What a
+// judge across revisions (a move from balanced@v0.50 to @v0.51) reads.
+func (st *profileState) verdictOf(dim, item string) string {
+	if !st.def.known(dim, item) {
+		return verdictAllow
+	}
+	return st.items[dim][item].Verdict
+}
+
 // effectiveHash is the resolution's whole decision as one string: the
 // stamp, every item's verdict, the composed filter's hash.
 func (st *profileState) effectiveHash() string {
 	type kv struct{ D, I, V string }
 	var all []kv
 	for _, dim := range ProfileDimensions {
-		for _, it := range profileItems[dim] {
+		for _, it := range st.def.items(dim) {
 			all = append(all, kv{dim, it, st.items[dim][it].Verdict})
 		}
 	}
