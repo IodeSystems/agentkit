@@ -1579,6 +1579,29 @@ What an embedder (iodesystems/trust is the first) can rely on and set:
   empty at once. After `Close` a change is `ErrGone`. Unix only (flock);
   elsewhere open is an error. The cost is a whole-file write per change:
   `Sweep` keeps it bounded, and a busier trust wants a database Store.
+  - **Seeding from an existing store: `Import(ctx, []Request)`** (on
+    `MemStore`, so `FileStore` has it). An EMPTY store only (else
+    `ErrConflict`: a seed, not a merge), all or nothing, in one change (one
+    save). Each request keeps its `Version` (below 1: 1), so the CAS goes on
+    from the old store's numbers. Refused, storing nothing (`ErrInvalid`): no
+    id, an id twice, a `resubmit_of` naming a request not imported. The
+    migration is: open the new file, `Import` the old store's `List`, then
+    drop the old file. Rotation state needs no import: a `RotationStore`
+    that was in memory (`NewMemRotation`, the default) held nothing across a
+    restart to move; trust records its signing pins at start and hosts
+    report theirs again. An embedder with a durable rotation store of its
+    own would need one; none ships, so none is offered.
+  - **Reading beside the owner: `OpenFileStoreReadOnly(path)`**, for
+    inspection commands while the owner holds the lock. It takes NO lock:
+    the owner only ever replaces the file with `writeAtomic` (rename), so a
+    reader sees one whole save, never half. Every `Get`/`List` reads the
+    file again (no snapshot at open): it sees every change the owner had
+    acknowledged when the read began, and its staleness is that one call's.
+    The file must exist (never created; missing wraps `os.ErrNotExist`); a
+    damaged one is refused at open and at each read. Every change
+    (`CreateIf`, `Update`, `DeleteMany`) is `ErrReadOnly` (also
+    `ErrForbidden`). It is a `Store`, so an Authority built on it answers
+    reads and fails any write.
 - **No hook runs under the Store's lock.** Decide reads the request,
   runs every hook it needs (Policy.NeedsFresh, a signing key, Hosts for an
   enrollment) outside `Store.Update`, then applies the result in an

@@ -31,9 +31,15 @@ package trust
 //     and does not overwrite it. A missing file is an empty store, written
 //     at once (so an unwritable directory fails at open, not at the first
 //     ask).
+//   - A store moving from an embedder's own file is seeded with Import
+//     (memstore.go: an empty store only, all or nothing, one save).
+//   - Another process READS the file with OpenFileStoreReadOnly, taking
+//     no lock (writeAtomic means a reader sees a whole save), each read
+//     from the file as it is then.
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -137,20 +143,9 @@ func NewFileStore(path string) (*FileStore, error) {
 	}
 	rs := map[string]Request{}
 	if exists {
-		if in.V != fileStoreV {
+		if rs, err = in.requests(path); err != nil {
 			f.close()
-			return nil, fmt.Errorf("trust: FileStore %s is damaged (format version %d, not %d): refused, and left as it is", path, in.V, fileStoreV)
-		}
-		for i, r := range in.Requests {
-			if r.ID == "" {
-				f.close()
-				return nil, fmt.Errorf("trust: FileStore %s is damaged (request %d has no id): refused, and left as it is", path, i)
-			}
-			if _, dup := rs[r.ID]; dup {
-				f.close()
-				return nil, fmt.Errorf("trust: FileStore %s is damaged (request %s twice): refused, and left as it is", path, r.ID)
-			}
-			rs[r.ID] = r
+			return nil, err
 		}
 	}
 	s := &FileStore{MemStore: MemStore{rs: rs}, f: f}
@@ -162,6 +157,25 @@ func NewFileStore(path string) (*FileStore, error) {
 		}
 	}
 	return s, nil
+}
+
+// requests is the file's requests by id, checked: the format version,
+// an id on each, no id twice. A failure names path as damaged.
+func (in fileStoreJSON) requests(path string) (map[string]Request, error) {
+	if in.V != fileStoreV {
+		return nil, fmt.Errorf("trust: FileStore %s is damaged (format version %d, not %d): refused, and left as it is", path, in.V, fileStoreV)
+	}
+	rs := make(map[string]Request, len(in.Requests))
+	for i, r := range in.Requests {
+		if r.ID == "" {
+			return nil, fmt.Errorf("trust: FileStore %s is damaged (request %d has no id): refused, and left as it is", path, i)
+		}
+		if _, dup := rs[r.ID]; dup {
+			return nil, fmt.Errorf("trust: FileStore %s is damaged (request %s twice): refused, and left as it is", path, r.ID)
+		}
+		rs[r.ID] = r
+	}
+	return rs, nil
 }
 
 func (s *FileStore) write(rs map[string]Request) error {
@@ -269,5 +283,95 @@ func (r *FileRotation) Close() error {
 	return r.f.close()
 }
 
+// ── read-only ──
+
+// ErrReadOnly is a ReadOnlyFileStore's answer to every change. It is
+// ErrForbidden too.
+var ErrReadOnly = fmt.Errorf("%w: this store was opened read-only (OpenFileStoreReadOnly): changes go through the process that owns it", ErrForbidden)
+
+// ReadOnlyFileStore is a FileStore's file read by another process (an
+// inspection command, `trust pending` beside a running host trust)
+// while the owner holds its lock.
+//
+// It takes NO lock, shared or exclusive. The owner writes the file only
+// with writeAtomic (temp file, fsync, rename), so a reader opening the
+// path sees one whole save, the one before a rename or the one after,
+// never half of one; a lock would add nothing, and a shared flock beside
+// the owner's exclusive one could not be taken without waiting for the
+// owner to close. So a reader never delays the owner, and the owner
+// never refuses a reader.
+//
+// Every Get and List READS THE FILE AGAIN (no snapshot at open): it sees
+// every change the owner acknowledged before the read began (the owner
+// saves before its call returns), and nothing in flight. Its staleness
+// is one call's: a request it listed may have moved by the time the
+// caller acts on it, as with any Store read. The cost is a whole-file
+// read and parse per call, fine for a command, wrong for a hot loop.
+// Every change (CreateIf, Update, DeleteMany) is ErrReadOnly. It is a
+// Store, so an Authority can be built on it for its read calls (Get,
+// View, List); any call of that Authority that writes fails.
+type ReadOnlyFileStore struct {
+	path string
+}
+
+// OpenFileStoreReadOnly opens the FileStore file at path for reading.
+// The file must exist (it is never created) and be whole: a missing one
+// is an error wrapping os.ErrNotExist, a damaged one is refused.
+func OpenFileStoreReadOnly(path string) (*ReadOnlyFileStore, error) {
+	if path == "" {
+		return nil, fmt.Errorf("%w: OpenFileStoreReadOnly: no path", ErrInvalid)
+	}
+	r := &ReadOnlyFileStore{path: path}
+	if _, err := r.load(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// load is the file now, as a MemStore whose reads are MemStore's (deep
+// copies, List's filter and order).
+func (r *ReadOnlyFileStore) load() (*MemStore, error) {
+	b, err := os.ReadFile(r.path)
+	if err != nil {
+		return nil, fmt.Errorf("trust: FileStore %s: %w", r.path, err)
+	}
+	var in fileStoreJSON
+	if err := json.Unmarshal(b, &in); err != nil {
+		return nil, fmt.Errorf("trust: FileStore %s is damaged (%v)", r.path, err)
+	}
+	rs, err := in.requests(r.path)
+	if err != nil {
+		return nil, err
+	}
+	return &MemStore{rs: rs}, nil
+}
+
+func (r *ReadOnlyFileStore) Get(ctx context.Context, id string) (Request, error) {
+	m, err := r.load()
+	if err != nil {
+		return Request{}, err
+	}
+	return m.Get(ctx, id)
+}
+
+func (r *ReadOnlyFileStore) List(ctx context.Context, f Filter) ([]Request, error) {
+	m, err := r.load()
+	if err != nil {
+		return nil, err
+	}
+	return m.List(ctx, f)
+}
+
+func (r *ReadOnlyFileStore) CreateIf(context.Context, Request, func([]Request) error) error {
+	return ErrReadOnly
+}
+
+func (r *ReadOnlyFileStore) Update(context.Context, string, func(*Request) error) error {
+	return ErrReadOnly
+}
+
+func (r *ReadOnlyFileStore) DeleteMany(context.Context, []string) error { return ErrReadOnly }
+
 var _ Store = (*FileStore)(nil)
+var _ Store = (*ReadOnlyFileStore)(nil)
 var _ RotationStore = (*FileRotation)(nil)

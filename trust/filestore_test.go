@@ -403,3 +403,152 @@ func TestADamagedFileRotationIsRefused(t *testing.T) {
 		t.Fatalf("a list above the stored version: %v", err)
 	}
 }
+
+func TestImportSeedsAnEmptyFileStoreInOneSaveAndKeepsVersions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "requests.json")
+	ctx := t.Context()
+	s, err := NewFileStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig, ref := storeReq("a1", 0, StateResubmit), storeReq("a2", 1, StatePending)
+	orig.Version, ref.ResubmitOf, ref.Version = 4, "a1", 0
+	// Refused whole, storing nothing: a dangling resubmit_of, no id, an id twice.
+	dangling := ref
+	dangling.ResubmitOf = "gone"
+	for name, rs := range map[string][]Request{
+		"dangling": {orig, dangling}, "no id": {orig, {}}, "twice": {orig, orig},
+	} {
+		if err := s.Import(ctx, rs); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if all, _ := s.List(ctx, Filter{}); len(all) != 0 {
+		t.Fatalf("a refused Import stored %d", len(all))
+	}
+	before, _ := os.ReadFile(path)
+	if err := s.Import(ctx, []Request{ref, orig}); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.ReadFile(path); bytes.Equal(before, after) {
+		t.Fatal("Import was not saved")
+	}
+	if err := s.Import(ctx, []Request{storeReq("b1", 2, StatePending)}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("an Import into a store that holds requests: %v", err)
+	}
+	s.Close()
+	s2, err := NewFileStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	a1, _ := s2.Get(ctx, "a1")
+	a2, _ := s2.Get(ctx, "a2")
+	if a1.Version != 4 || a2.Version != 1 || a2.ResubmitOf != "a1" {
+		t.Fatalf("versions %d %d, resubmit_of %q", a1.Version, a2.Version, a2.ResubmitOf)
+	}
+	// The CAS goes on from the imported version.
+	if err := s2.Update(ctx, "a1", func(r *Request) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := s2.Get(ctx, "a1"); r.Version != 5 {
+		t.Fatalf("version %d after an Update", r.Version)
+	}
+}
+
+func TestAReadOnlyFileStoreReadsBesideTheOwnerAndSeesEachSave(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "requests.json")
+	ctx := t.Context()
+	if _, err := OpenFileStoreReadOnly(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a missing file: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a read-only open created the file")
+	}
+	owner, err := NewFileStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	ro, err := OpenFileStoreReadOnly(path) // the owner holds the lock: no matter
+	if err != nil {
+		t.Fatal(err)
+	}
+	if all, err := ro.List(ctx, Filter{}); err != nil || len(all) != 0 {
+		t.Fatal(all, err)
+	}
+	if err := owner.CreateIf(ctx, storeReq("a1", 0, StatePending), nil); err != nil {
+		t.Fatal(err)
+	}
+	// No snapshot: the next read sees the owner's save.
+	r, err := ro.Get(ctx, "a1")
+	if err != nil || r.State != StatePending {
+		t.Fatal(r, err)
+	}
+	owner.Update(ctx, "a1", func(r *Request) error { r.State = StateApproved; return nil })
+	if p, _ := ro.List(ctx, Filter{State: StateApproved}); len(p) != 1 {
+		t.Fatalf("%v", ids(p))
+	}
+	if _, err := ro.Get(ctx, "zz"); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	// Every change is ErrReadOnly (and ErrForbidden), and the file is untouched.
+	b, _ := os.ReadFile(path)
+	for name, err := range map[string]error{
+		"CreateIf":   ro.CreateIf(ctx, storeReq("b1", 1, StatePending), nil),
+		"Update":     ro.Update(ctx, "a1", func(r *Request) error { r.State = StateFailed; return nil }),
+		"DeleteMany": ro.DeleteMany(ctx, []string{"a1"}),
+	} {
+		if !errors.Is(err, ErrReadOnly) || !errors.Is(err, ErrForbidden) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if after, _ := os.ReadFile(path); !bytes.Equal(b, after) {
+		t.Fatal("a read-only change reached the file")
+	}
+	// The owner is still the owner: a reader took no lock from it.
+	if _, err := NewFileStore(path); !errors.Is(err, ErrStoreBusy) {
+		t.Fatal(err)
+	}
+	// A damaged file is refused at the read, not served as empty.
+	os.WriteFile(path, []byte(`{"v":1,"requests":[{"id":"x"},{"id":"x"}]}`), 0o600)
+	if _, err := ro.List(ctx, Filter{}); err == nil {
+		t.Fatal("a damaged file read as a store")
+	}
+}
+
+func TestAnAuthorityOnAReadOnlyFileStoreAnswersReadsAndRefusesDecisions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "requests.json")
+	w := newWorld(t)
+	owner, err := NewFileStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	h := w.a.Hooks()
+	h.Store = owner
+	a, err := NewAuthority(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, p, err := a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB/token", Ctx: ctxBox}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.note(t)
+	ro, err := OpenFileStoreReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Store = ro
+	inspect, err := NewAuthority(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := inspect.Get(t.Context(), p.ID); err != nil || r.State != StatePending {
+		t.Fatal(r, err)
+	}
+	if err := inspect.Decide(t.Context(), p.ID, Decision{Verdict: Approve}); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("a decision through a read-only store: %v", err)
+	}
+}

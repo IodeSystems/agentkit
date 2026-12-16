@@ -96,7 +96,9 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  anything is recorded; ask reasons are not checked. Decision.Key picks the
                  signing key of a run/proposal (pick(ctx, o, want); KeyListDraft's signer).
                  NewFileStore/NewFileRotation (filestore.go): MemStore + a save, flock on
-                 path.lock, a second opener ErrStoreBusy. DialOptions.Conn: Dial over a securelink.Conn.
+                 path.lock, a second opener ErrStoreBusy; MemStore.Import seeds an
+                 empty one; OpenFileStoreReadOnly reads with no lock, per call.
+                 DialOptions.Conn: Dial over a securelink.Conn.
 trust/internal/minisig/  the ONE strict .minisig/key-line parser (stdlib), used by trust
                  (Signed) and by trust/minisign across the module line (internal is by path).
 trust/minisign/  NESTED MODULE (own go.mod; the one place x/crypto is allowed: blake2b +

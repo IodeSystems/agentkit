@@ -88,6 +88,41 @@ func (m *MemStore) CreateIf(_ context.Context, r Request, check func([]Request) 
 	return m.commit(func(rs map[string]Request) { rs[r.ID] = stored })
 }
 
+// Import seeds an EMPTY store with rs, all of them or none, in one
+// change (a FileStore: one save): the migration from an embedder's own
+// store. Each request keeps its Version (one below 1 is set to 1), so a
+// caller holding a version from the old store still matches. A store
+// that holds any request refuses (ErrConflict): Import is a seed, not a
+// merge. Refused as well, storing nothing (ErrInvalid): a request with no
+// id, one id twice, or a resubmit_of naming a request not in rs (the
+// rule CreateIf keeps; re-point a dangling one, OriginalRemoved, first).
+func (m *MemStore) Import(_ context.Context, rs []Request) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if n := len(m.rs); n > 0 {
+		return fmt.Errorf("%w: the store holds %d request(s): Import seeds an empty store only", ErrConflict, n)
+	}
+	next := make(map[string]Request, len(rs))
+	for i, r := range rs {
+		if r.ID == "" {
+			return fmt.Errorf("%w: Import: request %d has no id", ErrInvalid, i)
+		}
+		if _, dup := next[r.ID]; dup {
+			return fmt.Errorf("%w: Import: request %s twice", ErrInvalid, r.ID)
+		}
+		if r.Version < 1 {
+			r.Version = 1
+		}
+		next[r.ID] = clone(r)
+	}
+	for _, r := range next {
+		if _, ok := next[r.ResubmitOf]; r.ResubmitOf != "" && !ok {
+			return fmt.Errorf("%w: Import: request %s refines %s, which is not imported", ErrInvalid, r.ID, r.ResubmitOf)
+		}
+	}
+	return m.commit(func(rs map[string]Request) { maps.Copy(rs, next) })
+}
+
 func (m *MemStore) Get(_ context.Context, id string) (Request, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
