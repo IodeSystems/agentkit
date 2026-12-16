@@ -1598,7 +1598,15 @@ What an embedder (iodesystems/trust is the first) can rely on and set:
     from the old store's numbers. Refused, storing nothing (`ErrInvalid`): no
     id, an id twice, a `resubmit_of` naming a request not imported. The
     migration is: open the new file, `Import` the old store's `List`, then
-    drop the old file. Rotation state needs no import: a `RotationStore`
+    drop the old file. **It is idempotent**, so a crash between the two is
+    safe: a store that already holds EXACTLY the requests given answers nil
+    and writes nothing. Exactly means the same ids, no more and no fewer,
+    each with the same content as Import would store it (Version
+    normalised), compared by its JSON encoding; any field differing,
+    Version included, is not the same. So a request decided after the import
+    (a newer Version) makes a re-import `ErrConflict`: an Import never
+    overwrites what the store has moved on to, and the embedder drops the
+    old file instead. Rotation state needs no import: a `RotationStore`
     that was in memory (`NewMemRotation`, the default) held nothing across a
     restart to move; trust records its signing pins at start and hosts
     report theirs again. An embedder with a durable rotation store of its

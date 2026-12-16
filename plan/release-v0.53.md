@@ -35,8 +35,11 @@ Each is self-contained; another branch's entries may be merged beside them.
    through one `commit` (no behaviour change; the conformance suite guards it). *Who:* dun (replace its own store
    with `NewFileStore`, and set `Hooks.Rotation` to `NewFileRotation` if it publishes key lists).
    **Migration and inspection** (branch `trust-gaps-lib-2`, after dun's check): `MemStore.Import(ctx, []Request)`
-   (so `FileStore.Import`) seeds an EMPTY store, all or nothing, in one save, keeping each `Version`; a non-empty
-   store is `ErrConflict`, a dangling `resubmit_of` / missing or repeated id `ErrInvalid`. Rotation state needs no
+   (so `FileStore.Import`) seeds an EMPTY store, all or nothing, in one save, keeping each `Version`. It is
+   idempotent (branch `trust-import-idem`): a store already holding EXACTLY those requests (same ids, same JSON as
+   Import stores them, Version normalised) answers nil and writes nothing, so a crash between Import and removing
+   the old file is safe to retry; any other non-empty store, a request decided since the import included, is
+   `ErrConflict`, never overwritten; a dangling `resubmit_of` / missing or repeated id `ErrInvalid`. Rotation state needs no
    import (dun's was in memory; trust re-records its pins at start). `OpenFileStoreReadOnly(path)` reads the file
    with NO lock while the owner holds its own (writeAtomic renames, so a read sees a whole save); each `Get`/`List`
    reads the file again (no snapshot); every change is `ErrReadOnly` (also `ErrForbidden`). *Do (dun):* open with

@@ -7,6 +7,7 @@ package trust
 // store with a save.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -91,17 +92,23 @@ func (m *MemStore) CreateIf(_ context.Context, r Request, check func([]Request) 
 // Import seeds an EMPTY store with rs, all of them or none, in one
 // change (a FileStore: one save): the migration from an embedder's own
 // store. Each request keeps its Version (one below 1 is set to 1), so a
-// caller holding a version from the old store still matches. A store
-// that holds any request refuses (ErrConflict): Import is a seed, not a
-// merge. Refused as well, storing nothing (ErrInvalid): a request with no
+// caller holding a version from the old store still matches.
+//
+// It is idempotent: a store that already holds EXACTLY these requests (a
+// crash between Import and removing the old file, then the same Import
+// at the next start) answers nil and writes nothing. Exactly is the same
+// ids, no more and no fewer, each with the same content as Import would
+// store it (the Version normalised as above), compared by its JSON
+// encoding: any field differing, Version included, is not the same. So a
+// request changed after the import (decided: a newer Version and a
+// decision) makes the repeat ErrConflict, and an Import never overwrites
+// what the store has moved on to. Any other non-empty store is
+// ErrConflict too: Import is a seed, not a merge. Refused as well, storing nothing (ErrInvalid): a request with no
 // id, one id twice, or a resubmit_of naming a request not in rs (the
 // rule CreateIf keeps; re-point a dangling one, OriginalRemoved, first).
 func (m *MemStore) Import(_ context.Context, rs []Request) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if n := len(m.rs); n > 0 {
-		return fmt.Errorf("%w: the store holds %d request(s): Import seeds an empty store only", ErrConflict, n)
-	}
 	next := make(map[string]Request, len(rs))
 	for i, r := range rs {
 		if r.ID == "" {
@@ -120,7 +127,34 @@ func (m *MemStore) Import(_ context.Context, rs []Request) error {
 			return fmt.Errorf("%w: Import: request %s refines %s, which is not imported", ErrInvalid, r.ID, r.ResubmitOf)
 		}
 	}
+	if n := len(m.rs); n > 0 {
+		if sameRequests(m.rs, next) {
+			return nil // this import, done already (a crash before the old file went): nothing to write
+		}
+		return fmt.Errorf("%w: the store holds %d request(s) that are not exactly these %d: Import seeds an empty store only (or repeats an import that is still exactly as it stored it)", ErrConflict, n, len(next))
+	}
 	return m.commit(func(rs map[string]Request) { maps.Copy(rs, next) })
+}
+
+// sameRequests reports whether have and want hold the same ids with the
+// same content, each compared as its JSON encoding (the form the store
+// keeps and a FileStore saves), Version included.
+func sameRequests(have, want map[string]Request) bool {
+	if len(have) != len(want) {
+		return false
+	}
+	for id, w := range want {
+		h, ok := have[id]
+		if !ok {
+			return false
+		}
+		hb, err1 := json.Marshal(h)
+		wb, err2 := json.Marshal(w)
+		if err1 != nil || err2 != nil || !bytes.Equal(hb, wb) {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *MemStore) Get(_ context.Context, id string) (Request, error) {
