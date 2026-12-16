@@ -22,6 +22,7 @@ llm/      OpenAI-compatible streaming chat client; the Claude Messages API goes
 mcpmgr/   MCP server manager (spawn/discover/call, thread scoping, secrets).
           Own JSON-RPC stdio client (jsonrpc.go + protocol.go). stdlib only.
 agent/    the tablestakes engine: Session.Turn loop + Shaper + primitives. imports llm + stdlib only.
+          Media in its token estimates: llm.PartTokens (llm/parttokens.go).
 files/    mountable file toolset (read/edit/write/grep/list, opt-in delete/move) for a
           host's tool list: Defs() + Wrap(dispatcher). imports llm + stdlib only;
           shells out to rg/git when on PATH, works without either. read returns
@@ -303,6 +304,16 @@ plan/     living plan. plan.md = current state + active work + decisions;
   ends (pristine for media, lodEnd, capEnd); `render(pc, lod)` is `cutOf`. A
   fold resets it (record mismatch); a restart costs one move. `NoFold`: the
   build returns its render instead of folding (dun's fold backoff).
+- **Media is priced by kind, never by base64 length (`llm.PartTokens`, llm/parttokens.go).**
+  `messageTokens` → `partTokens` → `PartTokens(part, PartTokenHints{Dialect, Model, Text})`:
+  an image by header dimensions (`image.DecodeConfig` over a streaming base64
+  decoder, webp chunk) through Claude's 28px-patch formula at its tier (4.7+:
+  2576 px / 4784; else 1568 / 1568) or OpenAI's tile/patch tables; audio/video
+  by duration (WAV, mp4 `mvhd`, else size); PDF by pages. Model id picks the
+  family before the dialect; none known = the MOST of both (default estimator,
+  errs high). A host names its endpoint with `Estimate: agent.MediaEstimator{…}`
+  (any `PartEstimator`). The shim's `EstimateTokens` carries the Claude half
+  (shim branch estimate-media-tokens, past v0.7.0).
 - **Old media is stubbed, and recoverable by ref (`ShaperPolicy.StubMediaOlderThan`,
   0 = old render).** LOD keys on TEXT length, so a short-text read with a big
   image rode every request. `render` passes a COPY of the entries through

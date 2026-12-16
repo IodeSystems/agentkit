@@ -8,6 +8,12 @@
 > kept as written. Slice-level "Not done (icebox)" / "Known limits" notes stay inside
 > their entries below.
 
+### ✅ Media priced by kind in token estimates (2026-12-15)
+- `llm.PartTokens(part, PartTokenHints{Dialect, Model, Text})` + `llm.ImageTokens`, `llm.ImageSize` (llm/parttokens.go): images by header dimensions through Claude's 28px-patch formula at its tier (4.7+: 2576/4784, else 1568/1568; docs vision + vision-coordinates, read 2026-12-15) or OpenAI's tile/patch tables (images-vision, read 2026-12-15); audio/video by duration (WAV, mp4 `mvhd`, else size); PDFs by pages. agent's `mediatokens.go` moved there; `agent.ImageTokenEstimate` removed; `agent.MediaEstimator` / `PartEstimator` name the endpoint.
+- Behavior change on the shared path: the default estimator counts a large image more than the old flat 1,600 (1568² 3,136; URL 14,364) and a small one less (200² 64): folds/LOD sooner on large-image contexts, later on thumbnails. docs/features.md §8.
+- Shim: `EstimateTokens` prices image/document blocks (branch estimate-media-tokens, 2000ec7, untagged; agentkit stays on v0.7.0).
+- The icebox entry "Images in tool results" was already done in v0.42.0 (`llm.ToolResult`, per-endpoint tool media) and is removed; the aw4 and shim entries are narrowed.
+
 ### ✅ Key rotation by a signed key list, in two phases (2026-12-15)
 - Carl scheduled it for 2026-12-15, after v0.50 (not on the release branch). docs/trust.md "Rotating keys".
 - `trust/keylist.go`: `KeyList` (`{v,kind "keys",version,keys,issued_at,key}`, canonical, strict `ParseKeyList`) signed under `DomainKeys` ("trust keys v1\n"); scope kind `keys` (never covered by `*`; not in any default scope or DomainSigner default); `Pin.NotAfter` + `Pins.At(now)`; `Pins.Accept(canon, sig, after, now)` (signer pinned for keys, strict, version > held: `ErrRollback`); `KeyRing` (bootstrap + accepted list, persist-before-take); `PinReport`/`PinsHash`.

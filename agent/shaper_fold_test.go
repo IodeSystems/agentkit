@@ -131,7 +131,7 @@ func TestCompact_InfoAndStartReportTheSameTokensBefore(t *testing.T) {
 func TestMessageTokens_CountsPartsAndImages(t *testing.T) {
 	m := llm.Message{Role: "user", Parts: []llm.ContentPart{llm.TextPart(strings.Repeat("x", 300)), llm.ImagePart("https://x/y.png")}}
 	got := messageTokens(CharsByThree{}, m)
-	if want := 100 + ImageTokenEstimate; got < want {
+	if want := 100 + llm.PartTokens(llm.ImagePart("https://x/y.png"), llm.PartTokenHints{}); got < want {
 		t.Fatalf("tokens = %d, want >= %d", got, want)
 	}
 	sh := &Shaper{Estimate: CharsByThree{}}

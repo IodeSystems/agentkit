@@ -298,7 +298,8 @@ func TestTruncateToolMessages_CapsTextPartsAndKeepsMedia(t *testing.T) {
 func TestMessageTokens_CountsToolResultParts(t *testing.T) {
 	e := Entry{Kind: KindToolResult, ToolCallID: "c1", Content: "s",
 		Parts: []llm.ContentPart{imgPart("data:image/png;base64,iVBORw==")}}
-	if n := messageTokens(Default(), renderEntry(e, e.Content, false, ToolFormatNative)); n < ImageTokenEstimate {
-		t.Fatalf("tool message with an image counted %d tokens, want >= %d", n, ImageTokenEstimate)
+	want := llm.PartTokens(e.Parts[0], llm.PartTokenHints{})
+	if n := messageTokens(Default(), renderEntry(e, e.Content, false, ToolFormatNative)); n < want || want < 1000 {
+		t.Fatalf("tool message with an image counted %d tokens, want >= %d", n, want)
 	}
 }

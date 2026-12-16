@@ -82,15 +82,10 @@ func Budget(contextTokens, reservePct int) int {
 	return contextTokens * (100 - reservePct) / 100
 }
 
-// ImageTokenEstimate is what one image part is counted as: Claude's per-image
-// maximum. An image given as a URL has no size the client can see, and an
-// estimate that is too low folds too late (see TokenEstimator), so the cap is
-// the number to use.
-const ImageTokenEstimate = 1600
-
 // messageTokens is the estimated cost of one message: its text, each part of a
-// multimodal message (partTokens: a flat ImageTokenEstimate per image, audio,
-// video and files by their bytes — mediatokens.go), its role and name, and each
+// multimodal message (partTokens → llm.PartTokens: an image by its dimensions
+// under the provider's formula, audio and video by duration, files by pages or
+// text — mediatokens.go), its role and name, and each
 // native tool call's function name and arguments. A message whose body is in
 // Parts or ToolCalls has an empty Content and must not count as free: an
 // assistant round that only calls tools was counted as its role alone, so
