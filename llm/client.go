@@ -484,7 +484,8 @@ type Usage struct {
 	Server ServerTiming `json:"server_timing,omitzero"`
 
 	// ServedModel is the model that answered: the proxy's HeaderServed when
-	// present, else the reply body's top-level "model". The body value can be
+	// present (on a stream, corrallm's late `: x-corrallm-served:` comment
+	// replaces it, as on Route.Served), else the reply body's top-level "model". The body value can be
 	// an echo of the requested name (vLLM and llama.cpp report what they were
 	// started with), so it is never wrong but does not prove a failover.
 	// RequestID is the first of X-Corrallm-Request-Id, X-Request-Id (OpenAI),
@@ -2663,11 +2664,13 @@ func (c *Client) streamAttempt(ctx context.Context, body io.ReadCloser, rawCh ch
 			u := *lastUsage
 			u.FinishReason, u.NativeFinishReason = lastFinish, lastNative
 			u.MaxTokens = sent.maxTokens
+			lateServedModel(&u, obs.served)
 			u.Route = &route
 			c.OnUsage(u)
 		} else if meta.reported() {
 			u := Usage{LatencyMS: time.Since(callStart).Milliseconds()}
 			c.stampFor(meta, &u, nil, streamModel, batch)
+			lateServedModel(&u, obs.served)
 			u.Model = lastModel
 			u.ResponseID = streamID
 			u.FinishReason, u.NativeFinishReason = lastFinish, lastNative
@@ -2690,6 +2693,7 @@ func (c *Client) streamAttempt(ctx context.Context, body io.ReadCloser, rawCh ch
 		u.LatencyMS = time.Since(callStart).Milliseconds()
 		u.Timings = timings
 		c.stampFor(meta, u, usageCost([]byte(data)), streamModel, batch)
+		lateServedModel(u, obs.served)
 		u.Model = lastModel
 		u.ResponseID = streamID
 		u.FinishReason, u.NativeFinishReason = lastFinish, lastNative

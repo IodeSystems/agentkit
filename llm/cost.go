@@ -405,6 +405,20 @@ func (m responseMeta) stamp(u *Usage, body *bodyCost, bodyModel string) {
 	u.KeyBudget = m.budget
 }
 
+// lateServedModel puts a stream's served name on its Usage. served is the
+// stream's observation: the HeaderServed value, replaced by corrallm's late
+// `: x-corrallm-served:` comment when one came (the lane is known only after
+// the headers went out). stamp sees the headers alone, so without this a host
+// reading only Usage.ServedModel got the header's name or the body's model,
+// while Route.Served had the late one. Empty leaves stamp's answer standing.
+// The usage chunk the caller already received is stamped when it arrives, so a
+// comment after it reaches OnUsage's copy, not that chunk.
+func lateServedModel(u *Usage, served string) {
+	if served != "" {
+		u.ServedModel = served
+	}
+}
+
 // reported is whether the headers said anything worth a Usage of their own.
 func (m responseMeta) reported() bool {
 	return m.cost.Reported || m.limits.Reported || m.budget.Reported || m.timing.Reported ||
