@@ -248,5 +248,3 @@ func (k *Keypart) emit(e Event) {
 	e.At = k.cfg.Now()
 	k.cfg.OnEvent(e)
 }
-
-

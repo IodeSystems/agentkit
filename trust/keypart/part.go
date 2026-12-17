@@ -63,12 +63,12 @@ func (p *Part) String() string {
 	}
 	return fmt.Sprintf("keypart: part %d of %s (secret)", p.n, minisignIDString(p.key))
 }
-func (p *Part) GoString() string                { return p.String() }
-func (p *Part) Format(f fmt.State, _ rune)      { io.WriteString(f, p.String()) }
-func (p *Part) MarshalJSON() ([]byte, error)    { return nil, ErrSecret }
-func (p *Part) MarshalText() ([]byte, error)    { return nil, ErrSecret }
-func (p *Part) UnmarshalJSON([]byte) error      { return ErrSecret }
-func (p *Part) UnmarshalText([]byte) error      { return ErrSecret }
+func (p *Part) GoString() string                 { return p.String() }
+func (p *Part) Format(f fmt.State, _ rune)       { io.WriteString(f, p.String()) }
+func (p *Part) MarshalJSON() ([]byte, error)     { return nil, ErrSecret }
+func (p *Part) MarshalText() ([]byte, error)     { return nil, ErrSecret }
+func (p *Part) UnmarshalJSON([]byte) error       { return ErrSecret }
+func (p *Part) UnmarshalText([]byte) error       { return ErrSecret }
 func (h *HostPart) MarshalJSON() ([]byte, error) { return nil, ErrSecret }
 func (h *HostPart) MarshalText() ([]byte, error) { return nil, ErrSecret }
 func (h *HostPart) UnmarshalJSON([]byte) error   { return ErrSecret }

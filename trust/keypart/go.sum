@@ -1,3 +1,17 @@
+filippo.io/edwards25519 v1.2.0 h1:crnVqOiS4jqYleHd9vaKZ+HKtHfllngJIiOpNpoJsjo=
+filippo.io/edwards25519 v1.2.0/go.mod h1:xzAOLCNug/yB62zG1bQ8uziwrIqIuxhctzJT18Q77mc=
+filippo.io/nistec v0.0.4 h1:F14ZHT5htWlMnQVPndX9ro9arf56cBhQxq4LnDI491s=
+filippo.io/nistec v0.0.4/go.mod h1:PK/lw8I1gQT4hUML4QGaqljwdDaFcMyFKSXN7kjrtKI=
+github.com/bytemare/ecc v0.10.0 h1:Se2rzndqxAp8Fqv6SGaboaJzMxB4czbAPcPq9RPS8H8=
+github.com/bytemare/ecc v0.10.0/go.mod h1:oXkYi15gIPFizplNVm7wxJML1tRreqzl89acIZLJSzA=
+github.com/bytemare/frost v0.0.0-20260616005703-316cadd937fd h1:95FzGpmHmuon+FqfM6NDUOz9spPf1OrpnebHGTgWOR0=
+github.com/bytemare/frost v0.0.0-20260616005703-316cadd937fd/go.mod h1:PKK4B4PezVHowB8RnkaXRjLc1dDLYzcu7yd9PdlM22Y=
+github.com/bytemare/hash v0.6.3 h1:6/lxKQTm0zJlNvrzRPHWKqdiHcIbSOEdN9jn4Ych2no=
+github.com/bytemare/hash v0.6.3/go.mod h1:DBaB71J+8dVhJg9+sItoVOkV724buQ+2e0sp4uNSS4Y=
+github.com/bytemare/secp256k1 v0.5.0 h1:8sOG8jTWJSpnvjeLMbEZVs/4RNDOCy9YbMEy32DIt+4=
+github.com/bytemare/secp256k1 v0.5.0/go.mod h1:9AntSfCtXjopK1lL4ReEYqc7X56ZfmTGeL17P4/nmFE=
+github.com/bytemare/secret-sharing v0.8.1-0.20260608010144-f8126702fd4d h1:ERT93hL1Y+oLxhKaFtfaQ2fB7LrSdnDIw3tcvt1OwB0=
+github.com/bytemare/secret-sharing v0.8.1-0.20260608010144-f8126702fd4d/go.mod h1:S2/2lBWejPJp6Wx6aHVDTiOG5C1GDfCYLcGRzwjqYVE=
 github.com/fxamacker/cbor/v2 v2.9.4 h1:xwjVlxEMR3S605oUlgBjKLTTeGFciYPGYCtF/35LKGo=
 github.com/fxamacker/cbor/v2 v2.9.4/go.mod h1:vM4b+DJCtHn+zz7h3FFp/hDAI9WNWCsZj23V5ytsSxQ=
 github.com/go-viper/mapstructure/v2 v2.5.0 h1:vM5IJoUAy3d7zRSVtIwQgBj7BiWtMPfmPEgAXnvj1Ro=
@@ -14,6 +28,8 @@ github.com/google/go-tpm-tools v0.3.13-0.20230620182252-4639ecce2aba h1:qJEJcuLz
 github.com/google/go-tpm-tools v0.3.13-0.20230620182252-4639ecce2aba/go.mod h1:EFYHy8/1y2KfgTAsx7Luu7NGhoxtuVHnNo8jE7FikKc=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
+github.com/gtank/ristretto255 v0.2.0 h1:LeOuWr6giplWkkMizx2emfG03SRPJqKt1nfIHLVHQ/0=
+github.com/gtank/ristretto255 v0.2.0/go.mod h1:OJ1ox/dWcp7sJ5grYDcZ+kkHYuj5nelW5aaL7ESVXBw=
 github.com/philhofer/fwd v1.2.0 h1:e6DnBTl7vGY+Gz322/ASL4Gyp1FspeMvx1RNDoToZuM=
 github.com/philhofer/fwd v1.2.0/go.mod h1:RqIHx9QI14HlwKwm98g9Re5prTQ6LdeRQn+gXJFxsJM=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
