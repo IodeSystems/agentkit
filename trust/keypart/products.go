@@ -46,7 +46,7 @@ type products struct {
 
 // productKey is product's active split key, or ok false.
 func (k *Keypart) productKey(ctx context.Context, product string) (HostKey, bool, error) {
-	keys, err := k.cfg.Keys.Keys(ctx)
+	keys, err := k.keys.Keys(ctx)
 	if err != nil {
 		return HostKey{}, false, err
 	}
@@ -195,7 +195,7 @@ func (k *Keypart) roundSign(ctx context.Context, a *trust.Authority, c *ceremony
 	if err := a.Signed(ctx, c.request, c.decision, file); err != nil {
 		return RoundOut{}, k.fail(c, who, err)
 	}
-	k.emit(Event{Kind: StateSigned, Ceremony: c.id, Sub: who.Sub, Name: who.Name, KeyID: c.key.KeyID(), Request: c.request})
+	k.emit(Event{Kind: EventSigned, Ceremony: c.id, Sub: who.Sub, Name: who.Name, KeyID: c.key.KeyID(), Request: c.request})
 	return RoundOut{State: StateSigned, Signature: sig, File: file}, nil
 }
 

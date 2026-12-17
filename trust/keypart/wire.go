@@ -34,6 +34,7 @@ const (
 	KindSign     = "sign"     // a product signature: two rounds (prehash, then signature‖comment); Signed
 	KindKeys     = "keys"     // a key list: one round over DomainKeys‖canon; PublishKeyList
 	KindProof    = "proof"    // a new split's test: one round over ProofPrefix‖ceremony‖nonce; activates the key
+	KindDraft    = "draft"    // bytes another Authority drafted: one round over Domain‖canon; the signature is returned, nothing recorded here
 )
 
 // The round states (RoundOut.State).
@@ -43,6 +44,7 @@ const (
 	StateSigned    = "signed"    // sign: trust recorded the approval and the signature file
 	StatePublished = "published" // keys: the key list is published
 	StateTested    = "tested"    // proof: the split signs; the key is active
+	StateDrafted   = "drafted"   // draft: RoundOut.Signature is the signature, for the host to deliver
 )
 
 // Commitment is one signer's FROST round-one commitment (RFC 9591 5.1):
@@ -75,6 +77,29 @@ type BeginIn struct {
 	Wrap bool `json:"wrap,omitempty"`
 }
 
+// DraftBeginIn starts signing bytes that a trust.Authority this Keypart
+// is not attached to drafted (POST /draft/begin): another host's run or
+// proposal, or key list. The host app got them from that Authority's
+// Draft (or KeyListDraft) and delivers the signature back to it
+// (ApproveSigned, PublishKeyList); keypart records nothing. The device
+// shows and checks Canon exactly as for a run here.
+type DraftBeginIn struct {
+	// Domain is the draft's domain: trust.DomainGrant, DomainProposal or
+	// DomainKeys (the domains a split key signs under), else ErrInvalid.
+	Domain string `json:"domain"`
+	// Canon is the draft's bytes as the Authority drafted them (a compact
+	// JSON object), whose "key" must be KeyID.
+	Canon []byte `json:"canon"`
+	// KeyID is the trust key ID of the split key held here that signs.
+	KeyID string `json:"key_id"`
+	// Request, Reason: shown and passed to Config.Approve (Request is the
+	// other Authority's id, for the host's log). Reason is checked as
+	// BeginIn's is.
+	Request string `json:"request,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+	Wrap    bool   `json:"wrap,omitempty"`
+}
+
 // KeysBeginIn starts the signing of a key list (POST /keys/begin): the
 // owner's call (Person.Owner).
 type KeysBeginIn struct {
@@ -100,7 +125,7 @@ type SplitIn struct {
 	// Product, set, makes this key product Product's release key too
 	// (Keypart.Products); empty: it signs trust objects only.
 	Product string `json:"product,omitempty"`
-	// Public is the split's public package, minisign_id included.
+	// Public is the split's public package; its minisign_id is required.
 	Public Public `json:"public"`
 	// Part1 is the HOST part, f(1): 32 bytes. Part 2 or 3 here is refused
 	// by name (ErrPartMisplaced): they belong on the device and in the
@@ -181,7 +206,7 @@ type RoundOut struct {
 	State string `json:"state"` // StateNext, StateApproved, StateSigned, StatePublished or StateTested
 	// Signature (StateNext): round 1's signature, which the device
 	// verifies itself before round 2; (other states) the final
-	// signature: Ed25519 over Message (run, proposal, keys, proof).
+	// signature: Ed25519 over Message (run, proposal, keys, proof, draft).
 	Signature []byte `json:"signature,omitempty"`
 	// Commitment (StateNext): the host's for round 2.
 	Commitment *Commitment `json:"commitment,omitempty"`
@@ -189,11 +214,17 @@ type RoundOut struct {
 	File []byte `json:"file,omitempty"`
 	// Key (StateTested): the key, now active.
 	Key *KeyView `json:"key,omitempty"`
+	// Notice, set, is something the person should know though the round
+	// succeeded (StateTested: trust did not take the new key yet).
+	Notice string `json:"notice,omitempty"`
 }
 
 // KeyView is a split key as anyone may see it (GET /keys).
 type KeyView struct {
-	KeyID      string    `json:"key_id"`
+	KeyID string `json:"key_id"`
+	// Host is Config.Host: which host holds part 1 (a client of several
+	// hosts routes a ceremony to it). Empty when the host gave no name.
+	Host       string    `json:"host,omitempty"`
 	MinisignID string    `json:"minisign_id"`
 	Product    string    `json:"product,omitempty"`
 	Public     Public    `json:"public"`

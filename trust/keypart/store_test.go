@@ -10,8 +10,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/go-webauthn/webauthn/webauthn"
 )
 
 // A part sealed by trust's page (device.mjs, both modes) opens here with
@@ -110,7 +108,7 @@ func TestFileStoreSurvivesReopenAndOwnsItsFile(t *testing.T) {
 	if err != nil || !made || len(w) != 32 {
 		t.Fatalf("wrap: %v", err)
 	}
-	if err := f.PutPasskey(ctx, "alice", Passkey{Name: "phone", Credential: webauthn.Credential{ID: []byte{1}, PublicKey: []byte{2}}}); err != nil {
+	if err := f.AddPasskey(ctx, "alice", Passkey{Name: "phone", CredentialID: []byte{1}, PublicKey: []byte{2}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := NewFileStore(path); !errors.Is(err, ErrStoreBusy) {
@@ -138,6 +136,15 @@ func TestFileStoreSurvivesReopenAndOwnsItsFile(t *testing.T) {
 		t.Fatalf("passkeys after reopen: %v", ps)
 	}
 	g.Close()
+	// A file made looser meanwhile is 0600 again at open.
+	os.Chmod(path, 0o644)
+	if g, err = NewFileStore(path); err != nil {
+		t.Fatal(err)
+	}
+	g.Close()
+	if st, _ := os.Stat(path); st.Mode().Perm() != 0o600 {
+		t.Fatalf("an existing file left %v at open", st.Mode().Perm())
+	}
 	if err := os.WriteFile(path, []byte(`{"v":1,"keys":{},"passkeys":{},"wraps":{"a":{"0000000000000001":{"secret":"AAAA"}}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -154,11 +161,11 @@ func TestFileStoreSurvivesReopenAndOwnsItsFile(t *testing.T) {
 func TestFailedSaveChangesNothing(t *testing.T) {
 	ctx := context.Background()
 	m := NewMemStore()
-	m.st.save = func([]byte) error { return errors.New("disk full") }
+	m.state.save = func([]byte) error { return errors.New("disk full") }
 	if _, _, err := m.Wrap(ctx, "alice", "0000000000000001", true); err == nil {
 		t.Fatal("a wrap was made though its save failed")
 	}
-	m.st.save = nil
+	m.state.save = nil
 	if _, _, err := m.Wrap(ctx, "alice", "0000000000000001", false); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("the failed wrap is in memory: %v", err)
 	}
@@ -214,5 +221,36 @@ func TestEnrollCodeOnceUntilExpiry(t *testing.T) {
 	}
 	if ok, _ := m.TakeEnrollCode(ctx, "alice", h, now); ok {
 		t.Fatal("twice")
+	}
+}
+
+// Used is a compare-and-swap of the counter: a count not above a non-zero
+// stored one is refused (a concurrent tap, a clone); 0 after 0 (synced
+// passkeys) is normal; an unknown credential is not found.
+func TestUsedIsACounterCompareAndSwap(t *testing.T) {
+	ctx := context.Background()
+	m := NewMemStore()
+	at := time.Unix(1_800_000_000, 0)
+	m.AddPasskey(ctx, "alice", Passkey{Name: "synced", CredentialID: []byte{1}, PublicKey: []byte{2}})
+	m.AddPasskey(ctx, "alice", Passkey{Name: "key", CredentialID: []byte{3}, PublicKey: []byte{4}})
+	for range 3 {
+		if err := m.Used(ctx, "alice", []byte{1}, 0, at); err != nil {
+			t.Fatalf("0 after 0: %v", err)
+		}
+	}
+	if err := m.Used(ctx, "alice", []byte{3}, 5, at); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []uint32{5, 4, 0} {
+		if err := m.Used(ctx, "alice", []byte{3}, n, at); !errors.Is(err, ErrConflict) {
+			t.Fatalf("count %d after 5: %v", n, err)
+		}
+	}
+	if err := m.Used(ctx, "alice", []byte{9}, 1, at); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("an unknown credential: %v", err)
+	}
+	ps, _ := m.Passkeys(ctx, "alice")
+	if ps[1].SignCount != 5 || !ps[1].LastUsed.Equal(at) {
+		t.Fatalf("recorded: %+v", ps[1])
 	}
 }

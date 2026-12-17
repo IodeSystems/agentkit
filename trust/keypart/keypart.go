@@ -12,45 +12,66 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
-
+	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/iodesystems/agentkit/securelink"
 	"github.com/iodesystems/agentkit/trust"
 )
 
 // Defaults.
 const (
 	DefaultTTL           = 5 * time.Minute // a ceremony's life: under trust's GrantTTL (10m), so a draft outlives it
-	DefaultMaxCeremonies = 16
+	DefaultMaxCeremonies = 16              // in progress, everyone's
+	DefaultMaxPerPerson  = 4               // in progress, one person's
 )
 
 // RP is the WebAuthn relying party: who the passkeys belong to. Passkeys
 // are bound to the RP ID by the authenticator, so it must be the domain
 // (or a registrable suffix of it) the host app's page is served from,
 // and it cannot change without every passkey being registered again.
+//
+// The simple form is ID and Origins. A host with several RP IDs, or
+// origins known only at run time, sets Check instead.
 type RP struct {
 	ID      string   // "approve.example.com": a domain, no scheme or port
 	Name    string   // shown by the authenticator (default: ID)
-	Origins []string // every origin the page runs at: "https://approve.example.com" (https, or http://localhost for development)
+	Origins []string // every origin the page runs at: https://host[:port], or http on localhost / *.localhost (CheckOrigin)
+	// Check, instead of ID and Origins, maps a page's origin to the RP ID
+	// its passkeys use, or refuses it. It is called with Person.Origin at
+	// every Begin and register/begin (the RP ID the options name), and
+	// again with the origin the browser put in the response, which must
+	// map to the same RP ID. It must be a pure function of the origin
+	// (no I/O that can fail open) and refuse every origin it does not
+	// serve. CheckOrigin is the simple form's rule, for reuse.
+	Check func(origin string) (rpID string, err error)
 }
 
 // Person is who is asking, as the host app's own authentication knows
 // them: keypart has no login of its own. Config.Auth returns it for each
-// HTTP request; the Go methods take it as an argument.
+// HTTP request (Handler); a host serving keypart its own way passes it
+// to Serve or to the Go methods.
 type Person struct {
-	// Sub is the stable id of the person (an OIDC subject, a user id):
-	// passkeys and wraps are keyed by it. Required.
+	// Sub is the stable id of the person (an OIDC subject, a user id,
+	// a device's key id): passkeys, wraps and ceremonies are keyed by it.
+	// Required. Up to MaxUserID bytes it is the WebAuthn user ID; longer,
+	// its SHA-256 is.
 	Sub string
 	// Name is how decisions record them (trust.Decision.By).
 	Name string
 	// Owner: may make the owner's calls (split a key, sign a key list).
 	Owner bool
+	// MayApprove: the host's word that this person may approve requests
+	// (runs, proposals, product signatures, drafts) with a split key.
+	// Without it, and with no Config.Approve, every approval is refused:
+	// holding a key part is not authority, the host's word is.
+	MayApprove bool
 	// MayAddPasskey: the host's word that this session may register a
 	// passkey (it holds one tapped recently, or proved itself another
 	// way). Without it a passkey is added only with an enrollment code.
@@ -59,58 +80,138 @@ type Person struct {
 	// recently (a tap, a TOTP code): needed to remove a passkey or forget
 	// a wrap, which an unattended session must not be able to do.
 	Recent bool
+	// Origin is the page's origin (https://approve.example.com), which
+	// RP.Check maps to an RP ID. Handler fills it from the request's
+	// Origin header when Auth leaves it empty; with the simple RP form it
+	// may stay empty.
+	Origin string
 }
 
+// The kinds of Event.
+const (
+	EventBegun          = "ceremony.begun"    // Begin, BeginKeys, BeginDraft, Split: Detail is the kind
+	EventUnlocked       = "ceremony.unlocked" // a verified tap: Detail is the passkey's name
+	EventFailed         = "ceremony.failed"   // a ceremony ended on an error: Detail is the error
+	EventApproved       = "request.approved"  // a run or proposal approved in trust
+	EventSigned         = "product.signed"    // a product signature recorded in trust
+	EventPublished      = "keys.published"    // a key list published in trust
+	EventDraftSigned    = "draft.signed"      // a draft's signature returned to the host
+	EventKeyPending     = "key.pending"       // a split registered, waiting for its proof
+	EventKeySplit       = "key.split"         // a split proven: active; Detail is its product
+	EventReloadFailed   = "key.reload_failed" // trust refused the new key list (Authority.ReloadKeys): Detail is why
+	EventPasskeyAdded   = "passkey.added"     // Detail is its name
+	EventPasskeyRemoved = "passkey.removed"   // Detail is its name
+	EventWrapMade       = "wrap.made"         // Detail is the key's minisign ID
+	EventWrapForgotten  = "wrap.forgotten"    // Detail is the key's minisign ID
+	EventInternal       = "internal.error"    // a store or hook failed (Serve answered 500 without its text): Detail is the error
+)
+
 // Event is something that happened, for the host's log, metrics or
-// notifications (Config.OnEvent). It never carries a secret.
+// notifications (Config.Notify). It never carries a secret. keypart
+// keeps no history: a host that wants one (a "trust activity" page)
+// persists what Notify hands it. Requests waiting for approval are not
+// keypart's events: trust's Approver and Audit hooks announce those.
 type Event struct {
-	Kind     string    // begin, unlocked, approved, signed, published, tested, failed, passkey.added, passkey.removed, wrap.made, wrap.forgotten, key.split
+	Kind     string    // one of the Event* constants
 	At       time.Time // Config.Now's
 	Ceremony string    `json:",omitempty"`
 	Sub      string
 	Name     string
 	KeyID    string `json:",omitempty"`
 	Request  string `json:",omitempty"`
-	Detail   string `json:",omitempty"` // a failure's error, a passkey's name
+	Detail   string `json:",omitempty"`
 }
 
-// Config is what a host app gives New. The four stores, RP and Auth are
-// required (New names a missing one); the rest has defaults.
+// Approval is what Config.Approve is shown: a ceremony whose tap just
+// verified, before anything is recorded or signed.
+type Approval struct {
+	Kind     string // KindRun, KindProposal, KindSign, KindKeys, KindDraft, KindProof
+	Ceremony string
+	Request  string // trust's request ID (run, proposal, sign); "" otherwise
+	KeyID    string // the split key that will sign
+	Domain   string // what the signature is under (run, proposal, keys, draft)
+	Canon    []byte // the bytes after Domain (run, proposal, keys, draft)
+	Message  []byte // round 1's message (BeginOut.Message)
+	Comment  string // a product signature's trusted comment
+	// Challenge is the WebAuthn challenge the tap signed: Challenge(the
+	// BeginOut), bound to everything above. A host's own log can verify
+	// Assertion over it and keep both as its proof of the person.
+	Challenge []byte
+	// Assertion is the verified assertion, as the client sent it (PRF
+	// results refused: none), and Passkey the credential that made it.
+	Assertion    json.RawMessage
+	Passkey      string
+	CredentialID []byte
+}
+
+// Config is what a host app gives New. Store (or every per-store field
+// it would fill) and RP are required, and New names a missing one; the
+// rest has defaults.
 type Config struct {
-	// Keys holds the split keys and part 1. Required.
+	// Store is every store at once: NewFileStore or NewMemStore. Each
+	// field below, when set, overrides Store for that store.
+	Store Store
+	// Keys holds the split keys and part 1 (default: Store).
 	Keys KeyStore
-	// Passkeys holds each person's passkeys. Required.
-	Passkeys PasskeyStore
-	// Wraps holds the wrap secrets. Required.
+	// Passkeys is where each person's passkeys are read and their taps
+	// recorded (default: Store).
+	Passkeys PasskeySource
+	// Registry adds and removes passkeys (default: Store, but only when
+	// Passkeys is Store's too; nil: the register and remove routes answer
+	// 404, and the host registers passkeys its own way).
+	Registry PasskeyRegistry
+	// Wraps holds the wrap secrets (default: Store).
 	Wraps WrapStore
-	// Enroll holds one-time enrollment codes (NewEnrollCode). Optional:
-	// nil, and a passkey is added only when Person.MayAddPasskey.
+	// Enroll holds one-time enrollment codes (NewEnrollCode) (default:
+	// Store). nil: a passkey is added only when Person.MayAddPasskey.
 	Enroll EnrollStore
-	// RP is the WebAuthn relying party. Required: ID and at least one
-	// origin.
+	// RP is the WebAuthn relying party: ID and Origins, or Check.
 	RP RP
-	// Auth is who an HTTP request is from (Handler calls it for every
-	// request, before reading the body). An error answers 401 with its
-	// text. Required: keypart never guesses a person.
+	// Auth is who an HTTP request is from: Handler calls it for every
+	// request, before reading the body; an error (or an empty Sub)
+	// answers 401 "unauthenticated", without its text. Needed by Handler
+	// only (Handler panics without it): a host that serves keypart over
+	// its own transport calls Serve with the Person it authenticated.
 	Auth func(r *http.Request) (Person, error)
+	// Approve, set, is the host's approval gate and log: called once per
+	// ceremony, after the tap's assertion verified and before anything is
+	// released, signed or recorded, with what is about to be signed and
+	// the verified assertion (one tap for both the host's own record and
+	// the signature). An error ends the ceremony (its text reaches the
+	// person). Unset, only a Person with MayApprove approves (runs,
+	// proposals, product signatures, drafts); Owner calls (keys, proof)
+	// still need Owner either way.
+	Approve func(ctx context.Context, who Person, a Approval) error
 	// Now is the clock (default time.Now): ceremony expiry and every
 	// recorded time. Tests inject one.
 	Now func() time.Time
-	// OnEvent, set, is called after each change, synchronously, outside
+	// Notify, set, is called after each Event, synchronously, outside
 	// keypart's locks. It must not block for long.
-	OnEvent func(Event)
+	Notify func(Event)
+	// Host names this host in GET /keys (KeyView.Host): a client that
+	// talks to several hosts routes a ceremony to the one that holds the
+	// key's part 1. Optional.
+	Host string
 	// TTL is a ceremony's life (default DefaultTTL).
 	TTL time.Duration
 	// MaxCeremonies bounds the ceremonies in progress (default
-	// DefaultMaxCeremonies): a session spamming Begin cannot fill memory.
+	// DefaultMaxCeremonies), and MaxPerPerson one person's (default
+	// DefaultMaxPerPerson): a session spamming Begin cannot fill memory,
+	// nor lock others out. Both are checked before trust drafts anything.
 	MaxCeremonies int
+	MaxPerPerson  int
 }
 
 // Keypart is a running keypart: its ceremonies in memory, its hooks.
 type Keypart struct {
-	cfg  Config
-	auth atomic.Pointer[trust.Authority]
-	rp   *relyingParty
+	cfg      Config
+	keys     KeyStore
+	passkeys PasskeySource
+	registry PasskeyRegistry
+	wraps    WrapStore
+	enroll   EnrollStore
+	auth     atomic.Pointer[trust.Authority]
+	rp       *relyingParty
 
 	mu   sync.Mutex
 	cers map[string]*ceremony
@@ -120,43 +221,51 @@ type Keypart struct {
 // error naming the field.
 func New(cfg Config) (*Keypart, error) {
 	missing := func(f string) error { return fmt.Errorf("%w: keypart.New: Config.%s is required", ErrInvalid, f) }
-	switch {
-	case cfg.Keys == nil:
-		return nil, missing("Keys (a KeyStore: NewFileStore or NewMemStore is one)")
-	case cfg.Passkeys == nil:
-		return nil, missing("Passkeys (a PasskeyStore: NewFileStore or NewMemStore is one)")
-	case cfg.Wraps == nil:
-		return nil, missing("Wraps (a WrapStore: NewFileStore or NewMemStore is one)")
-	case cfg.RP.ID == "":
-		return nil, missing("RP.ID (the WebAuthn relying party: your page's domain)")
-	case len(cfg.RP.Origins) == 0:
-		return nil, missing("RP.Origins (your page's origins: https://...)")
-	case cfg.Auth == nil:
-		return nil, missing("Auth (who an HTTP request is from: your session)")
-	}
-	for _, o := range cfg.RP.Origins {
-		u, err := url.Parse(o)
-		if err != nil || u.Host == "" || u.Path != "" || (u.Scheme != "https" && !(u.Scheme == "http" && u.Hostname() == "localhost")) {
-			return nil, fmt.Errorf("%w: keypart.New: RP.Origins: %q is not an origin (https://host[:port], or http://localhost for development)", ErrInvalid, o)
+	k := &Keypart{cfg: cfg, cers: map[string]*ceremony{}}
+	k.keys, k.passkeys, k.registry, k.wraps, k.enroll = cfg.Keys, cfg.Passkeys, cfg.Registry, cfg.Wraps, cfg.Enroll
+	if cfg.Store != nil {
+		if k.keys == nil {
+			k.keys = cfg.Store
+		}
+		if k.passkeys == nil {
+			k.passkeys = cfg.Store
+			if k.registry == nil {
+				k.registry = cfg.Store
+			}
+		}
+		if k.wraps == nil {
+			k.wraps = cfg.Store
+		}
+		if k.enroll == nil {
+			k.enroll = cfg.Store
 		}
 	}
-	if cfg.RP.Name == "" {
-		cfg.RP.Name = cfg.RP.ID
+	switch {
+	case k.keys == nil:
+		return nil, missing("Store (NewFileStore or NewMemStore), or Config.Keys (a KeyStore)")
+	case k.passkeys == nil:
+		return nil, missing("Store (NewFileStore or NewMemStore), or Config.Passkeys (a PasskeySource)")
+	case k.wraps == nil:
+		return nil, missing("Store (NewFileStore or NewMemStore), or Config.Wraps (a WrapStore)")
 	}
 	if cfg.Now == nil {
-		cfg.Now = time.Now
+		k.cfg.Now = time.Now
 	}
 	if cfg.TTL <= 0 {
-		cfg.TTL = DefaultTTL
+		k.cfg.TTL = DefaultTTL
 	}
 	if cfg.MaxCeremonies <= 0 {
-		cfg.MaxCeremonies = DefaultMaxCeremonies
+		k.cfg.MaxCeremonies = DefaultMaxCeremonies
+	}
+	if cfg.MaxPerPerson <= 0 {
+		k.cfg.MaxPerPerson = DefaultMaxPerPerson
 	}
 	rp, err := newRelyingParty(cfg.RP)
 	if err != nil {
 		return nil, err
 	}
-	return &Keypart{cfg: cfg, rp: rp, cers: map[string]*ceremony{}}, nil
+	k.rp = rp
+	return k, nil
 }
 
 // Attach gives the Keypart the trust.Authority its ceremonies record
@@ -180,7 +289,7 @@ func (k *Keypart) authority() (*trust.Authority, error) {
 // leaves product-only keys out (they sign releases through Products, not
 // trust objects).
 func (k *Keypart) SigningKeys(ctx context.Context, scopeFor func(HostKey) (trust.Scope, bool)) ([]trust.SigningKey, error) {
-	keys, err := k.cfg.Keys.Keys(ctx)
+	keys, err := k.keys.Keys(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -199,15 +308,50 @@ func (k *Keypart) SigningKeys(ctx context.Context, scopeFor func(HostKey) (trust
 	return out, nil
 }
 
+// Keys is a trust.Keys for the Authority's Hooks.Keys: base's link key,
+// and base's signing keys followed by every active split key's
+// (SigningKeys with scopeFor, nil: DefaultScope for keys with no
+// Product), read again at each Signing() call. trust reads Signing() at
+// NewAuthority and at Authority.ReloadKeys, which keypart calls on the
+// attached Authority when a split is proven: a split takes effect with no
+// rebuild. A store error answers the last list read (never a list with a
+// key silently dropped).
+func (k *Keypart) Keys(base trust.Keys, scopeFor func(HostKey) (trust.Scope, bool)) trust.Keys {
+	return &keysAdapter{k: k, base: base, scope: scopeFor}
+}
+
+type keysAdapter struct {
+	k     *Keypart
+	base  trust.Keys
+	scope func(HostKey) (trust.Scope, bool)
+	mu    sync.Mutex
+	last  []trust.SigningKey
+}
+
+func (a *keysAdapter) X25519() securelink.Identity { return a.base.X25519() }
+
+func (a *keysAdapter) Signing() []trust.SigningKey {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	split, err := a.k.SigningKeys(context.Background(), a.scope)
+	if err != nil && a.last != nil {
+		return slices.Clone(a.last)
+	}
+	a.last = append(slices.Clone(a.base.Signing()), split...)
+	return slices.Clone(a.last)
+}
+
 // ListKeys is every split key held, as anyone may see it (GET /keys).
 func (k *Keypart) ListKeys(ctx context.Context) (KeysOut, error) {
-	keys, err := k.cfg.Keys.Keys(ctx)
+	keys, err := k.keys.Keys(ctx)
 	if err != nil {
 		return KeysOut{}, err
 	}
 	out := KeysOut{Keys: []KeyView{}}
 	for _, h := range keys {
-		out.Keys = append(out.Keys, viewOf(h))
+		v := viewOf(h)
+		v.Host = k.cfg.Host
+		out.Keys = append(out.Keys, v)
 	}
 	sort.Slice(out.Keys, func(i, j int) bool { return out.Keys[i].KeyID < out.Keys[j].KeyID })
 	return out, nil
@@ -224,10 +368,10 @@ func viewOf(h HostKey) KeyView {
 // (the host hands the code over a channel it trusts: the CLI prints it to
 // the operator). Needs Config.Enroll. Only the code's SHA-256 is stored.
 func (k *Keypart) NewEnrollCode(ctx context.Context, sub string, ttl time.Duration) (string, error) {
-	if k.cfg.Enroll == nil {
+	if k.enroll == nil {
 		return "", fmt.Errorf("%w: enrollment codes need Config.Enroll", ErrConflict)
 	}
-	return NewEnrollCode(ctx, k.cfg.Enroll, sub, ttl, k.cfg.Now())
+	return NewEnrollCode(ctx, k.enroll, sub, ttl, k.cfg.Now())
 }
 
 // NewEnrollCode is Keypart.NewEnrollCode on a store directly, issued at
@@ -249,9 +393,9 @@ func NewEnrollCode(ctx context.Context, store EnrollStore, sub string, ttl time.
 }
 
 func (k *Keypart) emit(e Event) {
-	if k.cfg.OnEvent == nil {
+	if k.cfg.Notify == nil {
 		return
 	}
 	e.At = k.cfg.Now()
-	k.cfg.OnEvent(e)
+	k.cfg.Notify(e)
 }

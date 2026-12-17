@@ -13,8 +13,8 @@ import (
 	"github.com/iodesystems/agentkit/trust/keypart/keyparttest"
 )
 
-// An app wires keypart in four moves: New (stores, RP, how to read its
-// session), trust.NewAuthority with kp.SigningKeys, Attach, and mount
+// An app wires keypart in four moves: New (a store, the RP, how to read
+// its session), trust.NewAuthority with kp.Keys, Attach, and mount
 // kp.Handler. Then a person approves a run with one tap.
 func Example() {
 	ctx := context.Background()
@@ -22,27 +22,27 @@ func Example() {
 	pub, host, parts, _ := keypart.Deal(nil, [8]byte{})
 	store.PutKey(ctx, keypart.HostKey{Public: pub, Part: host, Mode: keypart.ModeDeal, Active: true})
 
+	alice := keypart.Person{Sub: "alice", Name: "Alice", MayApprove: true, MayAddPasskey: true}
 	kp, err := keypart.New(keypart.Config{
-		Keys: store, Passkeys: store, Wraps: store, Enroll: store,
-		RP: keypart.RP{ID: "approve.example.com", Name: "Approvals", Origins: []string{"https://approve.example.com"}},
+		Store: store,
+		RP:    keypart.RP{ID: "approve.example.com", Origins: []string{"https://approve.example.com"}},
 		// Your session: here a header, in your app your cookie or token.
 		Auth: func(r *http.Request) (keypart.Person, error) {
 			if r.Header.Get("X-User") != "alice" {
 				return keypart.Person{}, errors.New("no session")
 			}
-			return keypart.Person{Sub: "alice", Name: "Alice", MayAddPasskey: true}, nil
+			return alice, nil
 		},
 	})
 	if err != nil {
 		panic(err)
 	}
-	signing, _ := kp.SigningKeys(ctx, nil) // nil: keypart.DefaultScope()
 	x, _ := securelink.GenerateKeypair()
 	box, _ := securelink.GenerateKeypair()
 	hz := trust.HostRecord{Name: "hz", Pub: box.PublicKey()}
-	a, err := trust.NewAuthority(trust.Hooks{Keys: trust.StaticKeys(x, signing...), Hosts: trust.NewMemHosts(hz),
-		Store: trust.NewMemStore(), Policy: &trust.PolicyFile{RequireTOTP: true}, Approver: nopApprover{},
-		Secrets: nopSecrets{}, Runner: nopRunner{}, Audit: nopAudit{}})
+	a, err := trust.NewAuthority(trust.Hooks{Keys: kp.Keys(trust.StaticKeys(x, base()), nil), // your keys + the split keys
+		Hosts: trust.NewMemHosts(hz), Store: trust.NewMemStore(), Policy: &trust.PolicyFile{RequireTOTP: true},
+		Approver: nopApprover{}, Secrets: nopSecrets{}, Runner: nopRunner{}, Audit: nopAudit{}})
 	if err != nil {
 		panic(err)
 	}
@@ -54,7 +54,6 @@ func Example() {
 	defer srv.Close()
 
 	// Alice's browser: a passkey once, then each approval is one tap.
-	alice := keypart.Person{Sub: "alice", Name: "Alice", MayAddPasskey: true}
 	auth := keyparttest.New("approve.example.com", "https://approve.example.com")
 	reg, _ := kp.RegisterBegin(ctx, alice, keypart.RegisterBeginIn{Name: "phone"})
 	cred, _ := auth.Register(reg.Options)

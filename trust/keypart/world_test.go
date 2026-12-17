@@ -2,6 +2,9 @@ package keypart_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"net/http"
 	"testing"
 	"time"
 
@@ -29,6 +32,15 @@ type world struct {
 	auth   *keyparttest.Authenticator
 }
 
+// base is a server-held key of the host app's own, beside the split
+// keys (trust needs one key per kind it signs itself: permits).
+var baseKey = func() trust.SigningKey {
+	_, k, _ := ed25519.GenerateKey(rand.Reader)
+	return trust.SigningKey{Signer: k, Scope: trust.KindScope(trust.ScopePermit, trust.ScopeProfile)}
+}()
+
+func base() trust.SigningKey { return baseKey }
+
 type nopApprover struct{}
 
 func (nopApprover) Notify(context.Context, trust.Request) error { return nil }
@@ -52,6 +64,9 @@ type worldOpt struct {
 	ttl     time.Duration
 	max     int
 	signers func(*keypart.Keypart) trust.ProductSigners
+	auth    func(*http.Request) (keypart.Person, error)
+	approve func(context.Context, keypart.Person, keypart.Approval) error
+	notify  func(keypart.Event)
 	product string // the first key is this product's release key
 }
 
@@ -76,13 +91,16 @@ func newWorld(t *testing.T, o worldOpt) *world {
 		w.keys = append(w.keys, k)
 		w.parts = append(w.parts, parts)
 	}
-	kp, err := keypart.New(keypart.Config{Keys: w.store, Passkeys: w.store, Wraps: w.store, Enroll: w.store,
-		RP: keypart.RP{ID: rpID, Origins: []string{origin}}, Auth: noAuth, Now: w.clk.Now, TTL: o.ttl, MaxCeremonies: o.max})
+	if o.auth == nil {
+		o.auth = noAuth
+	}
+	kp, err := keypart.New(keypart.Config{Store: w.store, RP: keypart.RP{ID: rpID, Origins: []string{origin}}, Auth: o.auth,
+		Approve: o.approve, Notify: o.notify, Now: w.clk.Now, TTL: o.ttl, MaxCeremonies: o.max})
 	if err != nil {
 		t.Fatal(err)
 	}
 	w.kp = kp
-	w.alice = keypart.Person{Sub: "alice", Name: "Alice", Owner: true, MayAddPasskey: true}
+	w.alice = keypart.Person{Sub: "alice", Name: "Alice", Owner: true, MayApprove: true, MayAddPasskey: true}
 	w.auth = keyparttest.New(rpID, origin)
 	register(t, kp, w.alice, w.auth, "phone")
 	w.attach(o)
@@ -93,11 +111,7 @@ func newWorld(t *testing.T, o worldOpt) *world {
 // start (and again after a split is tested).
 func (w *world) attach(o worldOpt) {
 	t := w.t
-	sk, err := w.kp.SigningKeys(w.ctx, nil) // DefaultScope; product keys left out
 
-	if err != nil {
-		t.Fatal(err)
-	}
 	x, err := securelink.GenerateKeypair()
 	if err != nil {
 		t.Fatal(err)
@@ -107,7 +121,7 @@ func (w *world) attach(o worldOpt) {
 	if w.tstore == nil {
 		w.tstore = trust.NewMemStore()
 	}
-	h := trust.Hooks{Keys: trust.StaticKeys(x, sk...), Hosts: trust.NewMemHosts(w.host), Store: w.tstore,
+	h := trust.Hooks{Keys: w.kp.Keys(trust.StaticKeys(x, base()), nil), Hosts: trust.NewMemHosts(w.host), Store: w.tstore,
 		Policy: &trust.PolicyFile{RequireTOTP: true}, Approver: nopApprover{}, Secrets: nopSecrets{}, Runner: nopRunner{},
 		Audit: nopAudit{}, Clock: w.clk.Now}
 	if o.signers != nil {

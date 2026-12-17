@@ -1,6 +1,6 @@
 package keypart
 
-// state is what MemStore and FileStore share: all four stores' data,
+// state is what MemStore and FileStore share: every store's data,
 // under one mutex, changed by mutate. FileStore's save writes the whole
 // state (writeAtomic) inside mutate; a save that fails restores the
 // state as it was, so memory and the file never disagree (trust's
@@ -107,7 +107,7 @@ func decodeState(b []byte) (stateData, error) {
 	}
 	for sub, ps := range d.Passkeys {
 		for _, p := range ps {
-			if len(p.Credential.ID) == 0 || len(p.Credential.PublicKey) == 0 {
+			if len(p.CredentialID) == 0 || len(p.PublicKey) == 0 {
 				return d, fmt.Errorf("passkey %q of %s: no credential", p.Name, sub)
 			}
 		}
@@ -196,7 +196,7 @@ func (s *state) DeleteKey(_ context.Context, keyID string) error {
 	})
 }
 
-// ── PasskeyStore ──
+// ── PasskeySource, PasskeyRegistry ──
 
 func clonePasskeys(ps []Passkey) []Passkey {
 	b, _ := json.Marshal(ps)
@@ -211,16 +211,40 @@ func (s *state) Passkeys(_ context.Context, sub string) ([]Passkey, error) {
 	return out, nil
 }
 
-func (s *state) PutPasskey(_ context.Context, sub string, p Passkey) error {
-	if sub == "" || len(p.Credential.ID) == 0 {
-		return invalid("PutPasskey: a person and a credential")
+// Used is the counter's compare-and-swap, under the state's lock.
+func (s *state) Used(_ context.Context, sub string, credID []byte, count uint32, at time.Time) error {
+	return s.mutate(func(d *stateData) error {
+		ps := d.Passkeys[sub]
+		for i := range ps {
+			if !bytes.Equal(ps[i].CredentialID, credID) {
+				continue
+			}
+			if ps[i].SignCount != 0 && count <= ps[i].SignCount {
+				return fmt.Errorf("%w: passkey %q's counter is %d, not above %d: refused", ErrConflict, ps[i].Name, count, ps[i].SignCount)
+			}
+			ps[i].SignCount, ps[i].LastUsed = count, at.UTC()
+			return nil
+		}
+		return fmt.Errorf("%w: no such passkey of %s", ErrNotFound, sub)
+	})
+}
+
+func (s *state) AddPasskey(_ context.Context, sub string, p Passkey) error {
+	if sub == "" || len(p.CredentialID) == 0 {
+		return invalid("AddPasskey: a person and a credential")
+	}
+	if len(p.PublicKey) == 0 {
+		cose, err := coseKey(p.Key)
+		if err != nil {
+			return err
+		}
+		p.PublicKey = cose
 	}
 	return s.mutate(func(d *stateData) error {
 		ps := d.Passkeys[sub]
 		for i := range ps {
-			if bytes.Equal(ps[i].Credential.ID, p.Credential.ID) {
-				ps[i] = clonePasskeys([]Passkey{p})[0]
-				return nil
+			if bytes.Equal(ps[i].CredentialID, p.CredentialID) {
+				return fmt.Errorf("%w: that passkey is registered already", ErrConflict)
 			}
 			if ps[i].Name == p.Name {
 				return fmt.Errorf("%w: there is a passkey named %q already", ErrConflict, p.Name)
@@ -313,6 +337,15 @@ func (s *state) PutEnrollCode(_ context.Context, sub string, hash [32]byte, expi
 		d.Enroll[sub] = enrollRecord{Hash: hash[:], Expires: expires.UTC()}
 		return nil
 	})
+}
+
+func (s *state) EnrollCodeValid(_ context.Context, sub string, hash [32]byte, now time.Time) (bool, error) {
+	ok := false
+	s.read(func(d *stateData) {
+		e, has := d.Enroll[sub]
+		ok = has && bytes.Equal(e.Hash, hash[:]) && now.Before(e.Expires)
+	})
+	return ok, nil
 }
 
 func (s *state) TakeEnrollCode(_ context.Context, sub string, hash [32]byte, now time.Time) (bool, error) {

@@ -1,6 +1,6 @@
 package keypart
 
-// FileStore: all four stores in ONE JSON file, the shape of trust's own
+// FileStore: every store in ONE JSON file, the shape of trust's own
 // NewFileStore (trust/filestore.go), for a host app with no database:
 //
 //   - The file is 0600 and holds part 1 of every split key and every
@@ -15,6 +15,7 @@ package keypart
 //     path+".lock" and holds it until Close; a second opener is refused
 //     at once (ErrStoreBusy). A crashed owner's lock dies with it. Unix
 //     only (flock); elsewhere NewFileStore is an error.
+//   - An existing file is made 0600 at open, whatever its mode was.
 //   - A damaged file (not JSON, an unknown version or field, a host part
 //     that does not match its package, a wrap of the wrong size) is
 //     refused naming the file, never overwritten. A missing file is an
@@ -22,21 +23,19 @@ package keypart
 //     open, not at the first tap).
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 )
 
 // ErrStoreBusy is NewFileStore's refusal of a file another opener holds.
 var ErrStoreBusy = errors.New("keypart: this store file is open elsewhere (its lock file is held): one process owns it")
 
-// FileStore is KeyStore, PasskeyStore, WrapStore and EnrollStore on one
+// FileStore is a Store (every store) on one
 // file. Safe for concurrent use.
 type FileStore struct {
-	st   *state
+	*state
 	path string
 	lock *os.File
 }
@@ -57,13 +56,13 @@ func NewFileStore(path string) (*FileStore, error) {
 		}
 		return nil, fmt.Errorf("keypart: store %s: locking: %w", path, err)
 	}
-	f := &FileStore{st: newState(), path: path, lock: lf}
-	f.st.save = func(b []byte) error { return writeAtomic(path, b, 0o600) }
+	f := &FileStore{state: newState(), path: path, lock: lf}
+	f.state.save = func(b []byte) error { return writeAtomic(path, b, 0o600) }
 	b, err := os.ReadFile(path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		enc, _ := f.st.encode()
-		if err := f.st.save(enc); err != nil {
+		enc, _ := f.state.encode()
+		if err := f.state.save(enc); err != nil {
 			f.Close()
 			return nil, fmt.Errorf("keypart: store %s: %w", path, err)
 		}
@@ -71,12 +70,18 @@ func NewFileStore(path string) (*FileStore, error) {
 		f.Close()
 		return nil, fmt.Errorf("keypart: store %s: %w", path, err)
 	default:
+		// The file holds part 1 and the wraps: whatever made it looser
+		// (a copy, an editor, a restore), it is 0600 from here.
+		if err := os.Chmod(path, 0o600); err != nil {
+			f.Close()
+			return nil, fmt.Errorf("keypart: store %s: making it 0600: %w", path, err)
+		}
 		d, err := decodeState(b)
 		if err != nil {
 			f.Close()
 			return nil, fmt.Errorf("keypart: store %s is damaged, refused (not overwritten): %v", path, err)
 		}
-		f.st.d = d
+		f.state.d = d
 	}
 	return f, nil
 }
@@ -89,36 +94,6 @@ func (f *FileStore) Close() error {
 	err := f.lock.Close()
 	f.lock = nil
 	return err
-}
-
-func (f *FileStore) Keys(ctx context.Context) ([]HostKey, error) { return f.st.Keys(ctx) }
-func (f *FileStore) PutKey(ctx context.Context, k HostKey) error { return f.st.PutKey(ctx, k) }
-func (f *FileStore) DeleteKey(ctx context.Context, keyID string) error {
-	return f.st.DeleteKey(ctx, keyID)
-}
-func (f *FileStore) Passkeys(ctx context.Context, sub string) ([]Passkey, error) {
-	return f.st.Passkeys(ctx, sub)
-}
-func (f *FileStore) PutPasskey(ctx context.Context, sub string, p Passkey) error {
-	return f.st.PutPasskey(ctx, sub, p)
-}
-func (f *FileStore) RemovePasskey(ctx context.Context, sub, name string) error {
-	return f.st.RemovePasskey(ctx, sub, name)
-}
-func (f *FileStore) Wrap(ctx context.Context, sub, id string, create bool) ([]byte, bool, error) {
-	return f.st.Wrap(ctx, sub, id, create)
-}
-func (f *FileStore) Wraps(ctx context.Context, sub string) ([]WrapInfo, error) {
-	return f.st.Wraps(ctx, sub)
-}
-func (f *FileStore) ForgetWrap(ctx context.Context, sub, id string) error {
-	return f.st.ForgetWrap(ctx, sub, id)
-}
-func (f *FileStore) PutEnrollCode(ctx context.Context, sub string, h [32]byte, exp time.Time) error {
-	return f.st.PutEnrollCode(ctx, sub, h, exp)
-}
-func (f *FileStore) TakeEnrollCode(ctx context.Context, sub string, h [32]byte, now time.Time) (bool, error) {
-	return f.st.TakeEnrollCode(ctx, sub, h, now)
 }
 
 // writeAtomic is trust's (vault.go): a temp file in the same directory,

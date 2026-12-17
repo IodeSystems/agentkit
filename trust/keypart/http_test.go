@@ -18,14 +18,15 @@ import (
 // refused; refusals carry their stable code; and one approval goes
 // through the routes as the JS client drives them.
 func TestHandlerCodesAndAnApprovalOverHTTP(t *testing.T) {
-	w := newWorld(t, worldOpt{})
-	mux := http.NewServeMux()
-	mux.Handle("/kp/", http.StripPrefix("/kp", w.kp.HandlerWith(func(r *http.Request) (keypart.Person, error) {
+	var w *world
+	w = newWorld(t, worldOpt{auth: func(r *http.Request) (keypart.Person, error) {
 		if r.Header.Get("X-User") != "alice" {
 			return keypart.Person{}, errors.New("no")
 		}
 		return w.alice, nil
-	})))
+	}})
+	mux := http.NewServeMux()
+	mux.Handle("/kp/", http.StripPrefix("/kp", w.kp.Handler()))
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	web := keyparttest.HTTP{Base: srv.URL + "/kp", Header: http.Header{"X-User": {"alice"}}}

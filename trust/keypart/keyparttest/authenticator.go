@@ -38,6 +38,9 @@ type Authenticator struct {
 	// Tamper, set, rewrites clientDataJSON's challenge before signing
 	// (a tap for other bytes than the host asked for).
 	Tamper func(challenge string) string
+	// SendPRF makes Assert put PRF results in clientExtensionResults, as a
+	// client that forgot to strip them would (keypart refuses that).
+	SendPRF bool
 
 	creds []*cred
 	last  *cred
@@ -166,7 +169,7 @@ func (a *Authenticator) Assert(options json.RawMessage) (json.RawMessage, error)
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(map[string]any{
+	resp := map[string]any{
 		"id": b64.EncodeToString(c.id), "rawId": b64.EncodeToString(c.id), "type": "public-key",
 		"response": map[string]any{
 			"clientDataJSON":    b64.EncodeToString(cd),
@@ -174,7 +177,29 @@ func (a *Authenticator) Assert(options json.RawMessage) (json.RawMessage, error)
 			"signature":         b64.EncodeToString(sig),
 			"userHandle":        b64.EncodeToString(c.user),
 		},
-	})
+	}
+	if a.SendPRF {
+		prf, _ := a.PRF([]byte("any salt"))
+		resp["clientExtensionResults"] = map[string]any{"prf": map[string]any{"results": map[string]any{"first": b64.EncodeToString(prf)}}}
+	}
+	return json.Marshal(resp)
+}
+
+// NewCredential makes a credential for the WebAuthn user ID userID
+// (keypart.UserID(sub)) without a registration ceremony, for a host
+// whose passkeys are registered its own way (a PasskeySource with no
+// PasskeyRegistry): it returns the credential ID and public key the
+// host's records would hold.
+func (a *Authenticator) NewCredential(userID []byte) ([]byte, *ecdsa.PublicKey, error) {
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	c := &cred{id: make([]byte, 16), key: k, user: append([]byte(nil), userID...), prfKey: make([]byte, 32)}
+	rand.Read(c.id)
+	rand.Read(c.prfKey)
+	a.creds = append(a.creds, c)
+	return append([]byte(nil), c.id...), &k.PublicKey, nil
 }
 
 // PRF is the PRF output the last tapped credential gives for salt (what

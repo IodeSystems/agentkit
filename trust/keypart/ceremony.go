@@ -1,12 +1,15 @@
 package keypart
 
-// The ceremonies: Begin (or BeginKeys, Split), Unlock (the tap), Round.
+// The ceremonies: Begin (or BeginDraft, BeginKeys, Split), Unlock (the
+// tap), Round.
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -34,7 +37,10 @@ type ceremony struct {
 	expires time.Time
 	session *webauthn.SessionData // the tap's (or registration's) expected values
 
-	regName string // register: the new passkey's name
+	// register
+	regName    string   // the new passkey's name
+	enroll     bool     // an enrollment code let it begin: spent at finish
+	enrollCode [32]byte // its SHA-256
 
 	// signing
 	key      HostKey
@@ -46,7 +52,7 @@ type ceremony struct {
 	sig1     []byte // sign: round 1's signature
 	request  string
 	decision trust.Decision // run, proposal, sign: what Draft was asked with, and what is recorded
-	canon    []byte         // run, proposal, keys: trust's draft
+	canon    []byte         // run, proposal, keys, draft: the drafted bytes
 	override trust.Override // keys
 }
 
@@ -58,28 +64,65 @@ func newID() string {
 
 func sha256Sum(s string) [32]byte { return sha256.Sum256([]byte(s)) }
 
-// newCeremony files c (id and expiry set here), after dropping the
-// expired ones; full is ErrBusy.
-func (k *Keypart) newCeremony(c ceremony) (*ceremony, error) {
+// roomLocked drops the expired ceremonies and reports whether sub may
+// start one: under MaxCeremonies in all and MaxPerPerson of sub's.
+func (k *Keypart) roomLocked(sub string) error {
 	now := k.cfg.Now()
-	k.mu.Lock()
-	defer k.mu.Unlock()
+	mine := 0
 	for id, o := range k.cers {
 		if !now.Before(o.expires) {
 			delete(k.cers, id)
+			continue
+		}
+		if o.sub == sub {
+			mine++
 		}
 	}
+	if mine >= k.cfg.MaxPerPerson {
+		return fmt.Errorf("%w: you have %d ceremonies in progress: finish one, or wait for it to expire", ErrBusy, mine)
+	}
 	if len(k.cers) >= k.cfg.MaxCeremonies {
-		return nil, ErrBusy
+		return ErrBusy
+	}
+	return nil
+}
+
+// room is roomLocked for a step that has not taken the lock: every Begin
+// asks it before trust drafts anything, so a full table costs trust
+// nothing.
+func (k *Keypart) room(sub string) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.roomLocked(sub)
+}
+
+// newCeremony files c (id and expiry set here), if there is room.
+func (k *Keypart) newCeremony(c ceremony) (*ceremony, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if err := k.roomLocked(c.sub); err != nil {
+		return nil, err
 	}
 	if c.id == "" {
 		c.id = newID()
 	}
 	if c.expires.IsZero() {
-		c.expires = now.Add(k.cfg.TTL)
+		c.expires = k.cfg.Now().Add(k.cfg.TTL)
 	}
 	k.cers[c.id] = &c
 	return &c, nil
+}
+
+// dropProofs ends every proof ceremony in progress for key id: a new
+// Split of the key supersedes them.
+func (k *Keypart) dropProofs(id string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	for cid, c := range k.cers {
+		if c.kind == KindProof && c.key.KeyID() == id {
+			delete(k.cers, cid)
+		}
+	}
 }
 
 // take removes ceremony id and returns it, if it is who's, of kind (""
@@ -116,23 +159,38 @@ func (k *Keypart) putBack(c *ceremony) {
 	k.cers[c.id] = c
 }
 
+// mayApprove is the approval gate's first half, before anything starts:
+// with no Config.Approve, only Person.MayApprove approves. (With one, the
+// hook decides at the tap: Unlock.)
+func (k *Keypart) mayApprove(who Person) error {
+	if k.cfg.Approve == nil && !who.MayApprove {
+		return fmt.Errorf("%w: %s may not approve (the host's Person.MayApprove, or its Config.Approve): holding a key part is not authority", ErrForbidden, nameOf(who))
+	}
+	return nil
+}
+
 // Begin starts approving trust request in.Request (a run, a proposal or
 // a sign request) with a split key held here. In order, before any
 // state changes:
 //
-//  1. the reason and every narrowed value go through RefusePart (a key
+//  1. the person may approve (Person.MayApprove, or Config.Approve set:
+//     it decides at the tap), and has room for a ceremony;
+//  2. the reason and every narrowed value go through RefusePart (a key
 //     part, or anything trust.LooksSecret refuses) and trust's reason
 //     rules: a refusal records nothing, not even a draft;
-//  2. trust drafts the exact bytes for the Decision this approval will be
+//  3. trust drafts the exact bytes for the Decision this approval will be
 //     recorded with (Verdict Approve, Reason, Narrowed, By who.Name,
 //     Fresh, Key), which must be a split key's held here and active;
-//  3. part 1 commits fresh nonces, and the answer carries the bytes, the
+//  4. part 1 commits fresh nonces, and the answer carries the bytes, the
 //     host's commitment and assertion options whose challenge is
 //     Challenge(answer).
 //
 // The approval is recorded only by Round, after the tap (Unlock) and the
 // device's share.
 func (k *Keypart) Begin(ctx context.Context, who Person, in BeginIn) (BeginOut, error) {
+	if err := k.mayApprove(who); err != nil {
+		return BeginOut{}, err
+	}
 	a, keys, err := k.prepare(ctx, who)
 	if err != nil {
 		return BeginOut{}, err
@@ -178,8 +236,64 @@ func (k *Keypart) Begin(ctx context.Context, who Person, in BeginIn) (BeginOut, 
 	return k.start(ctx, who, c)
 }
 
-// prepare is every Begin's start: an attached Authority, a person, the
-// keys held.
+// BeginDraft starts signing bytes another trust.Authority drafted
+// (KindDraft): one Keypart signing for Authorities it is not attached to
+// (each host's own trust, one split key). in.Domain must be one a split
+// key signs under (trust.DomainGrant, DomainProposal, DomainKeys), in.Canon
+// a compact JSON object whose "key" is in.KeyID, an active split key held here.
+// The same gate as Begin (MayApprove, or Config.Approve at the tap);
+// Round answers StateDrafted with the signature, which the host delivers
+// to the Authority that drafted it (ApproveSigned or PublishKeyList).
+// keypart records nothing, and needs no attached Authority for it.
+func (k *Keypart) BeginDraft(ctx context.Context, who Person, in DraftBeginIn) (BeginOut, error) {
+	if err := k.mayApprove(who); err != nil {
+		return BeginOut{}, err
+	}
+	if who.Sub == "" {
+		return BeginOut{}, fmt.Errorf("%w: no person (Person.Sub)", ErrForbidden)
+	}
+	if err := k.room(who.Sub); err != nil {
+		return BeginOut{}, err
+	}
+	switch in.Domain {
+	case trust.DomainGrant, trust.DomainProposal, trust.DomainKeys:
+	default:
+		return BeginOut{}, invalid("domain %q: a split key signs under trust's run grant, proposal and key list domains only", in.Domain)
+	}
+	keys, err := k.keys.Keys(ctx)
+	if err != nil {
+		return BeginOut{}, err
+	}
+	if err := RefusePart("reason", in.Reason, publics(keys)...); err != nil {
+		return BeginOut{}, err
+	}
+	if len(in.Canon) == 0 || len(in.Canon) > MaxBody {
+		return BeginOut{}, invalid("a draft's canon: 1..%d bytes", MaxBody)
+	}
+	// trust's canons are compact JSON objects (a RunGrant, a ProposalBody,
+	// a KeyList, each naming its key): anything else is not a draft.
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, in.Canon); err != nil || !bytes.Equal(compact.Bytes(), in.Canon) || in.Canon[0] != '{' {
+		return BeginOut{}, invalid("the draft's canon is not a compact JSON object: sign exactly the bytes the Authority drafted")
+	}
+	var named struct {
+		Key string `json:"key"`
+	}
+	if err := json.Unmarshal(in.Canon, &named); err != nil || named.Key != in.KeyID {
+		return BeginOut{}, invalid("the draft names key %q, not %q", named.Key, in.KeyID)
+	}
+	h, err := held(keys, in.KeyID)
+	if err != nil {
+		return BeginOut{}, err
+	}
+	c := ceremony{sub: who.Sub, kind: KindDraft, key: h, canon: in.Canon, wrap: in.Wrap, request: in.Request,
+		msg: append([]byte(in.Domain), in.Canon...)}
+	c.out = BeginOut{Domain: in.Domain, Canon: in.Canon, Rounds: 1}
+	return k.start(ctx, who, c)
+}
+
+// prepare is every trust-bound Begin's start: an attached Authority, a
+// person with room for a ceremony, the keys held.
 func (k *Keypart) prepare(ctx context.Context, who Person) (*trust.Authority, []HostKey, error) {
 	a, err := k.authority()
 	if err != nil {
@@ -188,7 +302,10 @@ func (k *Keypart) prepare(ctx context.Context, who Person) (*trust.Authority, []
 	if who.Sub == "" {
 		return nil, nil, fmt.Errorf("%w: no person (Person.Sub)", ErrForbidden)
 	}
-	keys, err := k.cfg.Keys.Keys(ctx)
+	if err := k.room(who.Sub); err != nil {
+		return nil, nil, err
+	}
+	keys, err := k.keys.Keys(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -265,17 +382,18 @@ func (k *Keypart) start(ctx context.Context, who Person, c ceremony) (BeginOut, 
 	if _, err := k.newCeremony(c); err != nil {
 		return BeginOut{}, err
 	}
-	k.emit(Event{Kind: "begin", Ceremony: c.id, Sub: who.Sub, Name: who.Name, KeyID: out.KeyID, Request: c.request, Detail: c.kind})
+	k.emit(Event{Kind: EventBegun, Ceremony: c.id, Sub: who.Sub, Name: who.Name, KeyID: out.KeyID, Request: c.request, Detail: c.kind})
 	return out, nil
 }
 
 // Unlock is the tap: who's passkey assertion for ceremony in.Ceremony's
-// challenge. The host verifies it (finishAssertion: user verification,
+// challenge. The host verifies it (no PRF results, user verification,
 // the challenge, the origin and RP ID, who's own passkey, the counter)
 // and from then on the ceremony is FRESH by keypart's own check, which is
-// what lets Round record trust.Decision.Fresh. With the ceremony's Wrap,
-// the answer carries who's wrap secret for the key (made if there was
-// none: WrapNew). A failure ends the ceremony.
+// what lets Round record trust.Decision.Fresh. Then Config.Approve, if
+// set, is asked (an error ends the ceremony), and with the ceremony's
+// Wrap, the answer carries who's wrap secret for the key (made if there
+// was none: WrapNew). A failure ends the ceremony.
 func (k *Keypart) Unlock(ctx context.Context, who Person, in UnlockIn) (UnlockOut, error) {
 	c, err := k.take(in.Ceremony, who, "")
 	if err != nil {
@@ -288,21 +406,29 @@ func (k *Keypart) Unlock(ctx context.Context, who Person, in UnlockIn) (UnlockOu
 	if err != nil {
 		return UnlockOut{}, k.fail(c, who, err)
 	}
+	if k.cfg.Approve != nil {
+		ap := Approval{Kind: c.kind, Ceremony: c.id, Request: c.request, KeyID: c.key.KeyID(), Domain: c.out.Domain, Canon: c.out.Canon,
+			Message: c.out.Message, Comment: c.out.Comment, Challenge: challenge(c.out), Assertion: in.Assertion,
+			Passkey: p.Name, CredentialID: p.CredentialID}
+		if err := k.cfg.Approve(ctx, who, ap); err != nil {
+			return UnlockOut{}, k.fail(c, who, fmt.Errorf("%w: %v", ErrForbidden, err))
+		}
+	}
 	c.unlocked = true
 	out := UnlockOut{Ceremony: c.id, Passkey: p.Name}
 	if c.wrap {
 		id := c.key.Public.MinisignIDString()
-		w, made, err := k.cfg.Wraps.Wrap(ctx, who.Sub, id, true)
+		w, made, err := k.wraps.Wrap(ctx, who.Sub, id, true)
 		if err != nil {
 			return UnlockOut{}, k.fail(c, who, err)
 		}
 		out.Wrap, out.WrapFor, out.WrapNew = w, id, made
 		if made {
-			k.emit(Event{Kind: "wrap.made", Ceremony: c.id, Sub: who.Sub, Name: who.Name, KeyID: c.key.KeyID(), Detail: id})
+			k.emit(Event{Kind: EventWrapMade, Ceremony: c.id, Sub: who.Sub, Name: who.Name, KeyID: c.key.KeyID(), Detail: id})
 		}
 	}
 	k.putBack(c)
-	k.emit(Event{Kind: "unlocked", Ceremony: c.id, Sub: who.Sub, Name: who.Name, KeyID: c.key.KeyID(), Request: c.request, Detail: p.Name})
+	k.emit(Event{Kind: EventUnlocked, Ceremony: c.id, Sub: who.Sub, Name: who.Name, KeyID: c.key.KeyID(), Request: c.request, Detail: p.Name})
 	return out, nil
 }
 
@@ -310,9 +436,10 @@ func (k *Keypart) Unlock(ctx context.Context, who Person, in UnlockIn) (UnlockOu
 // verifies the share first (RFC 9591 5.4), then makes part 1's, combines
 // them and checks the Ed25519 signature, and then records the result:
 // trust.Authority.ApproveSigned (run, proposal), the next round or
-// trust.Authority.Signed (sign), PublishKeyList (keys), or the key made
-// active (proof). Any failure, trust's refusal included, ends the
-// ceremony: one try, so the nonces are never used again.
+// trust.Authority.Signed (sign), PublishKeyList (keys), the key made
+// active (proof), or nothing (draft: the signature is the answer). Any
+// failure, trust's refusal included, ends the ceremony: one try, so the
+// nonces are never used again.
 func (k *Keypart) Round(ctx context.Context, who Person, in RoundIn) (RoundOut, error) {
 	c, err := k.take(in.Ceremony, who, "")
 	if err != nil {
@@ -321,9 +448,11 @@ func (k *Keypart) Round(ctx context.Context, who Person, in RoundIn) (RoundOut, 
 	if !c.unlocked {
 		return RoundOut{}, k.fail(c, who, fmt.Errorf("%w: no tap yet: Unlock first", ErrUnauthorized))
 	}
-	a, err := k.authority()
-	if err != nil && c.kind != KindProof { // a proof records nothing in trust
-		return RoundOut{}, k.fail(c, who, err)
+	var a *trust.Authority
+	if c.kind != KindProof && c.kind != KindDraft { // those record nothing in trust
+		if a, err = k.authority(); err != nil {
+			return RoundOut{}, k.fail(c, who, err)
+		}
 	}
 	sig, err := c.round.finish(in.Commitment, in.Share, c.msg)
 	if err != nil {
@@ -335,7 +464,7 @@ func (k *Keypart) Round(ctx context.Context, who Person, in RoundIn) (RoundOut, 
 		if err := a.ApproveSigned(ctx, c.request, c.decision, c.canon, sig); err != nil {
 			return RoundOut{}, k.fail(c, who, err)
 		}
-		ev.Kind = StateApproved
+		ev.Kind = EventApproved
 		k.emit(ev)
 		return RoundOut{State: StateApproved, Signature: sig}, nil
 	case KindSign:
@@ -344,9 +473,13 @@ func (k *Keypart) Round(ctx context.Context, who Person, in RoundIn) (RoundOut, 
 		if _, err := a.PublishKeyList(ctx, c.canon, sig, c.override); err != nil {
 			return RoundOut{}, k.fail(c, who, err)
 		}
-		ev.Kind = StatePublished
+		ev.Kind = EventPublished
 		k.emit(ev)
 		return RoundOut{State: StatePublished, Signature: sig}, nil
+	case KindDraft:
+		ev.Kind = EventDraftSigned
+		k.emit(ev)
+		return RoundOut{State: StateDrafted, Signature: sig}, nil
 	case KindProof:
 		return k.roundProof(ctx, c, who, sig)
 	}
@@ -356,34 +489,40 @@ func (k *Keypart) Round(ctx context.Context, who Person, in RoundIn) (RoundOut, 
 // fail records a ceremony's end on err (it was taken already, so it is
 // gone) and returns err.
 func (k *Keypart) fail(c *ceremony, who Person, err error) error {
-	k.emit(Event{Kind: "failed", Ceremony: c.id, Sub: who.Sub, Name: who.Name, KeyID: c.key.KeyID(), Request: c.request, Detail: err.Error()})
+	k.emit(Event{Kind: EventFailed, Ceremony: c.id, Sub: who.Sub, Name: who.Name, KeyID: c.key.KeyID(), Request: c.request, Detail: err.Error()})
 	return err
 }
 
 // Challenge is the WebAuthn challenge a ceremony's tap signs, so the
 // passkey's signature attests the exact bytes:
 //
-//	SHA-256(ChallengeDomain ‖ ceremony ‖ 0x00 ‖ kind ‖ 0x00 ‖
-//	        SHA-256(message) ‖ SHA-256(comment) ‖ hiding ‖ binding ‖ nonce)
+//	SHA-256(ChallengePreimage(out))
 //
-// over BeginOut's Ceremony, Kind, Message, Comment, the host's
-// Commitment (Hiding, Binding) and ChallengeNonce. A device recomputes
-// it from the answer it shows and refuses to tap on a mismatch.
+// A device recomputes it from the answer it shows and refuses to tap on
+// a mismatch.
 func Challenge(out BeginOut) []byte { return challenge(out) }
 
-func challenge(out BeginOut) []byte {
-	h := sha256.New()
-	h.Write([]byte(ChallengeDomain))
-	h.Write([]byte(out.Ceremony))
-	h.Write([]byte{0})
-	h.Write([]byte(out.Kind))
-	h.Write([]byte{0})
+// ChallengePreimage is what Challenge hashes:
+//
+//	ChallengeDomain ‖ ceremony ‖ 0x00 ‖ kind ‖ 0x00 ‖ SHA-256(message) ‖
+//	SHA-256(comment) ‖ hiding ‖ binding ‖ nonce
+//
+// over BeginOut's Ceremony and Kind (UTF-8), the SHA-256 of Message and
+// of Comment (SHA-256 of the empty string when there is no comment:
+// e3b0c442...b855), the host's Commitment (Hiding, Binding: 32 bytes
+// each, compressed Edwards points) and ChallengeNonce (32 bytes).
+func ChallengePreimage(out BeginOut) []byte {
 	m := sha256.Sum256(out.Message)
 	cm := sha256.Sum256([]byte(out.Comment))
-	h.Write(m[:])
-	h.Write(cm[:])
-	h.Write(out.Commitment.Hiding)
-	h.Write(out.Commitment.Binding)
-	h.Write(out.ChallengeNonce)
-	return h.Sum(nil)
+	b := []byte(ChallengeDomain + out.Ceremony + "\x00" + out.Kind + "\x00")
+	b = append(b, m[:]...)
+	b = append(b, cm[:]...)
+	b = append(b, out.Commitment.Hiding...)
+	b = append(b, out.Commitment.Binding...)
+	return append(b, out.ChallengeNonce...)
+}
+
+func challenge(out BeginOut) []byte {
+	h := sha256.Sum256(ChallengePreimage(out))
+	return h[:]
 }

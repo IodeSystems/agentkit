@@ -26,7 +26,7 @@ func noAuth(*http.Request) (keypart.Person, error) { return keypart.Person{}, er
 
 func newKP(t *testing.T, store *keypart.MemStore, c *clock) *keypart.Keypart {
 	t.Helper()
-	kp, err := keypart.New(keypart.Config{Keys: store, Passkeys: store, Wraps: store, Enroll: store,
+	kp, err := keypart.New(keypart.Config{Store: store,
 		RP: keypart.RP{ID: rpID, Origins: []string{origin}}, Auth: noAuth, Now: c.Now})
 	if err != nil {
 		t.Fatal(err)
@@ -50,30 +50,50 @@ func register(t *testing.T, kp *keypart.Keypart, who keypart.Person, a *keypartt
 	}
 }
 
-// New refuses a missing required hook, naming the field.
+// New refuses a missing required store or RP, naming the field; Store
+// fills every store; a per-store field overrides it; RP is ID and
+// Origins, or Check, not both; http only on localhost and *.localhost.
 func TestNewNamesAMissingHook(t *testing.T) {
 	s := keypart.NewMemStore()
-	full := keypart.Config{Keys: s, Passkeys: s, Wraps: s, RP: keypart.RP{ID: rpID, Origins: []string{origin}}, Auth: noAuth}
-	for field, c := range map[string]func(keypart.Config) keypart.Config{
-		"Keys":       func(c keypart.Config) keypart.Config { c.Keys = nil; return c },
-		"Passkeys":   func(c keypart.Config) keypart.Config { c.Passkeys = nil; return c },
-		"Wraps":      func(c keypart.Config) keypart.Config { c.Wraps = nil; return c },
-		"RP.ID":      func(c keypart.Config) keypart.Config { c.RP.ID = ""; return c },
-		"RP.Origins": func(c keypart.Config) keypart.Config { c.RP.Origins = nil; return c },
-		"Auth":       func(c keypart.Config) keypart.Config { c.Auth = nil; return c },
+	rp := keypart.RP{ID: rpID, Origins: []string{origin}}
+	for field, c := range map[string]keypart.Config{
+		"Config.Keys":       {Passkeys: s, Wraps: s, RP: rp},
+		"Config.Passkeys":   {Keys: s, Wraps: s, RP: rp},
+		"Config.Wraps":      {Keys: s, Passkeys: s, RP: rp},
+		"Config.RP.ID":      {Store: s, RP: keypart.RP{Origins: []string{origin}}},
+		"Config.RP.Origins": {Store: s, RP: keypart.RP{ID: rpID}},
 	} {
-		if _, err := keypart.New(c(full)); err == nil || !strings.Contains(err.Error(), "Config."+field) {
+		if _, err := keypart.New(c); err == nil || !strings.Contains(err.Error(), field) {
 			t.Fatalf("%s missing: %v", field, err)
 		}
 	}
-	bad := full
-	bad.RP.Origins = []string{"http://approve.example.com"}
-	if _, err := keypart.New(bad); err == nil {
-		t.Fatal("a plain-http origin was accepted")
+	for _, o := range []string{"http://approve.example.com", "https://approve.example.com/path", "ftp://x"} {
+		if _, err := keypart.New(keypart.Config{Store: s, RP: keypart.RP{ID: rpID, Origins: []string{o}}}); err == nil {
+			t.Fatalf("origin %q was accepted", o)
+		}
 	}
-	if _, err := keypart.New(full); err != nil {
+	for _, o := range []string{"http://localhost:8080", "http://box7.localhost:4000", "https://approve.example.com"} {
+		if err := keypart.CheckOrigin(o); err != nil {
+			t.Fatalf("origin %q: %v", o, err)
+		}
+	}
+	both := keypart.RP{ID: rpID, Check: func(string) (string, error) { return rpID, nil }}
+	if _, err := keypart.New(keypart.Config{Store: s, RP: both}); err == nil {
+		t.Fatal("RP with both forms was accepted")
+	}
+	if _, err := keypart.New(keypart.Config{Store: s, RP: rp}); err != nil {
 		t.Fatal(err)
 	}
+	kp, err := keypart.New(keypart.Config{Store: s, RP: rp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Handler with no Config.Auth did not panic")
+		}
+	}()
+	kp.Handler()
 }
 
 // A passkey is added only with the host's leave or an enrollment code
