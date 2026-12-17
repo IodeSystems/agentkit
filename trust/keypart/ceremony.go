@@ -169,7 +169,7 @@ func (k *Keypart) Begin(ctx context.Context, who Person, in BeginIn) (BeginOut, 
 		c.msg = append([]byte(dr.Domain), dr.Canon...)
 		c.out = BeginOut{Domain: dr.Domain, Canon: dr.Canon, Rounds: 1}
 	case trust.KindSign:
-		if err := k.beginSign(&c, r, in, keys); err != nil {
+		if err := k.beginSign(ctx, &c, r, in); err != nil {
 			return BeginOut{}, err
 		}
 	default:

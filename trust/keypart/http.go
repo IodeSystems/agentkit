@@ -158,6 +158,8 @@ var errCodes = []struct {
 	{trust.ErrNotPinned, 409, "not_pinned"},
 	{trust.ErrOutOfScope, 409, "out_of_scope"},
 	{trust.ErrSignExternal, 409, "sign_external"},
+	{trust.ErrKeyRotated, 409, "key_rotated"},
+	{trust.ErrExternal, 409, "external"},
 	{trust.ErrNeedReason, 400, "need_reason"},
 	{trust.ErrWidening, 400, "widening"},
 	{trust.ErrInvalid, 400, "invalid"},

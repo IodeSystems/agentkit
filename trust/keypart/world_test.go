@@ -93,8 +93,8 @@ func newWorld(t *testing.T, o worldOpt) *world {
 // start (and again after a split is tested).
 func (w *world) attach(o worldOpt) {
 	t := w.t
-	scope := func(h keypart.HostKey) (trust.Scope, bool) { return keypart.DefaultScope(), true }
-	sk, err := w.kp.SigningKeys(w.ctx, scope)
+	sk, err := w.kp.SigningKeys(w.ctx, nil) // DefaultScope; product keys left out
+
 	if err != nil {
 		t.Fatal(err)
 	}
