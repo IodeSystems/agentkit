@@ -73,11 +73,11 @@ const sealLabel = "trust part 2 v1"
 // record, field for field (in a browser, localStorage
 // "trust.part2.<KEY>").
 type DeviceRecord struct {
-	V       int    `json:"v"`    // 1
-	Mode    string `json:"mode"` // ModePRF or ModeDevice
-	Key     string `json:"key"`  // the minisign key ID
-	Part    int    `json:"part"` // 2 or 3
-	Cred    string `json:"cred"` // the passkey's credential ID, base64url
+	V    int    `json:"v"`    // 1
+	Mode string `json:"mode"` // ModePRF or ModeDevice
+	Key  string `json:"key"`  // the minisign key ID
+	Part int    `json:"part"` // 2 or 3
+	Cred string `json:"cred"` // the passkey's credential ID, base64url
 	// Product is a label for the device's own list ("which key is this"),
 	// NOT sealed: it is in neither the AAD nor the HKDF info (device.mjs
 	// v1's layout, kept byte-compatible), so a changed Product opens the
