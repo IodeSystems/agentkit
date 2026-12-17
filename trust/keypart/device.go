@@ -13,16 +13,16 @@ const (
 
 // DeviceRecord is a sealed part, as a device stores it (JSON).
 type DeviceRecord struct {
-	V       int       `json:"v"`
-	Mode    string    `json:"mode"`
-	Key     string    `json:"key"`  // minisign key ID
-	Part    int       `json:"part"` // 2 or 3
-	Cred    string    `json:"cred"` // the passkey's credential ID, base64url
-	Product string    `json:"product"`
-	Created time.Time `json:"created"`
-	IV      string    `json:"iv"`
-	IV2     string    `json:"iv2,omitempty"` // mode device: the inner layer's
-	CT      string    `json:"ct"`
+	V       int    `json:"v"`
+	Mode    string `json:"mode"`
+	Key     string `json:"key"`  // minisign key ID
+	Part    int    `json:"part"` // 2 or 3
+	Cred    string `json:"cred"` // the passkey's credential ID, base64url
+	Product string `json:"product"`
+	Created string `json:"created"` // as the device wrote it (an ISO time); not bound by the seal
+	IV      string `json:"iv"`
+	IV2     string `json:"iv2,omitempty"` // mode device: the inner layer's
+	CT      string `json:"ct"`
 }
 
 // SealKeys are the secrets a record is sealed and opened with.

@@ -73,3 +73,47 @@ func DefaultScope() trust.Scope {
 func ImportTrustSplit(state []byte, minisignID, product string) (HostKey, error) {
 	return importTrustSplit(state, minisignID, product)
 }
+
+// trustSplit is iodesystems/trust's stateSplit (split.go), field for field.
+type trustSplit struct {
+	Public  publicJSON `json:"public"`
+	Part1   string     `json:"part1"`
+	Created string     `json:"created"`
+	By      string     `json:"by"`
+	Mode    string     `json:"mode"`
+}
+
+func importTrustSplit(state []byte, minisignID, product string) (HostKey, error) {
+	var st trustSplit
+	if err := strictJSON(state, &st); err != nil {
+		return HostKey{}, invalid("iodesystems/trust's split state: %v", err)
+	}
+	id, err := ParseMinisignID(minisignID)
+	if err != nil {
+		return HostKey{}, err
+	}
+	if st.Public.MinisignID != "" && st.Public.MinisignID != minisignID {
+		return HostKey{}, invalid("the state names key %s, not %s", st.Public.MinisignID, minisignID)
+	}
+	st.Public.MinisignID = minisignID
+	pub, err := st.Public.parse()
+	if err != nil {
+		return HostKey{}, err
+	}
+	pub.MinisignID = id
+	b, err := b64point(st.Part1)
+	if err != nil {
+		return HostKey{}, invalid("part1: %v", err)
+	}
+	defer clear(b[:])
+	h, err := AcceptHostPart(pub, b[:])
+	if err != nil {
+		return HostKey{}, err
+	}
+	created, _ := time.Parse(time.RFC3339, st.Created)
+	mode := st.Mode
+	if mode != ModeGenerate && mode != ModeConvert {
+		mode = ModeImport
+	}
+	return HostKey{Public: pub, Part: h, Product: product, Mode: mode, Created: created, By: st.By, Active: true}, nil
+}
