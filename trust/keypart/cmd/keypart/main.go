@@ -105,6 +105,9 @@ func dispatch(args []string, stdin io.Reader, stdout, stderr io.Writer, now func
 			return fmt.Errorf("%w: -%s is required", errUsage, f)
 		}
 	}
+	if product != nil && *product != "" && !keypart.ProductName(*product) {
+		return fmt.Errorf("%w: -product %q: lowercase letters, digits and dashes, 1..40", errUsage, *product)
+	}
 	if (cmd == "part check") != (fs.NArg() == 1) || (cmd != "part check" && fs.NArg() != 0) {
 		return fmt.Errorf("%w: unexpected arguments %q", errUsage, fs.Args())
 	}
@@ -134,6 +137,20 @@ func dispatch(args []string, stdin io.Reader, stdout, stderr io.Writer, now func
 		}
 		h, err := keypart.ImportTrustSplit(e, *mid, *product)
 		if err != nil {
+			return err
+		}
+		keys, err := s.Keys(ctx)
+		if err != nil {
+			return err
+		}
+		// An import never replaces a held key's part 1 silently: the same
+		// key again is refused (delete it first, on purpose).
+		for _, o := range keys {
+			if o.KeyID() == h.KeyID() {
+				return fmt.Errorf("key %s is held already (%s): delete it first to import its part 1 again", h.KeyID(), map[bool]string{true: "active", false: "pending"}[o.Active])
+			}
+		}
+		if err := keypart.CanAdd(keys, h); err != nil {
 			return err
 		}
 		if err := s.PutKey(ctx, h); err != nil {
@@ -197,6 +214,14 @@ func deal(ctx context.Context, s *keypart.FileStore, dir, product string, now ti
 		return err
 	}
 	id := pub.MinisignIDString()
+	h := keypart.HostKey{Public: pub, Part: host, Product: product, Mode: keypart.ModeDeal, Created: now, Active: true}
+	keys, err := s.Keys(ctx)
+	if err != nil {
+		return err
+	}
+	if err := keypart.CanAdd(keys, h); err != nil {
+		return err
+	}
 	var written []string
 	for _, p := range parts {
 		path := filepath.Join(dir, fmt.Sprintf("part%d-%s.txt", p.Number(), id))
@@ -216,7 +241,6 @@ func deal(ctx context.Context, s *keypart.FileStore, dir, product string, now ti
 		written = append(written, path)
 		p.Zero()
 	}
-	h := keypart.HostKey{Public: pub, Part: host, Product: product, Mode: keypart.ModeDeal, Created: now, Active: true}
 	if err := s.PutKey(ctx, h); err != nil {
 		for _, w := range written {
 			os.Remove(w)

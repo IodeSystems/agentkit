@@ -71,6 +71,18 @@ func TestCLI(t *testing.T) {
 	if code, out, errs = cli(t, "", "import", "-store", store, "-state", st, "-split", "root", "-minisign-id", fx.KeyID); code != 0 || !strings.Contains(out, fx.KeyID) {
 		t.Fatalf("import: %d %q %s", code, out, errs)
 	}
+	if code, _, errs = cli(t, "", "import", "-store", store, "-state", st, "-split", "root", "-minisign-id", fx.KeyID); code != 1 || !strings.Contains(errs, "held already") {
+		t.Fatalf("importing a held key's part 1 again: %d %s", code, errs)
+	}
+	if code, _, errs = cli(t, "", "deal", "-store", store, "-out", dir, "-product", "dun"); code != 1 || !strings.Contains(errs, "product dun has an active split key") {
+		t.Fatalf("a second active key for a product: %d %s", code, errs)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "part2-*.txt")); len(left) != 1 {
+		t.Fatalf("a refused deal wrote parts: %v", left)
+	}
+	if code, _, _ = cli(t, "", "deal", "-store", store, "-out", dir, "-product", "Bad_Name"); code != 2 {
+		t.Fatalf("a bad product name: %d", code)
+	}
 	if code, _, _ = cli(t, "", "wraps", "list", "-store", store); code != 2 {
 		t.Fatalf("wraps list without -sub: %d", code)
 	}
