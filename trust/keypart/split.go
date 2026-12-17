@@ -43,6 +43,9 @@ func (k *Keypart) Split(ctx context.Context, who Person, in SplitIn) (BeginOut, 
 	if err := k.room(who.Sub); err != nil {
 		return BeginOut{}, err
 	}
+	if err := checkRef(in.Ref); err != nil {
+		return BeginOut{}, err
+	}
 	switch in.Mode {
 	case ModeGenerate, ModeConvert:
 	default:
@@ -70,7 +73,7 @@ func (k *Keypart) Split(ctx context.Context, who Person, in SplitIn) (BeginOut, 
 		return BeginOut{}, err
 	}
 	k.dropProofs(h.KeyID())
-	c := ceremony{sub: who.Sub, kind: KindProof, key: h, wrap: in.Wrap}
+	c := ceremony{sub: who.Sub, kind: KindProof, key: h, wrap: in.Wrap, ref: in.Ref}
 	c.out = BeginOut{Rounds: 1}
 	out, err := k.start(ctx, who, c)
 	if err != nil {

@@ -26,6 +26,9 @@ func (k *Keypart) BeginKeys(ctx context.Context, who Person, in KeysBeginIn) (Be
 	if !who.Owner {
 		return BeginOut{}, fmt.Errorf("%w: signing a key list is the owner's", ErrForbidden)
 	}
+	if err := checkRef(in.Ref); err != nil {
+		return BeginOut{}, err
+	}
 	if err := RefusePart("override reason", in.OverrideReason, publics(keys)...); err != nil {
 		return BeginOut{}, err
 	}
@@ -45,7 +48,7 @@ func (k *Keypart) BeginKeys(ctx context.Context, who Person, in KeysBeginIn) (Be
 	if err != nil {
 		return BeginOut{}, err
 	}
-	c := ceremony{sub: who.Sub, kind: KindKeys, key: h, canon: dr.Canon, override: ov, wrap: in.Wrap,
+	c := ceremony{sub: who.Sub, kind: KindKeys, key: h, canon: dr.Canon, override: ov, wrap: in.Wrap, ref: in.Ref,
 		msg: append([]byte(dr.Domain), dr.Canon...)}
 	c.out = BeginOut{Domain: dr.Domain, Canon: dr.Canon, Rounds: 1}
 	return k.start(ctx, who, c)

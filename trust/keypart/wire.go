@@ -75,6 +75,11 @@ type BeginIn struct {
 	// Wrap asks for this person's wrap secret in Unlock's answer (the
 	// device holds a sealed copy of its part, or wants to seal one).
 	Wrap bool `json:"wrap,omitempty"`
+	// Ref is the caller's opaque reference to its own record (ref.go):
+	// at most MaxRef bytes, no control characters, bound into the
+	// challenge and passed to Config.Approve as Approval.Ref. Public:
+	// not checked as a secret, never put one in it.
+	Ref string `json:"ref,omitempty"`
 }
 
 // DraftBeginIn starts signing bytes that a trust.Authority this Keypart
@@ -98,6 +103,11 @@ type DraftBeginIn struct {
 	Request string `json:"request,omitempty"`
 	Reason  string `json:"reason,omitempty"`
 	Wrap    bool   `json:"wrap,omitempty"`
+	// Ref is the caller's opaque reference to its own record (ref.go):
+	// at most MaxRef bytes, no control characters, bound into the
+	// challenge and passed to Config.Approve as Approval.Ref. Public:
+	// not checked as a secret, never put one in it.
+	Ref string `json:"ref,omitempty"`
 }
 
 // KeysBeginIn starts the signing of a key list (POST /keys/begin): the
@@ -112,6 +122,11 @@ type KeysBeginIn struct {
 	// audited. Checked like a reason.
 	OverrideReason string `json:"override_reason,omitempty"`
 	Wrap           bool   `json:"wrap,omitempty"`
+	// Ref is the caller's opaque reference to its own record (ref.go):
+	// at most MaxRef bytes, no control characters, bound into the
+	// challenge and passed to Config.Approve as Approval.Ref. Public:
+	// not checked as a secret, never put one in it.
+	Ref string `json:"ref,omitempty"`
 }
 
 // SplitIn registers a new split, dealt on the device (POST /split): the
@@ -133,12 +148,14 @@ type SplitIn struct {
 	Part1 []byte `json:"part1"`
 	// Wrap: as BeginIn's (the device seals its part in this same tap).
 	Wrap bool `json:"wrap,omitempty"`
+	// Ref: as BeginIn's.
+	Ref string `json:"ref,omitempty"`
 }
 
 // BeginOut is a ceremony begun: what the device shows, checks and signs.
 type BeginOut struct {
 	Ceremony string `json:"ceremony"` // the id every later call names
-	Kind     string `json:"kind"`     // KindRun, KindProposal, KindSign, KindKeys or KindProof
+	Kind     string `json:"kind"`     // KindRun, KindProposal, KindSign, KindKeys, KindDraft or KindProof
 	Request  string `json:"request,omitempty"`
 	// KeyID is the trust key ID of the split key that signs; MinisignID
 	// its minisign key ID (the device's sealed record is keyed by it).
@@ -156,7 +173,9 @@ type BeginOut struct {
 	Message []byte `json:"message"`
 	// Comment is the trusted comment (sign).
 	Comment string `json:"comment,omitempty"`
-	Rounds  int    `json:"rounds"` // 1, or 2 for a sign
+	// Ref is the Begin's Ref, as given (bound into the challenge).
+	Ref    string `json:"ref,omitempty"`
+	Rounds int    `json:"rounds"` // 1, or 2 for a sign
 	// Commitment is the host's (participant 1) for round 1.
 	Commitment Commitment `json:"commitment"`
 	// Assertion is the WebAuthn request options, go-webauthn's

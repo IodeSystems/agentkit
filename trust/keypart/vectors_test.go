@@ -38,6 +38,8 @@ type vecChallenge struct {
 	Message        string `json:"message_hex"`
 	Comment        string `json:"comment"`
 	CommentSHA256  string `json:"comment_sha256"`
+	Ref            string `json:"ref"`
+	RefSHA256      string `json:"ref_sha256"`
 	HostHiding     string `json:"host_hiding"`
 	HostBinding    string `json:"host_binding"`
 	ChallengeNonce string `json:"challenge_nonce"`
@@ -164,18 +166,20 @@ func makeVectors(t *testing.T) clientVectors {
 	}
 	v.Round.Signature = hex.EncodeToString(out)
 
-	// Challenges: a run (no comment: SHA-256 of "") and a sign.
+	// Challenges: a run (no comment, no ref: SHA-256 of "" for each), a
+	// run with a ref, and a sign.
 	host := Commitment{ID: 1, Hiding: mustHex(t, v.Round.Commitments[0].Hiding), Binding: mustHex(t, v.Round.Commitments[0].Binding)}
 	nonce := sha256.Sum256([]byte("agentkit keypart vector challenge nonce"))
 	pre := sha512.Sum512([]byte("agentkit keypart vector prehash"))
 	for _, b := range []BeginOut{
 		{Ceremony: "cer-run-0001", Kind: KindRun, Message: msg, Commitment: host, ChallengeNonce: nonce[:]},
+		{Ceremony: "cer-run-0002", Kind: KindRun, Message: msg, Ref: "proposal:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", Commitment: host, ChallengeNonce: nonce[:]},
 		{Ceremony: "cer-sign-0001", Kind: KindSign, Message: pre[:], Comment: "app v1.2.3 linux/amd64", Commitment: host, ChallengeNonce: nonce[:]},
 	} {
-		cm := sha256.Sum256([]byte(b.Comment))
+		cm, rf := sha256.Sum256([]byte(b.Comment)), sha256.Sum256([]byte(b.Ref))
 		ch := Challenge(b)
 		v.Challenges = append(v.Challenges, vecChallenge{Ceremony: b.Ceremony, Kind: b.Kind, Message: hex.EncodeToString(b.Message), Comment: b.Comment,
-			CommentSHA256: hex.EncodeToString(cm[:]), HostHiding: hex.EncodeToString(host.Hiding), HostBinding: hex.EncodeToString(host.Binding),
+			CommentSHA256: hex.EncodeToString(cm[:]), Ref: b.Ref, RefSHA256: hex.EncodeToString(rf[:]), HostHiding: hex.EncodeToString(host.Hiding), HostBinding: hex.EncodeToString(host.Binding),
 			ChallengeNonce: hex.EncodeToString(b.ChallengeNonce), Preimage: hex.EncodeToString(ChallengePreimage(b)),
 			Challenge: hex.EncodeToString(ch), ChallengeB64U: base64.RawURLEncoding.EncodeToString(ch)})
 	}
@@ -212,8 +216,12 @@ func TestClientVectors(t *testing.T) {
 	if v.Round.CommitmentOrder[0] != 1 || v.Round.CommitmentOrder[1] != 2 {
 		t.Fatalf("commitment order %v", v.Round.CommitmentOrder)
 	}
-	if v.Challenges[0].CommentSHA256 != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" {
-		t.Fatal("an empty comment is not SHA-256(\"\")")
+	const empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	if v.Challenges[0].CommentSHA256 != empty || v.Challenges[0].RefSHA256 != empty {
+		t.Fatal("an empty comment or ref is not SHA-256(\"\")")
+	}
+	if v.Challenges[1].Ref == "" || v.Challenges[1].Challenge == v.Challenges[0].Challenge {
+		t.Fatal("the ref vector does not change the challenge")
 	}
 	fx, _ := loadTrustJS(t)
 	for _, c := range []struct {

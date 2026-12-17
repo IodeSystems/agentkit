@@ -1813,12 +1813,34 @@ what it must guarantee (store.go, keypart.go):
     Origin header.
   - It runs again on the response's origin, which must map to the same
     RP ID.
+  - A host that cannot trust an Origin header (requests over a tunnel
+    or its own RPC) may pass the origin the client claims. That is safe
+    only because of the second check: the tap's own origin is inside the
+    signed clientDataJSON, and it must map to the same RP ID.
 - `Approve(ctx, Person, Approval)`: your approval gate and log.
   - It is called once per ceremony, after the tap's assertion verifies and
     before anything is released, signed or recorded.
   - It receives the kind, request, key, domain, canon, message, comment,
-    the WebAuthn challenge, and the verified assertion. One tap therefore
-    serves your own record and the signature. An error ends the ceremony.
+    `Ref`, the WebAuthn challenge, and the verified assertion. One tap
+    therefore serves your own record and the signature. An error ends the
+    ceremony.
+  - Approve runs before the signing round. Your record can therefore say
+    "approved" for something that never got signed, for example when the
+    device's share fails. trust still needs both halves, so this is
+    safe. Show such a record as "approved, not signed" until the
+    signature lands. Notify tells you when it does (`request.approved`,
+    `product.signed`, `keys.published`, `draft.signed`, `key.split`).
+- `Ref` (on every Begin: /begin, /draft/begin, /keys/begin, /split) is
+  your own opaque reference, such as the id or hash of the pending record
+  this approval is for.
+  - It is at most 256 bytes (`MaxRef`), UTF-8, with no control
+    characters.
+  - It comes back in `BeginOut.Ref` and `Approval.Ref`, and it is bound
+    into the challenge. One tap therefore proves both the signature and
+    which of your records it was for.
+  - It is public. It is shown, and it lands in your records. It is not
+    checked as a secret, since a hash is the expected content, so never
+    put a secret in it.
 - `Person{Sub, Name, Owner, MayApprove, MayAddPasskey, Recent, Origin}` is
   your word about the person.
   - Approval fails closed: with no `Approve`, only `MayApprove` approves.
@@ -1857,19 +1879,19 @@ is for a person. An unknown path is 404, a wrong method 405 (`method`).
 
 | Route | Body → answer |
 |---|---|
-| POST /begin | `{request, reason?, narrowed?, key?, wrap?}` → BeginOut |
-| POST /draft/begin | `{domain, canon, key_id, request?, reason?, wrap?}` → BeginOut |
+| POST /begin | `{request, reason?, narrowed?, key?, wrap?, ref?}` → BeginOut |
+| POST /draft/begin | `{domain, canon, key_id, request?, reason?, wrap?, ref?}` → BeginOut |
 | POST /unlock | `{ceremony, assertion}` → `{ceremony, passkey, wrap?, wrap_for?, wrap_new?}` |
 | POST /round | `{ceremony, commitment, share}` → `{state, signature?, commitment?, file?, key?, notice?}` |
-| POST /split | `{mode, product?, public (minisign_id required), part1, wrap?}` → BeginOut (owner) |
-| POST /keys/begin | `{keys, signer?, override_reason?, wrap?}` → BeginOut (owner) |
+| POST /split | `{mode, product?, public (minisign_id required), part1, wrap?, ref?}` → BeginOut (owner) |
+| POST /keys/begin | `{keys, signer?, override_reason?, wrap?, ref?}` → BeginOut (owner) |
 | GET /keys | → `{keys: [{key_id, host?, minisign_id, product?, public, active, mode, created, by?}]}` |
 | POST /passkeys/register/begin, /finish | `{name, code?}` → `{ceremony, options}`; `{ceremony, credential}` → `{state:"added"}` (registry, else 404) |
 | GET /passkeys, POST /passkeys/remove | the person's passkeys; `{name}` (Recent; registry, else 404) |
 | GET /wraps, POST /wraps/forget | the person's wraps; `{key_id}` (Recent) |
 
 BeginOut is `{ceremony, kind, request, key_id, minisign_id, public, domain,
-canon, message, comment, rounds, commitment, assertion, challenge_nonce,
+canon, message, comment, ref, rounds, commitment, assertion, challenge_nonce,
 expires}`.
 
 - `kind` is one of run, proposal, sign, keys, draft or proof.
@@ -1919,10 +1941,11 @@ Codes:
    `assertion.publicKey.challenge`. The tap then attests exactly what was
    shown. The formula:
    `SHA-256("agentkit keypart v1\0" ‖ ceremony ‖ 0x00 ‖ kind ‖ 0x00 ‖
-   SHA-256(message) ‖ SHA-256(comment) ‖ hiding ‖ binding ‖ challenge_nonce)`,
-   where:
+   SHA-256(message) ‖ SHA-256(comment) ‖ SHA-256(ref) ‖ hiding ‖ binding ‖
+   challenge_nonce)`, where:
    - ceremony and kind are UTF-8;
-   - with no comment the term is `SHA-256("")` (e3b0c442…b855);
+   - with no comment, or no ref, that term is `SHA-256("")`
+     (e3b0c442…b855);
    - hiding and binding are the host commitment's two 32-byte points;
    - challenge_nonce is 32 bytes.
 3. Call `navigator.credentials.get(assertion)`. Pass the options through:
@@ -1964,8 +1987,9 @@ vectors_test.go on every run) give everything a client can check against:
   the part texts;
 - one round with fixed nonces: the commitments, the commitment order, both
   signature shares and the signature;
-- two challenges (a run with no comment, a sign with one), with their
-  preimages and hashes, hex and base64url;
+- three challenges (a run with no comment or ref, a run with a ref, a
+  sign with a comment), with their preimages and hashes, hex and
+  base64url;
 - the seal's inputs, with both of device.mjs's records.
 
 ### Security properties the host must keep

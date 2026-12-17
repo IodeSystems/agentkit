@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -506,3 +507,76 @@ func TestKeysNameTheirHost(t *testing.T) {
 		t.Fatalf("%d %+v", st, out)
 	}
 }
+
+// N1: a Begin's Ref (the caller's own record) is bound into the
+// challenge: a tap made for ref A, the same ceremony with every other
+// byte equal, does not verify for the ceremony begun with ref B; the
+// device refuses an answer whose Ref was changed; the right tap reaches
+// Approve with Approval.Ref. A Ref over MaxRef or with a control
+// character is refused before trust is asked; a hash-like Ref is not
+// mistaken for a secret.
+func TestARefIsBoundIntoTheTap(t *testing.T) {
+	var got []string
+	w := newWorld(t, worldOpt{approve: func(_ context.Context, _ keypart.Person, a keypart.Approval) error {
+		got = append(got, a.Ref)
+		return nil
+	}})
+	r := w.askRun()
+	const refA, refB = "proposal:aaaa", "proposal:bbbb"
+	out, err := w.kp.Begin(w.ctx, w.alice, keypart.BeginIn{Request: r.ID, Ref: refB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Ref != refB {
+		t.Fatalf("BeginOut.Ref %q", out.Ref)
+	}
+	forA := out
+	forA.Ref = refA
+	if bytes.Equal(keypart.Challenge(forA), keypart.Challenge(out)) {
+		t.Fatal("the ref is not in the challenge")
+	}
+	// The tap signs ref A's challenge, everything else as the ceremony's.
+	w.auth.Tamper = func(string) string { return base64URL(keypart.Challenge(forA)) }
+	tap, _ := w.auth.Assert(out.Assertion)
+	w.auth.Tamper = nil
+	if _, err := w.kp.Unlock(w.ctx, w.alice, keypart.UnlockIn{Ceremony: out.Ceremony, Assertion: tap}); !errors.Is(err, keypart.ErrUnauthorized) {
+		t.Fatalf("a tap for ref A on ref B's ceremony: %v", err)
+	}
+	out, _ = w.kp.Begin(w.ctx, w.alice, keypart.BeginIn{Request: r.ID, Ref: refB})
+	lied := out
+	lied.Ref = refA // a host that shows the device another record
+	if _, err := w.device(0, 2).Finish(w.direct(w.alice), lied); err == nil {
+		t.Fatal("the device tapped for an answer whose ref was changed")
+	}
+	out, _ = w.kp.Begin(w.ctx, w.alice, keypart.BeginIn{Request: r.ID, Ref: refB})
+	if ro, err := w.device(0, 2).Finish(w.direct(w.alice), out); err != nil || ro.State != keypart.StateApproved {
+		t.Fatalf("the right tap: %v", err)
+	}
+	if len(got) != 1 || got[0] != refB {
+		t.Fatalf("Approval.Ref: %q", got)
+	}
+
+	r2 := w.askRun()
+	for name, ref := range map[string]string{
+		"too long":  strings.Repeat("x", keypart.MaxRef+1),
+		"a newline": "proposal:a\nforged: line",
+		"a NUL":     "a\x00b",
+		"not UTF-8": "\xff",
+	} {
+		if _, err := w.kp.Begin(w.ctx, w.alice, keypart.BeginIn{Request: r2.ID, Ref: ref}); !errors.Is(err, keypart.ErrInvalid) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if _, err := w.kp.BeginDraft(w.ctx, w.alice, keypart.DraftBeginIn{Domain: trust.DomainKeys, Canon: []byte(`{"key":"x"}`), KeyID: "x", Ref: ref}); !errors.Is(err, keypart.ErrInvalid) {
+			t.Fatalf("draft, %s: %v", name, err)
+		}
+	}
+	if w.get(r2.ID).GrantCanon != nil {
+		t.Fatal("trust drafted for a refused ref")
+	}
+	hashy := "sha256:" + strings.Repeat("9f86d081884c7d65", 4) + "/" + strings.Repeat("Zm9vYmFy", 8)
+	if _, err := w.kp.Begin(w.ctx, w.alice, keypart.BeginIn{Request: r2.ID, Ref: hashy}); err != nil {
+		t.Fatalf("a hash-like ref: %v", err)
+	}
+}
+
+func base64URL(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }

@@ -54,6 +54,7 @@ type ceremony struct {
 	decision trust.Decision // run, proposal, sign: what Draft was asked with, and what is recorded
 	canon    []byte         // run, proposal, keys, draft: the drafted bytes
 	override trust.Override // keys
+	ref      string         // the Begin's Ref (BeginOut.Ref, Approval.Ref)
 }
 
 func newID() string {
@@ -191,6 +192,9 @@ func (k *Keypart) Begin(ctx context.Context, who Person, in BeginIn) (BeginOut, 
 	if err := k.mayApprove(who); err != nil {
 		return BeginOut{}, err
 	}
+	if err := checkRef(in.Ref); err != nil {
+		return BeginOut{}, err
+	}
 	a, keys, err := k.prepare(ctx, who)
 	if err != nil {
 		return BeginOut{}, err
@@ -210,7 +214,7 @@ func (k *Keypart) Begin(ctx context.Context, who Person, in BeginIn) (BeginOut, 
 		return BeginOut{}, fmt.Errorf("%w: request %s is %s, not waiting", trust.ErrConflict, r.ID, r.State)
 	}
 	d := trust.Decision{Verdict: trust.Approve, Reason: reason, Narrowed: in.Narrowed, By: nameOf(who), Fresh: true, Key: in.Key}
-	c := ceremony{sub: who.Sub, request: r.ID, decision: d, wrap: in.Wrap}
+	c := ceremony{sub: who.Sub, request: r.ID, decision: d, wrap: in.Wrap, ref: in.Ref}
 	switch r.Kind {
 	case trust.KindRun, trust.KindProposal:
 		dr, err := a.Draft(ctx, r.ID, d)
@@ -247,6 +251,9 @@ func (k *Keypart) Begin(ctx context.Context, who Person, in BeginIn) (BeginOut, 
 // keypart records nothing, and needs no attached Authority for it.
 func (k *Keypart) BeginDraft(ctx context.Context, who Person, in DraftBeginIn) (BeginOut, error) {
 	if err := k.mayApprove(who); err != nil {
+		return BeginOut{}, err
+	}
+	if err := checkRef(in.Ref); err != nil {
 		return BeginOut{}, err
 	}
 	if who.Sub == "" {
@@ -286,7 +293,7 @@ func (k *Keypart) BeginDraft(ctx context.Context, who Person, in DraftBeginIn) (
 	if err != nil {
 		return BeginOut{}, err
 	}
-	c := ceremony{sub: who.Sub, kind: KindDraft, key: h, canon: in.Canon, wrap: in.Wrap, request: in.Request,
+	c := ceremony{sub: who.Sub, kind: KindDraft, key: h, canon: in.Canon, wrap: in.Wrap, request: in.Request, ref: in.Ref,
 		msg: append([]byte(in.Domain), in.Canon...)}
 	c.out = BeginOut{Domain: in.Domain, Canon: in.Canon, Rounds: 1}
 	return k.start(ctx, who, c)
@@ -364,7 +371,7 @@ func (k *Keypart) start(ctx context.Context, who Person, c ceremony) (BeginOut, 
 	c.id, c.round = newID(), round
 	c.expires = k.cfg.Now().Add(k.cfg.TTL)
 	out := c.out
-	out.Ceremony, out.Kind, out.Request = c.id, c.kind, c.request
+	out.Ceremony, out.Kind, out.Request, out.Ref = c.id, c.kind, c.request, c.ref
 	out.KeyID, out.MinisignID, out.Public = c.key.KeyID(), c.key.Public.MinisignIDString(), c.key.Public
 	out.ChallengeNonce = make([]byte, 32)
 	rand.Read(out.ChallengeNonce)
@@ -408,7 +415,7 @@ func (k *Keypart) Unlock(ctx context.Context, who Person, in UnlockIn) (UnlockOu
 	}
 	if k.cfg.Approve != nil {
 		ap := Approval{Kind: c.kind, Ceremony: c.id, Request: c.request, KeyID: c.key.KeyID(), Domain: c.out.Domain, Canon: c.out.Canon,
-			Message: c.out.Message, Comment: c.out.Comment, Challenge: challenge(c.out), Assertion: in.Assertion,
+			Message: c.out.Message, Comment: c.out.Comment, Ref: c.out.Ref, Challenge: challenge(c.out), Assertion: in.Assertion,
 			Passkey: p.Name, CredentialID: p.CredentialID}
 		if err := k.cfg.Approve(ctx, who, ap); err != nil {
 			return UnlockOut{}, k.fail(c, who, fmt.Errorf("%w: %v", ErrForbidden, err))
@@ -505,18 +512,20 @@ func Challenge(out BeginOut) []byte { return challenge(out) }
 // ChallengePreimage is what Challenge hashes:
 //
 //	ChallengeDomain ‖ ceremony ‖ 0x00 ‖ kind ‖ 0x00 ‖ SHA-256(message) ‖
-//	SHA-256(comment) ‖ hiding ‖ binding ‖ nonce
+//	SHA-256(comment) ‖ SHA-256(ref) ‖ hiding ‖ binding ‖ nonce
 //
-// over BeginOut's Ceremony and Kind (UTF-8), the SHA-256 of Message and
-// of Comment (SHA-256 of the empty string when there is no comment:
+// over BeginOut's Ceremony and Kind (UTF-8), the SHA-256 of Message, of
+// Comment and of Ref (SHA-256 of the empty string when there is none:
 // e3b0c442...b855), the host's Commitment (Hiding, Binding: 32 bytes
 // each, compressed Edwards points) and ChallengeNonce (32 bytes).
 func ChallengePreimage(out BeginOut) []byte {
 	m := sha256.Sum256(out.Message)
 	cm := sha256.Sum256([]byte(out.Comment))
+	rf := sha256.Sum256([]byte(out.Ref))
 	b := []byte(ChallengeDomain + out.Ceremony + "\x00" + out.Kind + "\x00")
 	b = append(b, m[:]...)
 	b = append(b, cm[:]...)
+	b = append(b, rf[:]...)
 	b = append(b, out.Commitment.Hiding...)
 	b = append(b, out.Commitment.Binding...)
 	return append(b, out.ChallengeNonce...)

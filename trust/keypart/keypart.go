@@ -133,6 +133,7 @@ type Approval struct {
 	Canon    []byte // the bytes after Domain (run, proposal, keys, draft)
 	Message  []byte // round 1's message (BeginOut.Message)
 	Comment  string // a product signature's trusted comment
+	Ref      string // the Begin's Ref: the caller's own record (ref.go); bound into Challenge
 	// Challenge is the WebAuthn challenge the tap signed: Challenge(the
 	// BeginOut), bound to everything above. A host's own log can verify
 	// Assertion over it and keep both as its proof of the person.
