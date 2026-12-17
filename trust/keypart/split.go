@@ -145,9 +145,8 @@ func (k *Keypart) roundProof(ctx context.Context, c *ceremony, who Person, _ []b
 	v.Host = k.cfg.Host
 	out := RoundOut{State: StateTested, Key: &v}
 	if a := k.auth.Load(); a != nil {
-		if err := a.ReloadKeys(ctx); err != nil {
+		if err := k.reload(ctx, a, Event{Ceremony: c.id, Sub: who.Sub, Name: who.Name, KeyID: h.KeyID()}); err != nil {
 			out.Notice = "the key is active here, but trust did not take it yet: " + err.Error()
-			k.emit(Event{Kind: EventReloadFailed, Ceremony: c.id, Sub: who.Sub, Name: who.Name, KeyID: h.KeyID(), Detail: err.Error()})
 		}
 	}
 	return out, nil

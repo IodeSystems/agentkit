@@ -98,7 +98,7 @@ const (
 	EventDraftSigned    = "draft.signed"      // a draft's signature returned to the host
 	EventKeyPending     = "key.pending"       // a split registered, waiting for its proof
 	EventKeySplit       = "key.split"         // a split proven: active; Detail is its product
-	EventReloadFailed   = "key.reload_failed" // trust refused the new key list (Authority.ReloadKeys): Detail is why
+	EventReloadFailed   = "key.reload_failed" // trust refused the new key list (after a proof, or Reload): Detail is why
 	EventPasskeyAdded   = "passkey.added"     // Detail is its name
 	EventPasskeyRemoved = "passkey.removed"   // Detail is its name
 	EventWrapMade       = "wrap.made"         // Detail is the key's minisign ID
@@ -109,17 +109,19 @@ const (
 // Event is something that happened, for the host's log, metrics or
 // notifications (Config.Notify). It never carries a secret. keypart
 // keeps no history: a host that wants one (a "trust activity" page)
-// persists what Notify hands it. Requests waiting for approval are not
-// keypart's events: trust's Approver and Audit hooks announce those.
+// persists what Notify hands it; its JSON form (snake_case, empty
+// fields left out) is stable and meant to be stored verbatim. Requests
+// waiting for approval are not keypart's events: trust's Approver and
+// Audit hooks announce those.
 type Event struct {
-	Kind     string    // one of the Event* constants
-	At       time.Time // Config.Now's
-	Ceremony string    `json:",omitempty"`
-	Sub      string
-	Name     string
-	KeyID    string `json:",omitempty"`
-	Request  string `json:",omitempty"`
-	Detail   string `json:",omitempty"`
+	Kind     string    `json:"kind"`               // one of the Event* constants
+	At       time.Time `json:"at"`                 // Config.Now's
+	Ceremony string    `json:"ceremony,omitempty"` // the ceremony it belongs to
+	Sub      string    `json:"sub,omitempty"`      // the person (Person.Sub); "" for the host's own (Reload)
+	Name     string    `json:"name,omitempty"`     // the person's Name
+	KeyID    string    `json:"key_id,omitempty"`   // the split key's trust key ID
+	Request  string    `json:"request,omitempty"`  // trust's request ID
+	Detail   string    `json:"detail,omitempty"`   // per kind (the constants say)
 }
 
 // Approval is what Config.Approve is shown: a ceremony whose tap just
@@ -274,6 +276,31 @@ func New(cfg Config) (*Keypart, error) {
 // every ceremony answers ErrNotAttached. Attaching again replaces it (a
 // host that rebuilds its Authority after a split).
 func (k *Keypart) Attach(a *trust.Authority) { k.auth.Store(a) }
+
+// Reload is the call a host makes after changing its keys itself (a key
+// added to the base list kp.Keys wraps, a split key imported or deleted
+// in the store, a rotation): it asks the attached Authority to re-read
+// them (trust.Authority.ReloadKeys) and, if trust refuses the new list,
+// emits EventReloadFailed through Notify (Detail: why) exactly as
+// keypart does after a proof, and returns the error. The Authority keeps
+// signing with its last list. ErrNotAttached before Attach.
+func (k *Keypart) Reload(ctx context.Context) error {
+	a, err := k.authority()
+	if err != nil {
+		return err
+	}
+	return k.reload(ctx, a, Event{})
+}
+
+// reload is Reload's work, e carrying who and which key caused it.
+func (k *Keypart) reload(ctx context.Context, a *trust.Authority, e Event) error {
+	if err := a.ReloadKeys(ctx); err != nil {
+		e.Kind, e.Detail = EventReloadFailed, err.Error()
+		k.emit(e)
+		return err
+	}
+	return nil
+}
 
 func (k *Keypart) authority() (*trust.Authority, error) {
 	a := k.auth.Load()
