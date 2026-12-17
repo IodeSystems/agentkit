@@ -46,9 +46,6 @@ var (
 	ErrSecret = errors.New("keypart: a key part is not encoded: WritePart exports one, a KeyStore stores the host part")
 )
 
-// errUnimplemented marks an API stub (C0) that a later step fills in.
-var errUnimplemented = errors.New("keypart: unimplemented")
-
 func invalid(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalid, fmt.Sprintf(format, a...))
 }

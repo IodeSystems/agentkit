@@ -227,6 +227,13 @@ func (k *Keypart) NewEnrollCode(ctx context.Context, sub string, ttl time.Durati
 	if k.cfg.Enroll == nil {
 		return "", fmt.Errorf("%w: enrollment codes need Config.Enroll", ErrConflict)
 	}
+	return NewEnrollCode(ctx, k.cfg.Enroll, sub, ttl, k.cfg.Now())
+}
+
+// NewEnrollCode is Keypart.NewEnrollCode on a store directly, issued at
+// now: for a tool that holds the store while the server is stopped (the
+// keypart CLI's enroll).
+func NewEnrollCode(ctx context.Context, store EnrollStore, sub string, ttl time.Duration, now time.Time) (string, error) {
 	if sub == "" || ttl <= 0 || ttl > 24*time.Hour {
 		return "", invalid("an enrollment code needs a person (sub) and a life of up to 24h")
 	}
@@ -235,7 +242,7 @@ func (k *Keypart) NewEnrollCode(ctx context.Context, sub string, ttl time.Durati
 		return "", err
 	}
 	code := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b[:])
-	if err := k.cfg.Enroll.PutEnrollCode(ctx, sub, sha256.Sum256([]byte(code)), k.cfg.Now().Add(ttl)); err != nil {
+	if err := store.PutEnrollCode(ctx, sub, sha256.Sum256([]byte(code)), now.Add(ttl)); err != nil {
 		return "", err
 	}
 	return code, nil

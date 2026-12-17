@@ -105,14 +105,26 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  empty one; OpenFileStoreReadOnly reads with no lock, per call.
                  DialOptions.Conn: Dial over a securelink.Conn.
 trust/internal/minisig/  the ONE strict .minisig/key-line parser (stdlib), used by trust
-                 (Signed) and by trust/minisign across the module line (internal is by path).
-trust/minisign/  NESTED MODULE (own go.mod; the one place x/crypto is allowed: blake2b +
+                 (Signed) and by trust/minisign and trust/keypart across the module line
+                 (internal is by path).
+trust/minisign/  NESTED MODULE (own go.mod; x/crypto allowed here: blake2b +
                  scrypt, Carl 2026-12-13): minisign key/signature files compatible with the
                  reference tool (testdata made by minisign 0.12, committed), strict Verify
                  (parsing is trust/internal/minisig's),
                  Products (a trust.ProductSigners: Hooks.Signers / Agent.Signers), and
                  cmd/trust-sign. Requires the root via `replace => ../..`; the root never
                  imports it. Test it from its own directory.
+trust/keypart/   NESTED MODULE (own go.mod: bytemare/frost (RFC 9591, a pseudo-version: no
+                 tags), filippo.io/edwards25519, go-webauthn). Split keys for trust
+                 (docs/trust.md "Integrating keypart in your app"): FROST 2-of-3 parts
+                 (host part 1, device part 2 behind a passkey, backup part 3; part text
+                 trust-part-v1, device records v1: iodesystems/trust's, testdata made by its
+                 JS), keypart.New(Config) → Handler() (stdlib mux) + SigningKeys (an
+                 ExternalSigner per key: Draft/ApproveSigned) + Products (ErrSignExternal,
+                 two rounds → .minisig → Signed) + key lists. One tap per ceremony, its
+                 challenge bound to the bytes; RefusePart keeps parts out of free text.
+                 Mem/File stores, keyparttest (a software authenticator + Go device),
+                 cmd/keypart. Test it from its own directory.
 secretmask/      the output masker (New/Extend/String/Stream): an accident guard,
                  not a boundary (docs/isolation-security.md "Masking").
 isolation/trustisolation/  the glue of isolation and trust (imports both; neither imports it):
@@ -144,9 +156,11 @@ plan/     living plan. plan.md = current state + active work + decisions;
 0. **The module has NO third-party dependencies.** `go.mod` declares a module
    path, a Go version and one `require`: openai-claude-api-shim, which is ours and
    standard-library only (Carl, 2026-11-01). Verify with `go list -m all` — two
-   lines. The one exception is a NESTED module with its own go.mod
-   (`trust/minisign`: golang.org/x/crypto, Carl 2026-12-13), which the root
-   never imports: an opt-in a host chooses by importing it. Adding a `require` is a decision, not a convenience: this library sits
+   lines. The exceptions are NESTED modules with their own go.mod, which the
+   root never imports: an opt-in a host chooses by importing it.
+   `trust/minisign` (golang.org/x/crypto, Carl 2026-12-13) and `trust/keypart`
+   (bytemare/frost, filippo.io/edwards25519, go-webauthn: real FROST and
+   WebAuthn, never hand-rolled, Carl 2026-12-16). Adding a `require` is a decision, not a convenience: this library sits
    under a host's tree where every module it pulls in is one the host cannot
    refuse, and it runs a loop that executes tool calls. Reach for stdlib, or
    write the ~50 lines. (What that bought so far: mark3labs/mcp-go → `mcpmgr`'s

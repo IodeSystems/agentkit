@@ -322,7 +322,7 @@ func (k *Keypart) Round(ctx context.Context, who Person, in RoundIn) (RoundOut, 
 		return RoundOut{}, k.fail(c, who, fmt.Errorf("%w: no tap yet: Unlock first", ErrUnauthorized))
 	}
 	a, err := k.authority()
-	if err != nil {
+	if err != nil && c.kind != KindProof { // a proof records nothing in trust
 		return RoundOut{}, k.fail(c, who, err)
 	}
 	sig, err := c.round.finish(in.Commitment, in.Share, c.msg)

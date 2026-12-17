@@ -17,3 +17,7 @@ func (k *Keypart) BeginAssertionT(ctx context.Context, who Person, ch []byte) (j
 func (k *Keypart) FinishAssertionT(ctx context.Context, who Person, sd *webauthn.SessionData, raw []byte) (Passkey, error) {
 	return k.finishAssertion(ctx, who, sd, raw)
 }
+
+// ShareT is a part's raw share: what a confused device would send as
+// part 1.
+func ShareT(p *Part) []byte { return append([]byte(nil), p.share[:]...) }

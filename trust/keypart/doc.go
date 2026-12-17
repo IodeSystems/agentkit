@@ -29,8 +29,9 @@
 //		RP:   keypart.RP{ID: "approve.example.com", Origins: []string{"https://approve.example.com"}},
 //		Auth: func(r *http.Request) (keypart.Person, error) { ... your session ... },
 //	})
+//	signing, err := kp.SigningKeys(ctx, nil) // nil: DefaultScope
 //	a, err := trust.NewAuthority(trust.Hooks{
-//		Keys:    trust.StaticKeys(link, kp.SigningKeys(ctx, scopeFor)...),
+//		Keys:    trust.StaticKeys(link, signing...),
 //		Signers: kp.Products(yourOtherProducts), // nil: split product keys only
 //		...
 //	})
