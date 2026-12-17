@@ -309,8 +309,9 @@ func (a *Authority) KeyListDraft(ctx context.Context, keys Pins, signer string) 
 	now := a.now()
 	l := NewKeyList(after+1, keys, now)
 	var key *heldKey
-	for i := range a.keys {
-		k := &a.keys[i]
+	held := a.held()
+	for i := range held {
+		k := &held[i]
 		if signer != "" && k.id != signer {
 			continue
 		}
@@ -662,7 +663,7 @@ func (a *Authority) heldCover(cur, keys Pins, now time.Time) error {
 // whose only permit key is one would leave every permit unsignable, so it
 // counts for neither today nor the new list.
 func (a *Authority) holdsFor(p Pins, kind string) bool {
-	return slices.ContainsFunc(a.keys, func(k heldKey) bool {
+	return slices.ContainsFunc(a.held(), func(k heldKey) bool {
 		if k.ext && serverOnlyKind(kind) {
 			return false
 		}
@@ -762,24 +763,23 @@ func rotationErr(step string, lag []string) error {
 		ErrRotation, step, len(lag), strings.Join(lag, "; "))
 }
 
-// checkSigningChange is NewAuthority's guard: the signing keys against
-// those it last started with.
-func (a *Authority) checkSigningChange(ctx context.Context) error {
+// checkSigningChange is NewAuthority's guard (and ReloadKeys'): the
+// signing keys now against those it last started with.
+func (a *Authority) checkSigningChange(ctx context.Context, now Pins, who, step string) error {
 	last, ok, err := a.rot.Signing(ctx)
 	if err != nil {
-		return fmt.Errorf("trust: NewAuthority: the rotation store: %w", err)
+		return fmt.Errorf("trust: %s: the rotation store: %w", who, err)
 	}
-	now := a.Pins()
 	if ok {
 		lag, err := a.lagging(ctx, signingNeeds(last, now), nil)
 		if err != nil {
-			return fmt.Errorf("trust: NewAuthority: the rotation store: %w", err)
+			return fmt.Errorf("trust: %s: the rotation store: %w", who, err)
 		}
 		if len(lag) > 0 {
 			if a.h.RotationOverride == "" {
-				return fmt.Errorf("trust: NewAuthority: %w", rotationErr("starting with these signing keys", lag))
+				return fmt.Errorf("trust: %s: %w", who, rotationErr(step+" with these signing keys", lag))
 			}
-			a.auditRotation(ctx, "rotation.override", fmt.Sprintf("started with signing keys %s though: %s; reason: %s", keyIDs(now), strings.Join(lag, "; "), a.h.RotationOverride), "")
+			a.auditRotation(ctx, "rotation.override", fmt.Sprintf("%s with signing keys %s though: %s; reason: %s", step, keyIDs(now), strings.Join(lag, "; "), a.h.RotationOverride), "")
 		}
 	}
 	if !ok || PinsHash(last) != PinsHash(now) {

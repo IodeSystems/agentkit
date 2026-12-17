@@ -1572,8 +1572,11 @@ ledger of every review finding is `plan/v0.50-findings.md`.
 What an embedder (iodesystems/trust is the first) can rely on and set:
 
 - **Signing keys**, `Keys.Signing()`: a list of `SigningKey{Signer,
-  Scope}`, fixed at `NewAuthority` (distinct Ed25519 keys, each scope
-  valid). A server-held key signs what its scope covers; an external one
+  Scope}`, read at `NewAuthority` (distinct Ed25519 keys, each scope
+  valid) and again by `Authority.ReloadKeys(ctx)`, which runs the same
+  checks and the same rotation guard and swaps the list whole (a refused
+  list changes nothing): how a key that comes into being while trust runs,
+  a split proven on a device, is used without a rebuild. A server-held key signs what its scope covers; an external one
   (`ExternalSigner`) goes through `Draft`/`ApproveSigned` ("Keys and their
   scopes", "The external signer" above). `Authority.Pins` and `KeysInfo`
   are what consumers pin.

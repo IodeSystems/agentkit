@@ -81,7 +81,8 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  that can follow the chain after the publish's prune; the replacement rule never relaxes).
                  trustisolation refreshes Options.Keys itself (keys.go: at New, on a *NotPinnedError, rate-limited).
                  SCOPED keys (scope.go, docs/trust.md "Keys and their scopes"):
-                 Keys.Signing() is []SigningKey{Signer, Scope}; trust signs with the
+                 Keys.Signing() is []SigningKey{Signer, Scope} (re-read by Authority.ReloadKeys,
+                 same checks + rotation guard, swapped whole); trust signs with the
                  narrowest server-held key covering the ask (once a key list is published,
                  only keys it pins with a covering scope, else ErrNoKey), else an ExternalSigner via
                  Draft/ApproveSigned (wire `request.draft`/`request.approve_signed`).
