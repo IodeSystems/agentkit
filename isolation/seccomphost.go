@@ -539,6 +539,35 @@ func (h *LocalHost) updateSyscallsLocked(ctx context.Context, b *localBox, u Sys
 	if err != nil {
 		return err
 	}
+	// The host's minimum (profilefloor.go), on the policy as asked (so a
+	// person is not asked to approve what the floor refuses) and again on
+	// the policy this update stores (an approver's answer). UpdateProfile's
+	// own step was judged with the profile already (profileAuthorized),
+	// and a tightening cannot pass it.
+	floorCheck := func(pol SyscallPolicy) error {
+		if !loosens || len(h.floor) == 0 || profileAuthorized(ctx) {
+			return nil
+		}
+		pa, err := b.profileOf(ctx)
+		if err != nil {
+			return err
+		}
+		var run *sysResolved
+		var stamp ProfileStamp
+		if pa != nil {
+			if run, err = runsSyscalls(pa); err != nil {
+				return err
+			}
+			stamp = pa.st.stamp
+		}
+		if err := h.floor.checkSyscalls(stamp, run, pol); err != nil {
+			return fmt.Errorf("isolation: box %s: %w", b.id, err)
+		}
+		return nil
+	}
+	if err := floorCheck(next); err != nil {
+		return err
+	}
 	who := IdentityFrom(ctx)
 	var until time.Time
 	if loosens && !who.Owner && !profileAuthorized(ctx) {
@@ -561,6 +590,9 @@ func (h *LocalHost) updateSyscallsLocked(ctx context.Context, b *localBox, u Sys
 			next = got
 		}
 		until = dec.Until
+	}
+	if err := floorCheck(next); err != nil {
+		return err
 	}
 	var before *sysResolved
 	if !until.IsZero() && cur != nil {

@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/iodesystems/agentkit/securelink"
@@ -70,10 +71,13 @@ const (
 
 // Authority runs the flows over its Hooks.
 type Authority struct {
-	h    Hooks
-	now  func() time.Time
-	keys []heldKey
-	rot  RotationStore
+	h   Hooks
+	now func() time.Time
+	// keyset is the signing keys (keys.go): fixed at NewAuthority, swapped
+	// whole by ReloadKeys (reloadMu), read with held().
+	keyset   atomic.Pointer[[]heldKey]
+	reloadMu sync.Mutex
+	rot      RotationStore
 	// noKeyLists, set, refuses drafting, signing and publishing key lists
 	// (the local Agent: agent.go, errAgentKeyLists).
 	noKeyLists error
@@ -96,7 +100,7 @@ func NewAuthority(h Hooks) (*Authority, error) {
 	if h.Keys.X25519() == nil {
 		return nil, errors.New("trust: NewAuthority: Keys has no X25519 key")
 	}
-	// The signing keys: fixed here for the Authority's life (keys.go).
+	// The signing keys: fixed here, until ReloadKeys (keys.go).
 	// No two-roles rule: what keeps a server-held key from signing a root
 	// run is its scope, and every verifier's pin of it.
 	keys, err := checkKeys(h.Keys.Signing())
@@ -115,7 +119,8 @@ func NewAuthority(h Hooks) (*Authority, error) {
 	if h.KeyListHistory < 0 {
 		return nil, fmt.Errorf("%w: NewAuthority: Hooks.KeyListHistory is %d: 0 is the default (%d), else at least 1", ErrInvalid, h.KeyListHistory, DefaultKeyListHistory)
 	}
-	a := &Authority{h: h, now: h.Clock, changed: map[string]*watchEntry{}, keys: keys, rot: h.Rotation}
+	a := &Authority{h: h, now: h.Clock, changed: map[string]*watchEntry{}, rot: h.Rotation}
+	a.keyset.Store(&keys)
 	if a.now == nil {
 		a.now = time.Now
 	}
@@ -124,7 +129,7 @@ func NewAuthority(h Hooks) (*Authority, error) {
 	}
 	// The two-phase guard at start (rotation.go): signing keys that
 	// differ from the last start's must be pinned where they are needed.
-	if err := a.checkSigningChange(context.Background()); err != nil {
+	if err := a.checkSigningChange(context.Background(), a.Pins(), "NewAuthority", "started"); err != nil {
 		return nil, err
 	}
 	return a, nil
@@ -858,12 +863,16 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 	}
 	// The reason and the approver's name are shown to the requester and
 	// on pages, as the context is: the same shape checks (length, no
-	// control or bidi characters).
+	// control or bidi characters), and one that looks like a key is
+	// refused (reason.go): it would leave with the decision.
 	var err error
-	if d.Reason, err = CheckReason(d.Reason); err != nil {
+	if d.Reason, err = CheckDecisionReason(d.Reason); err != nil {
 		return err
 	}
 	if d.By, err = checkLine("decided by", d.By, MaxDecidedBy); err != nil {
+		return err
+	}
+	if d.Key, err = checkLine("signing key", d.Key, MaxKeyID); err != nil {
 		return err
 	}
 	if d.Verdict != Approve && len(d.Narrowed) > 0 {
@@ -890,6 +899,9 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 		var sig, productSig []byte
 		if signed != nil && pre.Kind != KindSign && pre.Kind != KindProposal {
 			return fmt.Errorf("%w: %s is a %s request: Signed approves a sign request", ErrInvalid, id, pre.Kind)
+		}
+		if err := checkDecisionKey(pre, d); err != nil {
+			return err
 		}
 		if pre.Kind == KindProposal && len(d.Narrowed) > 0 {
 			return fmt.Errorf("%w: %s is a proposal: it is admitted exactly as proposed or not at all (approve or deny; no narrowing)", ErrInvalid, id)
@@ -1209,7 +1221,7 @@ func (a *Authority) AskPermit(ctx context.Context, who Requester, q PermitAsk, r
 	}
 	b := PermitBody{V: 2, Kind: "permit", ID: randomHex(16), Aud: r.Aud, Method: r.Method, Path: path, Box: r.Ctx.Box,
 		For: r.Ctx.For, NotBefore: now.UTC().Format(time.RFC3339), NotAfter: now.Add(ttl).UTC().Format(time.RFC3339), Nonce: randomHex(16)}
-	k, err := a.pick(ctx, b.subject())
+	k, err := a.pick(ctx, b.subject(), "")
 	if err != nil {
 		return Permit{}, Pending{}, err
 	}
@@ -1264,7 +1276,7 @@ func (a *Authority) AskGrant(ctx context.Context, who Requester, q GrantAsk, req
 	// Signed at the claim, as a permit is: the host that asked, the box,
 	// who it is for, what was approved and the window, under DomainProfile.
 	b := profileBody(r, changes, exp)
-	k, err := a.pick(ctx, b.subject())
+	k, err := a.pick(ctx, b.subject(), "")
 	if err != nil {
 		return Grant{}, Pending{}, err
 	}

@@ -321,3 +321,41 @@ func TestARemoteCallerGetsTheGrantDenialTypedAndResubmitsOverTheLink(t *testing.
 		t.Fatalf("the resubmission over the link: %v, resubmit_of %q, want %q", err, second.ResubmitOf, first.ID)
 	}
 }
+
+// The host's minimum profile (isolation.HostPolicy.MinimumProfiles) is not
+// trust's to grant past: a loosening below it is refused on the host
+// before the person is asked, so no approval (and no grant layer) can
+// ever carry a box under it. A loosening above it is trust's as before.
+func TestTrustIsNeverAskedToGrantPastTheHostsMinimumProfile(t *testing.T) {
+	needBoxes(t)
+	w := newWorld(t)
+	in, err := New(w.t, Options{Pins: w.pins()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := isolation.LocalHostConfig{AgentPath: os.Args[0], ScratchDir: t.TempDir()}
+	if err := in.Apply(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Policy.MinimumProfiles = []string{isolation.ProfileLoose}
+	h, err := isolation.NewLocalHost(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { h.Close() })
+	b := acquire(t, h, isolation.Spec{Profile: &isolation.ProfileSpec{Name: isolation.ProfileLoose}})
+	// loosen() allows acct and swapon, which loose denies.
+	err = h.UpdateProfile(isolation.WithIdentity(t.Context(), session), b.ID(), isolation.ProfileUpdate{Layers: []isolation.ProfileLayer{loosen()}})
+	var fe *isolation.ProfileFloorError
+	if !errors.As(err, &fe) || !slices.Contains(fe.LoosenedDimensions(), isolation.DimSyscalls) {
+		t.Fatalf("a loosening below the minimum: %v", err)
+	}
+	select {
+	case r := <-w.notes:
+		t.Fatalf("trust was asked to grant past the floor: %+v", r)
+	default:
+	}
+	if info, _ := b.Info(t.Context()); len(info.Spec.Profile.Layers) != 0 {
+		t.Fatalf("the refused loosening reached the box: %+v", info.Spec.Profile.Layers)
+	}
+}

@@ -380,7 +380,7 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 			if err != nil {
 				return nil, err
 			}
-			return a.KeyListDraft(ctx, q.Keys)
+			return a.KeyListDraft(ctx, q.Keys, q.Key)
 		case mKeyListPublish:
 			q, err := decode[publishParams](raw)
 			if err != nil {

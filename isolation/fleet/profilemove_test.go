@@ -154,6 +154,56 @@ func TestAProfileUpdateThroughTheManagerIsJudgedAtTheMemberAndItsLooseningAskedO
 	}
 }
 
+// A member host's minimum profile (HostPolicy.MinimumProfiles) binds a
+// forwarded update there: the fleet's Authorizer allows every loosening,
+// and the member still refuses one below its floor, typed, before the
+// fleet's approver is asked it. The floor is the member's, not the
+// fleet's to grant past.
+func TestAForwardedProfileUpdateNeverTakesABoxBelowTheMembersMinimum(t *testing.T) {
+	var fleetLog accessLog
+	f, att := staticFixture(t, func(c *Config) {
+		c.Authorizer = func(_ context.Context, a isolation.Access) (isolation.Decision, error) {
+			fleetLog.add(a)
+			return isolation.Decision{Verdict: isolation.Allow}, nil
+		}
+	})
+	f.enroll(att, "s-1", memberOpt{pool: "s", policy: isolation.HostPolicy{MinimumProfiles: []string{isolation.ProfileBalanced}}})
+	ctx := as(t.Context(), "alice")
+	spec := bwrapSpec()
+	spec.Profile = &isolation.ProfileSpec{Name: isolation.ProfileBalanced}
+	spec.Limits = isolation.Limits{MemoryMax: 1 << 30, Pids: 256, CPUWeight: 100}
+	spec.CgroupParent = cgroupParent(t)
+	b, _, err := f.m.Acquire(ctx, spec)
+	if err != nil {
+		var pe *PlacementError
+		if errors.As(err, &pe) || errors.Is(err, isolation.ErrUnavailable) {
+			t.Skipf("no profiled bwrap box (seccomp) here: %v", err)
+		}
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	loose := profLayer("bpftrace", isolation.ProfileSet{Syscalls: isolation.SyscallSet{Allow: []string{"bpf"}}}, isolation.ProfileSet{})
+	err = f.m.UpdateProfile(ctx, b.ID(), isolation.ProfileUpdate{Layers: []isolation.ProfileLayer{loose}})
+	var fe *isolation.ProfileFloorError
+	if !errors.As(err, &fe) || !errors.Is(err, isolation.ErrDenied) || !slices.Contains(fe.LoosenedDimensions(), isolation.DimSyscalls) ||
+		len(fe.Minimums()) != 1 || fe.Minimums()[0].Name != isolation.ProfileBalanced {
+		t.Fatalf("a forwarded loosening below the member's minimum: %v", err)
+	}
+	if n := len(fleetLog.of(isolation.OpSyscallsLoosen)); n != 0 {
+		t.Errorf("the fleet's approver was asked a loosening the floor refuses (%d asks)", n)
+	}
+	if info, _ := b.Info(t.Context()); len(info.Spec.Profile.Layers) != 0 {
+		t.Errorf("the refused loosening reached the record: %+v", info.Spec.Profile.Layers)
+	}
+	// An Acquire through the fleet below it is refused on the member too.
+	open := spec
+	open.Profile = &isolation.ProfileSpec{Name: isolation.ProfileOpen}
+	if _, _, err := f.m.Acquire(ctx, open); !errors.As(err, &fe) {
+		t.Errorf("an open box through the fleet: %v", err)
+	}
+}
+
 // A caller the fleet does not let near the box (another owner's, with no
 // Authorizer to allow it Sideways) is refused at the Manager, for a profile
 // update and a move: the member is never asked.

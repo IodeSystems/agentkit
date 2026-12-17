@@ -58,6 +58,20 @@ type DialOptions struct {
 	// file was swapped too. Nil: not checked (trust exec, as root,
 	// reaching a user's agent).
 	PeerUID *int
+	// Conn, set, is the transport: Dial, and every reconnect after a
+	// drop, calls it for a fresh link to trust's server (a relay channel,
+	// a pipe to a process, a net.Pipe in a test) instead of dialing a URL.
+	// It is message-framed, the shape Server.ServeConn takes on the other
+	// side: a transport that carries whole messages already (dun's relay)
+	// is passed as it is, and a byte stream is wrapped by the caller with
+	// securelink.FrameConn (2-byte lengths, as a unix socket gets). The
+	// link is not trusted: the handshake pins trust's key over it as over
+	// any other. ctx bounds the connect (Timeout). rawURL is then only
+	// trust's name in errors, and may be empty; AllowInsecure and WS do
+	// not apply, and PeerUID is refused with it (ErrInvalid at Dial): a
+	// securelink.Conn has no socket to ask, so a caller that wants the
+	// check runs it on its own socket before it returns the Conn.
+	Conn func(ctx context.Context) (securelink.Conn, error)
 }
 
 // Client is a Trust over a link, plus the requester and target calls the
@@ -75,13 +89,20 @@ type Client struct {
 
 // Dial connects to the trust server at rawURL (wss://host/link,
 // https://host/link, unix:///path; ws:// and http:// with AllowInsecure)
-// as me, pinning pin.
+// as me, pinning pin. With opts.Conn, the transport is Conn's and rawURL
+// only names trust in errors ("" allowed).
 func Dial(ctx context.Context, rawURL string, me securelink.Identity, pin TrustKeys, opts DialOptions) (*Client, error) {
 	if me == nil {
 		return nil, errors.New("trust: Dial needs this host's identity")
 	}
 	if pin.X25519 == ([32]byte{}) {
 		return nil, errors.New("trust: Dial needs trust's pinned X25519 key")
+	}
+	if rawURL == "" && opts.Conn == nil {
+		return nil, errors.New("trust: Dial needs a URL or DialOptions.Conn")
+	}
+	if opts.Conn != nil && opts.PeerUID != nil {
+		return nil, fmt.Errorf("%w: Dial: DialOptions.PeerUID checks a unix socket Dial opens itself, not a DialOptions.Conn (check the socket before returning the Conn)", ErrInvalid)
 	}
 	if pin.Ring != nil && len(pin.Keys) > 0 {
 		return nil, errors.New("trust: Dial: TrustKeys has both Keys and Ring: the ring's bootstrap pins are its Keys")
@@ -93,8 +114,31 @@ func Dial(ctx context.Context, rawURL string, me securelink.Identity, pin TrustK
 	return c, nil
 }
 
-// conn makes the raw Conn for the client's URL.
+// name is trust as errors name it: the URL, or the transport.
+func (c *Client) name() string {
+	if c.url != "" {
+		return c.url
+	}
+	return "DialOptions.Conn's transport"
+}
+
+// streamConn is DialOptions.Conn's link.
+func (c *Client) streamConn(ctx context.Context) (securelink.Conn, error) {
+	sc, err := c.opts.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("trust is not reachable over %s: %w", c.name(), err)
+	}
+	if sc == nil {
+		return nil, fmt.Errorf("trust: %s: DialOptions.Conn returned no link", c.name())
+	}
+	return sc, nil
+}
+
+// conn makes the raw Conn for the client's URL, or its DialOptions.Conn.
 func (c *Client) conn(ctx context.Context) (securelink.Conn, error) {
+	if c.opts.Conn != nil {
+		return c.streamConn(ctx)
+	}
 	u, err := url.Parse(c.url)
 	if err != nil {
 		return nil, err
@@ -162,7 +206,7 @@ func (c *Client) connect(ctx context.Context) (*clientLink, error) {
 	}
 	t, _, err := securelink.Initiate(cctx, raw, securelink.InitConfig{Prologue: Prologue, Static: c.me, PeerStatic: c.pin.X25519[:]})
 	if err != nil {
-		return nil, fmt.Errorf("trust: the handshake with %s failed (not the pinned trust key, or this key is not enrolled): %w", c.url, err)
+		return nil, fmt.Errorf("trust: the handshake with %s failed (not the pinned trust key, or this key is not enrolled): %w", c.name(), err)
 	}
 	l := newClientLink(t)
 	if pins := c.pins(); len(pins) > 0 {
@@ -393,10 +437,11 @@ func (c *Client) RefreshKeys(ctx context.Context) (bool, error) {
 	return RefreshRing(ctx, c, c.pin.Ring, time.Now())
 }
 
-// KeyListDraft is Authority.KeyListDraft over the link (owner only).
-func (c *Client) KeyListDraft(ctx context.Context, keys Pins) (Draft, error) {
+// KeyListDraft is Authority.KeyListDraft over the link (owner only);
+// signer "" is trust's pick.
+func (c *Client) KeyListDraft(ctx context.Context, keys Pins, signer string) (Draft, error) {
 	var d Draft
-	return d, c.Call(ctx, mKeyListDraft, keyDraftParams{Keys: keys}, &d)
+	return d, c.Call(ctx, mKeyListDraft, keyDraftParams{Keys: keys, Key: signer}, &d)
 }
 
 // PublishKeyList is Authority.PublishKeyList over the link (owner only).

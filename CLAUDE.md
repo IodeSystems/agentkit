@@ -48,7 +48,11 @@ isolation/       the shared isolation layer for dun and aw4: Driver (bwrap boxes
                  containers of a pinned image, docker.go, via the CLI), Scope (exec, fs, net,
                  MCP) served over a link (ServeScope, ServeHost/RemoteHost),
                  Policy → Resolve, Probes, Slots/Admission (a cross-process flock
-                 budget, slots.go). Boxes are Linux; the package and its
+                 budget, slots.go). Profiles open..paranoid (profile.go, versioned stamps;
+                 VerifyStamp, CompareProfiles by content per dimension, the host floor
+                 HostPolicy.MinimumProfiles, every entry binds → *ProfileFloorError
+                 naming each broken; the zero stamp is no profile: profilestamp.go,
+                 profilecompare.go, profilefloor.go). Boxes are Linux; the package and its
                  client side build and test on macOS too (sys_linux.go /
                  sys_darwin.go). stdlib + securelink only.
 securelink/      Noise_IK_25519_AESGCM_SHA256 on the stdlib, wire-compatible with
@@ -77,27 +81,55 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  that can follow the chain after the publish's prune; the replacement rule never relaxes).
                  trustisolation refreshes Options.Keys itself (keys.go: at New, on a *NotPinnedError, rate-limited).
                  SCOPED keys (scope.go, docs/trust.md "Keys and their scopes"):
-                 Keys.Signing() is []SigningKey{Signer, Scope}; trust signs with the
+                 Keys.Signing() is []SigningKey{Signer, Scope} (re-read by Authority.ReloadKeys,
+                 same checks + rotation guard, swapped whole); trust signs with the
                  narrowest server-held key covering the ask (once a key list is published,
                  only keys it pins with a covering scope, else ErrNoKey), else an ExternalSigner via
                  Draft/ApproveSigned (wire `request.draft`/`request.approve_signed`).
                  Every VERIFIER checks the body's key id against its OWN Pins and that
                  pin's Scope (ErrNotPinned/ErrOutOfScope), never the signer's word. Bodies
                  are v2 (they name their key). exec-link.json `keys` (legacy `trust_pub` = one
-                 run-only pin, with a notice).
+                 run-only pin, with a notice). exec-link.json is `trust.ExecConfig`
+                 (execconfig.go: ParseExecConfig strict, Defaults(hostname) reads nothing,
+                 Validate(ExecValidation{Hostname, RequireQueue}) checks a defaulted COPY, never
+                 mutates; `ExecInit` is `exec --init --json`); ownership and root paths stay
+                 in cmd/trust.
                  Revoke (owner, approved+unclaimed run/secret/permit/grant -> revoked, wire
                  `run.revoke`) and Withdraw (requester's own pending or unclaimed -> withdrawn,
                  `request.withdraw`; merged refused): revoke.go. Enforced at the claim: exec
                  runs only what ClaimRun hands out.
+                 A decision reason that LooksSecret (reason.go) is ErrReasonSecret, before
+                 anything is recorded; ask reasons are not checked. Decision.Key picks the
+                 signing key of a run/proposal (pick(ctx, o, want); KeyListDraft's signer).
+                 NewFileStore/NewFileRotation (filestore.go): MemStore + a save, flock on
+                 path.lock, a second opener ErrStoreBusy; MemStore.Import seeds an
+                 empty one; OpenFileStoreReadOnly reads with no lock, per call.
+                 DialOptions.Conn: Dial over a securelink.Conn.
 trust/internal/minisig/  the ONE strict .minisig/key-line parser (stdlib), used by trust
-                 (Signed) and by trust/minisign across the module line (internal is by path).
-trust/minisign/  NESTED MODULE (own go.mod; the one place x/crypto is allowed: blake2b +
+                 (Signed) and by trust/minisign and trust/keypart across the module line
+                 (internal is by path).
+trust/minisign/  NESTED MODULE (own go.mod; x/crypto allowed here: blake2b +
                  scrypt, Carl 2026-12-13): minisign key/signature files compatible with the
                  reference tool (testdata made by minisign 0.12, committed), strict Verify
                  (parsing is trust/internal/minisig's),
                  Products (a trust.ProductSigners: Hooks.Signers / Agent.Signers), and
                  cmd/trust-sign. Requires the root via `replace => ../..`; the root never
                  imports it. Test it from its own directory.
+trust/keypart/   NESTED MODULE (own go.mod: bytemare/frost (RFC 9591, a pseudo-version: no
+                 tags), filippo.io/edwards25519, go-webauthn). Split keys for trust
+                 (docs/trust.md "Integrating keypart in your app"): FROST 2-of-3 parts
+                 (host part 1, device part 2 behind a passkey, backup part 3; part text
+                 trust-part-v1, device records v1: iodesystems/trust's, testdata made by its
+                 JS), keypart.New(Config{Store, RP (ID+Origins or Check), Approve, Notify})
+                 → Serve(ctx, who, method, path, body) (Handler wraps it) + Keys(base) (a
+                 trust.Keys; a proof calls Authority.ReloadKeys) + Products (ErrSignExternal,
+                 two rounds → .minisig → Signed) + key lists + the draft kind (sign another
+                 Authority's Draft). Approval fails closed: Approve hook or Person.MayApprove
+                 (a part is not authority). PasskeySource required, PasskeyRegistry optional.
+                 One tap per ceremony, its challenge bound to the bytes, PRF results refused;
+                 RefusePart keeps parts out of free text. testdata/client_vectors.json is the
+                 JS client's contract. Mem/File stores, keyparttest (a software authenticator
+                 + Go device), cmd/keypart. Test it from its own directory.
 secretmask/      the output masker (New/Extend/String/Stream): an accident guard,
                  not a boundary (docs/isolation-security.md "Masking").
 isolation/trustisolation/  the glue of isolation and trust (imports both; neither imports it):
@@ -108,7 +140,9 @@ isolation/trustisolation/  the glue of isolation and trust (imports both; neithe
 cmd/trust/       the trust program: `trust exec` (iodesystems/trust's exec.go ported
                  line by line, over the link; root reads /etc/trust/exec-link.json only, beside
                  trust's exec.json; its `allow` block is trust's host caps, checked after the pin's
-                 scope), the requester CLI (cli.go's flags and
+                 scope; `--drain DIR`/`--watch DIR`, queue.go: root claims each queued id
+                 for a requester with no sudo, as root DIR = exec-link.json `queue` only),
+                 the requester CLI (cli.go's flags and
                  exit codes 0-6, stdlib flag), the agent's commands.
 cmd/box-agent/   isolation's agent binary: `box-agent box`, the first process in a
                  box, serving its Scope on stdio.
@@ -127,9 +161,11 @@ plan/     living plan. plan.md = current state + active work + decisions;
 0. **The module has NO third-party dependencies.** `go.mod` declares a module
    path, a Go version and one `require`: openai-claude-api-shim, which is ours and
    standard-library only (Carl, 2026-11-01). Verify with `go list -m all` — two
-   lines. The one exception is a NESTED module with its own go.mod
-   (`trust/minisign`: golang.org/x/crypto, Carl 2026-12-13), which the root
-   never imports: an opt-in a host chooses by importing it. Adding a `require` is a decision, not a convenience: this library sits
+   lines. The exceptions are NESTED modules with their own go.mod, which the
+   root never imports: an opt-in a host chooses by importing it.
+   `trust/minisign` (golang.org/x/crypto, Carl 2026-12-13) and `trust/keypart`
+   (bytemare/frost, filippo.io/edwards25519, go-webauthn: real FROST and
+   WebAuthn, never hand-rolled, Carl 2026-12-16). Adding a `require` is a decision, not a convenience: this library sits
    under a host's tree where every module it pulls in is one the host cannot
    refuse, and it runs a loop that executes tool calls. Reach for stdlib, or
    write the ~50 lines. (What that bought so far: mark3labs/mcp-go → `mcpmgr`'s
@@ -489,6 +525,10 @@ plan/     living plan. plan.md = current state + active work + decisions;
   edit or roll that back. The claim's secret names must equal the grant's
   (exact set), values come with `RunClaim.Secrets` (fetched at claim time, never
   in the Store/Audit). Ownership checks use `expectedOwner` (tests inject it).
+  The queue (`exec --drain`/`--watch`, queue.go) is untrusted input and only
+  hands execGrant an id: entry NAME matched by GrantIDRE, Lstat regular, opened
+  O_NOFOLLOW|O_NONBLOCK and fstat-matched, capped (128 B), removed BEFORE the
+  run; the used record and the grant check stay the gate.
 - **trust: every state change is one `Store.Update` (CAS)**, and the limits and
   merge are one `Store.CreateIf`: claim-once, decide-once, finish-once hold under
   any embedder concurrency. Expiry is settled inside those Updates. Requests key

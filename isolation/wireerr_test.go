@@ -25,7 +25,7 @@ func (h errHost) Resolve(context.Context, Spec) (Resolution, error) { return Res
 
 // sentinels is every sentinel a test asks errors.Is about.
 var sentinels = []error{ErrDenied, ErrUnavailable, ErrAtCapacity, ErrBusy, ErrBootstrap, ErrNotFound,
-	ErrGone, ErrDraining, mcpmgr.ErrHostUnavailable, ErrDirty}
+	ErrGone, ErrDraining, mcpmgr.ErrHostUnavailable, ErrDirty, ErrUnknownProfile, ErrUnknownProfileRevision}
 
 // Each typed error a Host returns came over the link as its bare sentinel
 // (a *ProfileRefusedError as ErrDenied, its records lost), or not at all
@@ -44,19 +44,24 @@ func TestTypedHostErrorsKeepTheirTypeAndFieldsOverTheLink(t *testing.T) {
 			Missing: []string{"bin:limactl"}, Err: unmet},
 		"profile_unmet_sentinel": &ProfileUnmetError{Profile: stamp, Dimension: "syscalls", Reason: "r", Err: fmt.Errorf("x: %w", ErrBusy)},
 		"profile_refused":        &ProfileRefusedError{Profile: stamp, Records: recs},
-		"at_capacity":            capErr,
-		"unavailable_err":        &UnavailableError{Kind: KindBwrap, Reason: "disk floor", Err: capErr},
-		"unavailable_plain":      &UnavailableError{Kind: KindBwrap, Reason: "r", Err: errors.New("plain cause")},
-		"unmet":                  unmet,
-		"refused_changes":        &RefusedChangesError{Refused: []RefusedChange{{Path: ".git/config", Why: "w"}}},
-		"conflict":               &ConflictError{Path: "/a", CurrentSHA: "abc"},
-		"bootstrap":              &BootstrapError{Kind: KindBwrap, Exit: 2, Reason: "r"},
-		"host_policy":            &HostPolicyError{Rule: "Filter", Reason: "no", Err: fmt.Errorf("f: %w", ErrBusy)},
-		"gpu_busy":               &GPUBusyError{UUID: "GPU-1", Holders: []GPUHolder{{Box: "b", Exclusive: true}}, Pids: []int{7}},
-		"host_unavailable":       &mcpmgr.HostUnavailableError{Host: "h", Err: ErrClosed},
-		"wrapped":                fmt.Errorf("acquire: %w", &ProfileRefusedError{Profile: stamp, Records: recs}),
-		"wrapped_plus":           fmt.Errorf("%w: %w", ErrDraining, &AtCapacityError{Name: "n"}),
-		"sentinels":              fmt.Errorf("%w and %w", ErrDirty, ErrBusy),
+		"profile_floor": &ProfileFloorError{Profile: ProfileStamp{Name: ProfileOpen, Revision: "v0.51", Hash: "fedcba9876543210"}, Where: "the Spec",
+			Breaches: []ProfileFloorBreach{{Minimum: stamp, Dimensions: []ProfileDimensionChange{{Dimension: DimKinds, Direction: DirectionLoosen, Loosened: []string{"host"}}}},
+				{Minimum: ProfileStamp{Name: ProfileSecure, Revision: "v0.51", Hash: "0011223344556677"}, Dimensions: []ProfileDimensionChange{{Dimension: DimNetwork, Direction: DirectionLoosen, Loosened: []string{"egress"}}}}}},
+		"profile_ref":       &ProfileRefError{Ref: "balanced@v0.99", Name: ProfileBalanced, Revision: "v0.99", Err: ErrUnknownProfileRevision},
+		"profile_ref_name":  &ProfileRefError{Ref: "lax", Name: "lax", Revision: ProfileRevision, Err: ErrUnknownProfile},
+		"at_capacity":       capErr,
+		"unavailable_err":   &UnavailableError{Kind: KindBwrap, Reason: "disk floor", Err: capErr},
+		"unavailable_plain": &UnavailableError{Kind: KindBwrap, Reason: "r", Err: errors.New("plain cause")},
+		"unmet":             unmet,
+		"refused_changes":   &RefusedChangesError{Refused: []RefusedChange{{Path: ".git/config", Why: "w"}}},
+		"conflict":          &ConflictError{Path: "/a", CurrentSHA: "abc"},
+		"bootstrap":         &BootstrapError{Kind: KindBwrap, Exit: 2, Reason: "r"},
+		"host_policy":       &HostPolicyError{Rule: "Filter", Reason: "no", Err: fmt.Errorf("f: %w", ErrBusy)},
+		"gpu_busy":          &GPUBusyError{UUID: "GPU-1", Holders: []GPUHolder{{Box: "b", Exclusive: true}}, Pids: []int{7}},
+		"host_unavailable":  &mcpmgr.HostUnavailableError{Host: "h", Err: ErrClosed},
+		"wrapped":           fmt.Errorf("acquire: %w", &ProfileRefusedError{Profile: stamp, Records: recs}),
+		"wrapped_plus":      fmt.Errorf("%w: %w", ErrDraining, &AtCapacityError{Name: "n"}),
+		"sentinels":         fmt.Errorf("%w and %w", ErrDirty, ErrBusy),
 		// The host's refusal of an Authorizer's refine-and-resubmit, its
 		// cause an implementor's type that unwraps to the wire type (as
 		// trustisolation's GrantDeniedError does).
@@ -80,6 +85,8 @@ func TestTypedHostErrorsKeepTheirTypeAndFieldsOverTheLink(t *testing.T) {
 			}
 			sameAs[ProfileUnmetError](t, want, got)
 			sameAs[ProfileRefusedError](t, want, got)
+			sameAs[ProfileFloorError](t, want, got)
+			sameAs[ProfileRefError](t, want, got)
 			sameAs[AtCapacityError](t, want, got)
 			sameAs[UnavailableError](t, want, got)
 			sameAs[UnmetError](t, want, got)

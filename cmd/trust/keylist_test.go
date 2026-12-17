@@ -53,7 +53,7 @@ func (tg *target) pinOnly(p trust.Pins) { tg.cfg.Keys = &p }
 // publishBy drafts keys on tg's trust and has signer sign the draft.
 func (tg *target) publishBy(t *testing.T, signer ed25519.PrivateKey, keys trust.Pins) error {
 	t.Helper()
-	d, err := tg.a.KeyListDraft(t.Context(), keys)
+	d, err := tg.a.KeyListDraft(t.Context(), keys, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestAGrantByAKeyTheClaimsListAddsRunsInThatSameClaim(t *testing.T) {
 	if !strings.Contains(stderr.String(), "accepted trust's key list version 1") {
 		t.Fatalf("%q", stderr)
 	}
-	if _, err := os.Stat(tg.cfg.keyListPath()); err != nil {
+	if _, err := os.Stat(tg.cfg.KeyListPath()); err != nil {
 		t.Fatal(err)
 	}
 	// The report after the claim tells trust the host is on version 1.
@@ -138,7 +138,7 @@ func TestExecStoresTheKeyListAtomicallyAndRefusesAnUnsafeDirectory(t *testing.T)
 		if o := tg.runOnce(t); o.State != "ok" {
 			t.Fatal(o)
 		}
-		path := tg.cfg.keyListPath()
+		path := tg.cfg.KeyListPath()
 		first, _ := os.ReadFile(path)
 		if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o644 {
 			t.Fatalf("mode %v", fi.Mode().Perm())
@@ -188,7 +188,7 @@ func TestExecStoresTheKeyListAtomicallyAndRefusesAnUnsafeDirectory(t *testing.T)
 
 	t.Run("unsafe directory", func(t *testing.T) {
 		tg, _, _ := setup(t)
-		dir := filepath.Dir(tg.cfg.keyListPath())
+		dir := filepath.Dir(tg.cfg.KeyListPath())
 		os.MkdirAll(dir, 0o755)
 		os.Chmod(dir, 0o777)
 		stderr.Reset()
@@ -208,7 +208,7 @@ func TestExecStoresTheKeyListAtomicallyAndRefusesAnUnsafeDirectory(t *testing.T)
 			t.Fatalf("a list in a directory others can write: %+v", o)
 		}
 		os.Chmod(dir, 0o755)
-		os.Chmod(tg.cfg.keyListPath(), 0o666)
+		os.Chmod(tg.cfg.KeyListPath(), 0o666)
 		if o := tg.runOnce(t); o.State != "error" || !strings.Contains(o.Error, "writable by others") {
 			t.Fatalf("a list others can write: %+v", o)
 		}

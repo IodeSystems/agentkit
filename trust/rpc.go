@@ -48,6 +48,7 @@ var errKinds = []struct {
 	kind string
 	code int
 }{
+	{ErrReasonSecret, "reason_secret", 400}, // before ErrInvalid, which it wraps
 	{ErrInvalid, "invalid", 400}, {ErrWidening, "widening", 400}, {ErrNeedReason, "need_reason", 400},
 	{ErrUnknown, "unknown", 401}, {ErrForbidden, "forbidden", 403}, {ErrNotFound, "not_found", 404},
 	{ErrClaimed, "claimed", 409}, {ErrNotYet, "not_yet", 425},
@@ -216,7 +217,8 @@ type keyListParams struct {
 }
 
 type keyDraftParams struct {
-	Keys Pins `json:"keys"`
+	Keys Pins   `json:"keys"`
+	Key  string `json:"key,omitempty"` // the signer (KeyListDraft's signer); "": trust's pick
 }
 
 // publishParams is trust.keylist.publish's: the drafted canon and its

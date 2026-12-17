@@ -62,6 +62,7 @@ type DecideParams struct {
 	Verdict  Verdict  `json:"verdict"`
 	Reason   string   `json:"reason,omitempty"`
 	Narrowed []Change `json:"narrowed,omitempty"`
+	Key      string   `json:"key,omitempty"` // Decision.Key
 	Code     string   `json:"code,omitempty"`
 }
 
@@ -80,6 +81,7 @@ type SignedParams struct {
 type DraftParams struct {
 	ID       string   `json:"id"`
 	Narrowed []Change `json:"narrowed,omitempty"`
+	Key      string   `json:"key,omitempty"` // Decision.Key: give ApproveSigned the same
 }
 
 // ApproveSignedParams is request.approve_signed's: an approval of request
@@ -90,6 +92,7 @@ type ApproveSignedParams struct {
 	ID        string   `json:"id"`
 	Reason    string   `json:"reason,omitempty"`
 	Narrowed  []Change `json:"narrowed,omitempty"`
+	Key       string   `json:"key,omitempty"` // Decision.Key, as drafted
 	Canon     []byte   `json:"canon"`
 	Signature []byte   `json:"signature"`
 	Code      string   `json:"code,omitempty"`
@@ -171,6 +174,10 @@ func (ag *Agent) methods() map[string]Method {
 			if err != nil {
 				return nil, err
 			}
+			// before the code is spent: a refused reason costs no code
+			if _, err := CheckDecisionReason(q.Reason); err != nil {
+				return nil, err
+			}
 			a, err := ag.authority()
 			if err != nil {
 				return nil, err
@@ -179,7 +186,7 @@ func (ag *Agent) methods() map[string]Method {
 			if err != nil {
 				return nil, err
 			}
-			if err := a.Decide(ctx, q.ID, Decision{Verdict: q.Verdict, Reason: q.Reason, Narrowed: q.Narrowed, By: "owner (local agent)", Fresh: fresh}); err != nil {
+			if err := a.Decide(ctx, q.ID, Decision{Verdict: q.Verdict, Reason: q.Reason, Narrowed: q.Narrowed, Key: q.Key, By: "owner (local agent)", Fresh: fresh}); err != nil {
 				return nil, err
 			}
 			r, err := a.get(ctx, q.ID)
@@ -191,6 +198,10 @@ func (ag *Agent) methods() map[string]Method {
 		MSignSigned: owner(func(ctx context.Context, _ Peer, raw json.RawMessage) (any, error) {
 			q, err := decode[SignedParams](raw)
 			if err != nil {
+				return nil, err
+			}
+			// before the code is spent: a refused reason costs no code
+			if _, err := CheckDecisionReason(q.Reason); err != nil {
 				return nil, err
 			}
 			a, err := ag.authority()
@@ -219,11 +230,15 @@ func (ag *Agent) methods() map[string]Method {
 			if err != nil {
 				return nil, err
 			}
-			return a.Draft(ctx, q.ID, Decision{Verdict: Approve, Narrowed: q.Narrowed})
+			return a.Draft(ctx, q.ID, Decision{Verdict: Approve, Narrowed: q.Narrowed, Key: q.Key})
 		}),
 		MRequestApproveSigned: owner(func(ctx context.Context, _ Peer, raw json.RawMessage) (any, error) {
 			q, err := decode[ApproveSignedParams](raw)
 			if err != nil {
+				return nil, err
+			}
+			// before the code is spent: a refused reason costs no code
+			if _, err := CheckDecisionReason(q.Reason); err != nil {
 				return nil, err
 			}
 			a, err := ag.authority()
@@ -234,7 +249,7 @@ func (ag *Agent) methods() map[string]Method {
 			if err != nil {
 				return nil, err
 			}
-			d := Decision{Verdict: Approve, Reason: q.Reason, Narrowed: q.Narrowed, By: "owner (local agent)", Fresh: fresh}
+			d := Decision{Verdict: Approve, Reason: q.Reason, Narrowed: q.Narrowed, Key: q.Key, By: "owner (local agent)", Fresh: fresh}
 			if err := a.ApproveSigned(ctx, q.ID, d, q.Canon, q.Signature); err != nil {
 				return nil, err
 			}

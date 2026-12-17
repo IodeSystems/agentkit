@@ -3,7 +3,7 @@ module github.com/iodesystems/agentkit/trust/minisign
 go 1.27.5
 
 require (
-	github.com/iodesystems/agentkit v0.52.0
+	github.com/iodesystems/agentkit v0.53.0
 	golang.org/x/crypto v0.62.0
 )
 

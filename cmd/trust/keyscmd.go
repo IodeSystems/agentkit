@@ -71,7 +71,7 @@ func keysDraftCmd() *command {
 					return err
 				}
 				defer c.Close()
-				d, err := c.KeyListDraft(a.ctx, pins)
+				d, err := c.KeyListDraft(a.ctx, pins, "")
 				if err != nil {
 					return err
 				}
@@ -224,7 +224,7 @@ func keysShowCmd() *command {
 				if err != nil {
 					return usage("keys show: %v", err)
 				}
-				boot, legacy, err := cfg.pins()
+				boot, legacy, err := execPins(cfg)
 				if err != nil {
 					return err
 				}
@@ -246,7 +246,7 @@ func keysShowCmd() *command {
 				_, l, ok := ring.List()
 				switch {
 				case ok:
-					fmt.Fprintf(a.stdout, "key list version %d (accepted, %s; issued %s, signed by %s)\n", l.Version, cfg.keyListPath(),
+					fmt.Fprintf(a.stdout, "key list version %d (accepted, %s; issued %s, signed by %s)\n", l.Version, cfg.KeyListPath(),
 						l.IssuedAt.UTC().Format(time.RFC3339), l.Key)
 				case legacy:
 					fmt.Fprintln(a.stdout, "no key list: the bootstrap pin (the legacy trust_pub: one key, runs only)")

@@ -185,9 +185,10 @@ type KindWaitingLimiter interface {
 type Keys interface {
 	// X25519 is trust's securelink identity: the static key clients pin.
 	X25519() securelink.Identity
-	// Signing is trust's signing keys. NewAuthority reads it once: the
-	// list is fixed for the Authority's life, and a key whose public half
-	// changes after is refused before it signs.
+	// Signing is trust's signing keys. NewAuthority reads it, and again
+	// Authority.ReloadKeys (the list swapped whole, after the same checks;
+	// a refused list changes nothing); between reloads the list is fixed,
+	// and a key whose public half changes is refused before it signs.
 	Signing() []SigningKey
 }
 

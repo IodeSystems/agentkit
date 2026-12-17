@@ -168,7 +168,8 @@ The rules do not depend on layer order:
 - **Over a link.** Both errors cross a `ServeHost`/`RemoteHost` link with their type and every field (stamp,
   dimension, item, reason, missing tokens, records, and a typed cause in `Err`), so `errors.As` and `errors.Is` give
   a remote caller the same answers as an in-process one. So do `*UnavailableError` (with its `Err`),
-  `*UnmetError`, `*AtCapacityError`, `*RefusedChangesError`, `*HostPolicyError`, `*GPUBusyError`,
+  `*UnmetError`, `*AtCapacityError`, `*RefusedChangesError`, `*HostPolicyError`, `*ProfileFloorError`,
+  `*ProfileRefError`, `*GPUBusyError`,
   `*mcpmgr.HostUnavailableError`, `*ConflictError`, `*BootstrapError` and `*ApprovalDeniedError` (an Authorizer's
   refine-and-resubmit, found under an implementor's type such as trustisolation's `GrantDeniedError`;
   `Resubmitting(ctx, Request)` crosses back as the call's `resubmit_of`). Only a host peer's: on a box agent's link (a
@@ -287,6 +288,63 @@ func authorize(ctx context.Context, a isolation.Access) (isolation.Decision, err
 An update reconciles the box's filter with the profile, call by call. If the host owner denied a call directly
 (`UpdateSyscalls`) that the profile allows, the update allows it again. That is asked as `OpSyscallsLoosen`, even
 though the labels say `tighten` (they describe the profile's change, not the filter's).
+
+## Stamps, comparisons and the host's minimum
+
+**A stamp** (`ProfileStamp`: name, revision, hash) names a profile exactly. `Ref()` is `balanced@v0.51`;
+`ParseProfileRef` and `LookupProfile` read it back (a bare name is this release's revision). The hash is 16 hex
+digits of sha256 over the canonical JSON of the revision's content: its tables, the syscall preset of the same
+name, and from v0.51 the revision's item vocabulary. `VerifyStamp(s)` looks the stamp's name up at its revision
+here and compares the hash, so a stamp saved by another release, or edited by hand, is refused rather than read as
+its name alone. Each refusal is typed:
+
+| Error | Matches | When |
+|---|---|---|
+| `*ProfileRefError` | `ErrUnknownProfile` | the name is not a profile |
+| `*ProfileRefError` | `ErrUnknownProfileRevision` | this release has no such revision (a stamp with no revision is one) |
+| `*ProfileHashError` | `ErrProfileHashMismatch` | the hash is not that revision's here (`Want` is) |
+
+**`CompareProfiles(a, b)`** says, per dimension, whether `b` loosens, tightens or keeps `a`
+(`ProfileComparison.Dimensions[i].Direction`: `DirectionLoosen`, `DirectionTighten`, `DirectionSame`, with the
+items in `Loosened` and `Tightened`), and whether `b` loosens at all (`Loosens`). It reads the profiles' content,
+not the ladder: every item's verdict over both revisions' vocabularies (an item a revision lacks is allowed there),
+the composed filters call by call (`default` for the calls neither names: paranoid's allowlist), and paranoid's
+tight bounds. So `balanced@v0.50` to `balanced@v0.51` is `same` on every dimension, although the hashes differ. It
+is symmetric: what `b` loosens past `a` is exactly what `a` tightens past `b`. An errno change between two
+denials is neither. It is the same per-item judgement an update's direction labels use.
+
+The zero `ProfileStamp` is **no profile**, and it is the loosest. That is what a Spec with no profile resolves to:
+the Spec's own fields, judged by no table. It is not a host default, because there is none. (`HostPolicy.Floor`,
+`MaxLimits` and the Filter bind every box, profiled or not, so they are no difference between the two.) So no
+profile allows every item, as open does, and is also free of the never-negotiable rules that bind every profiled
+box, open's included: the Apply rules (filesystem), the non-native ABI block, which means it needs no filter and
+can run on host, landlock and seatbelt (syscalls), and the argv rule (secrets). Moving to it loosens every
+dimension the old profile denies something in, plus filesystem, syscalls and secrets by those rules (from
+balanced and stronger: every dimension; from open: those three). Moving from it loosens nothing. Any other stamp
+is verified first, and a refusal above is its error, a partly set stamp (a name with no revision, a hash alone)
+included.
+
+**`HostPolicy.MinimumProfiles`** are the host's floors: refs (`"balanced"`, or `"balanced@v0.50"` to pin a
+revision), checked and resolved at `NewLocalHost` (a bad entry names its index). A box must be at least as tight
+as every entry: two minimums need not be ordered (a system's and a host's may each loosen the other on some
+dimension), so the list is not reduced to one. Every box is compared with each on content, its whole resolution
+counted (host, grant, user, project and spec layers, its filter's preset and mode). A box looser than any entry on
+any item is refused with `*ProfileFloorError` (`ErrDenied`). Its `Breaches` name each minimum broken, in the list's
+order, with the dimensions and items (`Minimums()`, `LoosenedDimensions()` across them):
+
+- at `Acquire` and `Resolve`, so also a `MoveWorkspace` into a looser box (the old box runs on) and a fleet
+  member's boxes. A Spec that names no profile is the loosest (above) and breaks every minimum;
+- at `UpdateProfile`, on the new resolution and again on an approver's answer (`Decision.Layers`), after
+  `box.profile` and before any loosening op is asked, so nobody is asked to approve what the floor refuses. The
+  host owner's own update included: the minimum is the host's, not the box owner's, and no approval, grant or
+  owner op lifts it. A fleet's forwarded update is judged on the member, so the member's minimums bind it;
+- at `UpdateSyscalls`: a loosening that allows a call a minimum denies (beyond what the box's profile already
+  runs), or observe, is refused, on the policy as asked and on the policy it would store.
+
+A loosening that stays at or above every minimum is decided as before (a secure box can loosen its secrets to env
+under a `balanced` minimum). A host layer (`HostPolicy.Profiles`) that loosens a profile below a minimum makes
+every box of that profile refused: the owner's two rules contradict each other, and the refusal says so. An empty
+list is no floor.
 
 ## Safe readings
 
