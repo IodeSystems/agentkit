@@ -41,6 +41,9 @@ type Authenticator struct {
 	// SendPRF makes Assert put PRF results in clientExtensionResults, as a
 	// client that forgot to strip them would (keypart refuses that).
 	SendPRF bool
+	// Handle, set, is the userHandle Assert sends instead of the
+	// credential's own (an authenticator naming another user).
+	Handle []byte
 
 	creds []*cred
 	last  *cred
@@ -169,13 +172,17 @@ func (a *Authenticator) Assert(options json.RawMessage) (json.RawMessage, error)
 	if err != nil {
 		return nil, err
 	}
+	handle := c.user
+	if a.Handle != nil {
+		handle = a.Handle
+	}
 	resp := map[string]any{
 		"id": b64.EncodeToString(c.id), "rawId": b64.EncodeToString(c.id), "type": "public-key",
 		"response": map[string]any{
 			"clientDataJSON":    b64.EncodeToString(cd),
 			"authenticatorData": b64.EncodeToString(ad),
 			"signature":         b64.EncodeToString(sig),
-			"userHandle":        b64.EncodeToString(c.user),
+			"userHandle":        b64.EncodeToString(handle),
 		},
 	}
 	if a.SendPRF {

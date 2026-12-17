@@ -65,9 +65,18 @@ type Passkey struct {
 	// BackupEligible is the registration's BE flag (a synced passkey),
 	// which go-webauthn checks every tap against. nil: not recorded, and
 	// the check is skipped (a source whose records never kept it).
-	BackupEligible *bool     `json:"backup_eligible,omitempty"`
-	Created        time.Time `json:"created"`
-	LastUsed       time.Time `json:"last_used,omitzero"`
+	BackupEligible *bool `json:"backup_eligible,omitempty"`
+	// UserID is the WebAuthn user ID (user handle) the credential was
+	// registered with, when the host registered it its own way with its
+	// own ID (a device key, an account number). Empty: UserID(sub), which
+	// is what keypart's own registration uses. A tap's userHandle, when
+	// the authenticator sends one, must equal the TAPPED credential's
+	// UserID; credentials of one person may have different ones. Which
+	// person a credential belongs to is still PasskeySource.Passkeys(sub)
+	// alone: a handle never chooses the person.
+	UserID   []byte    `json:"user_id,omitempty"`
+	Created  time.Time `json:"created"`
+	LastUsed time.Time `json:"last_used,omitzero"`
 }
 
 // PasskeySource is where keypart reads each person's passkeys and

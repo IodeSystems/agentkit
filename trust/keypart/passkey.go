@@ -150,9 +150,15 @@ type waUser struct {
 	who   Person
 	keys  []Passkey
 	creds []webauthn.Credential
+	id    []byte // the user handle to check against; nil: UserID(who.Sub)
 }
 
-func (u waUser) WebAuthnID() []byte          { return UserID(u.who.Sub) }
+func (u waUser) WebAuthnID() []byte {
+	if len(u.id) > 0 {
+		return u.id
+	}
+	return UserID(u.who.Sub)
+}
 func (u waUser) WebAuthnName() string        { return u.name() }
 func (u waUser) WebAuthnDisplayName() string { return u.name() }
 func (u waUser) name() string {
@@ -286,9 +292,17 @@ func (k *Keypart) finishAssertion(ctx context.Context, who Person, sd *webauthn.
 	if err != nil {
 		return Passkey{}, err
 	}
-	cred, err := wa.ValidateLogin(u, *sd, parsed)
+	// The user handle is checked against the TAPPED credential's own
+	// (Passkey.UserID, else UserID(sub)): a host may have registered its
+	// passkeys with its own IDs, one per credential. The credential is
+	// already one of who's (Passkeys(sub), above); the session is ours,
+	// so its UserID is set to the same handle for go-webauthn's check.
+	u.id = used.UserID
+	vs := *sd
+	vs.UserID = u.WebAuthnID()
+	cred, err := wa.ValidateLogin(u, vs, parsed)
 	if err != nil {
-		return fail("the passkey check failed: %v", err)
+		return fail("%v", err)
 	}
 	if cred.Authenticator.CloneWarning {
 		return fail("passkey %q's counter went back (%d after %d): a copied authenticator? refused", used.Name, parsed.Response.AuthenticatorData.Counter, used.SignCount)
