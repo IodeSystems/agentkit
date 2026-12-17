@@ -1792,6 +1792,13 @@ what it must guarantee (store.go, keypart.go):
 - `PasskeySource` (required): a person's passkeys.
   - `Passkeys(sub)` returns them, each with a COSE public key or a
     `crypto.PublicKey`.
+  - A passkey you registered your own way, with your own WebAuthn user
+    ID (a device key, an account number), carries it as
+    `Passkey.UserID`. Empty means `UserID(sub)`, keypart's own.
+    - A tap's userHandle must equal the tapped credential's UserID, and
+      one person's credentials may have different ones.
+    - The handle never picks the person: the credential must be one of
+      `Passkeys(sub)`.
   - `Used(sub, credID, count, at)` records a tap. It is a compare-and-swap
     of the counter: a count not above a non-zero stored one is refused as
     a concurrent tap or a clone. Synced passkeys always report 0, which
@@ -1849,7 +1856,9 @@ what it must guarantee (store.go, keypart.go):
     removing a passkey or forgetting a wrap.
   - A Sub over 64 bytes is hashed into the WebAuthn user ID (`UserID`).
 - `Notify(Event)`: the `Event*` kinds, for your log or notifications.
-  keypart keeps no history, so persist what you want shown. Requests
+  keypart keeps no history, so persist what you want shown.
+  - An Event's JSON form is stable and meant to be stored verbatim:
+    `{kind, at, ceremony?, sub?, name?, key_id?, request?, detail?}`. Requests
   waiting for approval are announced by trust's Approver and Audit hooks,
   not by keypart.
 - `Host`: the name `GET /keys` reports for each key (`host`), so a client
@@ -1860,7 +1869,11 @@ FileStore is one JSON file at 0600 (an existing file is tightened to 0600
 when opened), written atomically, under an exclusive flock: one process owns
 it. When a proof ceremony activates a split, keypart calls the attached
 Authority's `ReloadKeys`, so with `kp.Keys` the new key signs without a
-rebuild. `Products` reads keys on every call. `example_test.go` runs the
+rebuild. Call `kp.Reload(ctx)` yourself after changing keys yourself: a
+key added to the base list, a split key imported or deleted in the store,
+or a rotation. It calls `ReloadKeys` the same way and, if trust refuses
+the new list, returns the error and emits `key.reload_failed` through
+Notify. The Authority keeps signing with its last list. `Products` reads keys on every call. `example_test.go` runs the
 whole wiring and one approval over HTTP.
 
 **The first pin is yours.** A `generate` split is a new key: no target pins
