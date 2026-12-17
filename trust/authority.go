@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/iodesystems/agentkit/securelink"
@@ -70,10 +71,13 @@ const (
 
 // Authority runs the flows over its Hooks.
 type Authority struct {
-	h    Hooks
-	now  func() time.Time
-	keys []heldKey
-	rot  RotationStore
+	h   Hooks
+	now func() time.Time
+	// keyset is the signing keys (keys.go): fixed at NewAuthority, swapped
+	// whole by ReloadKeys (reloadMu), read with held().
+	keyset   atomic.Pointer[[]heldKey]
+	reloadMu sync.Mutex
+	rot      RotationStore
 	// noKeyLists, set, refuses drafting, signing and publishing key lists
 	// (the local Agent: agent.go, errAgentKeyLists).
 	noKeyLists error
@@ -96,7 +100,7 @@ func NewAuthority(h Hooks) (*Authority, error) {
 	if h.Keys.X25519() == nil {
 		return nil, errors.New("trust: NewAuthority: Keys has no X25519 key")
 	}
-	// The signing keys: fixed here for the Authority's life (keys.go).
+	// The signing keys: fixed here, until ReloadKeys (keys.go).
 	// No two-roles rule: what keeps a server-held key from signing a root
 	// run is its scope, and every verifier's pin of it.
 	keys, err := checkKeys(h.Keys.Signing())
@@ -115,7 +119,8 @@ func NewAuthority(h Hooks) (*Authority, error) {
 	if h.KeyListHistory < 0 {
 		return nil, fmt.Errorf("%w: NewAuthority: Hooks.KeyListHistory is %d: 0 is the default (%d), else at least 1", ErrInvalid, h.KeyListHistory, DefaultKeyListHistory)
 	}
-	a := &Authority{h: h, now: h.Clock, changed: map[string]*watchEntry{}, keys: keys, rot: h.Rotation}
+	a := &Authority{h: h, now: h.Clock, changed: map[string]*watchEntry{}, rot: h.Rotation}
+	a.keyset.Store(&keys)
 	if a.now == nil {
 		a.now = time.Now
 	}
@@ -124,7 +129,7 @@ func NewAuthority(h Hooks) (*Authority, error) {
 	}
 	// The two-phase guard at start (rotation.go): signing keys that
 	// differ from the last start's must be pinned where they are needed.
-	if err := a.checkSigningChange(context.Background()); err != nil {
+	if err := a.checkSigningChange(context.Background(), a.Pins(), "NewAuthority", "started"); err != nil {
 		return nil, err
 	}
 	return a, nil

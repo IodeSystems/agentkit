@@ -87,12 +87,48 @@ func checkKeys(ks []SigningKey) ([]heldKey, error) {
 	return out, nil
 }
 
+// held is the signing keys in force: NewAuthority's, or the last
+// ReloadKeys'. A caller that indexes it keeps the one slice it got.
+func (a *Authority) held() []heldKey { return *a.keyset.Load() }
+
+// ReloadKeys reads Hooks.Keys.Signing() again and, if the list passes
+// the same checks as at NewAuthority (checkKeys, and the rotation guard:
+// signing keys that differ from the last start's must be pinned where
+// they are needed, unless Hooks.RotationOverride), makes it the keys in
+// force: Draft, ApproveSigned, Pins, KeysInfo and every signature from
+// then on use it. A refused list changes nothing and is the error.
+//
+// It is how a key that comes into being while the Authority runs (an
+// embedder's external key, split and proven on a device) is used without
+// rebuilding the Authority: the embedder's Keys answers Signing() with
+// the new key, and the embedder calls ReloadKeys. The link key
+// (Keys.X25519) is not re-read. Safe for concurrent use; a request in
+// flight finishes with the keys it started with.
+func (a *Authority) ReloadKeys(ctx context.Context) error {
+	a.reloadMu.Lock()
+	defer a.reloadMu.Unlock()
+	keys, err := checkKeys(a.h.Keys.Signing())
+	if err != nil {
+		return err
+	}
+	pins := make(Pins, 0, len(keys))
+	for _, k := range keys {
+		pins = append(pins, Pin{Pub: slices.Clone(k.pub), Scope: k.Scope})
+	}
+	if err := a.checkSigningChange(ctx, pins, "ReloadKeys", "reloading"); err != nil {
+		return err
+	}
+	a.keyset.Store(&keys)
+	return nil
+}
+
 // Pins is the Authority's own keys and scopes, as a verifier's pins: what
 // a signature made outside it (ApproveSigned) is checked through, and
 // what an in-process consumer verifies by (ProposalLink).
 func (a *Authority) Pins() Pins {
-	out := make(Pins, 0, len(a.keys))
-	for _, k := range a.keys {
+	held := a.held()
+	out := make(Pins, 0, len(held))
+	for _, k := range held {
 		out = append(out, Pin{Pub: slices.Clone(k.pub), Scope: k.Scope})
 	}
 	return out
@@ -140,8 +176,9 @@ func (a *Authority) pick(ctx context.Context, o subject, want string) (heldKey, 
 		if ext && serverOnly {
 			break
 		}
-		for i := range a.keys {
-			k := &a.keys[i]
+		held := a.held()
+		for i := range held {
+			k := &held[i]
 			if k.ext != ext || k.Scope.covers(o) != nil {
 				continue
 			}
@@ -203,7 +240,7 @@ func serverOnlyKind(kind string) bool { return kind == ScopePermit || kind == Sc
 
 // key is trust's key with id kid.
 func (a *Authority) key(kid string) (heldKey, bool) {
-	for _, k := range a.keys {
+	for _, k := range a.held() {
 		if k.id == kid {
 			return k, true
 		}
@@ -229,7 +266,7 @@ func (k heldKey) sign(domain string, canon []byte) ([]byte, error) {
 // KeysInfo is trust's public keys as trust.keys answers.
 func (a *Authority) KeysInfo() KeysInfo {
 	k := KeysInfo{X25519: a.LinkKey()}
-	for _, h := range a.keys {
+	for _, h := range a.held() {
 		k.Keys = append(k.Keys, KeyInfo{ID: h.id, Pub: slices.Clone(h.pub), Scope: h.Scope, External: h.ext})
 	}
 	return k

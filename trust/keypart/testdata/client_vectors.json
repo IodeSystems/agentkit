@@ -1,0 +1,140 @@
+{
+ "note": "agentkit trust/keypart client test vectors: hex unless named otherwise; scalars are 32-byte little-endian, points compressed Edwards (RFC 8032). Made by vectors_test.go.",
+ "suite": "FROST(Ed25519, SHA-512)",
+ "context_string": "FROST-ED25519-SHA512-v1",
+ "identifiers": {
+  "1": "0100000000000000000000000000000000000000000000000000000000000000",
+  "2": "0200000000000000000000000000000000000000000000000000000000000000",
+  "3": "0300000000000000000000000000000000000000000000000000000000000000"
+ },
+ "secret": "9c5a9f06fa6431577956212e98c84430089f253d666f6941383ee4c1989f6b03",
+ "coefficient": "bf11d7f1e420306d400c41ba442c8dc5cc1e5c0a49e4ac883066852865981406",
+ "shares": {
+  "1": "5b6c76f8de8561c4b96262e8dcf4d1f5d4bd8147af5316ca68a469eafd378009",
+  "2": "1a7e4deac3a69131fa6ea3a221215fbba1dcdd51f837c352990aef1263d0940f",
+  "3": "ecbb2e7f8e64af4664deecb987530d6c6efb395c411c70dbc970743bc868a905"
+ },
+ "public": {
+  "commitments": [
+   "2E6v9l4IQuddQKsG5dq5JDTDorY7xP1wkM55Wlb2uaQ=",
+   "9cm1VdfL0qNchRuoM/NEhthMtOZLLzvhO/OZpnNEHtU="
+  ],
+  "verifying": {
+   "1": "vCFwns4+fNyHA/MI97Dybg00S8aK+0DmgA4HqHZx84Y=",
+   "2": "fS7cFPdw42gX6Iws9ePIcTyvCp3USrLigBXcbaKFris=",
+   "3": "DMEwPTqfJQDcBmtykhfCiwPoSc785ufRQP5foCPR9n4="
+  },
+  "minisign_id": "003154434556504B"
+ },
+ "part_texts": {
+  "2": "trust-part-v1.eyJ2IjoxLCJrZXkiOiIwMDMxNTQ0MzQ1NTY1MDRCIiwicGFydCI6Miwic2hhcmUiOiJHbjVONnNPbWtUSDZicU9pSVNGZnU2SGMzVkg0TjhOU21RcnZFbVBRbEE4PSJ9\n",
+  "3": "trust-part-v1.eyJ2IjoxLCJrZXkiOiIwMDMxNTQ0MzQ1NTY1MDRCIiwicGFydCI6Mywic2hhcmUiOiI3THN1ZjQ1a3IwWmszdXk1aDFNTmJHNzdPVnhCSEhEYnlYQjBPOGhvcVFVPSJ9\n"
+ },
+ "round": {
+  "message_hex": "7472757374206772616e742076310a7b2276223a322c226b696e64223a2272756e222c226b6579223a22656432353531393a35313238656338343638316262343334222c226964223a2230313233227d",
+  "commitment_order": [
+   1,
+   2
+  ],
+  "commitments": [
+   {
+    "id": 1,
+    "hiding_nonce": "9cd0b9c3085790132863e85e6ce4f3fb718c6bdf7c6a00ed0c047f8ce307bc0d",
+    "binding_nonce": "cfbc726759d6ef2a502f92fcfdcc7cacb1cc5fcf6211c76fb9d27fe9916ff804",
+    "hiding": "163508b76d51619ccd6a7127290cffb7b1f287d49c72deab4f892b8316c22a83",
+    "binding": "444fd82cf9fffc226ff30609ed668a8a3bd607be063fd46403c0bf64a2084f7d"
+   },
+   {
+    "id": 2,
+    "hiding_nonce": "e0d93e2173677b423c8143c85f6d7af1dbaebaf00bc600f9b210419893d33b0d",
+    "binding_nonce": "bed98ad378e2705673c327341fca46ffc22cded0cbfd9c532842901c8b5a3e05",
+    "hiding": "e7dbf4ced52525ce45df85f71beafde5968d064a2b505780e747f5afd2fe2a3e",
+    "binding": "4cb198085422ed1d619f0de1a174ae2aa2cdaee4bd2e103d234d911d06d9e2de"
+   }
+  ],
+  "signature_shares": {
+   "1": "1b72dcdcb03f03cfc7be809e5eb4029469c5d0195b7cdd11b97d72b3368e5c0d",
+   "2": "e72892877f0f96fc90ca312cdda173a8c275f65f1b81c36568c2619019684c05"
+  },
+  "signature": "32efa0acadd14e4c6d1b236e31efadcd4e3bc9b4528d65148c373393a61adadb15c7780716ec867382ecba275d5c97272c3bc77976fda0772140d44350f6a802"
+ },
+ "challenges": [
+  {
+   "ceremony": "cer-run-0001",
+   "kind": "run",
+   "message_hex": "7472757374206772616e742076310a7b2276223a322c226b696e64223a2272756e222c226b6579223a22656432353531393a35313238656338343638316262343334222c226964223a2230313233227d",
+   "comment": "",
+   "comment_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "ref": "",
+   "ref_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "host_hiding": "163508b76d51619ccd6a7127290cffb7b1f287d49c72deab4f892b8316c22a83",
+   "host_binding": "444fd82cf9fffc226ff30609ed668a8a3bd607be063fd46403c0bf64a2084f7d",
+   "challenge_nonce": "3819f438edaf8cb6d3c2d4246755e6037e61ab0cea798659aaf2bdf9c4f56e48",
+   "preimage_hex": "6167656e746b6974206b657970617274207631006365722d72756e2d303030310072756e00c783c23edcb7d061fd1e454ec7daf0ddf07373aab9138699d130bcce77f8eb05e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855163508b76d51619ccd6a7127290cffb7b1f287d49c72deab4f892b8316c22a83444fd82cf9fffc226ff30609ed668a8a3bd607be063fd46403c0bf64a2084f7d3819f438edaf8cb6d3c2d4246755e6037e61ab0cea798659aaf2bdf9c4f56e48",
+   "challenge_hex": "1df0b6b3fc7e33f6238a995c4fe44019c8278c05e88f6e9fbb02e3e058345d1c",
+   "challenge_base64url": "HfC2s_x-M_YjiplcT-RAGcgnjAXoj26fuwLj4Fg0XRw"
+  },
+  {
+   "ceremony": "cer-run-0002",
+   "kind": "run",
+   "message_hex": "7472757374206772616e742076310a7b2276223a322c226b696e64223a2272756e222c226b6579223a22656432353531393a35313238656338343638316262343334222c226964223a2230313233227d",
+   "comment": "",
+   "comment_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "ref": "proposal:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+   "ref_sha256": "1eec3045a45691d191dae8d9d747b9a7ef214334d5578a22474672097657d985",
+   "host_hiding": "163508b76d51619ccd6a7127290cffb7b1f287d49c72deab4f892b8316c22a83",
+   "host_binding": "444fd82cf9fffc226ff30609ed668a8a3bd607be063fd46403c0bf64a2084f7d",
+   "challenge_nonce": "3819f438edaf8cb6d3c2d4246755e6037e61ab0cea798659aaf2bdf9c4f56e48",
+   "preimage_hex": "6167656e746b6974206b657970617274207631006365722d72756e2d303030320072756e00c783c23edcb7d061fd1e454ec7daf0ddf07373aab9138699d130bcce77f8eb05e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b8551eec3045a45691d191dae8d9d747b9a7ef214334d5578a22474672097657d985163508b76d51619ccd6a7127290cffb7b1f287d49c72deab4f892b8316c22a83444fd82cf9fffc226ff30609ed668a8a3bd607be063fd46403c0bf64a2084f7d3819f438edaf8cb6d3c2d4246755e6037e61ab0cea798659aaf2bdf9c4f56e48",
+   "challenge_hex": "abda9e94c0f21fee11d57cdfb4926dd19c1fca2a06c7402a5d2b2b817408a80e",
+   "challenge_base64url": "q9qelMDyH-4R1XzftJJt0ZwfyioGx0AqXSsrgXQIqA4"
+  },
+  {
+   "ceremony": "cer-sign-0001",
+   "kind": "sign",
+   "message_hex": "246191d87619db7c82d58c9aed81ece0058315a162084a60ec843dc95704b876b52d0b1f1cc5f22f47ab079756f42b808c2f9310bffc64a950ba2b7e991b3774",
+   "comment": "app v1.2.3 linux/amd64",
+   "comment_sha256": "d4b5d666dc2af1285d85e624872fe9f66bcd91d35d68325d169b72c0d120cf56",
+   "ref": "",
+   "ref_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "host_hiding": "163508b76d51619ccd6a7127290cffb7b1f287d49c72deab4f892b8316c22a83",
+   "host_binding": "444fd82cf9fffc226ff30609ed668a8a3bd607be063fd46403c0bf64a2084f7d",
+   "challenge_nonce": "3819f438edaf8cb6d3c2d4246755e6037e61ab0cea798659aaf2bdf9c4f56e48",
+   "preimage_hex": "6167656e746b6974206b657970617274207631006365722d7369676e2d30303031007369676e00292e4a1a0273d24b0a73b8d2e3be446bb78d46ed9675c1233c537d6a11b74637d4b5d666dc2af1285d85e624872fe9f66bcd91d35d68325d169b72c0d120cf56e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855163508b76d51619ccd6a7127290cffb7b1f287d49c72deab4f892b8316c22a83444fd82cf9fffc226ff30609ed668a8a3bd607be063fd46403c0bf64a2084f7d3819f438edaf8cb6d3c2d4246755e6037e61ab0cea798659aaf2bdf9c4f56e48",
+   "challenge_hex": "b6a11568247df8fdccbf6128a7fc4babf384fe4aae93e9d03f1748aeb77a930b",
+   "challenge_base64url": "tqEVaCR9-P3Mv2Eop_xLq_OE_kquk-nQPxdIrrd6kws"
+  }
+ ],
+ "seal": {
+  "cred": "Y3JlZGVudGlhbC1pZA",
+  "device_key_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+  "device_record": {
+   "v": 1,
+   "mode": "device",
+   "key": "1692B57AE5042D4A",
+   "part": 2,
+   "cred": "Y3JlZGVudGlhbC1pZA",
+   "product": "root",
+   "created": "2026-12-17T00:47:52.423Z",
+   "iv": "ix0g+mbFhOPZ2m6Y",
+   "iv2": "wM5CHpBRYsL9jSpb",
+   "ct": "qPKiI0sb81afa0aLqmH9gSahyLesadWRzOYbj1pLDvbsal1TtA8JUHA3qiBfkWLtFcHv/ToAuezqO2C65CbN1w=="
+  },
+  "label": "trust part 2 v1",
+  "prf_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+  "prf_record": {
+   "v": 1,
+   "mode": "prf",
+   "key": "1692B57AE5042D4A",
+   "part": 2,
+   "cred": "Y3JlZGVudGlhbC1pZA",
+   "product": "root",
+   "created": "2026-12-17T00:47:52.416Z",
+   "iv": "Jv/Xbsbn72nO326b",
+   "ct": "YDK9YoOybHdCMDA2TK1AMusKFwVczNma0jPCaQcVbxTjpe77PLSLGfqjr1WdCS3B"
+  },
+  "prf_salt_hex": "c8da94d1dca2d0e17f45a1411394ee5792e436b28965a5646d466a89fc11ac19",
+  "share_hex": "7dc7407cca2fc97cb48fa8681d095ad1bea64c7e0741dec2f4cbc1d819076907",
+  "wrap_hex": "2222222222222222222222222222222222222222222222222222222222222222"
+ }
+}
