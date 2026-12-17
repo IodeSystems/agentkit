@@ -25,25 +25,33 @@
 // the long form, with every route's JSON):
 //
 //	kp, err := keypart.New(keypart.Config{
-//		Keys: store, Passkeys: store, Wraps: store, // keypart.NewFileStore(path) is all three
-//		RP:   keypart.RP{ID: "approve.example.com", Origins: []string{"https://approve.example.com"}},
-//		Auth: func(r *http.Request) (keypart.Person, error) { ... your session ... },
+//		Store: store, // keypart.NewFileStore(path): every store; per-store fields override it
+//		RP:    keypart.RP{ID: "approve.example.com", Origins: []string{"https://approve.example.com"}},
+//		Auth:  func(r *http.Request) (keypart.Person, error) { ... your session ... },
+//		Approve: yourGate, // optional: your approval log; without it only Person.MayApprove approves
 //	})
-//	signing, err := kp.SigningKeys(ctx, nil) // nil: DefaultScope
 //	a, err := trust.NewAuthority(trust.Hooks{
-//		Keys:    trust.StaticKeys(link, signing...),
+//		Keys:    kp.Keys(yourKeys, nil),       // your keys + every active split key
 //		Signers: kp.Products(yourOtherProducts), // nil: split product keys only
 //		...
 //	})
 //	kp.Attach(a)
 //	mux.Handle("/keypart/", http.StripPrefix("/keypart", kp.Handler()))
 //
-// kp.Handler is stdlib net/http only. The host keeps its own routing,
-// TLS and authentication in front of it (Config.Auth is the one place it
-// tells keypart who is asking). Everything the handler does is also a Go
-// method (Begin, Unlock, Round, ...) taking and returning the same
-// JSON-tagged structs (wire.go): those structs ARE the wire, stable and
-// documented field by field, for a host that serves them its own way.
+// kp.Handler is stdlib net/http only, a thin wrapper over Serve(ctx, who,
+// method, path, body), which a host whose requests arrive another way (a
+// tunnel, its own RPC) calls with the person it authenticated. The host
+// keeps its own routing, TLS and authentication in front. Everything is
+// also a Go method (Begin, BeginDraft, Unlock, Round, ...) taking and
+// returning the same JSON-tagged structs (wire.go): those structs ARE
+// the wire, stable and documented field by field. A split proven while
+// the Authority runs signs at once (keypart calls Authority.ReloadKeys).
+// One Keypart can also sign drafts another Authority made (BeginDraft),
+// for a host that runs one trust per machine and one split key.
+//
+// Holding a key part is not authority: approval is the host's word
+// (Person.MayApprove, or Config.Approve, which sees the verified tap and
+// the bytes before anything is signed).
 //
 // # The one move (an approval)
 //

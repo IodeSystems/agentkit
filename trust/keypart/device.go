@@ -78,6 +78,11 @@ type DeviceRecord struct {
 	Key     string `json:"key"`  // the minisign key ID
 	Part    int    `json:"part"` // 2 or 3
 	Cred    string `json:"cred"` // the passkey's credential ID, base64url
+	// Product is a label for the device's own list ("which key is this"),
+	// NOT sealed: it is in neither the AAD nor the HKDF info (device.mjs
+	// v1's layout, kept byte-compatible), so a changed Product opens the
+	// same and must never decide anything. What the seal binds is v, mode,
+	// key, part and cred.
 	Product string `json:"product"`
 	Created string `json:"created"`       // as the device wrote it (an ISO time); not bound by the seal
 	IV      string `json:"iv"`            // standard base64, 12 bytes

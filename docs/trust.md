@@ -1749,155 +1749,285 @@ cannot sign alone, so it cannot grant a root run, admit a proposal, publish a
 key list or sign a release without the person's tap. To trust, a split key is
 an ordinary pinned Ed25519 key (`ExternalSigner`). keypart signs through
 `Authority.Draft` → `ApproveSigned` (runs, proposals), `Signed` (products,
-through `Products`) and `KeyListDraft` → `PublishKeyList` (key lists).
+through `Products`) and `KeyListDraft` → `PublishKeyList` (key lists). It
+can also sign a draft that an Authority it is not attached to made (the
+`draft` kind), and hand the signature back to the host.
 
 It depends on bytemare/frost, filippo.io/edwards25519 and go-webauthn. Those
 dependencies stay in its own go.mod: the root never imports it, and an app
 opts in by importing it. It ships no JavaScript. Your page implements the
-client protocol below, or `keyparttest.Device` does it in Go for tests.
+client protocol below and checks itself against
+`trust/keypart/testdata/client_vectors.json`; `keyparttest.Device` does the
+same protocol in Go for tests.
 
-### Wiring (the whole of it)
+### Wiring
 
 ```go
 store, _ := keypart.NewFileStore("/var/lib/app/keypart.json") // or keypart.NewMemStore()
 kp, err := keypart.New(keypart.Config{
-    Keys: store, Passkeys: store, Wraps: store, Enroll: store,   // required: Keys, Passkeys, Wraps
-    RP:   keypart.RP{ID: "approve.example.com", Name: "Approvals",
-                     Origins: []string{"https://approve.example.com"}},
-    Auth: func(r *http.Request) (keypart.Person, error) { ... },  // required: your session
-    // optional: Now (clock), OnEvent (notify/audit), TTL (5m), MaxCeremonies (16)
+    Store: store,                                  // every store; per-store fields override it
+    RP:    keypart.RP{ID: "approve.example.com",
+                      Origins: []string{"https://approve.example.com"}}, // or RP.Check
+    Auth:  func(r *http.Request) (keypart.Person, error) { ... },      // for Handler; your session
+    // optional: Approve (your gate and log), Notify (events), Now, Host,
+    //           TTL (5m), MaxCeremonies (16), MaxPerPerson (4)
 })
-signing, _ := kp.SigningKeys(ctx, nil)           // active split keys, DefaultScope
 a, _ := trust.NewAuthority(trust.Hooks{
-    Keys:    trust.StaticKeys(linkKey, append(ownKeys, signing...)...),
-    Signers: kp.Products(otherSigners),          // split product keys; nil: none other
+    Keys:    kp.Keys(yourKeys, nil),       // your keys + every active split key, re-read on ReloadKeys
+    Signers: kp.Products(otherSigners),    // split product keys; nil: none other
     ...})
 kp.Attach(a)
 mux.Handle("/keypart/", http.StripPrefix("/keypart", kp.Handler()))
+// or, over your own transport: status, out := kp.Serve(ctx, who, method, path, body)
 ```
 
-`New` refuses a missing required hook and names it (`Config.Auth is
-required`). Every hook is a small interface or func, with a doc comment that
-says when it is called and what it must guarantee (store.go, keypart.go):
+`New` refuses a missing required store or RP and names it. Every hook is a
+small interface or func, with a doc comment that says when it is called and
+what it must guarantee (store.go, keypart.go):
 
+- `Store`: all of the stores below at once (`MemStore` and `FileStore`).
+  - `Keys`, `Passkeys` and `Wraps` override it one by one.
+  - `Registry` defaults to Store only when `Passkeys` does too.
 - `KeyStore`: the split keys, each with part 1 and pending or active.
-- `PasskeyStore`: each person's WebAuthn credentials, keyed by credential ID.
-- `WrapStore`: per person and key, the secret the device's sealed part needs
-  besides its passkey.
-- `EnrollStore`: one-time codes that add a person's first passkey.
-- `Auth`: the person behind a request. It returns `Person{Sub, Name, Owner,
-  MayAddPasskey, Recent}`. Owner gates Split and key lists. Recent (a fresh
-  login) gates removing a passkey or forgetting a wrap.
+- `PasskeySource` (required): a person's passkeys.
+  - `Passkeys(sub)` returns them, each with a COSE public key or a
+    `crypto.PublicKey`.
+  - `Used(sub, credID, count, at)` records a tap. It is a compare-and-swap
+    of the counter: a count not above a non-zero stored one is refused as
+    a concurrent tap or a clone. Synced passkeys always report 0, which
+    is normal.
+- `PasskeyRegistry` (optional): adds and removes passkeys. Without it,
+  `/passkeys/register/*` and `/passkeys/remove` answer 404, and you
+  register passkeys your own way.
+- `WrapStore`: per person and key, the 32 bytes the device's sealed part
+  needs besides its passkey.
+  - A wrap must be stable until `ForgetWrap`: random and stored, or
+    derived (an HKDF of a host secret, the sub, the key and an epoch), so
+    that several hosts can release the same wrap.
+- `EnrollStore`: one-time codes that add a person's first passkey. A code
+  is checked at register/begin and spent at register/finish.
+- `RP`: `ID` + `Origins` (https, or http on localhost and `*.localhost`),
+  or `Check(origin) (rpID, error)` for several RP IDs or origins known only
+  at run time.
+  - Check runs on `Person.Origin` at Begin, which Handler fills from the
+    Origin header.
+  - It runs again on the response's origin, which must map to the same
+    RP ID.
+- `Approve(ctx, Person, Approval)`: your approval gate and log.
+  - It is called once per ceremony, after the tap's assertion verifies and
+    before anything is released, signed or recorded.
+  - It receives the kind, request, key, domain, canon, message, comment,
+    the WebAuthn challenge, and the verified assertion. One tap therefore
+    serves your own record and the signature. An error ends the ceremony.
+- `Person{Sub, Name, Owner, MayApprove, MayAddPasskey, Recent, Origin}` is
+  your word about the person.
+  - Approval fails closed: with no `Approve`, only `MayApprove` approves.
+    Holding a key part is not authority.
+  - `Owner` gates Split and key lists. `Recent` (a fresh login) gates
+    removing a passkey or forgetting a wrap.
+  - A Sub over 64 bytes is hashed into the WebAuthn user ID (`UserID`).
+- `Notify(Event)`: the `Event*` kinds, for your log or notifications.
+  keypart keeps no history, so persist what you want shown. Requests
+  waiting for approval are announced by trust's Approver and Audit hooks,
+  not by keypart.
+- `Host`: the name `GET /keys` reports for each key (`host`), so a client
+  that talks to several hosts can route a ceremony to the one that holds
+  part 1.
 
-`MemStore` and `FileStore` implement all four stores. FileStore is one JSON
-file at 0600, written atomically, under an exclusive flock: one process owns
-it. A split key activated later is seen by `Products` at once. For
-`SigningKeys`, rebuild the Authority on the `key.split` event.
-`example_test.go` runs the whole wiring and one approval over HTTP.
+FileStore is one JSON file at 0600 (an existing file is tightened to 0600
+when opened), written atomically, under an exclusive flock: one process owns
+it. When a proof ceremony activates a split, keypart calls the attached
+Authority's `ReloadKeys`, so with `kp.Keys` the new key signs without a
+rebuild. `Products` reads keys on every call. `example_test.go` runs the
+whole wiring and one approval over HTTP.
+
+**The first pin is yours.** A `generate` split is a new key: no target pins
+it yet. Before it can sign a root run, pin it in exec.json's `keys`, or
+publish a key list that adds it with `BeginKeys`, signed by a key the targets
+already pin for `keys`. A `convert` split keeps the existing key, so every
+existing pin stays valid.
 
 ### Routes and JSON (relative to the mount)
 
-Every route goes through `Auth` first (401 `unauthenticated`). A POST must
-send `Content-Type: application/json`, at most 64 KiB, one object, with no
-unknown fields. A refusal is `{"error": "...", "code": "..."}`. The code is
-the contract; the message is for a person.
+Handler calls `Auth` first (401 `unauthenticated`). A POST must send
+`Content-Type: application/json`. `Serve` takes the same paths. A body is at
+most 64 KiB and holds one object with no unknown fields. A refusal is
+`{"error": "...", "code": "..."}`: the code is the contract, and the message
+is for a person. An unknown path is 404, a wrong method 405 (`method`).
 
 | Route | Body → answer |
 |---|---|
 | POST /begin | `{request, reason?, narrowed?, key?, wrap?}` → BeginOut |
+| POST /draft/begin | `{domain, canon, key_id, request?, reason?, wrap?}` → BeginOut |
 | POST /unlock | `{ceremony, assertion}` → `{ceremony, passkey, wrap?, wrap_for?, wrap_new?}` |
-| POST /round | `{ceremony, commitment, share}` → `{state, signature?, commitment?, file?, key?}` |
-| POST /split | `{mode, product?, public, part1, wrap?}` → BeginOut (owner) |
+| POST /round | `{ceremony, commitment, share}` → `{state, signature?, commitment?, file?, key?, notice?}` |
+| POST /split | `{mode, product?, public (minisign_id required), part1, wrap?}` → BeginOut (owner) |
 | POST /keys/begin | `{keys, signer?, override_reason?, wrap?}` → BeginOut (owner) |
-| GET /keys | → `{keys: [...]}` |
-| POST /passkeys/register/begin, /finish | `{name, code?}` → `{ceremony, options}`; `{ceremony, credential}` → `{state:"added"}` |
-| GET /passkeys, POST /passkeys/remove | the person's passkeys; `{name}` (Recent) |
+| GET /keys | → `{keys: [{key_id, host?, minisign_id, product?, public, active, mode, created, by?}]}` |
+| POST /passkeys/register/begin, /finish | `{name, code?}` → `{ceremony, options}`; `{ceremony, credential}` → `{state:"added"}` (registry, else 404) |
+| GET /passkeys, POST /passkeys/remove | the person's passkeys; `{name}` (Recent; registry, else 404) |
 | GET /wraps, POST /wraps/forget | the person's wraps; `{key_id}` (Recent) |
 
 BeginOut is `{ceremony, kind, request, key_id, minisign_id, public, domain,
 canon, message, comment, rounds, commitment, assertion, challenge_nonce,
-expires}`. `kind` is one of run, proposal, sign, keys or proof. `message` is
-what round 1 signs: `domain ‖ canon` for a run, proposal or key list; the
-64-byte prehash for a sign; `ProofPrefix ‖ ceremony ‖ nonce` for a proof.
+expires}`.
+
+- `kind` is one of run, proposal, sign, keys, draft or proof.
+- `message` is what round 1 signs: `domain ‖ canon` for a run, proposal,
+  key list or draft; the 64-byte prehash for a sign; `ProofPrefix ‖
+  ceremony ‖ nonce` for a proof.
+
+Encodings:
+
+- keypart's own `[]byte` fields are standard base64 with padding, as Go's
+  encoding/json writes them: message, canon, the commitment's hiding and
+  binding, challenge_nonce, share, wrap, signature, file, part1.
+- `assertion` (in BeginOut) is go-webauthn's `{"publicKey": {...}}`
+  options. `challenge`, `allowCredentials[].id` and
+  `extensions.prf.eval.first` are base64url without padding; decode them
+  into ArrayBuffers for `navigator.credentials.get`.
+- `UnlockIn.assertion` is the PublicKeyCredential as JSON. `id`, `rawId`
+  and `response.clientDataJSON`, `authenticatorData`, `signature` and
+  `userHandle` are base64url without padding. Registration's
+  `response.attestationObject` and `clientDataJSON` are the same.
 
 Codes:
 
-- `invalid`, `part_misplaced`, `reason_secret`, `bad_signature`: 400.
-- `unauthorized` (the passkey check failed): 401.
-- `forbidden`: 403.
+- `invalid`, `part_misplaced`, `reason_secret`, `bad_signature`: 400 (415
+  for a body that is not JSON, 413 over the limit).
+- `unauthenticated`, `unauthorized` (the passkey check failed): 401.
+- `forbidden` (also Approve's refusal), `denied`: 403.
 - `not_found`: 404.
-- `conflict`, `draft_stale`, `no_key`, `key_rotated`: 409. trust's other 409s pass through.
+- `method`: 405.
+- `conflict`, `draft_stale`, `no_key`, `key_rotated`: 409. trust's other
+  409s pass through.
 - `no_ceremony`: 410. Start again.
-- `busy`: 429.
+- `busy` (MaxCeremonies or MaxPerPerson): 429.
 - `not_attached`: 503.
-- `internal`: 500.
+- `internal`: 500. Its text is never a store's error, which goes to
+  Notify as `internal.error`.
 
 ### The JS client, step by step (one approval)
 
 1. POST /begin with the request id and the person's reason. A key part,
    or anything that looks like a secret, in the reason or a narrowing is
-   refused here (`part_misplaced` names which part) and nothing is recorded.
-2. Show the person `canon` (parse it: the grant's host, run_as, script hash;
-   the proposal; the key list) or the product, comment and prehash. Then
-   compute `Challenge(out)` =
-   `SHA-256("agentkit keypart v1\0" ‖ ceremony ‖ 0 ‖ kind ‖ 0 ‖ SHA-256(message) ‖
-   SHA-256(comment) ‖ commitment.hiding ‖ commitment.binding ‖ challenge_nonce)`
-   and refuse to go on unless it equals `assertion.publicKey.challenge`. The
-   tap then attests exactly what was shown.
-3. Call `navigator.credentials.get(assertion)`. Pass the options through
-   (with `wrap`, they already ask for the PRF over `SHA-256("trust part 2
-   v1")`). Strip `clientExtensionResults` (the PRF output never leaves the
-   device) and POST /unlock.
-4. Get part 2. Either open the sealed device record (device.mjs v1, AES-GCM
-   under HKDF of PRF ‖ wrap, with the PRF-less "device" mode as the
-   fallback), or have the person fill it from the password manager into a
-   dedicated part field, never a text box, which is how a part could end up
-   in a reason. Check `part.key` is `minisign_id`.
-5. For each round: commit fresh nonces, compute the signature share over
-   `message` with the host's commitment (RFC 9591 round 2), and POST /round.
-   `state: "next"` (a sign's round 1) answers sig1 and the host's next
-   commitment. Verify sig1 under `public` yourself, then sign round 2 over
-   `sig1 ‖ comment`. The final state is approved, signed (with `file`, the
-   .minisig), published or tested.
+   refused here (`part_misplaced` names which part), and nothing is
+   recorded.
+2. Show the person `canon` (parse it: the grant's host, run_as and script
+   hash; the proposal; the key list), or the product, comment and prehash.
+   Then compute `Challenge(out)` and refuse to go on unless it equals
+   `assertion.publicKey.challenge`. The tap then attests exactly what was
+   shown. The formula:
+   `SHA-256("agentkit keypart v1\0" ‖ ceremony ‖ 0x00 ‖ kind ‖ 0x00 ‖
+   SHA-256(message) ‖ SHA-256(comment) ‖ hiding ‖ binding ‖ challenge_nonce)`,
+   where:
+   - ceremony and kind are UTF-8;
+   - with no comment the term is `SHA-256("")` (e3b0c442…b855);
+   - hiding and binding are the host commitment's two 32-byte points;
+   - challenge_nonce is 32 bytes.
+3. Call `navigator.credentials.get(assertion)`. Pass the options through:
+   with `wrap`, they already ask for the PRF over `SHA-256("trust part 2
+   v1")`. Remove `clientExtensionResults.prf.results` (the PRF output is
+   the device's secret, and an assertion that still carries it is refused
+   with 400 "strip the prf results"). Then POST /unlock.
+4. Get part 2 in one of two ways:
+   - open the sealed device record (device.mjs v1: AES-GCM under HKDF of
+     PRF ‖ wrap, with the PRF-less "device" mode as the fallback; its
+     `product` label is not sealed);
+   - have the person fill it from the password manager into a dedicated
+     part field, never a text box, which is how a part could end up in a
+     reason.
+
+   Either way, check that `part.key` is `minisign_id`.
+5. Sign each round (RFC 9591 round 2, ciphersuite FROST-ED25519-SHA512-v1,
+   context string "FROST-ED25519-SHA512-v1"):
+   - Commit fresh nonces. Participant identifiers are the scalars 1, 2
+     and 3 (part n is identifier n, 32-byte little-endian).
+   - The commitment list is sorted by identifier, ascending, which puts
+     the host's part 1 first.
+   - Compute the signature share over `message` and POST /round.
+   - `state: "next"` (a sign's round 1) answers with sig1 and the host's
+     next commitment. Verify sig1 under `public` yourself, then sign
+     round 2 over `sig1 ‖ comment`.
+   - The final state is approved, signed (with `file`, the .minisig),
+     published, drafted (with `signature`, for the host to deliver) or
+     tested.
 
 Any failure ends the ceremony (`no_ceremony` after), so nonces are never
 reused. Start again from /begin.
 
+**Test vectors** (`testdata/client_vectors.json`, checked by
+vectors_test.go on every run) give everything a client can check against:
+
+- the identifier scalars;
+- a fixed secret and coefficient, the three shares, the public package and
+  the part texts;
+- one round with fixed nonces: the commitments, the commitment order, both
+  signature shares and the signature;
+- two challenges (a run with no comment, a sign with one), with their
+  preimages and hashes, hex and base64url;
+- the seal's inputs, with both of device.mjs's records.
+
 ### Security properties the host must keep
 
-- **Origin and RP ID.** `RP.ID` is the host name the passkeys are bound to.
-  `RP.Origins` are the page origins the assertions must come from: https, or
-  http://localhost for development. A wrong one fails every tap. It does not
-  weaken anything.
-- **TLS.** Serve the mount over TLS at that origin. The routes carry the
-  wrap secret and the signing shares.
-- **Authentication in front.** `Auth` is the only identity keypart sees. A
-  ceremony belongs to the Sub that began it. Owner and Recent are your word.
-  Put CSRF protection in front of the mount as well. The JSON-only rule
-  means a cross-site form cannot post, but it is not a substitute.
+- **Origin and RP ID.** The RP ID is the host name the passkeys are bound
+  to, and the origins are the page origins assertions must come from. With
+  `Check`, it must be a pure function of the origin that refuses every
+  origin you do not serve. A tap whose origin maps to another RP ID is
+  refused.
+- **TLS.** Serve the routes over TLS, or a transport as private, at that
+  origin. They carry the wrap secret and the signing shares.
+- **Authentication in front.** The Person you pass is the only identity
+  keypart sees. A ceremony belongs to the Sub that began it.
+  - Owner, MayApprove and Recent are your word.
+  - Put CSRF protection in front of the mount. The JSON-only rule means a
+    cross-site form cannot post, but it is not a substitute.
+- **Approval is yours.** Without `Approve`, nobody but a `MayApprove`
+  person approves anything. A stolen backup part plus a passkey of
+  someone you did not let approve signs nothing.
 - **Fresh** is keypart's own check: user-verified, challenge-bound, the
-  person's own passkey, the counter moving forward. A counter that goes back
-  is refused as a clone. trust records the approval with `Fresh: true`.
-- **What the host holds.** The host holds part 1, the wraps and the passkeys'
-  public keys. A host compromise alone signs nothing. A host compromise plus
-  the device's sealed record still needs the passkey (mode prf). In the
-  fallback mode "device" (no PRF in the authenticator), the record opens
-  with the wrap and the device's own stored key. That is weaker, because
-  malware on the device plus the host opens it with no tap. It exists
-  because some authenticators lack PRF. device.go says so.
-- **Parts never travel through free text.** keypart refuses a part in a
-  reason, a narrowing, an override reason or a passkey name. A part 2 or 3
-  given as /split's part 1 is refused by name. `Part` and `HostPart` refuse
-  to be JSON-encoded and print redacted.
-- **Splits.** A key dealt on the device and sent with /split is pending
-  until its proof ceremony signs under the owner's tap. The `keypart deal`
-  CLI deals on the host for test beds and air-gapped setups, and that
-  process sees all three parts.
+  person's own passkey, the counter moving forward (a counter that goes
+  back is refused as a clone), and no PRF results. trust records the
+  approval with `Fresh: true`.
+- **What the host holds.** The host holds part 1, the wraps, and the
+  passkeys' public keys. A host compromise alone signs nothing.
+  - A host compromise plus the device's sealed record still needs the
+    passkey (mode prf).
+  - In the fallback mode "device" (no PRF in the authenticator), the
+    record opens with the wrap and the device's own stored key. That is
+    weaker: malware on the device plus the host opens it with no tap. It
+    exists because some authenticators lack PRF, and device.go says so.
+- **Parts never travel through free text.**
+  - keypart refuses a part in a reason, a narrowing, an override reason, a
+    draft's reason or a passkey name.
+  - A part 2 or 3 given as /split's part 1 is refused by name.
+  - `Part` and `HostPart` refuse to be JSON-encoded and print redacted.
+- **Splits.**
+  - A key dealt on the device and sent with /split is pending until its
+    proof ceremony signs under the owner's tap.
+  - A proof activates only the split it began for: re-splitting ends
+    earlier proofs, and a stale one is refused.
+  - A product has at most one active split key.
+  - The `keypart deal` CLI deals on the host, for test beds and
+    air-gapped setups; that process sees all three parts.
+- **Bounds.** At most MaxCeremonies (16) ceremonies run at once, and at
+  most MaxPerPerson (4) per person. Both are checked before trust is
+  asked anything.
 
-The CLI (`trust/keypart/cmd/keypart`): deal, import (iodesystems/trust's
-part 1, unchanged), keys, part check (which part a file is, never its text),
-wraps list|forget, passkeys list|remove, enroll (a one-time code), delete. It
-works on the store file while the server is stopped.
+The CLI (`trust/keypart/cmd/keypart`):
+
+- deal;
+- import: iodesystems/trust's part 1, unchanged; it never replaces a held
+  key;
+- keys;
+- part check: says which part a file is, never its text;
+- wraps list|forget;
+- passkeys list|remove;
+- enroll: a one-time code;
+- delete.
+
+deal and import apply the same rules as Split. The CLI works on the store
+file while the server is stopped.
 
 ## The hz cut-over
 

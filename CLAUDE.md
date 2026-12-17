@@ -120,12 +120,16 @@ trust/keypart/   NESTED MODULE (own go.mod: bytemare/frost (RFC 9591, a pseudo-v
                  (docs/trust.md "Integrating keypart in your app"): FROST 2-of-3 parts
                  (host part 1, device part 2 behind a passkey, backup part 3; part text
                  trust-part-v1, device records v1: iodesystems/trust's, testdata made by its
-                 JS), keypart.New(Config) → Handler() (stdlib mux) + SigningKeys (an
-                 ExternalSigner per key: Draft/ApproveSigned) + Products (ErrSignExternal,
-                 two rounds → .minisig → Signed) + key lists. One tap per ceremony, its
-                 challenge bound to the bytes; RefusePart keeps parts out of free text.
-                 Mem/File stores, keyparttest (a software authenticator + Go device),
-                 cmd/keypart. Test it from its own directory.
+                 JS), keypart.New(Config{Store, RP (ID+Origins or Check), Approve, Notify})
+                 → Serve(ctx, who, method, path, body) (Handler wraps it) + Keys(base) (a
+                 trust.Keys; a proof calls Authority.ReloadKeys) + Products (ErrSignExternal,
+                 two rounds → .minisig → Signed) + key lists + the draft kind (sign another
+                 Authority's Draft). Approval fails closed: Approve hook or Person.MayApprove
+                 (a part is not authority). PasskeySource required, PasskeyRegistry optional.
+                 One tap per ceremony, its challenge bound to the bytes, PRF results refused;
+                 RefusePart keeps parts out of free text. testdata/client_vectors.json is the
+                 JS client's contract. Mem/File stores, keyparttest (a software authenticator
+                 + Go device), cmd/keypart. Test it from its own directory.
 secretmask/      the output masker (New/Extend/String/Stream): an accident guard,
                  not a boundary (docs/isolation-security.md "Masking").
 isolation/trustisolation/  the glue of isolation and trust (imports both; neither imports it):
