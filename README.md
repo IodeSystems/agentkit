@@ -45,6 +45,7 @@ Requires Go 1.27.5+.
 | `trust` | consent as a library: secrets, permits, lifts, grants and signing a person approves | stdlib + `securelink` |
 | `isolation/trustisolation` | wires `trust` into `isolation`: trust:// secrets, profile grants, host lifts | `isolation` + `trust` (neither imports it) |
 | `trust/minisign` | **nested module**: minisign-compatible product signing | `golang.org/x/crypto` (opt-in) |
+| `adapt` | **nested module**: send the best request and adjust it to the build that answers: a build's fingerprint (`X-Corrallm-Served-Digest`, else a hash of its `/props`), what it does with replayed reasoning (renders, ignores, refuses, requires all) from refusals, a probe, declared capabilities, `/props` and a family table, cached by fingerprint, and the request transform | stdlib only |
 
 The isolation and trust packages, and the programs that come with them, are
 described [below](#isolation-and-trust).
