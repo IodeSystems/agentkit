@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -393,11 +394,22 @@ func TestDefaultGuardDoesNotCutOutputThatOnlyCompresses(t *testing.T) {
 }
 
 // fakeClock is the RepetitionGuard.Clock seam: tests move time by hand so
-// the elapsed bound is exercised without waiting real minutes.
-type fakeClock struct{ t time.Time }
+// the elapsed bound is exercised without waiting real minutes. The mutex
+// makes it safe for a ChatStream test, where the handler goroutine
+// advances the clock and the stream goroutine reads it.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
 
-func (c *fakeClock) now() time.Time { return c.t }
+func (c *fakeClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
 func (c *fakeClock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.t = c.t.Add(d)
 }
 
@@ -523,5 +535,118 @@ func TestRepetitionBriefThenDivergesDoesNotCut(t *testing.T) {
 		if info := w.Watch(ChannelContent, line); info != nil {
 			t.Fatalf("diverged stream cut after %v: %s", clk.t.Sub(time.Unix(0, 0).UTC()), info)
 		}
+	}
+}
+
+// End to end through ChatStream: the unit tests above prove repWatcher
+// returns a finding for an elapsed-time cut, but only this proves the
+// caller-visible contract — a Done chunk with StopReasonRepetition and a
+// RepetitionInfo, not a natural end — and that the clock reaches the guard
+// through Client.Repetition and NewStreamWatcher. MinSpan is far above
+// anything fed, so volume cannot fire: only the elapsed bound can cut.
+// The handler advances the fake clock 10s per delta and waits for the
+// caller to consume each one, so the server cannot race ahead and the
+// cut lands within a couple of deltas of onset+MaxElapsed.
+func TestChatStreamCutsSlowLoopByElapsedTime(t *testing.T) {
+	unit := "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+-"
+	if len(unit) != 64 {
+		t.Fatalf("test unit is %d chars, want 64", len(unit))
+	}
+	clk := &fakeClock{t: time.Unix(0, 0).UTC()}
+	const minSpan = 100_000
+	const maxElapsed = 60 * time.Second
+	ack := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl, ok := w.(http.Flusher)
+		if !ok {
+			t.Error("test server cannot flush")
+			return
+		}
+		delta, _ := json.Marshal(map[string]any{
+			"choices": []any{map[string]any{"delta": map[string]any{"content": unit}}},
+		})
+		for i := 0; i < 5000; i++ {
+			clk.advance(10 * time.Second)
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", delta); err != nil {
+				return
+			}
+			fl.Flush()
+			select {
+			case <-ack:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		fl.Flush()
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "k", "m")
+	c.Repetition = RepetitionGuard{
+		MinSpan:    minSpan,
+		MaxElapsed: maxElapsed,
+		CheckEvery: len(unit),
+		Clock:      clk.now,
+	}
+	ch, err := c.ChatStream(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, nil)
+	if err != nil {
+		t.Fatalf("ChatStream: %v", err)
+	}
+	var chars, contentChunks, doneChunks int
+	var firstDone *StreamChunk
+	sawDone := false
+	for chunk := range ch {
+		if chunk.Content != "" {
+			if sawDone {
+				t.Errorf("content %q arrived after the Done chunk", chunk.Content)
+			}
+			chars += len(chunk.Content)
+			contentChunks++
+			ack <- struct{}{}
+		}
+		if chunk.Done {
+			sawDone = true
+			doneChunks++
+			if firstDone == nil {
+				cp := chunk
+				firstDone = &cp
+			}
+			if chunk.StopReason == "" {
+				t.Errorf("Done chunk reported a natural end (StopReason %q), want the repetition cut-off", chunk.StopReason)
+			}
+		}
+	}
+	if doneChunks != 1 || firstDone == nil {
+		t.Fatalf("saw %d Done chunks, want exactly 1 (the cut)", doneChunks)
+	}
+	if firstDone.StopReason != StopReasonRepetition {
+		t.Fatalf("first Done StopReason = %q, want %q — the elapsed cut was not reported as a repetition cut-off",
+			firstDone.StopReason, StopReasonRepetition)
+	}
+	info := firstDone.Repetition
+	if info == nil {
+		t.Fatalf("first Done Repetition = nil, want the loop that was cut")
+	}
+	if info.Period != len(unit) || info.Reps < 3 {
+		t.Errorf("Repetition = %+v, want period %d with at least 3 reps", info, len(unit))
+	}
+	if info.Where != ChannelContent {
+		t.Errorf("Repetition.Where = %q, want %q", info.Where, ChannelContent)
+	}
+	if info.Trailing != (info.Reps-1)*info.Period {
+		t.Errorf("Trailing = %d, want (%d-1)*%d", info.Trailing, info.Reps, info.Period)
+	}
+	// Volume cannot have fired: the cut landed orders of magnitude below
+	// MinSpan and far below the measured 277,622 characters.
+	if chars >= minSpan || chars > 11*len(unit) {
+		t.Errorf("cut only after %d chars (%d deltas); the cut waited for volume, not elapsed time", chars, contentChunks)
+	}
+	if contentChunks < 8 {
+		t.Errorf("cut after only %d deltas; the elapsed bound fired before a periodic suffix could persist", contentChunks)
+	}
+	if elapsed := clk.now().Sub(time.Unix(0, 0).UTC()); elapsed < maxElapsed || elapsed > 2*maxElapsed {
+		t.Errorf("cut after %v of fake time, want onset+MaxElapsed (60s, within a couple of 10s deltas)", elapsed)
 	}
 }
