@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The measured failure: an 85-character fragment of a legal property
@@ -387,6 +388,140 @@ func TestDefaultGuardDoesNotCutOutputThatOnlyCompresses(t *testing.T) {
 					t.Fatalf("%s on %s: the default guard cut it: %s", name, ch, info)
 				}
 			}
+		}
+	}
+}
+
+// fakeClock is the RepetitionGuard.Clock seam: tests move time by hand so
+// the elapsed bound is exercised without waiting real minutes.
+type fakeClock struct{ t time.Time }
+
+func (c *fakeClock) now() time.Time { return c.t }
+func (c *fakeClock) advance(d time.Duration) {
+	c.t = c.t.Add(d)
+}
+
+// A 64-character unit (all distinct bytes, so its minimal period is 64)
+// repeated slowly. MinSpan is set far above anything fed, so a volume-only
+// guard can never fire in this test: only the elapsed bound can cut it.
+// A non-nil Watch return is the stop signal readStream acts on.
+func TestRepetitionCutsByElapsedTimeNotVolume(t *testing.T) {
+	unit := "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+-"
+	if len(unit) != 64 {
+		t.Fatalf("test unit is %d chars, want 64", len(unit))
+	}
+	clk := &fakeClock{t: time.Unix(0, 0).UTC()}
+	const minSpan = 100_000
+	w := NewStreamWatcher(RepetitionGuard{
+		MinSpan:    minSpan,
+		MaxElapsed: 60 * time.Second,
+		CheckEvery: len(unit),
+		Clock:      clk.now,
+	})
+	var info *RepetitionInfo
+	var feeds, bytes int
+	for i := 0; i < 200 && info == nil; i++ {
+		clk.advance(time.Second)
+		feeds++
+		bytes += len(unit)
+		info = w.Watch(ChannelContent, unit)
+	}
+	if info == nil {
+		t.Fatal("repetition persisting past MaxElapsed was not cut (volume was far below MinSpan)")
+	}
+	if elapsed := clk.t.Sub(time.Unix(0, 0).UTC()); elapsed < 60*time.Second || elapsed > 70*time.Second {
+		t.Errorf("cut after %v of fake time, want ~60s (onset + MaxElapsed), well below 20m", elapsed)
+	}
+	if bytes >= minSpan || bytes > 10_000 {
+		t.Errorf("cut only after %d bytes (feeds=%d); the cut waited for volume, not elapsed time", bytes, feeds)
+	}
+	if info.Period != len(unit) || info.Reps < 3 {
+		t.Errorf("finding = %+v, want period %d with at least 3 reps", info, len(unit))
+	}
+}
+
+// A 24-character unit at 24 chars/sec — 240 chars per 10 seconds, well
+// under 1000 per 10 seconds. MinSpan is unreachable in the test, so the
+// cut must come from the elapsed bound, within 120s and far before the
+// measured 277,622 characters.
+func TestRepetitionCutsLowRateStreamWithin120s(t *testing.T) {
+	unit := "abcdefghijklmnopqrstuvwx"
+	if len(unit) != 24 {
+		t.Fatalf("test unit is %d chars, want 24", len(unit))
+	}
+	clk := &fakeClock{t: time.Unix(0, 0).UTC()}
+	w := NewStreamWatcher(RepetitionGuard{
+		MinSpan:    100_000,
+		MaxElapsed: 60 * time.Second,
+		CheckEvery: len(unit),
+		Clock:      clk.now,
+	})
+	var info *RepetitionInfo
+	var bytes int
+	for i := 0; i < 200 && info == nil; i++ {
+		clk.advance(time.Second) // 24 chars per second: 240 per 10 seconds
+		bytes += len(unit)
+		info = w.Watch(ChannelContent, unit)
+	}
+	if info == nil {
+		t.Fatal("low-rate repetition was not cut within 200 fake seconds")
+	}
+	if elapsed := clk.t.Sub(time.Unix(0, 0).UTC()); elapsed > 120*time.Second {
+		t.Errorf("cut after %v, want within 120s of the repetition starting", elapsed)
+	}
+	if bytes >= 277_622 {
+		t.Errorf("cut only after %d characters, want before 277622", bytes)
+	}
+	if info.Period != len(unit) {
+		t.Errorf("period = %d, want %d", info.Period, len(unit))
+	}
+}
+
+// Long, non-repeating output over far more than MaxElapsed of fake time.
+// Elapsed time alone must never cut: only a periodic suffix can.
+func TestRepetitionElapsedAloneDoesNotCutNonRepeating(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 200; i++ {
+		fmt.Fprintf(&b, "entry %05d: the surveyor recorded a distinct bearing, distance and remark for parcel %05d.\n", i, i)
+	}
+	text := b.String()
+	clk := &fakeClock{t: time.Unix(0, 0).UTC()}
+	w := NewStreamWatcher(RepetitionGuard{Clock: clk.now}) // default 60s MaxElapsed
+	for i := 0; i < len(text); i += 128 {
+		clk.advance(10 * time.Second)
+		if info := w.Watch(ChannelContent, text[i:min(i+128, len(text))]); info != nil {
+			t.Fatalf("elapsed time alone cut non-repeating output after %v: %s", clk.t.Sub(time.Unix(0, 0).UTC()), info)
+		}
+	}
+	if clk.t.Sub(time.Unix(0, 0).UTC()) <= 60*time.Second {
+		t.Fatalf("test did not actually advance past MaxElapsed: %v", clk.t.Sub(time.Unix(0, 0).UTC()))
+	}
+}
+
+// A repetition that is seen (onset recorded) and then diverges must not be
+// cut when the clock passes MaxElapsed: divergence clears the onset.
+func TestRepetitionBriefThenDivergesDoesNotCut(t *testing.T) {
+	unit := "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+-"
+	clk := &fakeClock{t: time.Unix(0, 0).UTC()}
+	w := NewStreamWatcher(RepetitionGuard{
+		MinSpan:    100_000,
+		MaxElapsed: 60 * time.Second,
+		CheckEvery: len(unit),
+		Clock:      clk.now,
+	})
+	// Brief repetition: enough copies to record an onset, only seconds long.
+	for i := 0; i < 4; i++ {
+		clk.advance(time.Second)
+		if info := w.Watch(ChannelContent, unit); info != nil {
+			t.Fatalf("brief repetition cut early: %s", info)
+		}
+	}
+	// Then diverge for 200 fake seconds — far past the onset's MaxElapsed.
+	for i := 0; i < 20; i++ {
+		clk.advance(10 * time.Second)
+		line := fmt.Sprintf("diverging note %05d: a fresh observation about parcel %05d, bearing north-east.\n", i, i)
+		if info := w.Watch(ChannelContent, line); info != nil {
+			t.Fatalf("diverged stream cut after %v: %s", clk.t.Sub(time.Unix(0, 0).UTC()), info)
 		}
 	}
 }
