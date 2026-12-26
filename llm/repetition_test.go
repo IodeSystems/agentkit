@@ -555,7 +555,14 @@ func TestChatStreamCutsSlowLoopByElapsedTime(t *testing.T) {
 	clk := &fakeClock{t: time.Unix(0, 0).UTC()}
 	const minSpan = 100_000
 	const maxElapsed = 60 * time.Second
-	ack := make(chan struct{})
+	// Buffered (capacity 1): the cutting delta is sent to the caller before
+	// Watch runs, and the cut then closes the response body, so the handler
+	// may exit via r.Context().Done() before this goroutine sends the ack
+	// for that delta. An unbuffered send would block forever on a handler
+	// that is already gone (and srv.Close would wait on it). Capacity 1 is
+	// enough: the handler waits for one ack per delta, so at most one ack
+	// is ever outstanding.
+	ack := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		fl, ok := w.(http.Flusher)
