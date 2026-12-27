@@ -1270,7 +1270,9 @@ decides.
   it is expired by the Extend, not revived (`ErrExpired`). A decided
   request is `ErrConflict`, a final one `ErrGone`. Audited `extend` with
   `Event.Expires` (the new deadline; `asked` carries the first one);
-  waiters are woken. Over the local agent's socket: `request.extend`
+  waiters are woken. Unlike a decision it needs no TOTP code and no
+  `Decision.Fresh`: it approves nothing, only gives a person longer to
+  decide. Over the local agent's socket: `request.extend`
   (`ExtendParams{ID, ExpiresIn}`, seconds), owner only; `trust extend ID
   DURATION`.
 - **File now, fetch later.** `trust-sign request --no-wait` files a sign
