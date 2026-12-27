@@ -140,8 +140,10 @@ func enrollCmd() *command {
 			var product, name string
 			var names listFlag
 			var wait, replace bool
+			var expires expiresFlag
 			o.flags(fs)
 			o.envFlag(fs)
+			fs.Var(&expires, "expires-in", expiresHelp("24h", "7d"))
 			fs.StringVar(&product, "product", "", "not served here: product keys are trust-sign's (trust/minisign); refused when set")
 			fs.StringVar(&name, "name", "", "the host name to enroll as (default this machine's)")
 			fs.Var(&names, "also", "another name it answers to (repeat)")
@@ -166,15 +168,21 @@ func enrollCmd() *command {
 					return err
 				}
 				defer c.Close()
-				v, err := c.Enroll(a.ctx, name, names, replace, 0)
+				v, err := c.Enroll(a.ctx, name, names, replace, time.Duration(expires))
 				if err != nil {
 					return err
 				}
-				fmt.Fprintf(a.stderr, "enroll %s: %s, %s\n", name, v.State, v.ID)
+				fmt.Fprintf(a.stderr, "enroll %s: %s, %s (waits until %s)\n", name, v.State, v.ID, v.Expires)
 				if !wait {
 					return nil
 				}
-				if v, err = a.waitView(a.ctx, c, v, 30*time.Minute, false); err != nil {
+				// Until the request's own deadline (24 hours by default,
+				// or as asked): the server ends it then, as expired.
+				until := 30 * time.Minute
+				if exp, err := time.Parse(time.RFC3339, v.Expires); err == nil {
+					until = time.Until(exp) + trust.MaxWait
+				}
+				if v, err = a.waitView(a.ctx, c, v, until, false); err != nil {
 					return err
 				}
 				if v.State != trust.StateClaimed {
@@ -613,6 +621,34 @@ func revokeCmd() *command {
 		}}
 }
 
+func extendCmd() *command {
+	return &command{name: "extend", short: "give waiting request ID longer: ID DURATION (90m, 36h, 7d) from now, up to its kind's cap from its filing",
+		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
+			var o linkOpts
+			o.flags(fs)
+			return func(pos []string) error {
+				if err := nArgs(pos, 2, "ID and DURATION"); err != nil {
+					return err
+				}
+				d, err := trust.ParseExpiresIn(pos[1])
+				if err != nil {
+					return usage("%v", err)
+				}
+				c, err := a.link(o)
+				if err != nil {
+					return err
+				}
+				defer c.Close()
+				var v trust.View
+				if err := c.Call(a.ctx, trust.MRequestExtend, trust.ExtendParams{ID: pos[0], ExpiresIn: trust.Seconds(d)}, &v); err != nil {
+					return err
+				}
+				fmt.Fprintf(a.stderr, "%s %s: %s until %s\n", v.Kind, v.ID, v.State, v.Expires)
+				return nil
+			}
+		}}
+}
+
 func decideCmd() *command {
 	return &command{name: "decide", short: "decide a pending request: ID approve|deny|resubmit",
 		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
@@ -751,7 +787,7 @@ func escList(l []string) string {
 // "\r\x1b[2K" hid a command from the person), its unusual characters
 // counted, and Explain's warnings.
 func printPending(w io.Writer, v trust.View) {
-	fmt.Fprintf(w, "%s %s from %s", v.ID, v.Kind, esc(v.From))
+	fmt.Fprintf(w, "%s %s from %s, waits until %s", v.ID, v.Kind, esc(v.From), v.Expires)
 	switch v.Kind {
 	case trust.KindRun:
 		fmt.Fprintf(w, ": run on %s as %s, sha256 %s, args %s, secrets %s\n", esc(v.Host), esc(v.RunAs), v.ScriptSHA256, escList(v.Args), escList(v.Secrets))

@@ -43,6 +43,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -204,4 +205,30 @@ func (a *Authority) Extend(ctx context.Context, id string, d time.Duration, by s
 	}
 	a.audit(ctx, out, "extend", &Decision{By: by})
 	return out, nil
+}
+
+// ParseExpiresIn reads a requester's asked wait as the CLIs take it
+// (`--expires-in`): a Go duration ("90m", "36h"), or whole days ("7d",
+// the unit a sign request's wait is thought of in, which
+// time.ParseDuration has not). It must be positive: no flag is how a
+// requester asks for the kind's default. The cap is the server's to
+// check (ErrExpiryTooLong), as it may differ per embedder.
+func ParseExpiresIn(s string) (time.Duration, error) {
+	var d time.Duration
+	if n, ok := strings.CutSuffix(s, "d"); ok && n != "" && strings.Trim(n, "0123456789") == "" {
+		days, err := strconv.ParseInt(n, 10, 64)
+		if err != nil || days > math.MaxInt64/int64(24*time.Hour) {
+			return 0, fmt.Errorf("%w: expires in %q: too many days", ErrInvalid, s)
+		}
+		d = time.Duration(days) * 24 * time.Hour
+	} else {
+		var err error
+		if d, err = time.ParseDuration(s); err != nil {
+			return 0, fmt.Errorf("%w: expires in %q: a duration (90m, 36h) or whole days (7d)", ErrInvalid, s)
+		}
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("%w: expires in %q: a wait is positive (leave the flag out for the default)", ErrInvalid, s)
+	}
+	return d, nil
 }

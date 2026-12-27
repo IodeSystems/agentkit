@@ -407,3 +407,18 @@ func TestExtendOverTheAgentSocketIsTheOwnersOnly(t *testing.T) {
 		t.Fatalf("an enrolled host extended: %v", err)
 	}
 }
+
+// A sign request's wait is thought of in days, which time.ParseDuration
+// has not; a wait that is not positive is no ask at all.
+func TestParseExpiresInTakesDaysAndRefusesAWaitThatIsNotPositive(t *testing.T) {
+	for in, want := range map[string]time.Duration{"7d": 7 * 24 * time.Hour, "90m": 90 * time.Minute, "36h": 36 * time.Hour, "1d": 24 * time.Hour} {
+		if got, err := ParseExpiresIn(in); err != nil || got != want {
+			t.Errorf("%s: %v %v", in, got, err)
+		}
+	}
+	for _, bad := range []string{"", "0", "0d", "-1d", "-5m", "d", "1.5d", "3x", "99999999999d"} {
+		if _, err := ParseExpiresIn(bad); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%q was read: %v", bad, err)
+		}
+	}
+}
