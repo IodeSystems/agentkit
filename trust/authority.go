@@ -128,7 +128,7 @@ func NewAuthority(h Hooks) (*Authority, error) {
 	}
 	// Every request kind's wait, as the hook answers it now: an embedder's
 	// table with a negative or a default above its cap is refused here,
-	// not at the first ask of that kind (pendinglife.go).
+	// not at the first ask of that kind (expiry.go).
 	for _, k := range requestKinds {
 		if _, _, err := pendingLimits(h.PendingTTLFor, k); err != nil {
 			return nil, fmt.Errorf("NewAuthority: %w", err)

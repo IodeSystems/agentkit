@@ -398,9 +398,15 @@ type Audit interface {
 
 // Event is one audited step.
 type Event struct {
-	RequestID string    `json:"request_id"`
-	Kind      Kind      `json:"kind"`
-	Action    string    `json:"action"` // asked, merged, standing, refused, decided, claimed, reclaimed (a sign's signature again), finished, expired, enrolled, unnotified, extend, revoke, withdraw
+	RequestID string `json:"request_id"`
+	Kind      Kind   `json:"kind"`
+	// Action is one of: asked, merged, refused, standing, decided,
+	// claimed, reclaimed (a sign's signature again), finished, expired,
+	// error (a claimed run or proposal with no result in time), enrolled,
+	// enroll_refused, unnotified, extend, revoke, withdraw, deleted
+	// (Sweep), internal_error; and for KindKeys, keylist.published and
+	// rotation.override.
+	Action    string    `json:"action"`
 	Requester Requester `json:"requester"`
 	Box       string    `json:"box,omitempty"`
 	For       string    `json:"for,omitempty"`
