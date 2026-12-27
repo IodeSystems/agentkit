@@ -59,8 +59,8 @@ const (
 
 // GenerationStats is the gateway's record of one generation: the typed fields
 // an audit reads, and Raw, the whole response body verbatim (every field the
-// API has, including the token, latency and cost counts not typed here).
-// Fields an API does not send are "".
+// API has, typed here or not). Fields an API does not send, or sends as null,
+// are "" or 0: read Raw where absent and zero must differ.
 type GenerationStats struct {
 	// API is which gateway answered: GenerationOpenRouter or
 	// GenerationCorrallm. Not a response field.
@@ -93,7 +93,31 @@ type GenerationStats struct {
 	FinishReason       string             `json:"finish_reason"`
 	NativeFinishReason string             `json:"native_finish_reason"`
 	ProviderResponses  []ProviderResponse `json:"provider_responses"`
-	Raw                json.RawMessage    `json:"-"`
+
+	// Token counts. TokensPrompt/TokensCompletion are the gateway's own
+	// normalized count (OpenRouter's, by one tokenizer for every model);
+	// the Native ones are what the upstream reported for its own tokenizer,
+	// the numbers it bills by. NativeTokensReasoning and NativeTokensCached
+	// are parts of the completion and prompt counts, not additions to them.
+	TokensPrompt           int64 `json:"tokens_prompt"`
+	TokensCompletion       int64 `json:"tokens_completion"`
+	NativeTokensPrompt     int64 `json:"native_tokens_prompt"`
+	NativeTokensCompletion int64 `json:"native_tokens_completion"`
+	NativeTokensReasoning  int64 `json:"native_tokens_reasoning"`
+	NativeTokensCached     int64 `json:"native_tokens_cached"`
+	// Latency and GenerationTime are milliseconds, verbatim from the gateway
+	// (corrallm sends latency; OpenRouter sends both). Floats so a fractional
+	// value decodes instead of failing the lookup.
+	Latency        float64 `json:"latency"`
+	GenerationTime float64 `json:"generation_time"`
+	// TotalCost and Usage are the gateway's two cost fields, verbatim, in its
+	// billing unit (OpenRouter: credits, which are dollars). Both are kept
+	// because the API sends both and this package does not decide which one a
+	// host bills by.
+	TotalCost float64 `json:"total_cost"`
+	Usage     float64 `json:"usage"`
+
+	Raw json.RawMessage `json:"-"`
 }
 
 // ProviderResponse is one attempt the gateway made for the generation, a
@@ -107,6 +131,9 @@ type ProviderResponse struct {
 	// ModelPermaslug is the exact, versioned model this attempt ran on.
 	ModelPermaslug string `json:"model_permaslug"`
 	ProviderName   string `json:"provider_name"`
+	// Latency is the attempt's milliseconds as the API gave it (corrallm
+	// sends it per attempt); 0 when absent.
+	Latency float64 `json:"latency"`
 	// Status is the attempt's status as the API gave it: a number's text
 	// ("200") or a string verbatim.
 	Status string `json:"-"`
