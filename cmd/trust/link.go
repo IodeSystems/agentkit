@@ -291,7 +291,11 @@ func clientKey(p string) (securelink.Keypair, error) {
 	if err := ownConfigFile(p, true); err != nil {
 		return securelink.Keypair{}, fmt.Errorf("the client key: %w", err)
 	}
-	priv, err := hex.DecodeString(strings.TrimSpace(string(b)))
+	// The last non-comment line, as readHostKey reads it: a host key made by
+	// `trust exec --init` (a header line, then the hex) is a client key too,
+	// which is what --init's "enroll it: trust enroll ... (with this key)"
+	// promises. The bare-hex file this function writes reads the same.
+	priv, err := hex.DecodeString(trust.LastLine(string(b)))
 	if err != nil || len(priv) != 32 {
 		return securelink.Keypair{}, fmt.Errorf("%s: not a client key", p)
 	}
