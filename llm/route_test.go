@@ -239,6 +239,27 @@ func TestGenerationParsesTheDocShapeAndKeepsRaw(t *testing.T) {
 	}
 }
 
+// The counts are typed, and a value the doc does not promise an integer for
+// (latency, generation_time) or a null (native_tokens_reasoning on a model
+// with no reasoning) decodes instead of failing the whole lookup: a new typed
+// field must never turn a record that parsed into an error.
+func TestGenerationTypesTheCountsAndToleratesFractionsAndNulls(t *testing.T) {
+	doc := `{"data":{"id":"gen-2","total_cost":0.0012,"usage":0.0011,"latency":420.5,"generation_time":1234.25,` +
+		`"tokens_prompt":10,"tokens_completion":2,"native_tokens_prompt":11,"native_tokens_completion":3,` +
+		`"native_tokens_reasoning":null,"native_tokens_cached":5,"provider_responses":[{"provider_name":"DeepInfra","status":200,"latency":null}]}}`
+	srv := newWireServer(t, func(w http.ResponseWriter, _ *http.Request, _ []byte) { _, _ = io.WriteString(w, doc) })
+	g, err := openrouterClient(srv.URL).Generation(t.Context(), "gen-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.TotalCost != 0.0012 || g.Usage != 0.0011 || g.Latency != 420.5 || g.GenerationTime != 1234.25 ||
+		g.TokensPrompt != 10 || g.TokensCompletion != 2 || g.NativeTokensPrompt != 11 || g.NativeTokensCompletion != 3 ||
+		g.NativeTokensReasoning != 0 || g.NativeTokensCached != 5 || len(g.ProviderResponses) != 1 ||
+		g.ProviderResponses[0].Latency != 0 || g.ProviderResponses[0].Status != "200" {
+		t.Fatalf("%+v", g)
+	}
+}
+
 func TestGenerationIsOpenRouterOnly(t *testing.T) {
 	srv := newWireServer(t, func(w http.ResponseWriter, _ *http.Request, _ []byte) { _, _ = io.WriteString(w, generationDoc) })
 	c := NewClient(srv.URL, "k", "m")

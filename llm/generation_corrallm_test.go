@@ -179,6 +179,13 @@ func checkCorrallmStats(t *testing.T, g GenerationStats) {
 		p1.EndpointID != clDigest || p1.ID != "att-2" || p1.Status != "200" || p1.ModelPermaslug != clUpModel {
 		t.Errorf("provider responses %+v", g.ProviderResponses)
 	}
+	if g.TokensPrompt != 10 || g.TokensCompletion != 2 || g.NativeTokensPrompt != 10 || g.NativeTokensCompletion != 2 ||
+		g.NativeTokensCached != 4 || g.NativeTokensReasoning != 0 || g.Latency != 420 || g.TotalCost != 0.0001 ||
+		p0.Latency != 12 || p1.Latency != 400 {
+		t.Errorf("counts: tokens %d/%d native %d/%d cached %d reasoning %d latency %v cost %v attempts %v/%v",
+			g.TokensPrompt, g.TokensCompletion, g.NativeTokensPrompt, g.NativeTokensCompletion, g.NativeTokensCached,
+			g.NativeTokensReasoning, g.Latency, g.TotalCost, p0.Latency, p1.Latency)
+	}
 	if string(g.Raw) != corrallmGenerationDoc {
 		t.Errorf("Raw not verbatim: %s", g.Raw)
 	}
