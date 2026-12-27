@@ -292,7 +292,7 @@ func TestClaimSignSaysPendingDeniedExpiredAndRefusesAnotherKind(t *testing.T) {
 	}
 	_, p2, _ := w.a.AskSign(t.Context(), who, signAskN(2), "")
 	w.note(t)
-	w.clk.add(PendingTTL + time.Minute)
+	w.clk.add(SignPendingTTL + time.Minute) // a sign request waits 7 days by default
 	if _, err := w.a.ClaimSign(t.Context(), who, p2.ID); !errors.Is(err, ErrExpired) {
 		t.Fatalf("expired undecided: %v", err)
 	}

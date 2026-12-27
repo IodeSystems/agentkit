@@ -116,7 +116,10 @@ type ProposalAsk struct {
 	ReportWithin time.Duration `json:"report_within,omitempty"`
 	Reason       string        `json:"reason,omitempty"`
 	ResubmitOf   string        `json:"resubmit_of,omitempty"`
-	Ctx          Context       `json:"context"`
+	// ExpiresIn is how long it may wait for a person (0: the kind's
+	// default; at most its cap: expiry.go).
+	ExpiresIn Seconds `json:"expires_in,omitempty"`
+	Ctx       Context `json:"context"`
 }
 
 // ProposalSpec is a proposal request's content, as the Store keeps it.
@@ -237,7 +240,7 @@ func (a *Authority) RequestProposal(ctx context.Context, who Requester, q Propos
 	if err != nil {
 		return r, err
 	}
-	return a.open(ctx, who, r)
+	return a.open(ctx, who, r, time.Duration(q.ExpiresIn))
 }
 
 // signProposal is the approval's admission over pre's canon by the key

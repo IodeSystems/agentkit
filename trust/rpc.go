@@ -48,7 +48,8 @@ var errKinds = []struct {
 	kind string
 	code int
 }{
-	{ErrReasonSecret, "reason_secret", 400}, // before ErrInvalid, which it wraps
+	{ErrReasonSecret, "reason_secret", 400},    // before ErrInvalid, which it wraps
+	{ErrExpiryTooLong, "expiry_too_long", 400}, // before ErrInvalid, which it wraps
 	{ErrInvalid, "invalid", 400}, {ErrWidening, "widening", 400}, {ErrNeedReason, "need_reason", 400},
 	{ErrUnknown, "unknown", 401}, {ErrForbidden, "forbidden", 403}, {ErrNotFound, "not_found", 404},
 	{ErrClaimed, "claimed", 409}, {ErrNotYet, "not_yet", 425},
@@ -263,6 +264,8 @@ type enrollParams struct {
 	Name    string   `json:"name"`
 	Names   []string `json:"names,omitempty"`
 	Replace bool     `json:"replace,omitempty"`
+	// ExpiresIn is the enrollment's asked wait (0: EnrollPendingTTL).
+	ExpiresIn Seconds `json:"expires_in,omitempty"`
 }
 
 // KeysInfo is trust's public keys, as trust.keys answers: the link key,

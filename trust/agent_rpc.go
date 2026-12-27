@@ -34,6 +34,9 @@ const (
 	// back before its claim (wire name run.revoke: runs are its use; it
 	// takes an unclaimed secret, permit or profile grant too).
 	MRequestRevoke = "run.revoke"
+	// MRequestExtend is Authority.Extend, owner only: a waiting request
+	// given longer, up to its kind's cap from its filing (expiry.go).
+	MRequestExtend = "request.extend"
 	MSecretSet     = "secret.set"
 	MSecretGet     = "secret.get"
 	MSecretList    = "secret.list"
@@ -101,6 +104,13 @@ type ApproveSignedParams struct {
 // RevokeParams is run.revoke's: the request whose approval is taken back.
 type RevokeParams struct {
 	ID string `json:"id"`
+}
+
+// ExtendParams is request.extend's: waiting request ID waits until
+// ExpiresIn from now (whole seconds on the wire, as an ask's expires_in).
+type ExtendParams struct {
+	ID        string  `json:"id"`
+	ExpiresIn Seconds `json:"expires_in"`
 }
 
 // SecretParams is secret.set's, get's and rm's.
@@ -272,6 +282,21 @@ func (ag *Agent) methods() map[string]Method {
 				return nil, err
 			}
 			r, err := a.get(ctx, q.ID)
+			if err != nil {
+				return nil, err
+			}
+			return a.View(r), nil
+		}),
+		MRequestExtend: owner(func(ctx context.Context, _ Peer, raw json.RawMessage) (any, error) {
+			q, err := decode[ExtendParams](raw)
+			if err != nil {
+				return nil, err
+			}
+			a, err := ag.authority()
+			if err != nil {
+				return nil, err
+			}
+			r, err := a.Extend(ctx, q.ID, time.Duration(q.ExpiresIn), "owner (local agent)")
 			if err != nil {
 				return nil, err
 			}

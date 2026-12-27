@@ -171,7 +171,7 @@ func (failingPut) Put(context.Context, HostRecord) error { return errors.New("di
 func TestARefusedEnrollmentSaysWhyInRefusalNotInARunResult(t *testing.T) {
 	w := newHookedWorld(t, func(h *Hooks) { h.Hosts = failingPut{h.Hosts} })
 	x := hostRec(t, "build1")
-	r, err := w.a.Enroll(t.Context(), x.Pub, x.Name, nil, false)
+	r, err := w.a.Enroll(t.Context(), x.Pub, x.Name, nil, false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

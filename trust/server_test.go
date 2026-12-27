@@ -190,7 +190,7 @@ func TestWithAllowEnrollAnUnknownKeyMayOnlyEnrollAndThenWorks(t *testing.T) {
 	if _, err := c.Secret(t.Context(), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}); !errors.Is(err, ErrUnknown) {
 		t.Fatalf("an unenrolled key asked for a secret: %v", err)
 	}
-	v, err := c.Enroll(t.Context(), "laptop", nil, false)
+	v, err := c.Enroll(t.Context(), "laptop", nil, false, 0)
 	if err != nil || v.Kind != KindEnroll || v.State != StatePending {
 		t.Fatal(v, err)
 	}
@@ -216,7 +216,7 @@ func TestAReplacedKeyStopsWorkingOnALinkAlreadyOpen(t *testing.T) {
 	l := newLinked(t, false)
 	c := l.dialUnix(t, l.hk)
 	nk, _ := securelink.GenerateKeypair()
-	r, err := l.a.Enroll(t.Context(), nk.PublicKey(), "hz", nil, true)
+	r, err := l.a.Enroll(t.Context(), nk.PublicKey(), "hz", nil, true, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

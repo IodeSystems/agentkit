@@ -122,7 +122,7 @@ func TestTheAgentRefusesASecretLookingReasonBeforeSpendingTheCode(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	ev, err := hc.Enroll(t.Context(), "laptop", nil, false)
+	ev, err := hc.Enroll(t.Context(), "laptop", nil, false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

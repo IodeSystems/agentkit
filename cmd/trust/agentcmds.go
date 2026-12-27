@@ -166,7 +166,7 @@ func enrollCmd() *command {
 					return err
 				}
 				defer c.Close()
-				v, err := c.Enroll(a.ctx, name, names, replace)
+				v, err := c.Enroll(a.ctx, name, names, replace, 0)
 				if err != nil {
 					return err
 				}

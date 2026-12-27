@@ -202,7 +202,7 @@ func TestASweepDuringARefinementLeavesNoDanglingResubmitOf(t *testing.T) {
 			t.Fatal(err)
 		}
 		w.clk.add(2 * time.Hour)
-		r, err := a.open(t.Context(), HostRequester(w.h), Request{Kind: KindSecret, Ref: "GITHUB/token", Ctx: ctxBox, ResubmitOf: p.ID})
+		r, err := a.open(t.Context(), HostRequester(w.h), Request{Kind: KindSecret, Ref: "GITHUB/token", Ctx: ctxBox, ResubmitOf: p.ID}, 0)
 		if _, gerr := w.store.Get(t.Context(), p.ID); !errors.Is(gerr, ErrNotFound) {
 			t.Fatalf("lax %v: the sweep did not remove the original: %v", lax, gerr)
 		}
@@ -237,7 +237,7 @@ func TestMaxPendingEnrollsIsAHook(t *testing.T) {
 		n := 0
 		for i := range 7 {
 			k := hostRec(t, "x")
-			_, err := a.Enroll(t.Context(), k.Pub, fmt.Sprintf("new%d", i), nil, false)
+			_, err := a.Enroll(t.Context(), k.Pub, fmt.Sprintf("new%d", i), nil, false, 0)
 			if err == nil {
 				n++
 			} else if !errors.Is(err, ErrTooMany) {

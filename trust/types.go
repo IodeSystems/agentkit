@@ -68,20 +68,26 @@ type OnPending func(id, url string)
 
 // SecretAsk asks for the values of Ref ("NAME" or "NAME/KEY").
 type SecretAsk struct {
-	Ref       string    `json:"ref"`
-	Exec      string    `json:"exec,omitempty"` // the exec it is for, if any
-	Ctx       Context   `json:"context"`
+	Ref  string  `json:"ref"`
+	Exec string  `json:"exec,omitempty"` // the exec it is for, if any
+	Ctx  Context `json:"context"`
+	// ExpiresIn is how long it may wait for a person (0: the kind's
+	// default; past its cap it is refused, ErrExpiryTooLong: expiry.go).
+	ExpiresIn Seconds   `json:"expires_in,omitempty"`
 	OnPending OnPending `json:"-"`
 }
 
 // PermitAsk asks for a permit for one upstream request.
 type PermitAsk struct {
-	Aud       string        `json:"aud"` // scheme://host:port (normalised: NormalizeAud)
-	Method    string        `json:"method"`
-	Path      string        `json:"path"` // ending in "/": a prefix; else exact
-	TTL       time.Duration `json:"ttl"`  // at most MaxPermitTTL
-	Ctx       Context       `json:"context"`
-	OnPending OnPending     `json:"-"`
+	Aud    string        `json:"aud"` // scheme://host:port (normalised: NormalizeAud)
+	Method string        `json:"method"`
+	Path   string        `json:"path"` // ending in "/": a prefix; else exact
+	TTL    time.Duration `json:"ttl"`  // at most MaxPermitTTL
+	Ctx    Context       `json:"context"`
+	// ExpiresIn is how long it may wait for a person (0: the kind's
+	// default; past its cap it is refused, ErrExpiryTooLong: expiry.go).
+	ExpiresIn Seconds   `json:"expires_in,omitempty"`
+	OnPending OnPending `json:"-"`
 }
 
 // LiftAsk asks for a script to be run on a host as a user (wire §2): the
@@ -94,9 +100,12 @@ type LiftAsk struct {
 	Secrets []string `json:"secrets"` // names only
 	Reason  string   `json:"reason,omitempty"`
 	// ResubmitOf names the request this one refines (after a Resubmit).
-	ResubmitOf string    `json:"resubmit_of,omitempty"`
-	Ctx        Context   `json:"context"`
-	OnPending  OnPending `json:"-"`
+	ResubmitOf string  `json:"resubmit_of,omitempty"`
+	Ctx        Context `json:"context"`
+	// ExpiresIn is how long it may wait for a person (0: the kind's
+	// default; past its cap it is refused, ErrExpiryTooLong: expiry.go).
+	ExpiresIn Seconds   `json:"expires_in,omitempty"`
+	OnPending OnPending `json:"-"`
 }
 
 // GrantAsk asks for a profile delta, as generic Changes (isolation maps
@@ -107,7 +116,10 @@ type GrantAsk struct {
 	Reason     string        `json:"reason,omitempty"`
 	ResubmitOf string        `json:"resubmit_of,omitempty"`
 	Ctx        Context       `json:"context"`
-	OnPending  OnPending     `json:"-"`
+	// ExpiresIn is how long it may wait for a person (0: the kind's
+	// default; past its cap it is refused, ErrExpiryTooLong: expiry.go).
+	ExpiresIn Seconds   `json:"expires_in,omitempty"`
+	OnPending OnPending `json:"-"`
 }
 
 // Secret is a secret's values. The caller must not hold or reuse them
@@ -345,7 +357,9 @@ type Request struct {
 	// on a final request.
 	OriginalRemoved bool      `json:"original_removed,omitempty"`
 	Created         time.Time `json:"created"`
-	Expires         time.Time `json:"expires"` // the pending deadline
+	// Expires is the pending deadline: Created plus the asked wait (or
+	// the kind's default), later if an approver extended it (Extend).
+	Expires time.Time `json:"expires"`
 
 	// secret
 	Ref  string `json:"ref,omitempty"`
