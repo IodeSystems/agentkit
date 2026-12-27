@@ -5,7 +5,8 @@
 //	trust-sign sign    -s KEY.key -m FILE [-x SIG] [-t TRUSTED] [-c UNTRUSTED] [-l] [-W]
 //	trust-sign verify  (-p KEY.pub | -P BASE64) -m FILE [-x SIG] [-allow-legacy] [-q]
 //	trust-sign hash    -m FILE
-//	trust-sign request --product P [--version V] -m FILE [-t TRUSTED] [-x SIG] [-p KEY.pub] [--request ID]
+//	trust-sign request --product P [--version V] -m FILE [-t TRUSTED] [-x SIG] [-p KEY.pub]
+//	                   [--expires-in D] [--no-wait | --request ID | --fetch ID]
 //	                   [--socket S | --url U --trust-link HEX] [--client-key F] [--reason R] [--timeout D]
 //
 // keygen, sign and verify are the reference tool's -G, -S and -V, in its
@@ -37,6 +38,14 @@
 // lost its link need not ask again. Claiming again returns the same
 // signature until the trust sweeps the request.
 //
+// Sign now, review later: a sign request waits 7 days for a person by
+// default (at most 30, or what the trust's embedder sets), so a release
+// job need not wait with it. --no-wait files the request, prints its id
+// on stdout and exits 0; --fetch ID later claims it once without waiting:
+// the signature is written (0), or it still waits (exit 5), or it was
+// denied (3, 6) or expired (4). --expires-in asks for a wait of its own
+// (90m, 36h, 7d); past the trust's cap it is refused, not cut.
+//
 // The link comes from flags only (or the defaults: the local agent's
 // socket, $XDG_RUNTIME_DIR/trust/agent.sock, pinned by the agent.sock.pub
 // beside it in a directory that must be this user's own, 0700; the
@@ -44,7 +53,8 @@
 // the environment or a file in the current directory.
 //
 // Exit codes: 0 ok, 1 an error (verify: the signature does not verify), 3
-// denied, 4 expired, 6 denied: refine and resubmit.
+// denied, 4 expired, 5 still waiting (--fetch), 6 denied: refine and
+// resubmit (the codes of agentkit's `trust` CLI).
 //
 // This command is in the nested module
 // github.com/iodesystems/agentkit/trust/minisign, not in agentkit's root
@@ -81,8 +91,12 @@ const (
 	exitError    = 1
 	exitDenied   = 3
 	exitExpired  = 4
+	exitWaiting  = 5 // --fetch: a person has not decided yet
 	exitResubmit = 6
 )
+
+// errWaiting is --fetch's answer while the request waits.
+var errWaiting = errors.New("still waits for a person")
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -138,6 +152,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	case errors.Is(err, trust.ErrExpired):
 		fmt.Fprintln(stderr, "trust-sign:", err)
 		return exitExpired
+	case errors.Is(err, errWaiting):
+		fmt.Fprintln(stderr, "trust-sign:", err)
+		return exitWaiting
 	}
 	fmt.Fprintln(stderr, "trust-sign:", err)
 	return exitError
@@ -437,7 +454,10 @@ func (a *app) request(args []string) error {
 	out := fs.String("x", "", "the signature file (default FILE.minisig; - is stdout)")
 	pubPath := fs.String("p", "", "the product's public key file: check the signature before writing it")
 	reason := fs.String("reason", "", "why, for the person")
-	reqID := fs.String("request", "", "take up this earlier request by its id (claim its signature) instead of asking again")
+	reqID := fs.String("request", "", "take up this earlier request by its id (claim its signature, waiting while it is pending) instead of asking again")
+	fetchID := fs.String("fetch", "", "claim this earlier request's signature once, without waiting: exit 5 while it still waits")
+	noWait := fs.Bool("no-wait", false, "file the request, print its id and exit 0; fetch the signature later with --fetch ID")
+	expiresIn := fs.String("expires-in", "", "how long the request may wait for a person: 90m, 36h, 7d (default 7d; past the trust's cap, 30d by default, it is refused)")
 	socket := fs.String("socket", filepath.Join(runtimeDir(), "agent.sock"), "the local agent's socket")
 	url := fs.String("url", "", "a delegated trust's link (wss://..., unix:///...): instead of the socket")
 	trustLink := fs.String("trust-link", "", "with --url: trust's X25519 link key, hex (trust identity prints it)")
@@ -446,8 +466,31 @@ func (a *app) request(args []string) error {
 	if err := parse(fs, args); err != nil {
 		return err
 	}
+	modes := 0
+	for _, on := range []bool{*reqID != "", *fetchID != "", *noWait} {
+		if on {
+			modes++
+		}
+	}
+	if modes > 1 {
+		return errors.New("one of --no-wait, --request ID, --fetch ID")
+	}
+	if *fetchID != "" {
+		*reqID = *fetchID // the same claim, made once
+	}
 	if *file == "" || (*product == "" && *reqID == "") {
-		return errors.New("--product and -m FILE are required (with --request, -m FILE)")
+		return errors.New("--product and -m FILE are required (with --request or --fetch, -m FILE)")
+	}
+	var wait time.Duration
+	if *expiresIn != "" {
+		if *reqID != "" {
+			return errors.New("--expires-in is for a new request (an approver extends a waiting one: trust extend)")
+		}
+		d, err := trust.ParseExpiresIn(*expiresIn)
+		if err != nil {
+			return err
+		}
+		wait = d
 	}
 	var pub *minisign.PublicKey
 	if *pubPath != "" {
@@ -476,7 +519,19 @@ func (a *app) request(args []string) error {
 	defer cancel()
 	var ps trust.ProductSignature
 	if *reqID != "" {
-		if ps, err = claimSign(ctx, c, *reqID); err != nil {
+		if *fetchID != "" {
+			ps, err = c.ClaimSign(ctx, *reqID)
+			if errors.Is(err, trust.ErrNotYet) {
+				v, serr := c.Status(ctx, *reqID)
+				if serr != nil {
+					return fmt.Errorf("request %s %w", *reqID, errWaiting)
+				}
+				return fmt.Errorf("request %s %w, until %s: %s", *reqID, errWaiting, v.Expires, v.URL)
+			}
+		} else {
+			ps, err = claimSign(ctx, c, *reqID)
+		}
+		if err != nil {
 			return err
 		}
 		// The claim names its artifact: it must be this file, and the
@@ -494,10 +549,27 @@ func (a *app) request(args []string) error {
 		host, _ := os.Hostname()
 		q := trust.SignAsk{Product: *product, Version: *version, File: *name, FileSHA256: sha, FileSize: size, Prehash: pre,
 			Comment: *trusted, Reason: *reason, Ctx: trust.Context{Name: "trust-sign on " + strings.SplitN(host, ".", 2)[0]},
+			ExpiresIn: trust.Seconds(wait),
 			OnPending: func(id, url string) {
 				fmt.Fprintf(a.stderr, "trust-sign: %s waits for a person: %s (if this run ends, take it up with --request %s)\n", id, url, id)
 			}}
-		if ps, err = c.Sign(ctx, q); err != nil {
+		if *noWait {
+			// One round: filed (or joined to an identical waiting one),
+			// never waited on. The id is the only stdout, for a script.
+			var p trust.Pending
+			if ps, p, err = c.AskSign(ctx, q, ""); err != nil {
+				return err
+			}
+			if p.ID != "" {
+				fmt.Fprintln(a.stdout, p.ID)
+				until := ""
+				if v, err := c.Status(ctx, p.ID); err == nil {
+					until = " until " + v.Expires
+				}
+				fmt.Fprintf(a.stderr, "trust-sign: %s waits for a person%s: %s (fetch the signature with --fetch %s)\n", p.ID, until, p.URL, p.ID)
+				return nil
+			}
+		} else if ps, err = c.Sign(ctx, q); err != nil {
 			return err
 		}
 	}
