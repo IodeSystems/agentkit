@@ -18,4 +18,10 @@ Started after v0.53.0 (8050edc). Items are added as work lands on `dev`.
 
 ## Also in this release (no action)
 
+- `openai-claude-api-shim` v0.8.0 (was v0.7.0): `EstimateTokens` prices images and PDFs by pixels and pages, not
+  their base64 (the Claude half of `llm.PartTokens`). corrallm's `count_tokens` fallback uses it.
+- Image estimates checked live on Glimmer (basalt, through corrallm), no change: `llm.ImageTokens` for an unknown
+  model gave 361 / 1,369 / 4,070 against a measured 363 / 1,371 / 4,017 at 512², 1024², 2048x1536 (28 px
+  patches, no downscale up to 2048). The planned Qwen formula is dropped (Qwen is no longer served).
+
 - `adapt` (nested module, `adapt/v0.1.0`, Carl 2026-12-19) is on `dev` (merged from `main`).
