@@ -103,6 +103,17 @@ type app struct {
 	// onWait, for tests, sees the request just before --wait starts
 	// waiting on it (a test cancels ctx there: no real signal).
 	onWait func(trust.View)
+	// onRound, for tests, sees the request before each Wait round of
+	// enroll --wait; clock, for tests, is the CLI's now (nil: time.Now).
+	onRound func(trust.View)
+	clock   func() time.Time
+}
+
+func (a *app) now() time.Time {
+	if a.clock != nil {
+		return a.clock()
+	}
+	return time.Now()
 }
 
 type command struct {

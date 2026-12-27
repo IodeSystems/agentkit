@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -79,6 +80,51 @@ func TestExpiresInIsAskedRefusedPastTheCapAndExtendIsTheOwners(t *testing.T) {
 	for _, p := range pend {
 		if p.ID == enr.ID && !(waited(t, p) >= 5*24*time.Hour && waited(t, p) <= 5*24*time.Hour+time.Minute) {
 			t.Fatalf("after the extend it waits %v from filing", waited(t, p))
+		}
+	}
+}
+
+// enroll --wait fixed its bound once, from the deadline at filing: an
+// owner's Extend meanwhile left the CLI giving up at the OLD deadline,
+// saying "not claimed" of a request still waiting. The CLI's clock is the
+// test's: it is moved past the old deadline, and the approval comes in
+// the round the CLI waits in (no sleep).
+func TestEnrollWaitFollowsAnExtendPastTheOldDeadline(t *testing.T) {
+	for _, extend := range []bool{true, false} {
+		w := newCLIWorld(t)
+		if code, _, e := w.as(t, "owner.key", "correct horse\n\n", "unlock"); code != 0 {
+			t.Fatal(code, e)
+		}
+		start := time.Now()
+		now := start
+		var id string
+		var out, errb bytes.Buffer
+		a := &app{name: "trust", stdin: strings.NewReader(""), stdout: &out, stderr: &errb, ctx: t.Context(),
+			clock: func() time.Time { return now },
+			onWait: func(v trust.View) {
+				id = v.ID
+				if extend {
+					if code, _, e := w.as(t, "owner.key", "", "extend", v.ID, "1h"); code != 0 {
+						t.Errorf("extend: %d %s", code, e)
+					}
+				}
+				now = start.Add(5 * time.Minute) // past the 1m deadline and its slack
+			},
+			onRound: func(v trust.View) {
+				if code, _, e := w.as(t, "owner.key", "", "decide", v.ID, "approve"); code != 0 {
+					t.Errorf("decide: %d %s", code, e)
+				}
+			}}
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(w.dir, "cfg-target.key"))
+		code := a.run([]string{"enroll", "--name", "target", "--expires-in", "1m", "--wait"})
+		switch {
+		case extend && (code != 0 || !strings.Contains(errb.String(), "enrolled as target")):
+			t.Fatalf("extended: %d %s", code, errb.String())
+		case !extend && (code == 0 || !strings.Contains(errb.String(), "pending")):
+			t.Fatalf("not extended, past its deadline: %d %s", code, errb.String())
+		}
+		if id == "" {
+			t.Fatal("the wait never started")
 		}
 	}
 }

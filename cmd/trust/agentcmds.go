@@ -176,13 +176,10 @@ func enrollCmd() *command {
 				if !wait {
 					return nil
 				}
-				// Until the request's own deadline (24 hours by default,
-				// or as asked): the server ends it then, as expired.
-				until := 30 * time.Minute
-				if exp, err := time.Parse(time.RFC3339, v.Expires); err == nil {
-					until = time.Until(exp) + trust.MaxWait
+				if a.onWait != nil {
+					a.onWait(v)
 				}
-				if v, err = a.waitView(a.ctx, c, v, until, false); err != nil {
+				if v, err = a.waitEnroll(c, v); err != nil {
 					return err
 				}
 				if v.State != trust.StateClaimed {
@@ -192,6 +189,44 @@ func enrollCmd() *command {
 				return nil
 			}
 		}}
+}
+
+// waitEnroll waits on enrollment v until it is final or its deadline
+// passes: the request's own (24 hours by default, or as asked), read from
+// each view, not once. An owner may Extend it meanwhile; a bound fixed at
+// the start gave up at the old deadline and said "not claimed" of a
+// request still waiting. Before giving up it reads the request once more,
+// since the view in hand may predate an Extend.
+func (a *app) waitEnroll(c *trust.Client, v trust.View) (trust.View, error) {
+	// The server ends the request at its deadline (expired); MaxWait past
+	// it is slack for that answer to arrive.
+	deadline := func(v trust.View) time.Time {
+		exp, err := time.Parse(time.RFC3339, v.Expires)
+		if err != nil {
+			return a.now() // no deadline to read: one more look, then stop
+		}
+		return exp.Add(trust.MaxWait)
+	}
+	for !v.State.Final() {
+		if !a.now().Before(deadline(v)) {
+			nv, err := c.Status(a.ctx, v.ID)
+			if err != nil {
+				return v, err
+			}
+			if v = nv; v.State.Final() || !a.now().Before(deadline(v)) {
+				return v, nil
+			}
+		}
+		if a.onRound != nil {
+			a.onRound(v)
+		}
+		nv, err := c.Wait(a.ctx, v.ID, v.State, min(deadline(v).Sub(a.now()), trust.MaxWait))
+		if err != nil {
+			return v, err
+		}
+		v = nv
+	}
+	return v, nil
 }
 
 func signCmd() *command {
