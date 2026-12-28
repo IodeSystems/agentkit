@@ -294,19 +294,41 @@ func errNoTOTP(class string) error {
 }
 
 // precheck is an approval's checks that must come BEFORE its code is
-// spent: a code without a seed to check it against (errNoTOTP), and a
-// fingerprint that is not the request's (ErrFingerprint). Spending the
-// code first would let anyone holding a code meant for request A burn it
-// against request B, so the person's approval of A fails. The Authority
-// checks the fingerprint again (checkFresh): this one only orders the
-// refusal before the spend.
-func (ag *Agent) precheck(ctx context.Context, a *Authority, id string, verdict Verdict, code, fp string) error {
-	if verdict != Approve {
+// spent: a code without a seed to check it against (errNoTOTP), a
+// fingerprint that is not the request's (ErrFingerprint), and every
+// refusal Decide would make from the request and the decision alone
+// (kinds: the kinds this method approves, nil for any; the key, the
+// narrowing; extra: the method's own, e.g. the bytes' shape). Spending
+// the code first would let anyone holding a code meant for request A burn
+// it against request B, so the person's approval of A fails; and a typo
+// in a narrowing would cost the person a code and a 30-second wait. The
+// Authority checks all of it again: this only orders the refusals before
+// the spend. What needs a hook (a signer, a key's scope) is still found
+// after it.
+func (ag *Agent) precheck(ctx context.Context, a *Authority, id string, d Decision, code string, kinds []Kind, extra func(Request) error) error {
+	if d.Verdict != Approve {
 		return nil
 	}
 	r, err := a.get(ctx, id)
 	if err != nil || r.State != StatePending {
 		return nil // Decide says what is wrong with it
+	}
+	if kinds != nil && !slices.Contains(kinds, r.Kind) {
+		return fmt.Errorf("%w: %s is a %s request: this approves %v", ErrInvalid, id, r.Kind, kinds)
+	}
+	if err := checkDecisionKey(r, d); err != nil {
+		return err
+	}
+	if r.Kind == KindProposal && len(d.Narrowed) > 0 {
+		return fmt.Errorf("%w: %s is a proposal: approve or deny it as proposed", ErrInvalid, id)
+	}
+	if err := checkNarrowing(r.asked(), d.Narrowed); err != nil {
+		return err
+	}
+	if extra != nil {
+		if err := extra(r); err != nil {
+			return err
+		}
 	}
 	fresh, bound := a.freshNeed(ctx, r)
 	if !fresh {
@@ -320,7 +342,7 @@ func (ag *Agent) precheck(ctx context.Context, a *Authority, id string, verdict 
 		return errNoTOTP(FreshClass(r))
 	}
 	// With no code, Decide's ErrNeedFresh says what is missing first.
-	if code != "" && bound && NormalizeFingerprint(fp) != r.Fingerprint {
+	if code != "" && bound && NormalizeFingerprint(d.Fingerprint) != r.Fingerprint {
 		return fmt.Errorf("%w (request %s)", ErrFingerprint, id)
 	}
 	return nil

@@ -5,7 +5,9 @@ package trust
 // serves; everything else is the owner's: the key that unlocked it.
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -206,14 +208,14 @@ func (ag *Agent) methods() map[string]Method {
 			if err != nil {
 				return nil, err
 			}
-			if err := ag.precheck(ctx, a, q.ID, q.Verdict, q.Code, q.Fingerprint); err != nil {
+			d := Decision{Verdict: q.Verdict, Reason: q.Reason, Narrowed: q.Narrowed, Key: q.Key, By: "owner (local agent)", Fingerprint: q.Fingerprint}
+			if err := ag.precheck(ctx, a, q.ID, d, q.Code, nil, nil); err != nil {
 				return nil, err
 			}
-			fresh, err := ag.fresh(q.Code)
-			if err != nil {
+			if d.Fresh, err = ag.fresh(q.Code); err != nil {
 				return nil, err
 			}
-			if err := a.Decide(ctx, q.ID, Decision{Verdict: q.Verdict, Reason: q.Reason, Narrowed: q.Narrowed, Key: q.Key, By: "owner (local agent)", Fresh: fresh, Fingerprint: q.Fingerprint}); err != nil {
+			if err := a.Decide(ctx, q.ID, d); err != nil {
 				return nil, err
 			}
 			r, err := a.get(ctx, q.ID)
@@ -235,14 +237,20 @@ func (ag *Agent) methods() map[string]Method {
 			if err != nil {
 				return nil, err
 			}
-			if err := ag.precheck(ctx, a, q.ID, Approve, q.Code, q.Fingerprint); err != nil {
+			d := Decision{Verdict: Approve, Reason: q.Reason, By: "owner (local agent)", Fingerprint: q.Fingerprint}
+			noSig := func(Request) error {
+				if len(q.Signature) == 0 {
+					return fmt.Errorf("%w: no signature file", ErrBadSignature)
+				}
+				return nil
+			}
+			if err := ag.precheck(ctx, a, q.ID, d, q.Code, []Kind{KindSign, KindProposal}, noSig); err != nil {
 				return nil, err
 			}
-			fresh, err := ag.fresh(q.Code)
-			if err != nil {
+			if d.Fresh, err = ag.fresh(q.Code); err != nil {
 				return nil, err
 			}
-			if err := a.Signed(ctx, q.ID, Decision{Verdict: Approve, Reason: q.Reason, By: "owner (local agent)", Fresh: fresh, Fingerprint: q.Fingerprint}, q.Signature); err != nil {
+			if err := a.Signed(ctx, q.ID, d, q.Signature); err != nil {
 				return nil, err
 			}
 			r, err := a.get(ctx, q.ID)
@@ -275,14 +283,24 @@ func (ag *Agent) methods() map[string]Method {
 			if err != nil {
 				return nil, err
 			}
-			if err := ag.precheck(ctx, a, q.ID, Approve, q.Code, q.Fingerprint); err != nil {
+			d := Decision{Verdict: Approve, Reason: q.Reason, Narrowed: q.Narrowed, Key: q.Key, By: "owner (local agent)", Fingerprint: q.Fingerprint}
+			shape := func(r Request) error {
+				switch {
+				case len(q.Canon) == 0:
+					return fmt.Errorf("%w: no bytes", ErrDraftStale)
+				case len(q.Signature) != ed25519.SignatureSize:
+					return fmt.Errorf("%w: a signature is %d bytes, not %d", ErrBadSignature, ed25519.SignatureSize, len(q.Signature))
+				case r.Kind == KindProposal && (r.Proposal == nil || !bytes.Equal(q.Canon, r.Proposal.Canon)):
+					return fmt.Errorf("%w: the bytes signed are not %s's proposal", ErrDraftStale, r.ID)
+				}
+				return nil
+			}
+			if err := ag.precheck(ctx, a, q.ID, d, q.Code, []Kind{KindRun, KindProposal}, shape); err != nil {
 				return nil, err
 			}
-			fresh, err := ag.fresh(q.Code)
-			if err != nil {
+			if d.Fresh, err = ag.fresh(q.Code); err != nil {
 				return nil, err
 			}
-			d := Decision{Verdict: Approve, Reason: q.Reason, Narrowed: q.Narrowed, Key: q.Key, By: "owner (local agent)", Fresh: fresh, Fingerprint: q.Fingerprint}
 			if err := a.ApproveSigned(ctx, q.ID, d, q.Canon, q.Signature); err != nil {
 				return nil, err
 			}

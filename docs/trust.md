@@ -48,9 +48,11 @@ or edit the policy file to opt everything out of codes, or read the vault
 file and guess its passphrase offline. As another uid it can do none of
 that: the vault, the policy, `agent.json`, the socket directory and the
 process are the `trust` user's. On Linux the agent is also non-dumpable
-(`PR_SET_DUMPABLE` 0, always on), so even a same-uid process cannot
-ptrace it or read its memory; that does not stop the kill-and-replace,
-which only the separate user does.
+from `Listen` on (`PR_SET_DUMPABLE` 0, always on), so a same-uid process
+can no longer attach to it or open its memory; one that attached before
+(a tracer that started it), or opened `/proc/PID/mem` before, keeps what
+it has, and nothing stops the kill-and-replace: only the separate user
+does.
 
 What none of this stops, while the agent runs as YOUR uid: your own
 environment is its to edit. It holds your client key, so (when your key
@@ -64,8 +66,8 @@ there are two ways to be the owner:
 - **You are the owner** (`trust unlock` as yourself). The chat flow works:
   the agent can drive `trust decide` with a code you paste. Codes with
   fingerprints are the gate, and your passphrase is as safe as your shell.
-- **`trust` is the owner** (`sudo -H -u trust trust --agent-user trust unlock
-  --socket /run/trust/agent.sock`, and `decide` the same way). The owner
+- **`trust` is the owner** (`sudo -H -u trust trust unlock --agent-user
+  trust --socket /run/trust/agent.sock`, and `decide` the same way). The owner
   key is then `trust`'s, which an agent of your uid cannot read, so it
   cannot decide at all, and sudo's prompt is not your shell's. The
   strongest setup; the chat flow is gone (you decide in a sudo shell).
@@ -129,7 +131,7 @@ trust totp enroll       # the passphrase again, then the otpauth:// URI
 ```
 
 Your client key becomes the owner for that unlock, as before (or run both
-under `sudo -H -u trust ... --agent-user trust`, above). To serve an
+under `sudo -H -u trust trust COMMAND --agent-user trust`, above). To serve an
 agent of your own uid on purpose (one person, no AI agent on the machine),
 `"same_user_ok": true` in `agent.json` or `trust serve --same-user-ok`
 silences the warning; nothing else changes.
@@ -177,15 +179,25 @@ How the fingerprint holds (`trust/fingerprint.go`):
   request's is redrawn inside `Store.CreateIf`'s check, under the store's
   lock, so even two Authorities over one store never hold two pending
   requests with one fingerprint. Code plus fingerprint names one request.
-- **Not drawn again while a code could be live.** Every fingerprint drawn
-  in the last 10 minutes is refused too. Without it, an agent holding
-  `481902 K7Q2AB` for its own request could withdraw it and refile a
-  different ask until the draw gave K7Q2AB again. A code lives at most
-  90 seconds and the first approval that uses it spends it (every code
-  of that step and before), so the quarantine leaves no window.
-- **Bounded.** At most 65 536 draws are held; past that a new request is
-  `ErrTooMany` until old draws age out (a flood can delay asks, never
-  shrink the quarantine).
+- **Not drawn again while a code could be live.** The fingerprint of
+  every request filed for a person in the last 10 minutes is refused too.
+  Without it, an agent holding `481902 K7Q2AB` for its own request could
+  withdraw it and refile a different ask until the draw gave K7Q2AB
+  again. A code lives at most 90 seconds and the first approval that uses
+  it spends it (every code of that step and before), so the quarantine
+  leaves no window. A refused ask, a merge and a standing answer show no
+  person a fingerprint and take no slot. The quarantine is one
+  Authority's memory: a restart or the agent's lock forgets it (the lock
+  forgets every pending request too), and two Authorities over one Store
+  keep one each (the pending check above still holds across them).
+- **Bounded.** At most 65 536 filings are held, at most 4096 of them one
+  requester's; past either a new request is `ErrTooMany` until old ones
+  age out. One requester's withdraw-and-refile loop is capped at 4096
+  tries per window and cannot fill the quarantine for others; a flood by
+  many keys (asking to enroll) can still delay every ask: denial of
+  service only, as the unlock Limiter's lockout already is.
+- **A request with no fingerprint** (filed before v0.55, or imported
+  without one) cannot be approved with a code: refile it.
 - **Not a secret.** A requester sees its own requests' fingerprints (the
   `Pending` answer, `View`, `Event`), and an agent with the owner key sees
   every pending one. Its strength is uniqueness, not secrecy.

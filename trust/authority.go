@@ -604,9 +604,6 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request, ex
 	}
 	now := a.now()
 	r.ID, r.State, r.Requester, r.Created, r.Expires = randomHex(16), StatePending, who, now, now.Add(ttl)
-	if r.Fingerprint, err = a.fps.draw(now, nil); err != nil {
-		return r, false, err
-	}
 	if r.Kind == KindProposal {
 		// the admission's bytes, and the key that signs them, fixed
 		// before any person sees it: an ask no key covers is refused here
@@ -636,6 +633,11 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request, ex
 		a.audit(ctx, r, "refused", &Decision{Verdict: Deny, Reason: err.Error(), By: "policy"})
 		return r, false, &Denied{Reason: err.Error()}
 	}
+	// After the checks that refuse an ask: a refused one never holds a
+	// fingerprint (fingerprint.go). Recorded only once filed for a person.
+	if r.Fingerprint, err = a.fps.pick(now, who.ID, nil); err != nil {
+		return r, false, err
+	}
 	// A standing policy never enrolls: a new key, or new names, always
 	// reach a person, whatever the embedder's Policy says. Nor does it
 	// sign a product: a signature outlives every request and cannot be
@@ -654,7 +656,7 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request, ex
 			// Pending only for a moment, but pending: it must not share a
 			// fingerprint either (a code for the other could approve it
 			// before the standing answer lands).
-			if err := a.createUniqueFingerprint(ctx, &r, now, nil); err != nil {
+			if err := a.createUniqueFingerprint(ctx, &r, now, false, nil); err != nil {
 				return r, false, resubmitGone(r, err)
 			}
 			a.danglingResubmit(ctx, &r)
@@ -669,7 +671,7 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request, ex
 	limit, overall, perKind, enrollCap := a.maxWaiting(ctx, who), a.maxWaitingOverall(ctx), a.maxWaitingForKind(ctx, r.Kind), a.maxPendingEnrolls()
 	mineKindLimit := a.maxWaitingFor(ctx, who, r.Kind)
 	for attempt := 0; ; attempt++ {
-		err := a.createUniqueFingerprint(ctx, &r, now, func(pending []Request) error {
+		err := a.createUniqueFingerprint(ctx, &r, now, true, func(pending []Request) error {
 			mine, mineKind, enrolls, all, kind := 0, 0, 0, 0, 0
 			for _, w := range pending {
 				if settle(&w, now) {
@@ -765,8 +767,9 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request, ex
 // createUniqueFingerprint is Store.CreateIf with check, and r's
 // fingerprint unique among the pending requests the store holds, checked
 // under the store's lock (after check: a merge or a limit answers first),
-// and redrawn when another holds it (fingerprint.go).
-func (a *Authority) createUniqueFingerprint(ctx context.Context, r *Request, now time.Time, check func([]Request) error) error {
+// and redrawn when another holds it (fingerprint.go). keep: r is filed
+// for a person, and its fingerprint is quarantined once it is created.
+func (a *Authority) createUniqueFingerprint(ctx context.Context, r *Request, now time.Time, keep bool, check func([]Request) error) error {
 	for range 8 {
 		err := a.h.Store.CreateIf(ctx, *r, func(pending []Request) error {
 			if check != nil {
@@ -782,6 +785,9 @@ func (a *Authority) createUniqueFingerprint(ctx context.Context, r *Request, now
 			return nil
 		})
 		if !errors.Is(err, errFingerprintTaken) {
+			if err == nil && keep {
+				a.fps.keep(r.Fingerprint, r.Requester.ID, now)
+			}
 			return err
 		}
 		taken := map[string]bool{}
@@ -790,7 +796,7 @@ func (a *Authority) createUniqueFingerprint(ctx context.Context, r *Request, now
 				taken[w.Fingerprint] = true
 			}
 		}
-		fp, err := a.fps.draw(now, func(fp string) bool { return taken[fp] })
+		fp, err := a.fps.pick(now, r.Requester.ID, func(fp string) bool { return taken[fp] })
 		if err != nil {
 			return err
 		}

@@ -547,7 +547,8 @@ plan/     living plan. plan.md = current state + active work + decisions;
   code); TOTP gates the running agent, never the vault file (the KDF does).
   A fresh approval must name the request's FINGERPRINT (`Decision.Fingerprint`,
   fingerprint.go: 6 base32 from crypto/rand at the filing, unique among pending
-  via CreateIf's check, never redrawn within a 10m quarantine, 65536 cap) unless
+  via CreateIf's check; a request filed for a person is quarantined 10m, 65536
+  overall, 4096 per requester; refused/merged/standing asks take no slot) unless
   the Policy is a `CodeOnlyPolicy` saying so. PolicyFile's default (nil/empty too)
   needs code + fingerprint for every class (`FreshClasses`; opt-outs `fresh.no_code`,
   `fresh.code_only`); the agent checks the fingerprint BEFORE spending the code,

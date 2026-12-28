@@ -179,8 +179,12 @@ func (rule PolicyRule) match(r Request) bool {
 		globMatch(rule.Product, product)
 }
 
-// Standing approves a request a standing rule matches.
+// Standing approves a request a standing rule matches. A nil PolicyFile
+// is the empty one, for every method (a typed nil in Hooks.Policy).
 func (p *PolicyFile) Standing(_ context.Context, r Request) (Decision, bool) {
+	if p == nil {
+		return Decision{}, false
+	}
 	if r.Kind == KindEnroll || r.Kind == KindReplace || r.Kind == KindSign || r.Kind == KindProposal {
 		return Decision{}, false
 	}
@@ -194,6 +198,9 @@ func (p *PolicyFile) Standing(_ context.Context, r Request) (Decision, bool) {
 
 // Askable refuses a request a refuse rule matches.
 func (p *PolicyFile) Askable(_ context.Context, r Request) error {
+	if p == nil {
+		return nil
+	}
 	for _, rule := range p.RefuseRules {
 		if rule.match(r) {
 			why := rule.Reason

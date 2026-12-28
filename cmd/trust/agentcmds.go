@@ -809,8 +809,8 @@ func decideCmd() *command {
 					// above. An agent driving this CLI with a code pasted to
 					// it must give the fingerprint that came with the code.
 					prompt := fmt.Sprintf("approve [%s] above: TOTP code and fingerprint (123456 %s): ", shown.Fingerprint, shown.Fingerprint)
-					if shown.Fresh == trust.FreshCodeOnly {
-						prompt = "TOTP code: "
+					if shown.Fresh != trust.FreshCodeAndFingerprint {
+						prompt = "TOTP code: " // code_only, or --fresh on a request that needs none
 					}
 					line, err := a.readLine(prompt, true)
 					if err != nil {

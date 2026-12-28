@@ -21,24 +21,34 @@ package trust
 //     redrawn inside Store.CreateIf's check, under the store's lock, so
 //     two pending requests never share one, whatever the concurrency
 //     (and across Authorities sharing one Store).
-//   - Never redrawn while a code could still be in someone's hands: every
-//     fingerprint drawn in the last fingerprintQuarantine is refused too.
-//     Without it, an agent holding "481902 K7Q2AB" for request M could
-//     withdraw M (its own) and refile a different ask until a draw gave
-//     K7Q2AB again: one in 2^30 per try, but tries are cheap. A code is
-//     good for at most 90 seconds (TOTP: its step and one either side) and
-//     is spent by the first approval that uses it, so a quarantine past
-//     that leaves no window.
-//   - Bounded: at most maxRecentFingerprints draws are held; past that, a
-//     new request is ErrTooMany until old draws age out. That caps a
-//     grinder at that many tries per quarantine (a chance of 2^16/2^30 =
-//     1 in 16384 that ANY refiled request lands on a given fingerprint, in
-//     a window where the code it targets has long expired), and keeps the
-//     memory bounded (a few MiB) under a flood.
+//   - Never redrawn while a code could still be in someone's hands: the
+//     fingerprint of every request filed for a person in the last
+//     fingerprintQuarantine is refused too. Without it, an agent holding
+//     "481902 K7Q2AB" for request M could withdraw M (its own) and refile
+//     a different ask until a draw gave K7Q2AB again: one in 2^30 per
+//     try, but tries are cheap. A code is good for at most 90 seconds
+//     (TOTP: its step and one either side) and is spent by the first
+//     approval that uses it, so a quarantine past that leaves no window.
+//     Only a request FILED for a person is recorded (keep): a refused
+//     ask, a merge into a waiting request and a standing answer showed
+//     nobody a fingerprint, so no code is bound to theirs.
+//   - Bounded: at most maxRecentFingerprints filings are held, at most
+//     maxFingerprintsPerRequester of them one requester's; past either, a
+//     new request is ErrTooMany until old ones age out (for everyone, or
+//     for that requester). That caps a grinder at 4096 tries per
+//     quarantine (4096/2^30: one in 262144 that any refiled request lands
+//     on a given fingerprint, in a window where the code it targets has
+//     long expired), and keeps memory bounded under a flood. A flood by
+//     many requesters (fresh keys asking to enroll) can still fill it:
+//     denial of service only, like the Limiter's lockout.
 //
-// The quarantine is the Authority's memory: a restart forgets it, which is
-// safe because a restart outlasts no code (the local agent's restart also
-// forgets every pending request).
+// The quarantine is ONE Authority's memory. Two Authorities over one
+// Store each keep their own (the pending check is the store's and holds
+// across them; the quarantine does not), and a restart, or the local
+// agent's lock, forgets it: safe for the agent, whose lock also forgets
+// every pending request and whose unlock spends the current code, and for
+// a restart, which outlasts no code; an embedder that runs Authorities
+// side by side over one Store gives up the quarantine across them.
 
 import (
 	"context"
@@ -65,6 +75,8 @@ const (
 	fingerprintQuarantine = 10 * time.Minute
 	// maxRecentFingerprints caps the quarantine (ErrTooMany past it).
 	maxRecentFingerprints = 1 << 16
+	// maxFingerprintsPerRequester caps one requester's share of it.
+	maxFingerprintsPerRequester = 1 << 12
 )
 
 // ErrFingerprint is an approval that needs a fresh code but does not name
@@ -126,45 +138,79 @@ func ParseCodeAndFingerprint(s string) (code, fp string, err error) {
 	return code, fp, nil
 }
 
-// fingerprints is the Authority's quarantine of recent draws.
+// fingerprints is the Authority's quarantine: the fingerprints of the
+// requests it filed for a person in the last fingerprintQuarantine, in
+// filing order (a FIFO, so aging out is O(1) per entry), with a count per
+// requester.
 type fingerprints struct {
 	mu     sync.Mutex
 	recent map[string]time.Time
+	order  []fpEntry
+	per    map[string]int // Requester.ID -> entries in order
 }
 
-// draw is a fingerprint not drawn within the quarantine before now, and
-// not in taken (the pending ones CreateIf's check sees). It records the
-// draw at once: a draw whose CreateIf then fails stays quarantined, which
-// costs nothing but a slot.
-func (f *fingerprints) draw(now time.Time, taken func(string) bool) (string, error) {
+type fpEntry struct {
+	fp, who string
+	at      time.Time
+}
+
+// prune drops entries older than the quarantine (under f.mu).
+func (f *fingerprints) prune(now time.Time) {
+	i := 0
+	for ; i < len(f.order) && now.Sub(f.order[i].at) >= fingerprintQuarantine; i++ {
+		e := f.order[i]
+		if at, ok := f.recent[e.fp]; ok && at.Equal(e.at) {
+			delete(f.recent, e.fp)
+		}
+		if f.per[e.who]--; f.per[e.who] <= 0 {
+			delete(f.per, e.who)
+		}
+	}
+	f.order = f.order[i:]
+}
+
+// pick is a fingerprint for a request who files at now: not one the
+// quarantine holds, and not in taken (the pending ones CreateIf's check
+// sees). It records nothing: keep does, once the request is filed for a
+// person. A refused ask, a merge or a standing answer shows no person a
+// fingerprint, so no code can be bound to it, and it takes no slot.
+// Refused (ErrTooMany) when the quarantine is full, or when who alone
+// holds maxFingerprintsPerRequester of it: one requester's withdraw-and-
+// refile loop cannot fill it for everyone.
+func (f *fingerprints) pick(now time.Time, who string, taken func(string) bool) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.recent == nil {
-		f.recent = map[string]time.Time{}
+	f.prune(now)
+	if len(f.order) >= maxRecentFingerprints {
+		return "", fmt.Errorf("%w: %d requests filed in the last %s", ErrTooMany, len(f.order), fingerprintQuarantine)
 	}
-	if len(f.recent) >= maxRecentFingerprints {
-		for fp, at := range f.recent {
-			if now.Sub(at) >= fingerprintQuarantine {
-				delete(f.recent, fp)
-			}
-		}
-		if len(f.recent) >= maxRecentFingerprints {
-			return "", fmt.Errorf("%w: %d requests filed in the last %s", ErrTooMany, len(f.recent), fingerprintQuarantine)
-		}
+	if f.per[who] >= maxFingerprintsPerRequester {
+		return "", fmt.Errorf("%w: %d requests filed by this requester in the last %s", ErrTooMany, f.per[who], fingerprintQuarantine)
 	}
 	for range 64 {
 		fp := drawFingerprint()
-		if at, ok := f.recent[fp]; ok && now.Sub(at) < fingerprintQuarantine {
+		if _, ok := f.recent[fp]; ok {
 			continue
 		}
 		if taken != nil && taken(fp) {
 			continue
 		}
-		f.recent[fp] = now
 		return fp, nil
 	}
 	// 64 draws in a row taken: 2^30 values against at most 2^16 held.
 	return "", fmt.Errorf("%w: no free fingerprint", ErrTooMany)
+}
+
+// keep records fp, filed for a person by who at now.
+func (f *fingerprints) keep(fp, who string, now time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.recent == nil {
+		f.recent, f.per = map[string]time.Time{}, map[string]int{}
+	}
+	f.recent[fp] = now
+	f.order = append(f.order, fpEntry{fp: fp, who: who, at: now})
+	f.per[who]++
 }
 
 // freshNeed is what approving r needs by the Policy: fresh proof, and

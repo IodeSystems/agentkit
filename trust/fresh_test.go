@@ -2,6 +2,7 @@ package trust
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -214,22 +215,65 @@ func TestAWithdrawnRequestsFingerprintIsNotDrawnAgainWithinTheQuarantine(t *test
 	}
 }
 
-func TestTheFingerprintQuarantineIsBoundedAndRefusesPastItsCap(t *testing.T) {
+func TestTheFingerprintQuarantineIsBoundedOverallAndPerRequester(t *testing.T) {
 	var f fingerprints
 	now := time.Unix(1_800_000_000, 0)
-	for i := range maxRecentFingerprints {
-		if _, err := f.draw(now, nil); err != nil {
-			t.Fatalf("draw %d: %v", i, err)
+	for i := range maxFingerprintsPerRequester {
+		fp, err := f.pick(now, "grinder", nil)
+		if err != nil {
+			t.Fatalf("pick %d: %v", i, err)
 		}
+		f.keep(fp, "grinder", now)
 	}
-	if _, err := f.draw(now, nil); !errors.Is(err, ErrTooMany) {
-		t.Fatalf("past the cap: %v", err)
+	if _, err := f.pick(now, "grinder", nil); !errors.Is(err, ErrTooMany) {
+		t.Fatalf("one requester past its share: %v", err)
 	}
-	if _, err := f.draw(now.Add(fingerprintQuarantine), nil); err != nil {
+	if _, err := f.pick(now, "someone else", nil); err != nil {
+		t.Fatalf("one requester's loop filled the quarantine for everyone: %v", err)
+	}
+	for i := maxFingerprintsPerRequester; i < maxRecentFingerprints; i++ {
+		who := fmt.Sprint("key-", i%64)
+		fp, err := f.pick(now, who, nil)
+		if err != nil {
+			t.Fatalf("pick %d: %v", i, err)
+		}
+		f.keep(fp, who, now)
+	}
+	if _, err := f.pick(now, "someone else", nil); !errors.Is(err, ErrTooMany) {
+		t.Fatalf("past the overall cap: %v", err)
+	}
+	if _, err := f.pick(now.Add(fingerprintQuarantine), "grinder", nil); err != nil {
 		t.Fatalf("after the quarantine: %v", err)
 	}
-	if len(f.recent) != 1 {
-		t.Fatalf("aged-out draws were kept: %d", len(f.recent))
+	if len(f.recent) != 0 || len(f.order) != 0 || len(f.per) != 0 {
+		t.Fatalf("aged-out filings were kept: %d %d %d", len(f.recent), len(f.order), len(f.per))
+	}
+}
+
+// Asks that no person is shown (refused by policy, merged into a waiting
+// request) must not use up the quarantine: otherwise any peer could fill
+// it with bad asks and stop every filing for ten minutes.
+func TestAnAskNoPersonIsShownTakesNoQuarantineSlot(t *testing.T) {
+	w := policyWorld(t, &PolicyFile{RefuseRules: []PolicyRule{{Kind: KindSecret, Ref: "NOPE"}}})
+	for range 3 {
+		if _, _, err := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "NOPE", Ctx: ctxBox}, ""); err == nil {
+			t.Fatal("a refused ask was filed")
+		}
+	}
+	_, p, err := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.note(t)
+	for range 3 {
+		if _, m, err := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, ""); err != nil || m.ID != p.ID {
+			t.Fatalf("not merged: %v %v", m, err)
+		}
+	}
+	w.a.fps.mu.Lock()
+	defer w.a.fps.mu.Unlock()
+	if n := len(w.a.fps.order); n != 1 {
+		t.Fatalf("%d quarantine slots for one filing", n)
 	}
 }
 
@@ -414,5 +458,44 @@ func TestCheckSharedDirRefusesADirectoryOthersCanWriteOrAnotherUserOwns(t *testi
 	os.Symlink(dir, link)
 	if err := CheckSharedDir(link, os.Getuid()); !errors.Is(err, ErrUnsafeDir) {
 		t.Fatalf("a symlink: %v", err)
+	}
+}
+
+// A narrowing Decide would refuse, or the wrong method for the kind, is
+// refused before the code is spent: a typo must not cost the person a
+// code and a 30-second wait.
+func TestABadNarrowingOrMethodIsRefusedBeforeTheCodeIsSpent(t *testing.T) {
+	aw := newAgentWorld(t, nil)
+	oc, _ := aw.owner(t)
+	c, _ := aw.dial(t, securelink.Keypair{})
+	v, err := c.Enroll(t.Context(), "laptop", nil, false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-aw.notes
+	aw.clk.add(TOTPStep)
+	code := aw.code()
+	bad := []Change{{Dimension: "nope", Approved: "x"}}
+	if err := oc.Call(t.Context(), MAgentDecide, DecideParams{ID: v.ID, Verdict: Approve, Narrowed: bad, Code: code, Fingerprint: v.Fingerprint}, nil); err == nil {
+		t.Fatal("a narrowing of a dimension the ask does not have")
+	}
+	if err := oc.Call(t.Context(), MSignSigned, SignedParams{ID: v.ID, Signature: []byte("x"), Code: code, Fingerprint: v.Fingerprint}, nil); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("sign.signed on an enrollment: %v", err)
+	}
+	if err := oc.Call(t.Context(), MRequestApproveSigned, ApproveSignedParams{ID: v.ID, Canon: []byte("x"), Signature: make([]byte, 64), Code: code, Fingerprint: v.Fingerprint}, nil); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("request.approve_signed on an enrollment: %v", err)
+	}
+	if err := oc.Call(t.Context(), MAgentDecide, DecideParams{ID: v.ID, Verdict: Approve, Code: code, Fingerprint: v.Fingerprint}, nil); err != nil {
+		t.Fatalf("the code was spent by a refusal: %v", err)
+	}
+}
+
+func TestATypedNilPolicyFileIsTheEmptyOne(t *testing.T) {
+	var p *PolicyFile
+	if _, ok := p.Standing(t.Context(), Request{Kind: KindSecret}); ok {
+		t.Fatal("a nil policy stood for a request")
+	}
+	if err := p.Askable(t.Context(), Request{Kind: KindRun}); err != nil {
+		t.Fatal(err)
 	}
 }
