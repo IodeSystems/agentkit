@@ -48,11 +48,14 @@ var errKinds = []struct {
 	kind string
 	code int
 }{
-	{ErrReasonSecret, "reason_secret", 400}, // before ErrInvalid, which it wraps
+	{ErrReasonSecret, "reason_secret", 400},    // before ErrInvalid, which it wraps
+	{ErrExpiryTooLong, "expiry_too_long", 400}, // before ErrInvalid, which it wraps
 	{ErrInvalid, "invalid", 400}, {ErrWidening, "widening", 400}, {ErrNeedReason, "need_reason", 400},
 	{ErrUnknown, "unknown", 401}, {ErrForbidden, "forbidden", 403}, {ErrNotFound, "not_found", 404},
 	{ErrClaimed, "claimed", 409}, {ErrNotYet, "not_yet", 425},
 	{ErrConflict, "conflict", 409}, {ErrExpired, "expired", 410}, {ErrGone, "gone", 410}, {ErrLocked, "locked", 423}, {ErrTooMany, "too_many", 429},
+	{ErrNoTOTP, "no_totp", 401}, // before ErrNeedFresh, which it wraps
+	{ErrFingerprint, "bad_fingerprint", 401}, {ErrNeedPassphrase, "need_passphrase", 401},
 	{ErrNeedFresh, "need_fresh", 401}, {ErrBadCode, "bad_code", 401}, {ErrCodeReplayed, "code_replayed", 401},
 	{ErrLockedOut, "locked_out", 429}, {ErrBadPassphrase, "bad_passphrase", 401},
 	{ErrBadSignature, "bad_signature", 400}, {ErrSignExternal, "sign_external", 409}, {ErrKeyRotated, "key_rotated", 409},
@@ -263,6 +266,8 @@ type enrollParams struct {
 	Name    string   `json:"name"`
 	Names   []string `json:"names,omitempty"`
 	Replace bool     `json:"replace,omitempty"`
+	// ExpiresIn is the enrollment's asked wait (0: EnrollPendingTTL).
+	ExpiresIn Seconds `json:"expires_in,omitempty"`
 }
 
 // KeysInfo is trust's public keys, as trust.keys answers: the link key,

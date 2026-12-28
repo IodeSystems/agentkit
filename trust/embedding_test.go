@@ -98,7 +98,7 @@ func TestDecideCallsNoHookUnderTheStoresLock(t *testing.T) {
 		h.Policy = lockingPolicy{h.Policy.(*policy), h.Store}
 	})
 	n := hostRec(t, "newhost")
-	r, err := w.a.Enroll(t.Context(), n.Pub, n.Name, nil, false)
+	r, err := w.a.Enroll(t.Context(), n.Pub, n.Name, nil, false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,10 @@ func TestDecideRechecksByVersionWhenTheRequestChangedAfterItsChecks(t *testing.T
 
 // 3. The pending and grant lifetimes are the embedder's.
 func TestPendingAndGrantLifetimesComeFromTheHooks(t *testing.T) {
-	w := newHookedWorld(t, func(h *Hooks) { h.PendingTTL, h.GrantTTL = 5*time.Minute, 2*time.Minute })
+	w := newHookedWorld(t, func(h *Hooks) {
+		h.GrantTTL = 2 * time.Minute
+		h.PendingTTLFor = func(Kind) (time.Duration, time.Duration) { return 5 * time.Minute, 0 }
+	})
 	r := w.approvedRun(t, LiftAsk{Host: "hz", RunAs: "deploy", Script: "true"})
 	got, _ := w.a.Get(t.Context(), r.ID)
 	if got.Expires.Sub(got.Created) != 5*time.Minute || got.GrantExpires.Sub(got.Decided) != 2*time.Minute {
@@ -216,7 +219,7 @@ func TestAMergedRunSaysSoAndKeepsEachAskersContext(t *testing.T) {
 	if err != nil || !m2 || r2.ID != r1.ID {
 		t.Fatal(m2, err)
 	}
-	v := w.a.View(r2)
+	v := w.a.View(t.Context(), r2)
 	if len(v.AskerContexts) != 2 || v.AskerContexts[0].Context.Name != "first" || v.AskerContexts[1].Context.Name != "second" || v.AskerContexts[1].Context.Box != "box-2" {
 		t.Fatalf("%+v", v.AskerContexts)
 	}
@@ -384,12 +387,12 @@ func tokenReq(t testing.TB, via, id, name string) Requester {
 func TestHostKeyedIsTrueOnlyWhenTheHostsOwnKeyClaims(t *testing.T) {
 	w := newWorld(t)
 	known := w.approvedRun(t, LiftAsk{Host: "hz", RunAs: "deploy", Script: "k"})
-	if !w.a.View(known).HostKeyed {
+	if !w.a.View(t.Context(), known).HostKeyed {
 		t.Fatal("a run for an enrolled host")
 	}
 	unknown, _ := w.a.RequestRun(t.Context(), HostRequester(w.h2), LiftAsk{Host: "nowhere", RunAs: "deploy", Script: "u"})
 	w.note(t)
-	if w.a.View(unknown).HostKeyed {
+	if w.a.View(t.Context(), unknown).HostKeyed {
 		t.Fatal("a run no enrolled host answers to")
 	}
 	vouched := w.approvedRun(t, LiftAsk{Host: "hz", RunAs: "deploy", Script: "v"})
@@ -397,12 +400,12 @@ func TestHostKeyedIsTrueOnlyWhenTheHostsOwnKeyClaims(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := w.a.Get(t.Context(), vouched.ID)
-	if w.a.View(got).HostKeyed {
+	if w.a.View(t.Context(), got).HostKeyed {
 		t.Fatal("a vouched claim")
 	}
 	_, p, _ := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
 	sr, _ := w.a.Get(t.Context(), p.ID)
-	if w.a.View(sr).HostKeyed {
+	if w.a.View(t.Context(), sr).HostKeyed {
 		t.Fatal("a secret")
 	}
 }

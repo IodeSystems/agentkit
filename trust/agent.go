@@ -8,6 +8,17 @@ package trust
 //   - The socket is 0600 in a 0700 directory ($XDG_RUNTIME_DIR), and every
 //     accepted connection's SO_PEERCRED uid must be the agent's own (or
 //     root's) BEFORE the handshake: another local user never reaches it.
+//     With RequesterUIDs (the agent as its own user, docs/trust.md "The
+//     safe setup"), those uids are let through too, and the socket is
+//     0666 in a 0755 directory the agent's user owns: the uid check, not
+//     the file mode, is the gate, and nobody but the agent's user can
+//     write the directory (swap the socket or its .pub).
+//   - The process is not dumpable (Linux, PR_SET_DUMPABLE 0, set by
+//     Listen): a same-uid process cannot ptrace it or read
+//     /proc/PID/mem, so the unlocked vault's keys and TOTP seed stay in
+//     its memory only. It does not stop a same-uid process from killing
+//     the agent and serving a socket of its own in its place: a separate
+//     user does.
 //   - Then securelink: the peer's static key must be enrolled (a host in
 //     the vault) or the key that unlocked the agent (the owner, held in
 //     memory only, for this unlock). AllowEnroll lets a same-uid process
@@ -16,9 +27,14 @@ package trust
 //     enrolled). Failures count in a Limiter that locks out on the agent's
 //     clock. A code is good once per 30s step, persisted in the vault, so
 //     a code seen once is spent across a restart too.
-//   - An approval through the agent may need a fresh code (Policy
-//     NeedsFresh, require_totp): Decision.Fresh is set only when the code
-//     checked out here.
+//   - An approval through the agent needs a fresh code and the request's
+//     fingerprint by default (PolicyFile "fresh", fingerprint.go):
+//     Decision.Fresh is set only when the code checked out here, and the
+//     fingerprint is checked BEFORE the code is spent, so a code given
+//     with the wrong fingerprint stays good for the request it was meant
+//     for. Reading a secret's value (secret.get) or enrolling a TOTP seed
+//     needs the passphrase: a pasted code must never be enough to read
+//     the vault or move the second factor.
 //   - Idle (no call for IdleLock) or `trust lock` drops the vault from
 //     memory. Pending requests live in memory: a lock forgets them, and a
 //     waiting asker re-asks (its Wait answers ErrLocked, then ErrNotFound
@@ -54,7 +70,8 @@ const DefaultIdleLock = 15 * time.Minute
 type Agent struct {
 	// VaultPath is the vault file.
 	VaultPath string
-	// Policy is the standing policy (nil: none, and no fresh codes).
+	// Policy is the standing policy (nil: the empty PolicyFile: nothing
+	// standing, and a fresh code with the fingerprint for every approval).
 	Policy *PolicyFile
 	// AuditPath, when set, is a JSON-lines audit file (0600, appended).
 	AuditPath string
@@ -67,6 +84,12 @@ type Agent struct {
 	// ExpectUID is the uid a socket peer must have (root is also let
 	// through). Nil: os.Getuid(). Tests inject it.
 	ExpectUID *int
+	// RequesterUIDs are other uids let through the socket (SO_PEERCRED):
+	// the requesters (and the person) when the agent runs as a user of its
+	// own. Set, Listen makes the socket reachable by them (0666, in a 0755
+	// directory only the agent's user may write); CheckPeer still refuses
+	// every uid not listed. Empty: the agent's own uid and root only.
+	RequesterUIDs []int
 	// OnNotify sees every request that needs a person (the CLI prints it;
 	// `trust pending` and `trust decide` answer it).
 	OnNotify func(View)
@@ -240,6 +263,9 @@ func (ag *Agent) fresh(code string) (bool, error) {
 	if code == "" {
 		return false, nil
 	}
+	if v, err := ag.vaultOf(); err == nil && v.Data().TOTP == nil {
+		return false, errNoTOTP("")
+	}
 	att, err := ag.Limiter.Allow()
 	if err != nil {
 		return false, err
@@ -255,6 +281,89 @@ func (ag *Agent) fresh(code string) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// errNoTOTP is ErrNoTOTP with what to do: enroll a seed, or opt the
+// class out of codes in the policy (and what that gives up).
+func errNoTOTP(class string) error {
+	opt := `"fresh": {"no_code": [CLASS]}`
+	if class != "" {
+		opt = `"fresh": {"no_code": ["` + class + `"]}`
+	}
+	return fmt.Errorf("%w: approving this needs a fresh TOTP code with the request's fingerprint, and the vault has no seed to check one against. Enroll one: trust totp enroll. Or let a person approve it with no code, in the policy file: %s (then the owner's key alone approves it, and an agent that can read that key can approve its own ask: docs/trust.md \"Approving with a code\")", ErrNoTOTP, opt)
+}
+
+// precheck is an approval's checks that must come BEFORE its code is
+// spent: a code without a seed to check it against (errNoTOTP), a
+// fingerprint that is not the request's (ErrFingerprint), and every
+// refusal Decide would make from the request and the decision alone
+// (kinds: the kinds this method approves, nil for any; the key, the
+// narrowing; extra: the method's own, e.g. the bytes' shape). Spending
+// the code first would let anyone holding a code meant for request A burn
+// it against request B, so the person's approval of A fails; and a typo
+// in a narrowing would cost the person a code and a 30-second wait. The
+// Authority checks all of it again: this only orders the refusals before
+// the spend. What needs a hook (a signer, a key's scope) is still found
+// after it.
+func (ag *Agent) precheck(ctx context.Context, a *Authority, id string, d Decision, code string, kinds []Kind, extra func(Request) error) error {
+	if d.Verdict != Approve {
+		return nil
+	}
+	r, err := a.get(ctx, id)
+	if err != nil || r.State != StatePending {
+		return nil // Decide says what is wrong with it
+	}
+	if kinds != nil && !slices.Contains(kinds, r.Kind) {
+		return fmt.Errorf("%w: %s is a %s request: this approves %v", ErrInvalid, id, r.Kind, kinds)
+	}
+	if err := checkDecisionKey(r, d); err != nil {
+		return err
+	}
+	if r.Kind == KindProposal && len(d.Narrowed) > 0 {
+		return fmt.Errorf("%w: %s is a proposal: approve or deny it as proposed", ErrInvalid, id)
+	}
+	if err := checkNarrowing(r.asked(), d.Narrowed); err != nil {
+		return err
+	}
+	if extra != nil {
+		if err := extra(r); err != nil {
+			return err
+		}
+	}
+	fresh, bound := a.freshNeed(ctx, r)
+	if !fresh {
+		return nil
+	}
+	v, err := ag.vaultOf()
+	if err != nil {
+		return err
+	}
+	if v.Data().TOTP == nil {
+		return errNoTOTP(FreshClass(r))
+	}
+	// With no code, Decide's ErrNeedFresh says what is missing first.
+	if code != "" && bound && NormalizeFingerprint(d.Fingerprint) != r.Fingerprint {
+		return fmt.Errorf("%w (request %s)", ErrFingerprint, id)
+	}
+	return nil
+}
+
+// checkPassphrase is an owner call's proof of the passphrase: a reserved
+// Limiter attempt, then the KDF against the unlocked vault's key.
+func (ag *Agent) checkPassphrase(v *Vault, passphrase string) error {
+	if passphrase == "" {
+		return ErrNeedPassphrase
+	}
+	att, err := ag.Limiter.Allow()
+	if err != nil {
+		return err
+	}
+	defer att.Release()
+	if !v.CheckPassphrase([]byte(passphrase)) {
+		att.Fail()
+		return ErrBadPassphrase
+	}
+	return nil // Released, not Success: a passphrase does not clear failed codes
 }
 
 // errAgentKeyLists is the Agent's answer to trust.keylist.draft and
@@ -277,11 +386,17 @@ var errAgentKeyLists = fmt.Errorf("%w: the local agent does not publish key list
 
 // ── the authority's hooks over the vault ──
 
-func (ag *Agent) hooks(v *Vault) Hooks {
-	var pol Policy = noPolicy{}
-	if ag.Policy != nil {
-		pol = ag.Policy
+// policy is the agent's Policy: the file's, or the empty one (the safe
+// default: codes with fingerprints, for every class).
+func (ag *Agent) policy() *PolicyFile {
+	if ag.Policy == nil {
+		return &PolicyFile{}
 	}
+	return ag.Policy
+}
+
+func (ag *Agent) hooks(v *Vault) Hooks {
+	pol := ag.policy()
 	return Hooks{
 		Keys:     StaticKeys(v.LinkKey(), v.SigningKeys()...),
 		Hosts:    &vaultHosts{v: v, ag: ag},
@@ -295,12 +410,6 @@ func (ag *Agent) hooks(v *Vault) Hooks {
 		Signers:  ag.Signers,
 	}
 }
-
-type noPolicy struct{}
-
-func (noPolicy) Standing(context.Context, Request) (Decision, bool) { return Decision{}, false }
-func (noPolicy) Askable(context.Context, Request) error             { return nil }
-func (noPolicy) NeedsFresh(context.Context, Request) bool           { return false }
 
 // noRunner: the local agent submits nothing; the target's `trust exec`
 // claims an approved run over its own link.
@@ -437,16 +546,29 @@ func checkSocketPath(path string) error {
 // Listen makes the agent's socket at path: its directory this user's
 // own, 0700, not a symlink (MakePrivateDir: one found that is not is
 // refused, never used), the socket 0600, a stale socket replaced, and the
-// agent's link key written to path+".pub".
+// agent's link key written to path+".pub". With RequesterUIDs the
+// directory is 0755 instead (MakeSharedDir), the socket 0666 and the
+// .pub 0644: the requesters' uids must reach both, and CheckPeer is the
+// gate. It first makes the process non-dumpable (hardenProcess).
 func (ag *Agent) Listen(path string) (net.Listener, error) {
 	if err := checkSocketPath(path); err != nil {
 		return nil, err
+	}
+	if err := hardenProcess(); err != nil {
+		return nil, fmt.Errorf("trust: making the agent non-dumpable: %w", err)
 	}
 	pub, err := ag.LinkKey()
 	if err != nil {
 		return nil, err
 	}
-	if err := MakePrivateDir(filepath.Dir(path)); err != nil {
+	shared := len(ag.RequesterUIDs) > 0
+	sockMode, pubMode := os.FileMode(0o600), os.FileMode(0o600)
+	if shared {
+		sockMode, pubMode = 0o666, 0o644
+		if err := MakeSharedDir(filepath.Dir(path)); err != nil {
+			return nil, err
+		}
+	} else if err := MakePrivateDir(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
 	if fi, err := os.Lstat(path); err == nil {
@@ -463,11 +585,11 @@ func (ag *Agent) Listen(path string) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(path, 0o600); err != nil {
+	if err := os.Chmod(path, sockMode); err != nil {
 		ln.Close()
 		return nil, err
 	}
-	if err := writeAtomic(path+".pub", []byte(hex.EncodeToString(pub[:])+"\n"), 0o600); err != nil {
+	if err := writeAtomic(path+".pub", []byte(hex.EncodeToString(pub[:])+"\n"), pubMode); err != nil {
 		ln.Close()
 		return nil, err
 	}
@@ -475,21 +597,33 @@ func (ag *Agent) Listen(path string) (net.Listener, error) {
 }
 
 // CheckPeer is the SO_PEERCRED check: the connection's peer uid must be
-// ExpectUID (default the agent's own) or root.
+// ExpectUID (default the agent's own), root, or one of RequesterUIDs.
 func (ag *Agent) CheckPeer(c net.Conn) error {
-	want := os.Getuid()
-	if ag.ExpectUID != nil {
-		want = *ag.ExpectUID
-	}
 	uid, err := peerUID(c)
 	if err != nil {
 		return fmt.Errorf("trust: the socket peer's uid: %w", err)
 	}
-	if uid != want && uid != 0 {
-		return fmt.Errorf("%w: socket peer uid %d, the agent's is %d", ErrForbidden, uid, want)
+	return ag.checkPeerUID(uid)
+}
+
+func (ag *Agent) checkPeerUID(uid int) error {
+	want := os.Getuid()
+	if ag.ExpectUID != nil {
+		want = *ag.ExpectUID
+	}
+	if uid != want && uid != 0 && !slices.Contains(ag.RequesterUIDs, uid) {
+		return fmt.Errorf("%w: socket peer uid %d, the agent's is %d (and no requester uid lets it in)", ErrForbidden, uid, want)
 	}
 	return nil
 }
+
+// SameUser reports whether the agent serves requesters of its own uid
+// only (no RequesterUIDs): an AI agent of that user can read the owner's
+// client key, kill this process and serve its own socket in its place,
+// or rewrite the policy file; fresh codes still stop it approving with
+// the key alone, a separate user stops the rest (docs/trust.md "The safe
+// setup"). `trust serve` warns once when it is true.
+func (ag *Agent) SameUser() bool { return len(ag.RequesterUIDs) == 0 }
 
 // Serve serves the socket listener ln until ctx ends, checking the idle
 // lock every interval (0: a minute) and settling expiries.

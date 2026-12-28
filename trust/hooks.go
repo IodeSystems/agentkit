@@ -28,14 +28,25 @@ type Hooks struct {
 	Audit    Audit
 	// Clock is optional (nil: time.Now); tests inject one.
 	Clock func() time.Time
-	// URL is optional: the page a person decides a request on (nil:
-	// "trust:request/<id>", which the local agent's `trust pending` lists).
-	URL func(id string) string
-	// PendingTTL is how long a request waits for a person (0: PendingTTL).
-	// These three are lifetimes: 0 is the package's default, and a
-	// negative is refused by NewAuthority (ErrInvalid), as no lifetime is
-	// meaningful for any of them.
-	PendingTTL time.Duration
+	// URL is optional: the page a person decides request id, of kind k,
+	// on (nil: "trust:request/<id>", which the local agent's `trust
+	// pending` lists). It is told the kind because an embedder's page is
+	// not one path for all: an enrollment at ?host=ID, a run at ?run=ID.
+	URL func(id string, k Kind) string
+	// PendingTTLFor is how long a request of kind k waits for a person
+	// when it asks for nothing (def), and the longest it may ask for
+	// (ceiling: an ask past it is refused, ErrExpiryTooLong, and an
+	// Extend stops there, measured from the filing). nil, or a 0 for
+	// either, is the package's (DefaultPendingTTL: sign 7d/30d, enroll
+	// and replace 24h/7d, the rest 30m/30m); a negative, or a def past
+	// its ceiling, is refused by NewAuthority for every kind (ErrInvalid).
+	// Called at every ask and Extend, so an embedder's own config is read
+	// live (and checked again there).
+	PendingTTLFor func(k Kind) (def, ceiling time.Duration)
+	// GrantTTL and MaxWait are lifetimes: 0 is the package's default, and
+	// a negative is refused by NewAuthority (ErrInvalid), as no lifetime
+	// is meaningful for either.
+	//
 	// GrantTTL is how long an approved run's grant is valid (0: GrantTTL).
 	GrantTTL time.Duration
 	// MaxWait is the longest one Wait blocks (0: MaxWait). An embedder
@@ -60,7 +71,9 @@ type Hooks struct {
 	// one pending enrollment holds its name (a second of the same name is
 	// ErrConflict until the first is decided or expires): whoever can
 	// reach the link with AllowEnroll can fill the slots, or squat a name
-	// a real host is about to enroll under, for PendingTTL at a time. That
+	// a real host is about to enroll under, for an enrollment's wait at
+	// a time (24 hours by default, EnrollPendingTTL; the squatter may ask
+	// up to its cap, 7 days: Hooks.PendingTTLFor). That
 	// is denial of service only: an approver sees each one's key
 	// fingerprint (View.Enroll, Explain's ENROLL line) beside the name,
 	// and a squatter's is not the host's. An embedder whose link is open
@@ -351,7 +364,23 @@ type Policy interface {
 	// the person is the person (a passkey tap, a TOTP code just entered):
 	// Decide refuses an Approve without Decision.Fresh then. A Deny never
 	// needs it: refusing is always safe.
+	//
+	// A fresh approval must also name r's fingerprint (Decision.Fingerprint,
+	// fingerprint.go), unless the Policy is a CodeOnlyPolicy that says
+	// otherwise for r: the embedder states which request the person saw,
+	// so a code meant for one request never approves another.
 	NeedsFresh(ctx context.Context, r Request) bool
+}
+
+// CodeOnlyPolicy is optional on a Policy. CodeOnly reports that a fresh
+// approval of r needs no fingerprint: the fresh proof alone is enough
+// (PolicyFile's code_only). Without it, every fresh approval must carry
+// the request's fingerprint, or Decide refuses it with ErrFingerprint.
+// An embedder whose proof is bound to the request by construction (a
+// passkey assertion over a challenge naming it) may still pass
+// Fingerprint: it is the request's own (Request.Fingerprint, View).
+type CodeOnlyPolicy interface {
+	CodeOnly(ctx context.Context, r Request) bool
 }
 
 // Approver pushes a request to a person (a page, a push, a terminal) and
@@ -385,9 +414,15 @@ type Audit interface {
 
 // Event is one audited step.
 type Event struct {
-	RequestID string    `json:"request_id"`
-	Kind      Kind      `json:"kind"`
-	Action    string    `json:"action"` // asked, merged, standing, refused, decided, claimed, reclaimed (a sign's signature again), finished, expired, enrolled, unnotified
+	RequestID string `json:"request_id"`
+	Kind      Kind   `json:"kind"`
+	// Action is one of: asked, merged, refused, standing, decided,
+	// claimed, reclaimed (a sign's signature again), finished, expired,
+	// error (a claimed run or proposal with no result in time), enrolled,
+	// enroll_refused, unnotified, extend, revoke, withdraw, deleted
+	// (Sweep), internal_error; and for KindKeys, keylist.published and
+	// rotation.override.
+	Action    string    `json:"action"`
 	Requester Requester `json:"requester"`
 	Box       string    `json:"box,omitempty"`
 	For       string    `json:"for,omitempty"`
@@ -402,8 +437,14 @@ type Event struct {
 	// (ClaimRunVouched) took it: whose word the claimer rests on.
 	Vouched string `json:"vouched,omitempty"`
 	// Product, Version and Prehash are a sign request's artifact.
-	Product string    `json:"product,omitempty"`
-	Version string    `json:"version,omitempty"`
-	Prehash string    `json:"prehash,omitempty"`
+	Product string `json:"product,omitempty"`
+	Version string `json:"version,omitempty"`
+	Prehash string `json:"prehash,omitempty"`
+	// Expires is the pending deadline, on "asked" (as filed) and
+	// "extend" (as extended) only.
+	Expires time.Time `json:"expires,omitzero"`
 	Time    time.Time `json:"time"`
+	// Fingerprint is the request's (fingerprint.go): a notification built
+	// from an Event shows it beside the request, as `trust pending` does.
+	Fingerprint string `json:"fingerprint,omitempty"`
 }

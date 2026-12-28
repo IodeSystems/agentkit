@@ -46,7 +46,7 @@ func TestAnEnrollmentStillFilesWhenTheOverallCapIsFullOfRuns(t *testing.T) {
 		t.Fatalf("a run past the overall cap: %v", err)
 	}
 	nk := hostRec(t, "laptop")
-	if r, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nk.Names, false); err != nil || r.State != StatePending {
+	if r, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nk.Names, false, 0); err != nil || r.State != StatePending {
 		t.Fatalf("an enrollment with the overall cap full of runs: %+v, %v", r, err)
 	}
 	// And a waiting enrollment does not take a run's slot either.
@@ -110,7 +110,7 @@ func TestSweepKeepsOnlyALiveRefinementsImmediatePredecessorAndClearsItsLink(t *t
 	if gotC.ResubmitOf != "" || !gotC.OriginalRemoved {
 		t.Fatalf("C still names the swept B (or does not say its original is gone): %q %v", gotC.ResubmitOf, gotC.OriginalRemoved)
 	}
-	if v := w.a.View(gotC); v.ResubmitOf != "" || !v.OriginalRemoved {
+	if v := w.a.View(t.Context(), gotC); v.ResubmitOf != "" || !v.OriginalRemoved {
 		t.Fatalf("C's view: resubmit_of %q, original_removed %v", v.ResubmitOf, v.OriginalRemoved)
 	}
 	// Nothing left names a request that is gone.
@@ -182,14 +182,16 @@ func TestAPerRequesterLimitIsDefaultAtZeroAndNoneWhenNegative(t *testing.T) {
 	}
 }
 
-// A negative PendingTTL, GrantTTL or MaxWait was taken as the default with
-// no word; a lifetime has no "none", so NewAuthority refuses it.
+// A negative pending wait, GrantTTL or MaxWait was taken as the default
+// with no word; a lifetime has no "none", so NewAuthority refuses it.
 func TestANegativeLifetimeIsRefusedNotTakenAsTheDefault(t *testing.T) {
 	full := newWorld(t).a.Hooks()
 	for name, set := range map[string]func(*Hooks){
-		"PendingTTL": func(h *Hooks) { h.PendingTTL = -time.Second },
-		"GrantTTL":   func(h *Hooks) { h.GrantTTL = -time.Second },
-		"MaxWait":    func(h *Hooks) { h.MaxWait = -time.Second },
+		"PendingTTLFor": func(h *Hooks) {
+			h.PendingTTLFor = func(Kind) (time.Duration, time.Duration) { return -time.Second, 0 }
+		},
+		"GrantTTL": func(h *Hooks) { h.GrantTTL = -time.Second },
+		"MaxWait":  func(h *Hooks) { h.MaxWait = -time.Second },
 	} {
 		h := full
 		set(&h)

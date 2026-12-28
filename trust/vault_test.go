@@ -328,7 +328,7 @@ func TestAPolicyFileNeverStandsForEnrollmentAndRefusesFirst(t *testing.T) {
 	if _, err := LoadPolicy(write(`{"standin":[]}`)); err == nil {
 		t.Fatal("a misspelled field loaded")
 	}
-	p, err := LoadPolicy(write(`{"require_totp":true,"standing":[{"kind":"secret","ref":"GITHUB*","host":"hz"}],"refuse":[{"kind":"run","run_as":"root","reason":"not here"}]}`))
+	p, err := LoadPolicy(write(`{"standing":[{"kind":"secret","ref":"GITHUB*","host":"hz"}],"refuse":[{"kind":"run","run_as":"root","reason":"not here"}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,8 +342,8 @@ func TestAPolicyFileNeverStandsForEnrollmentAndRefusesFirst(t *testing.T) {
 	if err := p.Askable(t.Context(), Request{Kind: KindRun, Run: &RunSpec{RunAs: "root"}}); err == nil || err.Error() != "not here" {
 		t.Fatal(err)
 	}
-	if !p.NeedsFresh(t.Context(), Request{}) {
-		t.Fatal("require_totp")
+	if !p.NeedsFresh(t.Context(), Request{Kind: KindSecret}) {
+		t.Fatal("a policy with no fresh block approved a secret with no code")
 	}
 }
 

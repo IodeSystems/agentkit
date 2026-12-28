@@ -16,15 +16,18 @@ package main
 // the shells it spawns), so the safe default is that none is honoured for
 // any of these. What a person sets once, they set in ~/.config/trust/env
 // (KEY=VALUE lines, TRUST_SOCKET, TRUST_URL, TRUST_LINK, TRUST_KEYS,
-// TRUST_KEY; the file and its directory the user's own, not writable by
-// others) or pass as flags.
+// TRUST_KEY, TRUST_AGENT_USER; the file and its directory the user's own,
+// not writable by others) or pass as flags.
 //
 // The standard session variables that LOCATE those directories are read:
 // XDG_CONFIG_HOME (else ~/.config) and XDG_RUNTIME_DIR (else
 // /tmp/trust-UID). Neither picks a key or a pin by itself: the config
 // directory must be the user's own and not writable by others, and the
 // runtime directory the user's own, 0700 (trust.CheckPrivateDir), and the
-// agent behind the socket must run as this uid (SO_PEERCRED).
+// agent behind the socket must run as this uid (SO_PEERCRED). With
+// TRUST_AGENT_USER (the agent as a user of its own), the socket's
+// directory must be that user's, writable by nobody else
+// (trust.CheckSharedDir), and the agent must run as that uid.
 //
 // THE ENV FILE. The requester commands (request run, status, wait,
 // enroll, sign) keep iodesystems/trust's --env file (.env.local) for what
@@ -49,7 +52,9 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -63,7 +68,7 @@ import (
 var requestEnvKeys = map[string]bool{"TRUST_REQUEST_NAME": true, "TRUST_REQUEST_HOSTS": true, "TRUST_REQUEST_LINKS": true}
 
 // linkConfigKeys are what ~/.config/trust/env may set.
-var linkConfigKeys = map[string]bool{"TRUST_SOCKET": true, "TRUST_URL": true, "TRUST_LINK": true, "TRUST_KEYS": true, "TRUST_KEY": true}
+var linkConfigKeys = map[string]bool{"TRUST_SOCKET": true, "TRUST_URL": true, "TRUST_LINK": true, "TRUST_KEYS": true, "TRUST_KEY": true, "TRUST_AGENT_USER": true}
 
 // env is a requester's claims: the environment, then the env file, for
 // requestEnvKeys only.
@@ -168,7 +173,7 @@ func linkConfig() (map[string]string, error) {
 // ~/.config/trust/env, then the default (the local agent's socket,
 // ~/.config/trust/client.key), never to the environment or a CWD file.
 type linkOpts struct {
-	env, socket, url, trustLink, pub, key string
+	env, socket, url, trustLink, pub, key, agentUser string
 }
 
 func (o *linkOpts) flags(fs *flag.FlagSet) {
@@ -177,6 +182,36 @@ func (o *linkOpts) flags(fs *flag.FlagSet) {
 	fs.StringVar(&o.trustLink, "trust-link", "", "with --url: trust's X25519 link key, hex (trust identity prints it; default TRUST_LINK in ~/.config/trust/env)")
 	fs.StringVar(&o.pub, "keys", "", "with --url: a pin file (trust pubkey --kind all), whose keys trust must hold; permits it sends are verified by it (default TRUST_KEYS in ~/.config/trust/env)")
 	fs.StringVar(&o.key, "client-key", "", "this client's key file (default TRUST_KEY in ~/.config/trust/env, else ~/.config/trust/client.key)")
+	fs.StringVar(&o.agentUser, "agent-user", "", "the user (name or uid) the local agent runs as, when not this one (default TRUST_AGENT_USER in ~/.config/trust/env; docs/trust.md \"The safe setup\")")
+}
+
+// agentUID is the uid the local agent must run as: o's --agent-user or
+// the config's TRUST_AGENT_USER (a name or a number), else this uid.
+// named says the uid was named: the agent then serves a shared directory
+// (requester_uids), even when the uid is this one (the person unlocking
+// as the agent's own user: sudo -u trust trust unlock).
+func agentUID(o linkOpts, cfg map[string]string) (uid int, named bool, err error) {
+	name := pick(o.agentUser, cfg, "TRUST_AGENT_USER")
+	if name == "" {
+		return os.Getuid(), false, nil
+	}
+	uid, err = lookupUID(name)
+	return uid, true, err
+}
+
+func lookupUID(name string) (int, error) {
+	if n, err := strconv.Atoi(name); err == nil && n >= 0 {
+		return n, nil
+	}
+	u, err := user.Lookup(name)
+	if err != nil {
+		return -1, fmt.Errorf("the agent's user %s: %w", name, err)
+	}
+	n, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return -1, fmt.Errorf("the agent's user %s: uid %q", name, u.Uid)
+	}
+	return n, nil
 }
 
 // envFlag is the requester commands' --env (iodesystems/trust's): read
@@ -240,8 +275,19 @@ func dialLink(a *app, o linkOpts) (*trust.Client, error) {
 	}
 	// The pin lives beside the socket: only a directory that is this
 	// user's own, 0700, is believed (trust.CheckPrivateDir), and the
-	// server must be this uid.
-	if err := trust.CheckPrivateDir(filepath.Dir(sock)); err != nil {
+	// server must be this uid. With the agent as a user of its own
+	// (TRUST_AGENT_USER), a directory that user owns and nobody else can
+	// write (trust.CheckSharedDir), and the server must be that uid.
+	uid, named, err := agentUID(o, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if !named {
+		err = trust.CheckPrivateDir(filepath.Dir(sock))
+	} else {
+		err = trust.CheckSharedDir(filepath.Dir(sock), uid)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("the local agent's socket directory: %w", err)
 	}
 	pb, err := os.ReadFile(sock + ".pub")
@@ -254,7 +300,6 @@ func dialLink(a *app, o linkOpts) (*trust.Client, error) {
 	}
 	var pin trust.TrustKeys
 	copy(pin.X25519[:], b)
-	uid := os.Getuid()
 	opts.PeerUID = &uid
 	return trust.Dial(a.ctx, "unix://"+sock, me, pin, opts)
 }

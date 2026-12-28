@@ -61,3 +61,62 @@ func MakePrivateDir(dir string) error {
 	}
 	return CheckPrivateDir(dir)
 }
+
+// The shared directory: the agent as a user of its own (Agent.
+// RequesterUIDs) serves requesters of other uids, which must reach the
+// socket and read its .pub. What made a private directory safe still
+// holds with group and other READ added: only the agent's user can write
+// it, so nobody else can swap the socket or the pin. Who may connect is
+// the peer-uid check's, not the mode's.
+
+// CheckSharedDir refuses dir unless it is a directory (not a symlink),
+// owned by uid owner, and writable by nobody else (no group or other
+// write bit). The CLI checks the agent's directory this way, with owner
+// the agent's configured uid; with owner its own uid, CheckPrivateDir.
+func CheckSharedDir(dir string, owner int) error {
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	switch {
+	case fi.Mode()&os.ModeSymlink != 0:
+		return fmt.Errorf("%w: %s is a symlink", ErrUnsafeDir, dir)
+	case !fi.IsDir():
+		return fmt.Errorf("%w: %s is not a directory", ErrUnsafeDir, dir)
+	case fi.Mode().Perm()&0o022 != 0:
+		return fmt.Errorf("%w: %s has mode %v: writable by others", ErrUnsafeDir, dir, fi.Mode().Perm())
+	}
+	uid, err := fileUID(fi)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %v", ErrUnsafeDir, dir, err)
+	}
+	if uid != owner {
+		return fmt.Errorf("%w: %s is owned by uid %d, not the agent's %d", ErrUnsafeDir, dir, uid, owner)
+	}
+	return nil
+}
+
+// MakeSharedDir creates dir 0755 when it is missing, sets a found one
+// this user owns to 0755 (a systemd RuntimeDirectory= starts 0755, a
+// hand-made one may be 0700), then checks it with CheckSharedDir: one
+// another user owns is refused, never adopted.
+func MakeSharedDir(dir string) error {
+	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("trust: %s: its parent %s does not exist", dir, filepath.Dir(dir))
+		}
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 {
+		if uid, err := fileUID(fi); err == nil && uid == os.Getuid() && fi.Mode().Perm() != 0o755 {
+			if err := os.Chmod(dir, 0o755); err != nil {
+				return err
+			}
+		}
+	}
+	return CheckSharedDir(dir, os.Getuid())
+}

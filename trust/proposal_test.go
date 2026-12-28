@@ -77,7 +77,7 @@ func TestAClaimedProposalReturnsTheVerifiedActionAndItsResultIsRecorded(t *testi
 	if got.State != StateOK || got.Result.Stdout != "applied 1.4.2 \x1b[2Kto prod" {
 		t.Fatalf("%s %+v", got.State, got.Result)
 	}
-	v := w.a.View(got)
+	v := w.a.View(t.Context(), got)
 	if v.Proposal.Result == nil || !v.Proposal.Result.OK || strings.Contains(v.Proposal.Result.Output, "\x1b") || !strings.Contains(v.Proposal.Result.Output, "‹U+001B›") {
 		t.Fatalf("the shown result is not escaped: %+v", v.Proposal.Result)
 	}
@@ -414,7 +414,7 @@ func TestAnExternalProposalKeyAdmitsOnlyThroughAdmit(t *testing.T) {
 	if !errors.Is(err, ErrExternal) || !strings.Contains(err.Error(), "ApproveSigned") {
 		t.Fatalf("Decide under an external key: %v", err)
 	}
-	canon := w.a.View(w.state(t, r.ID)).Proposal.Canon
+	canon := w.a.View(t.Context(), w.state(t, r.ID)).Proposal.Canon
 	good := ed25519.Sign(dev, append([]byte(DomainProposal), canon...))
 	other := append([]byte(nil), canon...)
 	other[len(other)-3] ^= 1
@@ -518,7 +518,7 @@ func TestTheDenyReasonReachesTheRequester(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 	st, err := w.a.Status(t.Context(), HostRequester(w.h), r.ID)
-	if v := w.a.View(st); err != nil || v.DecisionReason != why || v.Decision != "denied" {
+	if v := w.a.View(t.Context(), st); err != nil || v.DecisionReason != why || v.Decision != "denied" {
 		t.Fatalf("%+v %v", v, err)
 	}
 }
@@ -626,7 +626,7 @@ func TestExplainWarnsOfUnusualCharactersInAProposal(t *testing.T) {
 	w := newWorld(t)
 	q := applyAsk()
 	q.Args = json.RawMessage(`{"version":"1.4.2‮"}`)
-	v := w.a.View(w.propose(t, q))
+	v := w.a.View(t.Context(), w.propose(t, q))
 	var proposal, unusual bool
 	for _, x := range v.Warnings {
 		proposal = proposal || strings.HasPrefix(x, "PROPOSAL environments.apply")

@@ -74,7 +74,8 @@
 //  5. The host verifies that share (RFC 9591 5.4) BEFORE making its own,
 //     aggregates, verifies the Ed25519 signature, and records the
 //     approval with trust.Authority.ApproveSigned (Decision.Fresh: true,
-//     because keypart checked the tap itself). A product signature takes
+//     because keypart checked the tap itself, and Fingerprint: the
+//     request's, the one the tap approves). A product signature takes
 //     one more Round (the minisign global signature) and goes through
 //     trust.Authority.Signed; a key list through PublishKeyList.
 //

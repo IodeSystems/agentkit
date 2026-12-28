@@ -12,8 +12,16 @@ import (
 
 // View is the asker's view of a request.
 type View struct {
-	ID           string   `json:"id"`
-	URL          string   `json:"url"`
+	ID  string `json:"id"`
+	URL string `json:"url"`
+	// Fingerprint is the request's (fingerprint.go): every place that
+	// shows a request to a person shows it beside what is asked, and an
+	// approval that needs a fresh code gives it with the code.
+	Fingerprint string `json:"fingerprint,omitempty"`
+	// Fresh is what approving this pending request needs from the person,
+	// by the Authority's Policy: "code+fingerprint", "code", or "" (none,
+	// or not pending). Set by Authority.View only (ViewOf has no Policy).
+	Fresh        string   `json:"fresh,omitempty"`
 	State        State    `json:"state"`
 	Kind         Kind     `json:"kind"`
 	From         string   `json:"from"`
@@ -146,9 +154,15 @@ func rfc(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
+// View.Fresh's values.
+const (
+	FreshCodeAndFingerprint = "code+fingerprint"
+	FreshCodeOnly           = "code"
+)
+
 // ViewOf is r as its asker sees it, its page at url.
 func ViewOf(r Request, url string) View {
-	v := View{ID: r.ID, URL: url, State: r.State, Kind: r.Kind, From: r.Requester.Label(), Reason: r.Reason,
+	v := View{ID: r.ID, URL: url, Fingerprint: r.Fingerprint, State: r.State, Kind: r.Kind, From: r.Requester.Label(), Reason: r.Reason,
 		Args: []string{}, Secrets: []string{}, Created: rfc(r.Created), Expires: rfc(r.Expires),
 		GrantExpires: rfc(r.GrantExpires), ClaimedFrom: r.ClaimedBy, RevokedBy: r.RevokedBy, ClaimVouched: r.Vouched, Result: r.Result, Refusal: r.Refusal,
 		ResubmitOf: r.ResubmitOf, OriginalRemoved: r.OriginalRemoved, Ref: r.Ref, Aud: r.Aud, Method: r.Method, Path: r.Path, Box: r.Ctx.Box, For: r.Ctx.For, Diff: r.Diff}
@@ -193,12 +207,31 @@ func ViewOf(r Request, url string) View {
 }
 
 // View is request r as its asker sees it. An unclaimed run is HostKeyed
-// when an enrolled host answers to its host name (Hosts.LookupName).
-func (a *Authority) View(r Request) View {
-	v := ViewOf(r, a.url(r.ID))
+// when an enrolled host answers to its host name (Hosts.LookupName). ctx
+// reaches the embedder's hooks (Policy for Fresh, Hosts for HostKeyed): an
+// embedder's hook may do I/O, and it should run under the caller's deadline.
+func (a *Authority) View(ctx context.Context, r Request) View {
+	v := ViewOf(r, a.url(r))
+	if r.State == StatePending {
+		v.Fresh = a.FreshNeed(ctx, r)
+	}
 	if r.Kind == KindRun && r.ClaimedBy == "" {
-		_, err := a.h.Hosts.LookupName(context.Background(), r.Run.Host)
+		_, err := a.h.Hosts.LookupName(ctx, r.Run.Host)
 		v.HostKeyed = err == nil
 	}
 	return v
+}
+
+// FreshNeed is what a person's Approve of pending r needs, as View.Fresh
+// says it: "" (no code), FreshCodeOnly, or FreshCodeAndFingerprint. It asks
+// only the Policy (no host lookup), so an approval UI can label its prompt
+// without building a whole View (dun asked, v0.55.0-rc.1).
+func (a *Authority) FreshNeed(ctx context.Context, r Request) string {
+	switch fresh, bound := a.freshNeed(ctx, r); {
+	case bound:
+		return FreshCodeAndFingerprint
+	case fresh:
+		return FreshCodeOnly
+	}
+	return ""
 }

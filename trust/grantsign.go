@@ -16,8 +16,10 @@ package trust
 //     receives (RunClaim.Grant). Nothing is re-encoded after signing.
 //   - When they are fixed: at the first Draft call (the approver's
 //     first look), not at filing. A grant's window (not_before..
-//     not_after, GrantTTL) is short, and a request waits up to PendingTTL
-//     for a person: fixed at filing, a run approved 20 minutes later
+//     not_after, GrantTTL) is short, and a run waits up to its pending
+//     wait (PendingTTL, 30 minutes, unless the embedder's
+//     Hooks.PendingTTLFor says otherwise) for a person: fixed at filing,
+//     a run approved 20 minutes later
 //     would carry a window that closed 10 minutes ago, or the window
 //     would have to be 40 minutes wide for every run. The window is
 //     stored on the request (GrantFrom) with the nonce (GrantNonce), so

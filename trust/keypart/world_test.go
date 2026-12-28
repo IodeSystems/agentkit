@@ -122,7 +122,7 @@ func (w *world) attach(o worldOpt) {
 		w.tstore = trust.NewMemStore()
 	}
 	h := trust.Hooks{Keys: w.kp.Keys(trust.StaticKeys(x, base()), nil), Hosts: trust.NewMemHosts(w.host), Store: w.tstore,
-		Policy: &trust.PolicyFile{RequireTOTP: true}, Approver: nopApprover{}, Secrets: nopSecrets{}, Runner: nopRunner{},
+		Policy: &trust.PolicyFile{}, Approver: nopApprover{}, Secrets: nopSecrets{}, Runner: nopRunner{},
 		Audit: nopAudit{}, Clock: w.clk.Now}
 	if o.signers != nil {
 		h.Signers = o.signers(w.kp)

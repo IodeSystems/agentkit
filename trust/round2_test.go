@@ -171,7 +171,7 @@ func (failingPut) Put(context.Context, HostRecord) error { return errors.New("di
 func TestARefusedEnrollmentSaysWhyInRefusalNotInARunResult(t *testing.T) {
 	w := newHookedWorld(t, func(h *Hooks) { h.Hosts = failingPut{h.Hosts} })
 	x := hostRec(t, "build1")
-	r, err := w.a.Enroll(t.Context(), x.Pub, x.Name, nil, false)
+	r, err := w.a.Enroll(t.Context(), x.Pub, x.Name, nil, false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +183,7 @@ func TestARefusedEnrollmentSaysWhyInRefusalNotInARunResult(t *testing.T) {
 	if got.State != StateError || got.Result != nil || !strings.Contains(got.Refusal, "not enrolled: disk full") {
 		t.Fatalf("state %s, result %+v, refusal %q", got.State, got.Result, got.Refusal)
 	}
-	if v := w.a.View(got); v.Refusal != got.Refusal || v.Result != nil {
+	if v := w.a.View(t.Context(), got); v.Refusal != got.Refusal || v.Result != nil {
 		t.Fatalf("view: refusal %q, result %+v", v.Refusal, v.Result)
 	}
 }

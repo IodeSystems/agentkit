@@ -270,7 +270,7 @@ func TestADraftKindSignsForAnotherAuthority(t *testing.T) {
 	hk, _ := securelink.GenerateKeypair()
 	hb := trust.HostRecord{Name: "b", Pub: hk.PublicKey()}
 	b, err := trust.NewAuthority(trust.Hooks{Keys: trust.StaticKeys(x, append(sk, base())...), Hosts: trust.NewMemHosts(hb), Store: trust.NewMemStore(),
-		Policy: &trust.PolicyFile{RequireTOTP: true}, Approver: nopApprover{}, Secrets: nopSecrets{}, Runner: nopRunner{}, Audit: nopAudit{}, Clock: w.clk.Now})
+		Policy: &trust.PolicyFile{}, Approver: nopApprover{}, Secrets: nopSecrets{}, Runner: nopRunner{}, Audit: nopAudit{}, Clock: w.clk.Now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +278,7 @@ func TestADraftKindSignsForAnotherAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := trust.Decision{Verdict: trust.Approve, By: "Alice", Fresh: true}
+	d := trust.Decision{Verdict: trust.Approve, By: "Alice", Fresh: true, Fingerprint: r.Fingerprint}
 	dr, err := b.Draft(w.ctx, r.ID, d)
 	if err != nil {
 		t.Fatal(err)

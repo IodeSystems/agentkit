@@ -191,7 +191,7 @@ func TestSignedIsDecidesApprovalFreshByReasonAndNoOtherVerdict(t *testing.T) {
 		t.Errorf("no fresh proof: %v", err)
 	}
 	pendingUnsigned(t, w, p.ID)
-	if err := w.a.Signed(t.Context(), p.ID, Decision{Verdict: Approve, Fresh: true}, sig); err != nil {
+	if err := w.a.Signed(t.Context(), p.ID, Decision{Verdict: Approve, Fresh: true, Fingerprint: p.Fingerprint}, sig); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -167,7 +167,7 @@ func TestTheFilesSHA256AndSizeAreShownCheckedForShapeAndNeverTrusted(t *testing.
 		t.Fatal(p, err)
 	}
 	r := w.note(t)
-	v := w.a.View(r)
+	v := w.a.View(t.Context(), r)
 	if v.Sign.FileSHA256 != sha || v.Sign.FileSize != 1234 {
 		t.Fatalf("the view: %+v", v.Sign)
 	}
@@ -238,7 +238,7 @@ func TestAStoredSignatureIsTheOutcomeClaimableAgainUntilSwept(t *testing.T) {
 		if err != nil || r.State != StateApproved {
 			t.Fatalf("%s past the claim window: %s %v", x, r.State, err)
 		}
-		if v := w.a.View(r); v.State == StateExpired || v.Sign == nil || !v.Sign.Signed || v.Decision != "approved" {
+		if v := w.a.View(t.Context(), r); v.State == StateExpired || v.Sign == nil || !v.Sign.Signed || v.Decision != "approved" {
 			t.Fatalf("the view says %s, signed %v, decision %q", v.State, v.Sign != nil && v.Sign.Signed, v.Decision)
 		}
 		if !r.deadline().IsZero() {
@@ -292,7 +292,7 @@ func TestClaimSignSaysPendingDeniedExpiredAndRefusesAnotherKind(t *testing.T) {
 	}
 	_, p2, _ := w.a.AskSign(t.Context(), who, signAskN(2), "")
 	w.note(t)
-	w.clk.add(PendingTTL + time.Minute)
+	w.clk.add(SignPendingTTL + time.Minute) // a sign request waits 7 days by default
 	if _, err := w.a.ClaimSign(t.Context(), who, p2.ID); !errors.Is(err, ErrExpired) {
 		t.Fatalf("expired undecided: %v", err)
 	}

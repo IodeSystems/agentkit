@@ -82,7 +82,7 @@ func TestAnApproveNeedsFreshProofWhenPolicySaysButADenyNever(t *testing.T) {
 	if err := w.a.Decide(t.Context(), p.ID, Decision{Verdict: Approve}); !errors.Is(err, ErrNeedFresh) {
 		t.Fatalf("an approve without fresh proof: %v", err)
 	}
-	if err := w.a.Decide(t.Context(), p.ID, Decision{Verdict: Approve, Fresh: true}); err != nil {
+	if err := w.a.Decide(t.Context(), p.ID, Decision{Verdict: Approve, Fresh: true, Fingerprint: p.Fingerprint}); err != nil {
 		t.Fatal(err)
 	}
 	_, p, _ = w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB/token", Ctx: ctxBox}, "")
@@ -149,7 +149,7 @@ func TestATimeoutIsExpiredNeverDenied(t *testing.T) {
 func TestADeniedEnrollmentKeepsItsReasonForTheAsker(t *testing.T) {
 	w := newWorld(t)
 	nk := hostRec(t, "laptop")
-	r, _ := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nk.Names, false)
+	r, _ := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nk.Names, false, 0)
 	w.note(t)
 	w.a.Decide(t.Context(), r.ID, Decision{Verdict: Deny, Reason: "not a host of mine"})
 	w.clk.add(48 * time.Hour)
