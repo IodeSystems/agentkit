@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 var syscallENOTDIR = syscall.ENOTDIR
@@ -262,17 +263,30 @@ func isDir(p string) bool {
 	return err == nil && st.IsDir()
 }
 
+// sameNameBudget bounds sameName's walk in TIME as well as in files. The
+// file count alone was not a bound: with the root at $HOME on a loaded box
+// (load 20-150), 50,000 files took 4.5-8.3 s, and every read of a missing
+// path paid it (dun, v0.55.0: p50 4.5 s against 19 ms for a read that
+// exists). The listing is a hint, so a slow tree gets a partial one, or none,
+// rather than a slow refusal. A var so a test can spend it at once.
+var sameNameBudget = 150 * time.Millisecond
+
 // sameName finds up to n files named base (case-insensitively) anywhere under
-// the root, ignore rules applied, giving up after a bounded walk.
+// the root, ignore rules applied, giving up after 50,000 files or
+// sameNameBudget, whichever comes first. The deadline also rides the ctx, so
+// a git ls-files that is slow to start is killed rather than waited for.
 func (t *Toolset) sameName(base string, n int) []string {
 	var out []string
 	visited := 0
-	_ = t.walk(context.Background(), "", func(rel string) bool {
+	deadline := time.Now().Add(sameNameBudget)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	_ = t.walk(ctx, "", func(rel string) bool {
 		visited++
 		if strings.EqualFold(pathBase(rel), base) {
 			out = append(out, rel)
 		}
-		return len(out) < n && visited < 50000
+		return len(out) < n && visited < 50000 && time.Now().Before(deadline)
 	})
 	return out
 }
