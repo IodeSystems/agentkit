@@ -117,7 +117,7 @@ func TestAVouchedClaimIsAuditedAsVouchedWithNoHostKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := mustGet(t, w, r.ID)
-	if got.ClaimedBy != "hz" || got.Vouched != "vouched: "+how || w.a.View(got).ClaimVouched != got.Vouched {
+	if got.ClaimedBy != "hz" || got.Vouched != "vouched: "+how || w.a.View(t.Context(), got).ClaimVouched != got.Vouched {
 		t.Fatalf("%+v", got)
 	}
 	var zero [32]byte

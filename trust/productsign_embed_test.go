@@ -167,7 +167,7 @@ func TestTheFilesSHA256AndSizeAreShownCheckedForShapeAndNeverTrusted(t *testing.
 		t.Fatal(p, err)
 	}
 	r := w.note(t)
-	v := w.a.View(r)
+	v := w.a.View(t.Context(), r)
 	if v.Sign.FileSHA256 != sha || v.Sign.FileSize != 1234 {
 		t.Fatalf("the view: %+v", v.Sign)
 	}
@@ -238,7 +238,7 @@ func TestAStoredSignatureIsTheOutcomeClaimableAgainUntilSwept(t *testing.T) {
 		if err != nil || r.State != StateApproved {
 			t.Fatalf("%s past the claim window: %s %v", x, r.State, err)
 		}
-		if v := w.a.View(r); v.State == StateExpired || v.Sign == nil || !v.Sign.Signed || v.Decision != "approved" {
+		if v := w.a.View(t.Context(), r); v.State == StateExpired || v.Sign == nil || !v.Sign.Signed || v.Decision != "approved" {
 			t.Fatalf("the view says %s, signed %v, decision %q", v.State, v.Sign != nil && v.Sign.Signed, v.Decision)
 		}
 		if !r.deadline().IsZero() {

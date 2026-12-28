@@ -1,6 +1,7 @@
 package trust
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -129,7 +130,7 @@ func TestCodeOnlyApprovesWithTheFreshProofAlone(t *testing.T) {
 	w := policyWorld(t, &PolicyFile{Fresh: FreshPolicy{CodeOnly: true}})
 	_, p, _ := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
 	w.note(t)
-	if v := w.a.View(mustGet(t, w, p.ID)); v.Fresh != FreshCodeOnly {
+	if v := w.a.View(t.Context(), mustGet(t, w, p.ID)); v.Fresh != FreshCodeOnly {
 		t.Fatalf("View.Fresh %q under code_only", v.Fresh)
 	}
 	if err := w.a.Decide(t.Context(), p.ID, Decision{Verdict: Approve}); !errors.Is(err, ErrNeedFresh) {
@@ -152,7 +153,7 @@ func TestTheViewAndTheAuditCarryTheFingerprint(t *testing.T) {
 	w := policyWorld(t, &PolicyFile{})
 	_, p, _ := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
 	w.note(t)
-	v := w.a.View(mustGet(t, w, p.ID))
+	v := w.a.View(t.Context(), mustGet(t, w, p.ID))
 	if v.Fingerprint != p.Fingerprint || v.Fresh != FreshCodeAndFingerprint {
 		t.Fatalf("view: fingerprint %q fresh %q", v.Fingerprint, v.Fresh)
 	}
@@ -497,5 +498,46 @@ func TestATypedNilPolicyFileIsTheEmptyOne(t *testing.T) {
 	}
 	if err := p.Askable(t.Context(), Request{Kind: KindRun}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// ctxPolicy is a PolicyFile whose NeedsFresh records the ctx value it saw.
+type ctxPolicy struct {
+	*PolicyFile
+	saw *[]any
+}
+
+type ctxKey struct{}
+
+func (p ctxPolicy) NeedsFresh(ctx context.Context, r Request) bool {
+	*p.saw = append(*p.saw, ctx.Value(ctxKey{}))
+	return p.PolicyFile.NeedsFresh(ctx, r)
+}
+
+// View and FreshNeed ask the embedder's Policy under the CALLER's ctx (its
+// deadline, its values), never context.Background(): an embedder's hook may
+// do I/O (dun asked, v0.55.0-rc.1). FreshNeed says what View.Fresh says.
+func TestViewAndFreshNeedAskThePolicyUnderTheCallersCtx(t *testing.T) {
+	var saw []any
+	w := newWorld(t)
+	h := w.a.Hooks()
+	h.Policy = ctxPolicy{&PolicyFile{}, &saw}
+	a, err := NewAuthority(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.a = a
+	_, p, _ := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
+	w.note(t)
+	r := mustGet(t, w, p.ID)
+	ctx := context.WithValue(t.Context(), ctxKey{}, "caller")
+	saw = nil
+	v := w.a.View(ctx, r)
+	got := w.a.FreshNeed(ctx, r)
+	if got != FreshCodeAndFingerprint || v.Fresh != got {
+		t.Fatalf("FreshNeed %q, View.Fresh %q", got, v.Fresh)
+	}
+	if len(saw) != 2 || saw[0] != "caller" || saw[1] != "caller" {
+		t.Fatalf("the Policy saw ctx values %v, want the caller's twice", saw)
 	}
 }

@@ -285,7 +285,7 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 		if err != nil {
 			return nil, err
 		}
-		return a.View(r), nil
+		return a.View(ctx, r), nil
 	case mProposalClaim:
 		q, err := decode[idParams](raw)
 		if err != nil {
@@ -313,7 +313,7 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 		if err != nil {
 			return nil, err
 		}
-		v := a.View(r)
+		v := a.View(ctx, r)
 		v.Merged = merged
 		return v, nil
 	case mRequestStatus:
@@ -325,7 +325,7 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 		if err != nil {
 			return nil, err
 		}
-		return a.View(r), nil
+		return a.View(ctx, r), nil
 	case mRequestWithdraw:
 		q, err := decode[idParams](raw)
 		if err != nil {
@@ -338,7 +338,7 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 		if err != nil {
 			return nil, err
 		}
-		return a.View(r), nil
+		return a.View(ctx, r), nil
 	case mRequestWait:
 		q, err := decode[idParams](raw)
 		if err != nil {
@@ -348,7 +348,7 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 		if err != nil {
 			return nil, err
 		}
-		return a.View(r), nil
+		return a.View(ctx, r), nil
 	case mRunClaim:
 		q, err := decode[idParams](raw)
 		if err != nil {
@@ -411,7 +411,7 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 		if err != nil {
 			return nil, err
 		}
-		return a.View(r), nil
+		return a.View(ctx, r), nil
 	case mRequestList:
 		if !who.owner() {
 			return nil, fmt.Errorf("%w: %s is for the owner", ErrForbidden, method)
@@ -426,7 +426,7 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 		}
 		out := make([]View, 0, len(rs))
 		for _, r := range rs {
-			out = append(out, a.View(r))
+			out = append(out, a.View(ctx, r))
 		}
 		return out, nil
 	}

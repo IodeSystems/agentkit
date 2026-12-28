@@ -822,6 +822,11 @@ func decideCmd() *command {
 				}
 				var v trust.View
 				if err := c.Call(a.ctx, trust.MAgentDecide, p, &v); err != nil {
+					if errors.Is(err, trust.ErrFingerprint) {
+						// The sentinel is library-shaped (embedders word it
+						// for their own UI); the CLI says what to paste.
+						return fmt.Errorf("%w: give the code AND the fingerprint printed beside the request (123456 %s)", err, shown.Fingerprint)
+					}
 					return err
 				}
 				fmt.Fprintf(a.stderr, "%s %s: %s\n", v.Kind, v.ID, v.State)

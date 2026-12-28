@@ -163,7 +163,7 @@ func wait(t *testing.T, ch <-chan answer) answer {
 // and the key that signs.
 func checkShown(t *testing.T, w *world, r trust.Request, q trust.SignAsk) {
 	t.Helper()
-	v := w.a.View(r)
+	v := w.a.View(t.Context(), r)
 	if v.Kind != trust.KindSign || v.Sign == nil {
 		t.Fatalf("the view has no sign: %+v", v)
 	}

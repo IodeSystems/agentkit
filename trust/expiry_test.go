@@ -356,7 +356,7 @@ func TestTheURLHookIsToldTheKind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v := w.a.View(enr); v.URL != "https://trust.example/?enroll="+enr.ID {
+	if v := w.a.View(t.Context(), enr); v.URL != "https://trust.example/?enroll="+enr.ID {
 		t.Fatalf("enrollment page %s", v.URL)
 	}
 	_, p, err := w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
@@ -364,8 +364,8 @@ func TestTheURLHookIsToldTheKind(t *testing.T) {
 		t.Fatalf("secret page %s %v", p.URL, err)
 	}
 	run, err := w.a.RequestRun(t.Context(), HostRequester(w.h), LiftAsk{Host: "hz", RunAs: "deploy", Script: "true"})
-	if err != nil || w.a.View(run).URL != "https://trust.example/?run="+run.ID {
-		t.Fatalf("run page %s %v", w.a.View(run).URL, err)
+	if err != nil || w.a.View(t.Context(), run).URL != "https://trust.example/?run="+run.ID {
+		t.Fatalf("run page %s %v", w.a.View(t.Context(), run).URL, err)
 	}
 }
 
