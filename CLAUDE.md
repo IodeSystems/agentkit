@@ -54,7 +54,8 @@ isolation/       the shared isolation layer for dun and aw4: Driver (bwrap boxes
                  naming each broken; the zero stamp is no profile: profilestamp.go,
                  profilecompare.go, profilefloor.go). Boxes are Linux; the package and its
                  client side build and test on macOS too (sys_linux.go /
-                 sys_darwin.go). stdlib + securelink only.
+                 sys_darwin.go). stdlib + securelink, mcpmgr (+ mcpauth: the one MCP
+                 sign-in model) and secretmask only.
 securelink/      Noise_IK_25519_AESGCM_SHA256 on the stdlib, wire-compatible with
                  dun's internal/tunnel (testdata/dun-vectors.json), plus a
                  resumable Session (ResumeServer/ResumeClient), the static key behind
