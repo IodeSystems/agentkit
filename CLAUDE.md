@@ -130,6 +130,11 @@ trust/keypart/   NESTED MODULE (own go.mod: bytemare/frost (RFC 9591, a pseudo-v
                  RefusePart keeps parts out of free text. testdata/client_vectors.json is the
                  JS client's contract. Mem/File stores, keyparttest (a software authenticator
                  + Go device), cmd/keypart. Test it from its own directory.
+adapt/           NESTED MODULE, stdlib only, own tags (adapt/vX.Y.Z; Carl 2026-12-19): one best
+                 request, adjusted to what answers, at the route (a gateway such as corrallm) or
+                 at the retry (a direct client), keyed on a Fingerprint of the build, not the
+                 model's name. First transform: reasoning replay. Used by corrallm and aw4;
+                 agentkit's own llm does not import it. Test it from its own directory.
 secretmask/      the output masker (New/Extend/String/Stream): an accident guard,
                  not a boundary (docs/isolation-security.md "Masking").
 isolation/trustisolation/  the glue of isolation and trust (imports both; neither imports it):

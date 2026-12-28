@@ -9,7 +9,7 @@ require (
 	github.com/bytemare/secret-sharing v0.8.1-0.20260608010144-f8126702fd4d
 	github.com/fxamacker/cbor/v2 v2.10.0
 	github.com/go-webauthn/webauthn v0.18.2
-	github.com/iodesystems/agentkit v0.53.0
+	github.com/iodesystems/agentkit v0.54.0
 )
 
 require (
