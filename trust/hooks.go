@@ -364,7 +364,23 @@ type Policy interface {
 	// the person is the person (a passkey tap, a TOTP code just entered):
 	// Decide refuses an Approve without Decision.Fresh then. A Deny never
 	// needs it: refusing is always safe.
+	//
+	// A fresh approval must also name r's fingerprint (Decision.Fingerprint,
+	// fingerprint.go), unless the Policy is a CodeOnlyPolicy that says
+	// otherwise for r: the embedder states which request the person saw,
+	// so a code meant for one request never approves another.
 	NeedsFresh(ctx context.Context, r Request) bool
+}
+
+// CodeOnlyPolicy is optional on a Policy. CodeOnly reports that a fresh
+// approval of r needs no fingerprint: the fresh proof alone is enough
+// (PolicyFile's code_only). Without it, every fresh approval must carry
+// the request's fingerprint, or Decide refuses it with ErrFingerprint.
+// An embedder whose proof is bound to the request by construction (a
+// passkey assertion over a challenge naming it) may still pass
+// Fingerprint: it is the request's own (Request.Fingerprint, View).
+type CodeOnlyPolicy interface {
+	CodeOnly(ctx context.Context, r Request) bool
 }
 
 // Approver pushes a request to a person (a page, a push, a terminal) and
@@ -428,4 +444,7 @@ type Event struct {
 	// "extend" (as extended) only.
 	Expires time.Time `json:"expires,omitzero"`
 	Time    time.Time `json:"time"`
+	// Fingerprint is the request's (fingerprint.go): a notification built
+	// from an Event shows it beside the request, as `trust pending` does.
+	Fingerprint string `json:"fingerprint,omitempty"`
 }

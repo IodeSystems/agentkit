@@ -94,6 +94,8 @@ type Authority struct {
 
 	mu      sync.Mutex
 	changed map[string]*watchEntry
+	// fps is the quarantine of recently drawn fingerprints (fingerprint.go).
+	fps fingerprints
 }
 
 // NewAuthority refuses a Hooks with any interface nil: "all of the trust
@@ -339,6 +341,7 @@ func (a *Authority) audit(ctx context.Context, r Request, action string, d *Deci
 	if d != nil {
 		e.Verdict, e.Reason, e.Narrowed, e.By = d.Verdict, d.Reason, d.Narrowed, d.By
 	}
+	e.Fingerprint = r.Fingerprint
 	// An audit failure does not undo what happened; the embedder's Audit
 	// is where to make it fatal (an append-only log that must not fail).
 	if r.Sign != nil {
@@ -630,6 +633,11 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request, ex
 		a.audit(ctx, r, "refused", &Decision{Verdict: Deny, Reason: err.Error(), By: "policy"})
 		return r, false, &Denied{Reason: err.Error()}
 	}
+	// After the checks that refuse an ask: a refused one never holds a
+	// fingerprint (fingerprint.go). Recorded only once filed for a person.
+	if r.Fingerprint, err = a.fps.pick(now, who.ID, nil); err != nil {
+		return r, false, err
+	}
 	// A standing policy never enrolls: a new key, or new names, always
 	// reach a person, whatever the embedder's Policy says. Nor does it
 	// sign a product: a signature outlives every request and cannot be
@@ -645,7 +653,10 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request, ex
 			if d.By == "" {
 				d.By = "policy"
 			}
-			if err := a.h.Store.CreateIf(ctx, r, nil); err != nil {
+			// Pending only for a moment, but pending: it must not share a
+			// fingerprint either (a code for the other could approve it
+			// before the standing answer lands).
+			if err := a.createUniqueFingerprint(ctx, &r, now, false, nil); err != nil {
 				return r, false, resubmitGone(r, err)
 			}
 			a.danglingResubmit(ctx, &r)
@@ -660,7 +671,7 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request, ex
 	limit, overall, perKind, enrollCap := a.maxWaiting(ctx, who), a.maxWaitingOverall(ctx), a.maxWaitingForKind(ctx, r.Kind), a.maxPendingEnrolls()
 	mineKindLimit := a.maxWaitingFor(ctx, who, r.Kind)
 	for attempt := 0; ; attempt++ {
-		err := a.h.Store.CreateIf(ctx, r, func(pending []Request) error {
+		err := a.createUniqueFingerprint(ctx, &r, now, true, func(pending []Request) error {
 			mine, mineKind, enrolls, all, kind := 0, 0, 0, 0, 0
 			for _, w := range pending {
 				if settle(&w, now) {
@@ -751,6 +762,47 @@ func (a *Authority) openMerged(ctx context.Context, who Requester, r Request, ex
 	}
 	got, err := a.get(ctx, r.ID)
 	return got, false, err
+}
+
+// createUniqueFingerprint is Store.CreateIf with check, and r's
+// fingerprint unique among the pending requests the store holds, checked
+// under the store's lock (after check: a merge or a limit answers first),
+// and redrawn when another holds it (fingerprint.go). keep: r is filed
+// for a person, and its fingerprint is quarantined once it is created.
+func (a *Authority) createUniqueFingerprint(ctx context.Context, r *Request, now time.Time, keep bool, check func([]Request) error) error {
+	for range 8 {
+		err := a.h.Store.CreateIf(ctx, *r, func(pending []Request) error {
+			if check != nil {
+				if err := check(pending); err != nil {
+					return err
+				}
+			}
+			for _, w := range pending {
+				if w.Fingerprint == r.Fingerprint {
+					return errFingerprintTaken
+				}
+			}
+			return nil
+		})
+		if !errors.Is(err, errFingerprintTaken) {
+			if err == nil && keep {
+				a.fps.keep(r.Fingerprint, r.Requester.ID, now)
+			}
+			return err
+		}
+		taken := map[string]bool{}
+		if ps, lerr := a.h.Store.List(ctx, Filter{State: StatePending}); lerr == nil {
+			for _, w := range ps {
+				taken[w.Fingerprint] = true
+			}
+		}
+		fp, err := a.fps.pick(now, r.Requester.ID, func(fp string) bool { return taken[fp] })
+		if err != nil {
+			return err
+		}
+		r.Fingerprint = fp
+	}
+	return fmt.Errorf("%w: no free fingerprint", ErrTooMany)
 }
 
 // resubmitGone is CreateIf's refusal of a refinement whose original the
@@ -936,8 +988,10 @@ func (a *Authority) decideWith(ctx context.Context, id string, d Decision, actio
 			if err := checkNarrowing(pre.asked(), d.Narrowed); err != nil {
 				return err
 			}
-			if d.Verdict == Approve && action != "standing" && !d.Fresh && a.h.Policy.NeedsFresh(ctx, pre) {
-				return fmt.Errorf("%w: %s", ErrNeedFresh, id)
+			if d.Verdict == Approve && action != "standing" {
+				if err := a.checkFresh(ctx, pre, d); err != nil {
+					return err
+				}
 			}
 			if d.Verdict == Approve {
 				switch pre.Kind {
@@ -1152,7 +1206,7 @@ func (a *Authority) claim(ctx context.Context, who Requester, id string, want Re
 func (a *Authority) outcome(r Request) (Pending, error) {
 	switch r.State {
 	case StatePending:
-		return Pending{ID: r.ID, URL: a.url(r)}, nil
+		return Pending{ID: r.ID, URL: a.url(r), Fingerprint: r.Fingerprint}, nil
 	case StateRejected, StateResubmit:
 		return Pending{}, deniedOf(r)
 	case StateExpired:
@@ -1176,7 +1230,7 @@ func (a *Authority) ask(ctx context.Context, who Requester, want Request, expire
 			return r, Pending{}, err
 		}
 		if r.State == StatePending {
-			return r, Pending{ID: r.ID, URL: a.url(r)}, nil
+			return r, Pending{ID: r.ID, URL: a.url(r), Fingerprint: r.Fingerprint}, nil
 		}
 		request = r.ID
 	}

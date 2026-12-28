@@ -186,7 +186,7 @@ func TestAnUnenrolledKeyGetsNothingFromAnUnlockedAgent(t *testing.T) {
 }
 
 func TestAnEnrolledHostAsksAndTheOwnerDecidesWithAFreshCode(t *testing.T) {
-	aw := newAgentWorld(t, func(a *Agent) { a.Policy = &PolicyFile{RequireTOTP: true} })
+	aw := newAgentWorld(t, nil) // no policy: the default needs a code and the fingerprint
 	oc, _ := aw.owner(t)
 	hk, _ := securelink.GenerateKeypair()
 	hc, err := aw.dial(t, hk)
@@ -199,7 +199,7 @@ func TestAnEnrolledHostAsksAndTheOwnerDecidesWithAFreshCode(t *testing.T) {
 	}
 	<-aw.notes
 	aw.clk.add(TOTPStep) // the unlock's code is spent
-	if err := oc.Call(t.Context(), MAgentDecide, DecideParams{ID: ev.ID, Verdict: Approve, Code: aw.code()}, nil); err != nil {
+	if err := oc.Call(t.Context(), MAgentDecide, DecideParams{ID: ev.ID, Verdict: Approve, Code: aw.code(), Fingerprint: ev.Fingerprint}, nil); err != nil {
 		t.Fatal(err)
 	}
 	got := make(chan error, 1)
@@ -216,10 +216,10 @@ func TestAnEnrolledHostAsksAndTheOwnerDecidesWithAFreshCode(t *testing.T) {
 		t.Fatal(pend, err)
 	}
 	if err := oc.Call(t.Context(), MAgentDecide, DecideParams{ID: v.ID, Verdict: Approve}, nil); !errors.Is(err, ErrNeedFresh) {
-		t.Fatalf("an approval with no code under require_totp: %v", err)
+		t.Fatalf("an approval with no code by default: %v", err)
 	}
 	aw.clk.add(TOTPStep) // the enrollment's code is spent
-	if err := oc.Call(t.Context(), MAgentDecide, DecideParams{ID: v.ID, Verdict: Approve, Code: aw.code()}, nil); err != nil {
+	if err := oc.Call(t.Context(), MAgentDecide, DecideParams{ID: v.ID, Verdict: Approve, Code: aw.code(), Fingerprint: v.Fingerprint}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-got; err != nil {
@@ -287,11 +287,11 @@ func TestReEnrollingTOTPNeedsACurrentCodeAndAConfirmation(t *testing.T) {
 	aw := newAgentWorld(t, nil)
 	oc, _ := aw.owner(t)
 	aw.clk.add(TOTPStep)
-	if err := oc.Call(t.Context(), MTOTPEnroll, TOTPEnrollParams{}, nil); err == nil {
+	if err := oc.Call(t.Context(), MTOTPEnroll, TOTPEnrollParams{Passphrase: agentPass}, nil); err == nil {
 		t.Fatal("a seed replaced with no current code")
 	}
 	var res TOTPEnrollResult
-	if err := oc.Call(t.Context(), MTOTPEnroll, TOTPEnrollParams{Account: "carl", Code: aw.code()}, &res); err != nil || !strings.HasPrefix(res.URI, "otpauth://totp/") {
+	if err := oc.Call(t.Context(), MTOTPEnroll, TOTPEnrollParams{Account: "carl", Code: aw.code(), Passphrase: agentPass}, &res); err != nil || !strings.HasPrefix(res.URI, "otpauth://totp/") {
 		t.Fatal(res, err)
 	}
 	if err := oc.Call(t.Context(), MTOTPConfirm, TOTPEnrollParams{Code: aw.code()}, nil); err == nil {

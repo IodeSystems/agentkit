@@ -115,7 +115,7 @@ func TestASecretLookingReasonIsRefusedByDraftApproveSignedAndSigned(t *testing.T
 }
 
 func TestTheAgentRefusesASecretLookingReasonBeforeSpendingTheCode(t *testing.T) {
-	aw := newAgentWorld(t, func(a *Agent) { a.Policy = &PolicyFile{RequireTOTP: true} })
+	aw := newAgentWorld(t, nil) // the default policy: a code and the fingerprint
 	oc, _ := aw.owner(t)
 	hk, _ := securelink.GenerateKeypair()
 	hc, err := aw.dial(t, hk)
@@ -129,7 +129,7 @@ func TestTheAgentRefusesASecretLookingReasonBeforeSpendingTheCode(t *testing.T) 
 	<-aw.notes
 	aw.clk.add(TOTPStep) // the unlock's code is spent
 	code := aw.code()
-	err = oc.Call(t.Context(), MAgentDecide, DecideParams{ID: ev.ID, Verdict: Approve, Reason: "pasted " + part, Code: code}, nil)
+	err = oc.Call(t.Context(), MAgentDecide, DecideParams{ID: ev.ID, Verdict: Approve, Reason: "pasted " + part, Code: code, Fingerprint: ev.Fingerprint}, nil)
 	if !errors.Is(err, ErrReasonSecret) || !errors.Is(err, ErrInvalid) {
 		t.Fatalf("over the link: %v", err)
 	}
@@ -137,15 +137,15 @@ func TestTheAgentRefusesASecretLookingReasonBeforeSpendingTheCode(t *testing.T) 
 		m string
 		p any
 	}{
-		{MSignSigned, SignedParams{ID: ev.ID, Reason: part, Signature: []byte("x"), Code: code}},
-		{MRequestApproveSigned, ApproveSignedParams{ID: ev.ID, Reason: part, Canon: []byte("x"), Signature: []byte("x"), Code: code}},
+		{MSignSigned, SignedParams{ID: ev.ID, Reason: part, Signature: []byte("x"), Code: code, Fingerprint: ev.Fingerprint}},
+		{MRequestApproveSigned, ApproveSignedParams{ID: ev.ID, Reason: part, Canon: []byte("x"), Signature: []byte("x"), Code: code, Fingerprint: ev.Fingerprint}},
 	} {
 		if err := oc.Call(t.Context(), c.m, c.p, nil); !errors.Is(err, ErrReasonSecret) {
 			t.Fatalf("%s: %v", c.m, err)
 		}
 	}
 	// The same code still decides: the refusals spent nothing.
-	if err := oc.Call(t.Context(), MAgentDecide, DecideParams{ID: ev.ID, Verdict: Approve, Code: code}, nil); err != nil {
+	if err := oc.Call(t.Context(), MAgentDecide, DecideParams{ID: ev.ID, Verdict: Approve, Code: code, Fingerprint: ev.Fingerprint}, nil); err != nil {
 		t.Fatal(err)
 	}
 }

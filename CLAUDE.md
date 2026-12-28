@@ -62,7 +62,9 @@ securelink/      Noise_IK_25519_AESGCM_SHA256 on the stdlib, wire-compatible wit
                  and a stdlib WebSocket Conn (ws.go: WSDial/WSAccept). No internal deps.
 trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift/Grant/Sign)
                  in three tiers: NewAuthority(Hooks) embedded, the local Agent
-                 (vault + passphrase/TOTP unlock, a SO_PEERCRED-gated unix socket),
+                 (vault + passphrase/TOTP unlock, a SO_PEERCRED-gated unix socket:
+                 own uid, root, Agent.RequesterUIDs (the agent as its own user: 0666 in a
+                 0755 dir, MakeSharedDir/CheckSharedDir); non-dumpable on Linux, harden_linux.go),
                  Dial over securelink. Run grants and permits signed by Ed25519
                  (trust-vectors.json from iodesystems/trust's code), Resolver for
                  isolation's trust:// refs. stdlib + securelink only. Proposals
@@ -543,6 +545,14 @@ plan/     living plan. plan.md = current state + active work + decisions;
   only under `DomainGrant`/`DomainPermit`/`DomainProfile`/`DomainProposal` (DomainSigner), checked before each
   signature (`checkKey`). `Decision.Fresh` is the embedder's word (the agent: a TOTP
   code); TOTP gates the running agent, never the vault file (the KDF does).
+  A fresh approval must name the request's FINGERPRINT (`Decision.Fingerprint`,
+  fingerprint.go: 6 base32 from crypto/rand at the filing, unique among pending
+  via CreateIf's check; a request filed for a person is quarantined 10m, 65536
+  overall, 4096 per requester; refused/merged/standing asks take no slot) unless
+  the Policy is a `CodeOnlyPolicy` saying so. PolicyFile's default (nil/empty too)
+  needs code + fingerprint for every class (`FreshClasses`; opt-outs `fresh.no_code`,
+  `fresh.code_only`); the agent checks the fingerprint BEFORE spending the code,
+  and `totp.enroll` and (while secrets need a code) `secret.get` need the passphrase.
 - **Data policy and route (llm/datapolicy.go, route.go, generation.go).** `ChatOpts.DataPolicy` (NoTrain/ZDR; `Client.DataPolicy` a default it only tightens; Unset = old bytes, golden-tested) merges `provider.data_collection:"deny"` (+`zdr:true`) on the OpenRouter dialect, or on ANY dialect for a named `Client.Gateway` (`GatewayCorrallm`/`GatewayProviderFields`: the gateway ENFORCES those per-request fields; header evidence never opens it), tightening a host's `provider`. Every other case refuses before send (`ErrDataPolicyUnsupported`) unless `Client.AccountZDR` (an ACCOUNT-level agreement: no field sent); openai then sends `store:false`. ZDR refuses `Batch` and `file_id` parts even with AccountZDR. Non-chat requests under `Client.DataPolicy` need AccountZDR (no `provider` object on them), except the context probe, a chat (`checkProbePolicy`, fields on its body). The gate and `Client.Generation` trust OpenRouter by HOST (`openRouterVerified`: `openrouter.ai`/`*.openrouter.ai`, or `SetReasoningDialect(DialectOpenRouter)`), not by the reasoning dialect's "openrouter" substring (which still picks reasoning fields): a proxy fails closed until named. OpenRouter's 404 "no endpoints … data policy" and a gateway's `zdr_unavailable` (any 4xx body naming it; a stream error event → `StreamChunk.DataPolicy`, `StreamError.Retryable` false) are `*DataPolicyError` (`Reason`), checked in sendChat BEFORE chatRefusal: never learned, resent or transient. `Route` (provider, requested/body model, served, served digest (`X-Corrallm-Served-Digest`, late SSE comment wins as for served; opaque, not a content hash; audit by corrallm's admin `GET /api/v1/activity/by-request?id=<request id>`), lane, gen id, every id header, fingerprint, policy, status, times) rides on `Usage.Route` (OnUsage, success only, unchanged) and `OnRoute(Route, error)` per response received (`callIdent.onResponse` hears the retry loop's 429/5xx/402s). A reply outside a no-fallback pin is `*RouteMismatchError` (a stream stops at the first naming chunk). `Client.Generation` = the gateway's GET /generation stats, Raw kept, never automatic; nothing proves ZDR was honoured. Which gateway (`generationAPI`): an openrouter.ai host → OpenRouter; else a corrallm header heard (`noteCorrallm` in `Client.do`: `X-Corrallm-Request-Id`/`X-Corrallm-Served`) or `Client.Gateway == GatewayCorrallm` → corrallm at `<base less /v1>/api/v1/generation` (body id or ticket; huma errors → `*GenerationError`); else a named openrouter dialect → OpenRouter; else `ErrNoGenerationAPI`, nothing sent.
 - **`AGENTKIT_WIRE_DUMP=<dir>` captures raw wire bytes** (wiredump.go), read per
   request in `Client.do`, so every request (chat, probes, embed, transcribe) is

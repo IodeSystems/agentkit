@@ -419,7 +419,9 @@ func TestTheLocalAgentSignsWithTheProductsItIsGiven(t *testing.T) {
 	dun := mustKey(t)
 	ps, _ := minisign.NewProducts(minisign.Product{Name: "dun", Key: dun})
 	notes := make(chan trust.View, 4)
-	ag := &trust.Agent{VaultPath: vpath, Signers: ps, OnNotify: func(v trust.View) { notes <- v }}
+	// No code for a signature here: this is the signing path, not the
+	// fresh-code one (trust/fresh_test.go).
+	ag := &trust.Agent{VaultPath: vpath, Signers: ps, Policy: &trust.PolicyFile{Fresh: trust.FreshPolicy{NoCode: []string{trust.FreshSign}}}, OnNotify: func(v trust.View) { notes <- v }}
 	ln, err := ag.Listen(sock)
 	if err != nil {
 		t.Fatal(err)
@@ -532,7 +534,8 @@ func TestTheLocalAgentTakesACeremonysSignatureOverSignSigned(t *testing.T) {
 	dun := mustKey(t)
 	ps, _ := minisign.NewProducts(minisign.Product{Name: "dun", Key: dun})
 	notes := make(chan trust.View, 4)
-	ag := &trust.Agent{VaultPath: vpath, Signers: external{ps}, OnNotify: func(v trust.View) { notes <- v }}
+	// No code for a signature here, as above.
+	ag := &trust.Agent{VaultPath: vpath, Signers: external{ps}, Policy: &trust.PolicyFile{Fresh: trust.FreshPolicy{NoCode: []string{trust.FreshSign}}}, OnNotify: func(v trust.View) { notes <- v }}
 	ln, err := ag.Listen(sock)
 	if err != nil {
 		t.Fatal(err)

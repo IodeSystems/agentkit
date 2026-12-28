@@ -213,7 +213,10 @@ func (k *Keypart) Begin(ctx context.Context, who Person, in BeginIn) (BeginOut, 
 	if r.State != trust.StatePending {
 		return BeginOut{}, fmt.Errorf("%w: request %s is %s, not waiting", trust.ErrConflict, r.ID, r.State)
 	}
-	d := trust.Decision{Verdict: trust.Approve, Reason: reason, Narrowed: in.Narrowed, By: nameOf(who), Fresh: true, Key: in.Key}
+	// Fingerprint: the request read here is the one the tap approves (the
+	// challenge commits to the bytes drafted for it), so the binding trust
+	// asks of a fresh approval holds by construction.
+	d := trust.Decision{Verdict: trust.Approve, Reason: reason, Narrowed: in.Narrowed, By: nameOf(who), Fresh: true, Fingerprint: r.Fingerprint, Key: in.Key}
 	c := ceremony{sub: who.Sub, request: r.ID, decision: d, wrap: in.Wrap, ref: in.Ref}
 	switch r.Kind {
 	case trust.KindRun, trust.KindProposal:

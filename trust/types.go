@@ -196,6 +196,15 @@ var (
 	ErrNeedReason = errors.New("trust: a resubmit needs a reason")
 	ErrWidening   = errors.New("trust: a narrowing that widens the ask")
 	ErrNeedFresh  = errors.New("trust: approving this needs fresh proof of the person")
+	// ErrNoTOTP is an approval that needs a fresh code at a local agent
+	// with no TOTP seed enrolled: nothing could make it fresh. It wraps
+	// ErrNeedFresh; its text names `trust totp enroll` and the policy
+	// opt-out (agent.go).
+	ErrNoTOTP = fmt.Errorf("%w: no TOTP seed is enrolled", ErrNeedFresh)
+	// ErrNeedPassphrase is an owner call that reads or moves what the
+	// vault guards (secret.get, totp.enroll) without the vault's
+	// passphrase (agent_rpc.go).
+	ErrNeedPassphrase = errors.New("trust: this needs the vault's passphrase")
 	// The three answers to a claim that cannot be made (claimStateErr).
 	ErrNotYet  = errors.New("trust: not claimable yet")        // 425
 	ErrClaimed = errors.New("trust: claimed already")          // 409
@@ -312,6 +321,11 @@ type Decision struct {
 	// cannot check it; the embedder vouches for it, like By. Required for
 	// an Approve when Policy.NeedsFresh says so.
 	Fresh bool `json:"fresh,omitempty"`
+	// Fingerprint is the request's fingerprint as the person gave it with
+	// the fresh proof (fingerprint.go): it must match Request.Fingerprint
+	// when the approval needs fresh proof, unless the Policy is code-only
+	// for it (CodeOnlyPolicy). Compared after NormalizeFingerprint.
+	Fingerprint string `json:"fingerprint,omitempty"`
 	// Key, set, is the KeyID of the key that signs this approval: the
 	// person's choice when more than one of trust's keys covers it (two
 	// devices, each with its own external key). Exactly that key signs,
@@ -357,6 +371,10 @@ type Request struct {
 	// on a final request.
 	OriginalRemoved bool      `json:"original_removed,omitempty"`
 	Created         time.Time `json:"created"`
+	// Fingerprint is six base32 characters drawn at the filing, unique
+	// among pending requests (fingerprint.go): what a person reads beside
+	// the request, and gives with a fresh code to approve it.
+	Fingerprint string `json:"fingerprint,omitempty"`
 	// Expires is the pending deadline: Created plus the asked wait (or
 	// the kind's default), later if an approver extended it (Extend).
 	Expires time.Time `json:"expires"`
@@ -574,6 +592,10 @@ func (r Requester) owner() bool { return r.Kind == RequesterHost && r.Host != ni
 type Pending struct {
 	ID  string `json:"id"`
 	URL string `json:"url"`
+	// Fingerprint is the request's (fingerprint.go). Not a secret: the
+	// requester may show it to its person, who checks it against what
+	// trust itself shows before giving a code.
+	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
 // Context limits (iodesystems/trust's context.go): one ask must not be

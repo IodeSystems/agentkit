@@ -61,7 +61,37 @@ Started after v0.54.0 (not tagged when this was started). Items are added as wor
    minute (a long table of near-identical rows below `MinSpan`) is now cut and re-prompted. *Do:* set a larger
    `MaxElapsed` if a host streams slow periodic output on purpose. *Who:* every `llm` streaming caller (dun, aw4).
 
+9. **Every approval a person makes needs a fresh TOTP code AND the request's fingerprint, by default** (trust, Carl
+   2026-12-27: safe defaults, each one switchable; docs/trust.md "The safe setup"). *Behaviour change, and it
+   REFUSES:* a local agent with no policy file, or one without `require_totp`, approved anything its owner key asked;
+   now `agent.decide`, `sign.signed` and `request.approve_signed` refuse an Approve with no code (`ErrNeedFresh`),
+   with a code but not the fingerprint (`ErrFingerprint`, wire `bad_fingerprint`), and, **on a vault with no TOTP
+   seed, every one of them** (`ErrNoTOTP`, wire `no_totp`, naming `trust totp enroll` and the opt-out). Classes:
+   `root_run`, `run`, `grant`, `permit`, `sign`, `enroll`, `replace`, `proposal`, `secret`; standing rules still
+   approve with no code. *Breaking:* `PolicyFile.RequireTOTP` / `"require_totp"` are gone (a policy file that sets
+   it no longer loads: unknown field); the policy is `"fresh": {"no_code": [CLASS...], "code_only": false}`.
+   `totp.enroll` needs `Passphrase` (the first seed too); `secret.get` needs `Passphrase` while secrets need a code
+   (`ErrNeedPassphrase`, wire `need_passphrase`). For an embedder: a fresh approval through ANY Policy must now carry
+   `Decision.Fingerprint` (the request's: `Request.Fingerprint`, also on `Pending`, `View`, `Event`) unless the
+   Policy implements `CodeOnlyPolicy`; `View.Fresh` says what an approval needs. *Do:* enroll a seed (`trust totp
+   enroll`) before upgrading an agent, or opt classes out in the policy (`"no_code": [...]`, with what that gives
+   up); script `trust decide` with `"CODE FINGERPRINT"` on stdin; replace `require_totp` (true: delete it, it is
+   the default now; false: `"no_code"` listing every class you approve without a code); an approval UI shows
+   `View.Fingerprint` beside the request and passes it back as `Decision.Fingerprint`. *Who:* every local-agent
+   user; dun (`internal/hosttrust`: `NeedsFresh` true and `Decision{Fresh: true}` with no Fingerprint is now
+   `ErrFingerprint`: pass the request's, or implement `CodeOnly` for its passkey ceremony); iodesystems/trust's
+   pages; keypart (done here: the ceremony passes the request's).
+10. **The local agent can run as a user of its own** (trust, additive). `Agent.RequesterUIDs` / agent.json
+   `requester_uids` admit those uids through SO_PEERCRED; the socket is then 0666 in a 0755 directory only the
+   agent's user writes (`MakeSharedDir`, `CheckSharedDir`). The CLI's `--agent-user` / `TRUST_AGENT_USER` names the
+   agent's user (it then checks that user's directory and uid). `trust serve` warns once at startup when it serves
+   its own uid (`same_user_ok` / `--same-user-ok` silences it). On Linux the agent is non-dumpable from `Listen`
+   (`PR_SET_DUMPABLE` 0), always. *Do:* nothing; the separate-user setup is in docs/trust.md. *Who:* local-agent
+   users with an AI agent on the machine.
+
 ## Also in this release (no action)
 
 - `trust pending` and the `request run` / `enroll` lines print each request's deadline ("waits until ...");
   `trust enroll --wait` waits until the request's own deadline, not a fixed 30 minutes.
+- `trust pending` leads each request with `[FINGERPRINT]`; `trust decide ID approve` prints the request before it
+  asks for the code; the agent's notice line carries the fingerprint; `trust unlock` says when no seed is enrolled.

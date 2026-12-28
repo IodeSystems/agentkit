@@ -41,7 +41,7 @@ func Example() {
 	box, _ := securelink.GenerateKeypair()
 	hz := trust.HostRecord{Name: "hz", Pub: box.PublicKey()}
 	a, err := trust.NewAuthority(trust.Hooks{Keys: kp.Keys(trust.StaticKeys(x, base()), nil), // your keys + the split keys
-		Hosts: trust.NewMemHosts(hz), Store: trust.NewMemStore(), Policy: &trust.PolicyFile{RequireTOTP: true},
+		Hosts: trust.NewMemHosts(hz), Store: trust.NewMemStore(), Policy: &trust.PolicyFile{},
 		Approver: nopApprover{}, Secrets: nopSecrets{}, Runner: nopRunner{}, Audit: nopAudit{}})
 	if err != nil {
 		panic(err)
