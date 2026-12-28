@@ -187,11 +187,19 @@ func (o *linkOpts) flags(fs *flag.FlagSet) {
 
 // agentUID is the uid the local agent must run as: o's --agent-user or
 // the config's TRUST_AGENT_USER (a name or a number), else this uid.
-func agentUID(o linkOpts, cfg map[string]string) (int, error) {
+// named says the uid was named: the agent then serves a shared directory
+// (requester_uids), even when the uid is this one (the person unlocking
+// as the agent's own user: sudo -u trust trust unlock).
+func agentUID(o linkOpts, cfg map[string]string) (uid int, named bool, err error) {
 	name := pick(o.agentUser, cfg, "TRUST_AGENT_USER")
 	if name == "" {
-		return os.Getuid(), nil
+		return os.Getuid(), false, nil
 	}
+	uid, err = lookupUID(name)
+	return uid, true, err
+}
+
+func lookupUID(name string) (int, error) {
 	if n, err := strconv.Atoi(name); err == nil && n >= 0 {
 		return n, nil
 	}
@@ -270,11 +278,11 @@ func dialLink(a *app, o linkOpts) (*trust.Client, error) {
 	// server must be this uid. With the agent as a user of its own
 	// (TRUST_AGENT_USER), a directory that user owns and nobody else can
 	// write (trust.CheckSharedDir), and the server must be that uid.
-	uid, err := agentUID(o, cfg)
+	uid, named, err := agentUID(o, cfg)
 	if err != nil {
 		return nil, err
 	}
-	if uid == os.Getuid() {
+	if !named {
 		err = trust.CheckPrivateDir(filepath.Dir(sock))
 	} else {
 		err = trust.CheckSharedDir(filepath.Dir(sock), uid)

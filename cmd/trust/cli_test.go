@@ -398,11 +398,14 @@ func TestTheCLIRefusesASocketDirectoryTheAgentsUserDoesNotOwn(t *testing.T) {
 		t.Fatalf("a directory of uid %d believed for an agent of uid 0: %d %s", os.Getuid(), code, e)
 	}
 	for in, want := range map[string]int{"0": 0, "root": 0, strconv.Itoa(os.Getuid()): os.Getuid()} {
-		if got, err := agentUID(linkOpts{agentUser: in}, nil); err != nil || got != want {
+		if got, named, err := agentUID(linkOpts{agentUser: in}, nil); err != nil || got != want || !named {
 			t.Errorf("--agent-user %s: %d %v", in, got, err)
 		}
 	}
-	if _, err := agentUID(linkOpts{agentUser: "no-such-user-xyz"}, nil); err == nil {
+	if _, _, err := agentUID(linkOpts{agentUser: "no-such-user-xyz"}, nil); err == nil {
 		t.Error("an unknown user name")
+	}
+	if uid, named, _ := agentUID(linkOpts{}, nil); named || uid != os.Getuid() {
+		t.Error("no agent user named: this uid, private directory")
 	}
 }

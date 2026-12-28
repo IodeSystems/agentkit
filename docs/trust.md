@@ -15,6 +15,242 @@ securelink in place of HTTPS + bearer tokens, and no web stack of its own
 `trust/keypart` ("Integrating keypart in your app"), which plugs into trust
 as an external signer; the root module stays standard-library only.
 
+## The safe setup
+
+Read this first if an AI agent (a coding agent, a box's tooling, anything
+that runs commands for you) works on the machine where trust runs. The
+question trust answers is "may this run as root?", and the asker must
+never be able to answer it. Three things make that hold, and the defaults
+are the first two:
+
+1. **Codes with fingerprints (the default).** Every approval a person
+   makes needs a fresh TOTP code AND the request's fingerprint, six
+   characters trust shows beside the request: `481902 K7Q2AB`. The
+   owner's client key alone approves nothing. Enroll a seed right after
+   `trust init` (`trust totp enroll`): with none, every such approval is
+   refused, and the error says so.
+2. **Standing rules for routine work.** A standing rule approves with no
+   person, so with no code: the deploy you run ten times a day, the token
+   a box reads every build. They are the usability path (no new mechanism:
+   the `standing` list of the policy file, "Requests"). What is left for a
+   person is what a person should look at.
+3. **The agent as a user of its own.** Run `trust serve` as a dedicated
+   user (`trust`), not as you. This one is not a default (it needs root to
+   set up), and `trust serve` warns once at startup while it is missing.
+
+Why the third matters. An AI agent running as YOUR uid can read
+`~/.config/trust/client.key`, the key that unlocked the agent, so to
+trust it IS the owner. Codes stop it approving with that key alone. But
+as the agent's own uid it could also stop `trust serve` and serve a
+socket of its own in its place (the CLI pins the key in `agent.sock.pub`,
+which the same uid can rewrite) to catch your next passphrase and code,
+or edit the policy file to opt everything out of codes, or read the vault
+file and guess its passphrase offline. As another uid it can do none of
+that: the vault, the policy, `agent.json`, the socket directory and the
+process are the `trust` user's. On Linux the agent is also non-dumpable
+(`PR_SET_DUMPABLE` 0, always on), so even a same-uid process cannot
+ptrace it or read its memory; that does not stop the kill-and-replace,
+which only the separate user does.
+
+What none of this stops, while the agent runs as YOUR uid: your own
+environment is its to edit. It holds your client key, so (when your key
+is the owner) it can ASK anything, see every pending request and its
+fingerprint, deny, and withdraw its own; a person who gives it a code
+gives it that one approval (below). And it can edit your shell, your
+`PATH` or `~/.config/trust/env`, so the passphrase you type into `trust
+unlock` AS YOURSELF goes wherever that environment sends it. Which is why
+there are two ways to be the owner:
+
+- **You are the owner** (`trust unlock` as yourself). The chat flow works:
+  the agent can drive `trust decide` with a code you paste. Codes with
+  fingerprints are the gate, and your passphrase is as safe as your shell.
+- **`trust` is the owner** (`sudo -H -u trust trust --agent-user trust unlock
+  --socket /run/trust/agent.sock`, and `decide` the same way). The owner
+  key is then `trust`'s, which an agent of your uid cannot read, so it
+  cannot decide at all, and sudo's prompt is not your shell's. The
+  strongest setup; the chat flow is gone (you decide in a sudo shell).
+
+### Setting it up (Linux, systemd)
+
+```sh
+sudo useradd --system --home-dir /var/lib/trust-agent --create-home trust
+sudo -u trust trust init --vault /var/lib/trust-agent/vault
+```
+
+`/var/lib/trust-agent/agent.json` (owned by `trust`, 0600):
+
+```json
+{
+  "vault":  "/var/lib/trust-agent/vault",
+  "policy": "/var/lib/trust-agent/policy.json",
+  "audit":  "/var/lib/trust-agent/audit.jsonl",
+  "socket": "/run/trust/agent.sock",
+  "requester_uids": [1000]
+}
+```
+
+`requester_uids` are the uids let through the socket besides `trust`'s
+own and root's: yours, and any other user that asks (a CI user, a second
+login). The check is SO_PEERCRED's uid, before the handshake; a uid not
+listed never reaches securelink. With the list set, the socket is 0666 in
+a 0755 directory, and its `.pub` 0644: your uid must reach both, and only
+`trust` can write the directory, so nobody else can swap the socket or
+the pin. (No gid rule: SO_PEERCRED gives a process's effective gid, not
+its groups, so a group would admit less than it says.) The socket must
+live where your uid can reach it: not in `trust`'s `$XDG_RUNTIME_DIR`
+(`/run/user/UID` is 0700), but `/run/trust`:
+
+```ini
+# /etc/systemd/system/trust-agent.service
+[Service]
+User=trust
+RuntimeDirectory=trust
+RuntimeDirectoryMode=0755
+ExecStart=/usr/local/bin/trust serve --config /var/lib/trust-agent/agent.json
+```
+
+Then, as yourself, `~/.config/trust/env` (yours, not writable by others):
+
+```
+TRUST_SOCKET=/run/trust/agent.sock
+TRUST_AGENT_USER=trust
+```
+
+`TRUST_AGENT_USER` (or `--agent-user`, a name or a uid) is what the CLI
+checks the other way round: the socket's directory must be that user's
+and writable by nobody else (`trust.CheckSharedDir`), and the server
+behind the socket must run as that uid (`DialOptions.PeerUID`). Without
+it the CLI expects an agent of its own uid, in a 0700 directory of its
+own, as before.
+
+```sh
+trust unlock            # passphrase, then a code once a seed is enrolled
+trust totp enroll       # the passphrase again, then the otpauth:// URI
+```
+
+Your client key becomes the owner for that unlock, as before (or run both
+under `sudo -H -u trust ... --agent-user trust`, above). To serve an
+agent of your own uid on purpose (one person, no AI agent on the machine),
+`"same_user_ok": true` in `agent.json` or `trust serve --same-user-ok`
+silences the warning; nothing else changes.
+
+### Approving with a code
+
+`trust pending` leads each request with its fingerprint:
+
+```
+[K7Q2AB] 72f2…36d6 run from host: laptop, waits until …: run on hz as root, sha256 a17f…, args [], secrets []
+```
+
+`trust decide ID approve` prints the request the same way, then asks for
+the code and the fingerprint together, from the terminal (echo off) or
+stdin, never argv: `481902 K7Q2AB`, any spacing, any case (`481 902
+k7q2ab`). The CLI never fills the fingerprint in from the request: it is
+the person's word that they read it beside what they approve. A code
+without it, or with another request's, is refused (`ErrFingerprint`,
+wire `bad_fingerprint`) BEFORE the code is spent, so the code still
+approves the request it was meant for.
+
+**Pasting a code into a chat is a supported flow.** An agent driving
+`trust` for you (it holds your client key, so it can run `trust decide`)
+asks you to approve something; you run `trust pending` yourself, find the
+request, read it, and paste `481902 K7Q2AB` to the agent. With the
+fingerprint, that code approves exactly the one pending request trust
+showed you as `K7Q2AB`, once, within its 30-second step (one either side
+for clock drift), or nothing.
+
+**Approve what trust's own prompt shows, never what an agent tells you.**
+An agent describing a request in chat can show you ANOTHER request's
+fingerprint beside a harmless description: "approve the npm token,
+K7Q2AB", where K7Q2AB is its root run. The fingerprint binds the code to
+the request trust displayed with it, so the binding holds only when the
+display was trust's: `trust pending`, `trust decide`'s prompt, or an
+embedder's own page (`View.Fingerprint`). Read the request there, then
+give its fingerprint.
+
+How the fingerprint holds (`trust/fingerprint.go`):
+
+- **Minted, not derived.** Six RFC 4648 base32 characters (30 bits) from
+  `crypto/rand` at the filing. Not a hash of the request, which a
+  requester could grind by varying a comment.
+- **Unique among pending requests.** A draw that collides with a pending
+  request's is redrawn inside `Store.CreateIf`'s check, under the store's
+  lock, so even two Authorities over one store never hold two pending
+  requests with one fingerprint. Code plus fingerprint names one request.
+- **Not drawn again while a code could be live.** Every fingerprint drawn
+  in the last 10 minutes is refused too. Without it, an agent holding
+  `481902 K7Q2AB` for its own request could withdraw it and refile a
+  different ask until the draw gave K7Q2AB again. A code lives at most
+  90 seconds and the first approval that uses it spends it (every code
+  of that step and before), so the quarantine leaves no window.
+- **Bounded.** At most 65 536 draws are held; past that a new request is
+  `ErrTooMany` until old draws age out (a flood can delay asks, never
+  shrink the quarantine).
+- **Not a secret.** A requester sees its own requests' fingerprints (the
+  `Pending` answer, `View`, `Event`), and an agent with the owner key sees
+  every pending one. Its strength is uniqueness, not secrecy.
+
+Also considered, and why not: binding the code to the fingerprint
+cryptographically (an HMAC of the code over the request) adds nothing
+the agent's one-time, per-step code does not already give, and a person
+cannot compute it; a longer fingerprint costs reading time for a grind the
+quarantine already closes; redrawing the fingerprint when another asker
+MERGES into a pending run (a host-wide run is one request) was left out,
+since a merged asker can watch the run but not change what it runs.
+
+### What needs a code, and the switches
+
+The policy file's `fresh` (`trust.PolicyFile.Fresh`):
+
+```json
+{"fresh": {"no_code": ["secret", "run"], "code_only": false}}
+```
+
+Missing (or no policy file, or a nil `Agent.Policy`): every class below
+needs a code and the fingerprint. The classes (`trust.FreshClasses`):
+
+| class | what | why it is on by default |
+|---|---|---|
+| `root_run` | a run whose `run_as` is `root` | the reason trust exists |
+| `run` | every other run | any script, as that user, on a host you may not be watching; a target's other uid-0 name (`toor`) is a `run`: trust knows names only |
+| `grant` | a profile grant (loosens a box) | it widens what a box may do |
+| `permit` | a permit to call a service | it widens what a box may reach |
+| `sign` | a product signature | it outlives every request and cannot be narrowed |
+| `enroll`, `replace` | a new host key, or a new key for a host name | a host can then ask, and claim runs for its names |
+| `proposal` | an admission of an action the requester runs | it is that action, run as the requester |
+| `secret` | a secret's value to a box | a token is power; and `trust secret get` needs the passphrase while this is on (below) |
+
+`KindKeys` (a key list) is not a person's approval and needs none. A Deny
+or a Resubmit never needs a code: refusing is always safe.
+
+**Secrets.** They are the most frequent ask, so the cost is highest here;
+they are on by default because a token is often as good as root on what it
+reaches, and because the owner could otherwise read the vault directly:
+`secret.get` (`trust secret get`) needs the vault's passphrase while
+`secret` needs a code, since a code pasted into a chat must never be
+enough to read every value at once. The usual way to make secrets cheap
+is a standing rule per box and ref, not the opt-out.
+
+**TOTP enrollment** needs the passphrase always (`trust totp enroll` asks):
+with no seed enrolled, the owner's key alone would enroll one whose codes
+the key's holder then makes; and replacing a seed needs a current code
+too, so a code pasted into a chat cannot move the second factor.
+
+Each switch, and what it gives up:
+
+| switch | where | what it gives up |
+|---|---|---|
+| `fresh.no_code: [CLASS]` | policy | the owner's key alone approves that class: any process that can read your `client.key` (an agent of your uid) approves its own asks of that class. With `secret` also: `trust secret get` needs no passphrase |
+| `fresh.code_only: true` | policy | the fingerprint: a code alone approves whichever pending request the holder of the code chooses. A code typed into `trust decide` yourself is still bound (you chose the ID); a code pasted into a chat is not: the agent picks the request |
+| `same_user_ok: true` / `--same-user-ok` | `agent.json` / `trust serve` | only the warning: running as your uid gives up what "Why the third matters" says |
+| `requester_uids` unset | `agent.json` | the separate user: the agent serves its own uid (and root) only |
+
+An embedder's own `Policy` keeps `NeedsFresh` as it was; what changed for
+it is that a fresh approval must name the request's fingerprint
+(`Decision.Fingerprint`) unless its Policy also implements
+`trust.CodeOnlyPolicy` and says so for the request ("Requests", "Fresh
+proof").
+
 ## One interface, three tiers
 
 ```go
@@ -177,12 +413,23 @@ running, and finished once (run). The rules (lessons from trust):
   set. **Decisions only:** an ask's reason goes from the requester to the
   approver, the keys' owner, and does not leave, so it is not checked (as
   in iodesystems/trust).
-- **Fresh proof.** `Decision.Fresh` says the embedder checked the person just
-  now (the agent: a TOTP code, read from the terminal or stdin by
-  `trust decide --fresh`; a code is never taken from argv, where every
-  local user can read it in /proc). `Policy.NeedsFresh` can require it for an
-  Approve, never for a Deny. The package cannot check it: the embedder
-  vouches for it, as it does for `By`.
+- **Fresh proof, bound to the request.** `Decision.Fresh` says the embedder
+  checked the person just now (the agent: a TOTP code, read from the
+  terminal or stdin by `trust decide`; a code is never taken from argv,
+  where every local user can read it in /proc). `Policy.NeedsFresh` can
+  require it for an Approve, never for a Deny; `PolicyFile` requires it
+  for every class by default ("The safe setup"). A fresh approval must
+  also carry the request's fingerprint, `Decision.Fingerprint` (compared
+  after `NormalizeFingerprint`: case, spaces and dashes do not matter),
+  or Decide refuses it with `ErrFingerprint`, unless the Policy is a
+  `CodeOnlyPolicy` whose `CodeOnly` says so for the request (PolicyFile's
+  `code_only`). Every request has one from its filing
+  (`Request.Fingerprint`, on `Pending`, `View` and `Event`), and
+  `View.Fresh` says what an approval needs (`code+fingerprint`, `code`, or
+  nothing). The package cannot check the proof itself: the embedder vouches
+  for it, as it does for `By`, and states which request the person saw by
+  passing its fingerprint. A page that shows a request (`Hooks.URL`'s)
+  shows `View.Fingerprint` beside it.
 - **Standing policy** answers with no person, except enrollment, a product
   signature and a proposal, which always reach a person whatever the Policy
   says (a standing Deny of a proposal still applies). A standing RUN rule
@@ -1486,14 +1733,19 @@ the salt and bound into the ciphertext, so a lowered count does not
 decrypt), written atomically 0600, refused when others can read it.
 
 The socket is 0600 in a 0700 directory (`$XDG_RUNTIME_DIR/trust/`, else
-`/tmp/trust-UID`). The directory must be this user's own, mode 0700, and
+`/tmp/trust-UID`); with `requester_uids` ("The safe setup") it is 0666 in
+a 0755 directory only the agent's user can write (`trust.MakeSharedDir`),
+and the peer-uid check below admits those uids too. The directory must be this user's own, mode 0700, and
 no symlink (`trust.CheckPrivateDir`): `trust serve` refuses one it finds
 that is not (another user can create `/tmp/trust-UID` first) and creates
 it only through that check, and the CLI checks it again before it reads
 the pin (`agent.sock.pub`) beside the socket. Every connection's peer uid
-(SO_PEERCRED; LOCAL_PEERCRED on macOS) must be the agent's own or root
-before the handshake, and the CLI checks the other way: the server must
-run as the CLI's uid (`DialOptions.PeerUID`). Then the peer's key must be an
+(SO_PEERCRED; LOCAL_PEERCRED on macOS) must be the agent's own, root's,
+or one of `requester_uids` before the handshake, and the CLI checks the
+other way: the server must run as the CLI's uid, or the one
+`TRUST_AGENT_USER` names (`DialOptions.PeerUID`). On Linux the agent's
+process is non-dumpable from `Listen` on (`PR_SET_DUMPABLE` 0): no
+same-uid ptrace, no `/proc/PID/mem`, no core dump. Then the peer's key must be an
 enrolled host, or the key that unlocked the agent: the owner, for this
 unlock, in memory only. The CLI's key is `~/.config/trust/client.key`.
 
@@ -1504,14 +1756,24 @@ toward a lockout (5 in 5 minutes: 15 minutes), on the agent's clock. Each
 attempt reserves its slot before the KDF or the code check and counts as a
 failure until it is settled, so concurrent guesses cannot outrun the
 lockout: of 200 at once, at most 5 reach the check.
-`require_totp` in the policy file makes every approval through the agent
-need a fresh code. Re-enrolling TOTP needs a code from the current seed.
+Every approval through the agent needs a fresh code with the request's
+fingerprint unless the policy opts its class out ("What needs a code,
+and the switches"); with no seed enrolled such an approval is
+`ErrNoTOTP` (wire `no_totp`), whose text names `trust totp enroll` and
+the opt-out, and `trust unlock` says so after unlocking. Enrolling TOTP
+needs the passphrase (the first seed too); replacing one needs a code from
+the current seed as well. Reading a secret's value (`secret.get`) needs
+the passphrase while secrets need a code (`ErrNeedPassphrase`, wire
+`need_passphrase`).
 
 ### What TOTP gives, and what it does not
 
 TOTP protects the **running agent**: a same-uid process reaching the
-unlocked socket cannot approve without a code (with `require_totp`), and a
-passphrase guessed against the socket is not enough to unlock it.
+unlocked socket, even with the owner's client key, cannot approve without
+a code (the default), cannot enroll a seed of its own (that needs the
+passphrase), and a passphrase guessed against the socket is not enough to
+unlock it. It does not protect against a process that can replace the
+agent itself: that is the separate user's ("The safe setup").
 
 TOTP does **not** protect a **stolen vault file**. The seed is inside the
 vault, under the same passphrase: whoever has the file and the passphrase
@@ -1546,7 +1808,14 @@ file.
   hold against that records the admission's id.
 - A same-uid local process: reaches the socket, but nothing past the
   handshake without an enrolled key; with the owner's client key it is the
-  owner (that key is the user's, 0600).
+  owner (that key is the user's, 0600): it can ask, list, deny and
+  withdraw, but by default approve nothing without a code and the
+  request's fingerprint, read no secret value without the passphrase, and
+  enroll no TOTP seed. Run as the agent's own uid it can still replace the
+  agent (kill it, serve its own socket and `.pub`) or edit its policy;
+  run as another user, the agent is out of its reach ("The safe setup").
+- Whoever is handed a code: one approval of the one pending request whose
+  fingerprint came with it, within the code's step, or nothing.
 - A network attacker: sees a WebSocket upgrade, then Noise. A proxy that
   blocks the upgrade is reported as such.
 
@@ -1554,6 +1823,24 @@ file.
 
 What v0.51.0 leaves open on purpose, each with why and what closes it. The
 ledger of every review finding is `plan/v0.50-findings.md`.
+
+- **The fingerprint binds a code to a request, not to a description.** An
+  agent relaying a request in a chat can pair a harmless description with
+  another request's fingerprint; the person must read the request where
+  trust shows it ("Approving with a code"). And `code_only`, or a class in
+  `no_code`, gives the binding (or the code) up for what it names.
+- **An agent of your uid owns your environment.** It can edit your shell,
+  `PATH` and `~/.config/trust/env`, so a passphrase typed into `trust
+  unlock` as yourself is as safe as those. Unlocking and deciding as the
+  agent's own user (sudo) closes it, and gives up the chat flow ("The
+  safe setup").
+- **`secret.set` and `secret.rm` need no code.** The owner key alone can
+  replace or remove a value (a run's secret included); they grant no
+  access the caller lacks, so they were left as they were.
+- **A merged asker is not re-shown.** A host-wide run merges every asker
+  of the same run into one request, and one that merges after the person
+  read it keeps its fingerprint: it may watch the run, not change what it
+  runs.
 
 - **A server-held key signs whatever its scope allows, with no person.**
   A standing approval signs with no person, so permits and profile grants
@@ -2290,12 +2577,17 @@ attach a trust permit per call.
 
 ```
 trust init                      make the vault (prints trust's identity)
-trust serve [--config F]        the local agent (agent.json: vault, socket,
-                                policy, audit, idle_lock, listen, tls_cert, tls_key)
+trust serve [--config F] [--same-user-ok]
+                                the local agent (agent.json: vault, socket, policy,
+                                audit, idle_lock, listen, tls_cert, tls_key,
+                                requester_uids, same_user_ok)
 trust unlock | lock
-trust totp enroll               an otpauth:// URI, then a code to confirm
+trust totp enroll               the passphrase (and a current code, to replace a seed),
+                                an otpauth:// URI, then a code to confirm
 trust secret set|get|list|rm NAME
 trust pending | decide ID approve|deny|resubmit [--reason] [--fresh] [--narrow D=V]
+                                pending leads with [FINGERPRINT]; decide approve shows the
+                                request, then reads "CODE FINGERPRINT" (terminal or stdin)
 trust identity | pubkey [--kind K]  trust's keys and scopes; the pin file for targets (default: run; keys: the list signers)
 trust keys draft --keys F [-o D]   the owner: the next key list, for the keys key to sign (its "message")
 trust keys publish --draft D [--sig S] [--override REASON] [--by WHO]
@@ -2317,9 +2609,10 @@ trust sign ...                  not here: trust-sign request (trust/minisign):
 ```
 
 Where the link comes from. Every command takes the link and its pins from
-FLAGS (`--socket`, `--url`, `--trust-link`, `--keys`, `--client-key`) or
-from `~/.config/trust/env` (`TRUST_SOCKET`, `TRUST_URL`, `TRUST_LINK`,
-`TRUST_KEYS` (a pin file's path), `TRUST_KEY`; the file and its directory the user's own, not
+FLAGS (`--socket`, `--url`, `--trust-link`, `--keys`, `--client-key`,
+`--agent-user`) or from `~/.config/trust/env` (`TRUST_SOCKET`, `TRUST_URL`,
+`TRUST_LINK`, `TRUST_KEYS` (a pin file's path), `TRUST_KEY`,
+`TRUST_AGENT_USER`; the file and its directory the user's own, not
 writable by others), and from nothing else: never from `.env.local` or
 any file in the current directory, and never from a `TRUST_*`
 environment variable. A workspace a box can write is a directory you cd
@@ -2332,9 +2625,11 @@ claims only: `TRUST_REQUEST_NAME`, `TRUST_REQUEST_HOSTS`,
 and `XDG_RUNTIME_DIR` locate the two directories, which are checked as
 above.
 
-TOTP codes are never flags: `trust decide --fresh` and `trust totp enroll`
-read them from the terminal (echo off) or stdin, as `trust unlock` does;
-`--code` is refused with a message.
+TOTP codes are never flags: `trust decide` and `trust totp enroll` read
+them from the terminal (echo off) or stdin, as `trust unlock` does;
+`--code` is refused with a message. `decide` reads the code and the
+fingerprint as one line (`481902 K7Q2AB`) whenever the request needs a
+code (`View.Fresh`), or with `--fresh`; it never fills the fingerprint in.
 
 Long flags take one dash or two, and flags and arguments interleave. Exit
 codes (request run --wait, status, wait, exec): 0 ok, 1 the script failed,
