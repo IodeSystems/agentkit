@@ -52,6 +52,15 @@ Started after v0.54.0 (not tagged when this was started). Items are added as wor
    step. *Who:* iodesystems/trust (`trust sign --no-wait` / `--fetch`, until agentkit's client replaces trust's),
    release scripts.
 
+8. **`llm.RepetitionGuard` also cuts by elapsed time: on by default** (aw4, d81f6c9 / 72aaa11 / e30dd17, landed on
+   `main` 12-25 and merged into `dev` after v0.54.0). A periodic suffix (MinReps and MinPeriod still apply) that
+   persists for `RepetitionGuard.MaxElapsed` (default 60s) is cut without waiting for `MinSpan` bytes; the clock is
+   per channel and resets when the period changes or the suffix stops being periodic. Measured motive: a slow
+   stream repeating a 64-byte unit ran 20m41s (277,622 characters) before the volume bound. New fields
+   `MaxElapsed`, `Clock` (tests). *Behaviour change:* a slow model that emits a legitimately periodic tail for a
+   minute (a long table of near-identical rows below `MinSpan`) is now cut and re-prompted. *Do:* set a larger
+   `MaxElapsed` if a host streams slow periodic output on purpose. *Who:* every `llm` streaming caller (dun, aw4).
+
 ## Also in this release (no action)
 
 - `trust pending` and the `request run` / `enroll` lines print each request's deadline ("waits until ...");
