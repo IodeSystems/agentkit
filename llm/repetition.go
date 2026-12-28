@@ -3,6 +3,7 @@ package llm
 import (
 	"bytes"
 	"strconv"
+	"time"
 )
 
 // Degenerate-repetition detection, and the reason it lives in the transport.
@@ -136,6 +137,14 @@ func (r *RepetitionInfo) String() string {
 // AND a non-trivial period AND a large total span is what makes a false
 // positive cost real work to construct, while the measured case (an 85-byte
 // period, hundreds of copies) trips within the first kilobyte.
+//
+// Volume alone is not enough: a slow stream repeating a detectable unit can
+// burn many minutes before MinSpan bytes accumulate (measured: a 64-byte
+// unit, 277,622 characters, 20m41s). So a periodic suffix is also bounded
+// by elapsed time — once the same period has persisted for MaxElapsed, the
+// guard cuts without waiting for MinSpan. The bound is per channel and is
+// cleared as soon as the suffix stops being periodic, so a brief repetition
+// that diverges is never cut by the clock alone.
 type RepetitionGuard struct {
 	// Off disables detection entirely.
 	Off bool
@@ -155,6 +164,15 @@ type RepetitionGuard struct {
 	// The scan is not run per delta: a delta is a token, and scanning per token
 	// would multiply the cost by ~4 for no earlier detection than this.
 	CheckEvery int
+	// MaxElapsed is how long a periodic suffix may persist before the guard
+	// cuts without waiting for MinSpan (default 60s). The clock starts when
+	// the suffix is first seen, per channel, and resets if the period
+	// changes or the suffix stops being periodic.
+	MaxElapsed time.Duration
+	// Clock supplies the time the elapsed bound is measured against (nil:
+	// time.Now). Tests inject a fake clock so the bound is exercised
+	// without waiting real minutes.
+	Clock func() time.Time
 }
 
 func (g RepetitionGuard) resolve() RepetitionGuard {
@@ -173,7 +191,18 @@ func (g RepetitionGuard) resolve() RepetitionGuard {
 	if g.CheckEvery <= 0 {
 		g.CheckEvery = 256
 	}
+	if g.MaxElapsed <= 0 {
+		g.MaxElapsed = 60 * time.Second
+	}
 	return g
+}
+
+// now reads the guard's clock, defaulting to the wall clock.
+func (g RepetitionGuard) now() time.Time {
+	if g.Clock != nil {
+		return g.Clock()
+	}
+	return time.Now()
 }
 
 // window is how much history the scan needs: enough for MinReps copies of the
@@ -241,6 +270,13 @@ type repWatcher struct {
 	where string
 	tail  []byte
 	since int
+	// Elapsed-bound onset: when the current periodic suffix was first seen,
+	// and the period it was seen with. Valid only when hasOnset is true.
+	// Cleared when the suffix stops being periodic, so elapsed time alone
+	// can never cut a stream that has diverged.
+	onset       time.Time
+	onsetPeriod int
+	hasOnset    bool
 }
 
 func newRepWatcher(cfg RepetitionGuard, where string) *repWatcher {
@@ -266,8 +302,33 @@ func (w *repWatcher) feed(s string) *RepetitionInfo {
 	w.since = 0
 	period, reps, ok := periodicSuffix(w.tail, w.cfg)
 	if !ok {
+		// Not periodic (any more): the elapsed bound no longer applies.
+		// Clearing here is what stops a brief repetition that diverges
+		// from being cut once its onset ages past MaxElapsed.
+		w.hasOnset = false
+		w.onsetPeriod = 0
 		return nil
 	}
+	// Volume bound: unchanged. Enough copies and enough total span cuts
+	// at once, however quickly the bytes arrived.
+	if reps*period >= w.cfg.MinSpan {
+		return w.info(period, reps)
+	}
+	// Elapsed bound: the same period persisting past MaxElapsed cuts
+	// without waiting for MinSpan, so a slow stream cannot burn minutes
+	// (or 277k characters) on a detectable loop.
+	now := w.cfg.now()
+	if !w.hasOnset || w.onsetPeriod != period {
+		w.onset, w.onsetPeriod, w.hasOnset = now, period, true
+		return nil
+	}
+	if now.Sub(w.onset) >= w.cfg.MaxElapsed {
+		return w.info(period, reps)
+	}
+	return nil
+}
+
+func (w *repWatcher) info(period, reps int) *RepetitionInfo {
 	sample := w.tail[len(w.tail)-period:]
 	if len(sample) > 200 {
 		sample = sample[:200]
@@ -283,6 +344,9 @@ func (w *repWatcher) feed(s string) *RepetitionInfo {
 
 // periodicSuffix reports whether tail ends in a block repeated back-to-back,
 // returning the block's TRUE period and how many copies of it are present.
+// It does NOT apply MinSpan: feed applies the volume bound itself, and the
+// elapsed bound needs a periodic suffix below MinSpan to start its clock.
+// MinReps and MinPeriod still apply.
 //
 // The search is a plain ascending scan over candidate periods rather than a
 // suffix-automaton trick, because a loop is a property of the SUFFIX only, and
@@ -316,7 +380,7 @@ func periodicSuffix(tail []byte, cfg RepetitionGuard) (period, reps int, ok bool
 			return 0, 0, false
 		}
 		r := countReps(tail, d)
-		if r >= cfg.MinReps && r*d >= cfg.MinSpan {
+		if r >= cfg.MinReps {
 			return d, r, true
 		}
 		return 0, 0, false
