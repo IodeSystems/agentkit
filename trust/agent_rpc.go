@@ -58,25 +58,29 @@ type UnlockParams struct {
 	Code       string `json:"code,omitempty"`
 }
 
-// DecideParams is agent.decide's: a Decision for request ID, and a TOTP
-// code that makes it Fresh.
+// DecideParams is agent.decide's: a Decision for request ID, a TOTP code
+// that makes it Fresh, and the fingerprint the person gave with the code
+// (Decision.Fingerprint: the request's, or the approval is refused before
+// the code is spent).
 type DecideParams struct {
-	ID       string   `json:"id"`
-	Verdict  Verdict  `json:"verdict"`
-	Reason   string   `json:"reason,omitempty"`
-	Narrowed []Change `json:"narrowed,omitempty"`
-	Key      string   `json:"key,omitempty"` // Decision.Key
-	Code     string   `json:"code,omitempty"`
+	ID          string   `json:"id"`
+	Verdict     Verdict  `json:"verdict"`
+	Reason      string   `json:"reason,omitempty"`
+	Narrowed    []Change `json:"narrowed,omitempty"`
+	Key         string   `json:"key,omitempty"` // Decision.Key
+	Code        string   `json:"code,omitempty"`
+	Fingerprint string   `json:"fingerprint,omitempty"`
 }
 
 // SignedParams is sign.signed's: an approval of sign request ID with the
 // signature file the embedder's ceremony made (JSON: base64), and a TOTP
 // code that makes it Fresh.
 type SignedParams struct {
-	ID        string `json:"id"`
-	Reason    string `json:"reason,omitempty"`
-	Signature []byte `json:"signature"`
-	Code      string `json:"code,omitempty"`
+	ID          string `json:"id"`
+	Reason      string `json:"reason,omitempty"`
+	Signature   []byte `json:"signature"`
+	Code        string `json:"code,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"` // as DecideParams'
 }
 
 // DraftParams is request.draft's: the approval (as asked, or narrowed)
@@ -92,13 +96,14 @@ type DraftParams struct {
 // and the signature over Domain‖canon (JSON: base64), and a TOTP code
 // that makes it Fresh.
 type ApproveSignedParams struct {
-	ID        string   `json:"id"`
-	Reason    string   `json:"reason,omitempty"`
-	Narrowed  []Change `json:"narrowed,omitempty"`
-	Key       string   `json:"key,omitempty"` // Decision.Key, as drafted
-	Canon     []byte   `json:"canon"`
-	Signature []byte   `json:"signature"`
-	Code      string   `json:"code,omitempty"`
+	ID          string   `json:"id"`
+	Reason      string   `json:"reason,omitempty"`
+	Narrowed    []Change `json:"narrowed,omitempty"`
+	Key         string   `json:"key,omitempty"` // Decision.Key, as drafted
+	Canon       []byte   `json:"canon"`
+	Signature   []byte   `json:"signature"`
+	Code        string   `json:"code,omitempty"`
+	Fingerprint string   `json:"fingerprint,omitempty"` // as DecideParams'
 }
 
 // RevokeParams is run.revoke's: the request whose approval is taken back.
@@ -113,17 +118,26 @@ type ExtendParams struct {
 	ExpiresIn Seconds `json:"expires_in"`
 }
 
-// SecretParams is secret.set's, get's and rm's.
+// SecretParams is secret.set's, get's and rm's. secret.get needs the
+// vault's Passphrase unless the policy lets secrets go with no code
+// (fresh.no_code "secret"): a value read here is every approval of it at
+// once, so it is gated as one, by what a code pasted into a chat is not.
 type SecretParams struct {
-	Name    string            `json:"name"`
-	Values  map[string]string `json:"values,omitempty"`
-	Expires time.Time         `json:"expires,omitzero"`
+	Name       string            `json:"name"`
+	Values     map[string]string `json:"values,omitempty"`
+	Expires    time.Time         `json:"expires,omitzero"`
+	Passphrase string            `json:"passphrase,omitempty"`
 }
 
-// TOTPEnrollParams is totp.enroll's: re-enrolling needs a current code.
+// TOTPEnrollParams is totp.enroll's: the vault's Passphrase always, and a
+// current code to replace a seed. The passphrase is what keeps an agent
+// holding the owner's key (a same-uid process reads client.key) from
+// enrolling a seed of its own while none is enrolled, and an agent given a
+// code in a chat from moving the second factor to a seed it holds.
 type TOTPEnrollParams struct {
-	Account string `json:"account,omitempty"`
-	Code    string `json:"code,omitempty"`
+	Account    string `json:"account,omitempty"`
+	Code       string `json:"code,omitempty"`
+	Passphrase string `json:"passphrase,omitempty"`
 }
 
 // TOTPEnrollResult is the otpauth:// URI to show (as text or a QR code).
@@ -192,11 +206,14 @@ func (ag *Agent) methods() map[string]Method {
 			if err != nil {
 				return nil, err
 			}
+			if err := ag.precheck(ctx, a, q.ID, q.Verdict, q.Code, q.Fingerprint); err != nil {
+				return nil, err
+			}
 			fresh, err := ag.fresh(q.Code)
 			if err != nil {
 				return nil, err
 			}
-			if err := a.Decide(ctx, q.ID, Decision{Verdict: q.Verdict, Reason: q.Reason, Narrowed: q.Narrowed, Key: q.Key, By: "owner (local agent)", Fresh: fresh}); err != nil {
+			if err := a.Decide(ctx, q.ID, Decision{Verdict: q.Verdict, Reason: q.Reason, Narrowed: q.Narrowed, Key: q.Key, By: "owner (local agent)", Fresh: fresh, Fingerprint: q.Fingerprint}); err != nil {
 				return nil, err
 			}
 			r, err := a.get(ctx, q.ID)
@@ -218,11 +235,14 @@ func (ag *Agent) methods() map[string]Method {
 			if err != nil {
 				return nil, err
 			}
+			if err := ag.precheck(ctx, a, q.ID, Approve, q.Code, q.Fingerprint); err != nil {
+				return nil, err
+			}
 			fresh, err := ag.fresh(q.Code)
 			if err != nil {
 				return nil, err
 			}
-			if err := a.Signed(ctx, q.ID, Decision{Verdict: Approve, Reason: q.Reason, By: "owner (local agent)", Fresh: fresh}, q.Signature); err != nil {
+			if err := a.Signed(ctx, q.ID, Decision{Verdict: Approve, Reason: q.Reason, By: "owner (local agent)", Fresh: fresh, Fingerprint: q.Fingerprint}, q.Signature); err != nil {
 				return nil, err
 			}
 			r, err := a.get(ctx, q.ID)
@@ -255,11 +275,14 @@ func (ag *Agent) methods() map[string]Method {
 			if err != nil {
 				return nil, err
 			}
+			if err := ag.precheck(ctx, a, q.ID, Approve, q.Code, q.Fingerprint); err != nil {
+				return nil, err
+			}
 			fresh, err := ag.fresh(q.Code)
 			if err != nil {
 				return nil, err
 			}
-			d := Decision{Verdict: Approve, Reason: q.Reason, Narrowed: q.Narrowed, Key: q.Key, By: "owner (local agent)", Fresh: fresh}
+			d := Decision{Verdict: Approve, Reason: q.Reason, Narrowed: q.Narrowed, Key: q.Key, By: "owner (local agent)", Fresh: fresh, Fingerprint: q.Fingerprint}
 			if err := a.ApproveSigned(ctx, q.ID, d, q.Canon, q.Signature); err != nil {
 				return nil, err
 			}
@@ -319,7 +342,7 @@ func (ag *Agent) methods() map[string]Method {
 				return nil
 			})
 		}),
-		MSecretGet: owner(func(_ context.Context, _ Peer, raw json.RawMessage) (any, error) {
+		MSecretGet: owner(func(ctx context.Context, _ Peer, raw json.RawMessage) (any, error) {
 			q, err := decode[SecretParams](raw)
 			if err != nil {
 				return nil, err
@@ -327,6 +350,11 @@ func (ag *Agent) methods() map[string]Method {
 			v, err := ag.vaultOf()
 			if err != nil {
 				return nil, err
+			}
+			if ag.policy().NeedsFresh(ctx, Request{Kind: KindSecret}) {
+				if err := ag.checkPassphrase(v, q.Passphrase); err != nil {
+					return nil, fmt.Errorf("reading a secret's value: %w", err)
+				}
 			}
 			s, ok := v.Data().Secrets[q.Name]
 			if !ok {
@@ -372,8 +400,15 @@ func (ag *Agent) methods() map[string]Method {
 			if err != nil {
 				return nil, err
 			}
-			// Replacing a seed needs the current one: an unlocked socket
-			// must not be enough to move the second factor.
+			// The passphrase first, always: with no seed enrolled, the
+			// owner key alone (which a same-uid process can read) would
+			// enroll one, and every code after it would be that
+			// process's to make.
+			if err := ag.checkPassphrase(v, q.Passphrase); err != nil {
+				return nil, fmt.Errorf("enrolling a TOTP seed: %w", err)
+			}
+			// Replacing a seed needs the current one too: an unlocked
+			// socket must not be enough to move the second factor.
 			if v.Data().TOTP != nil {
 				att, err := ag.Limiter.Allow()
 				if err != nil {

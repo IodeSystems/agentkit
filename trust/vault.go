@@ -30,6 +30,7 @@ import (
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -219,6 +220,21 @@ func OpenVault(path string, passphrase []byte) (*Vault, error) {
 		return nil, fmt.Errorf("trust: %s: the vault's run-grant key is malformed", path)
 	}
 	return v, nil
+}
+
+// CheckPassphrase reports whether passphrase is this vault's: the KDF
+// again, over the header it was opened with, compared with the key held
+// (constant time). No file is read: the agent asks it of an owner call
+// that reads or moves what the vault guards (secret.get, totp.enroll).
+func (v *Vault) CheckPassphrase(passphrase []byte) bool {
+	v.mu.Lock()
+	salt, iter, kek := v.hdr.Salt, v.hdr.Iter, v.kek
+	v.mu.Unlock()
+	if kek == nil {
+		return false
+	}
+	k, err := pbkdf2.Key(sha256.New, string(passphrase), salt, iter, 32)
+	return err == nil && subtle.ConstantTimeCompare(k, kek) == 1
 }
 
 func newGCM(k []byte) (cipher.AEAD, error) {

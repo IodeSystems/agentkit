@@ -13,6 +13,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -148,7 +149,10 @@ func newCLIWorld(t *testing.T, setup ...func(*trust.Agent, *trust.Vault)) *cliWo
 	if err != nil {
 		t.Fatal(err)
 	}
-	w.ag = &trust.Agent{VaultPath: filepath.Join(dir, "vault")}
+	// No codes by default here: these tests are about the CLI's other
+	// paths, and the world's vault has no TOTP seed. The fresh-code tests
+	// put the default policy back (Policy nil) and enroll a seed.
+	w.ag = &trust.Agent{VaultPath: filepath.Join(dir, "vault"), Policy: &trust.PolicyFile{Fresh: trust.FreshPolicy{NoCode: trust.FreshClasses}}}
 	for _, f := range setup {
 		f(w.ag, v)
 	}
@@ -266,14 +270,15 @@ func TestTheCLIUnlocksEnrollsAsksDecidesAndExecRunsTheGrantOnce(t *testing.T) {
 	}
 }
 
-// decide --fresh reads the code from stdin (never argv), and a policy
-// that needs a fresh code takes it; totp enroll asks for the CURRENT
-// seed's code the same way.
-func TestDecideFreshAndTOTPReenrollReadTheCodeFromStdin(t *testing.T) {
+// decide reads the code and the fingerprint from stdin (never argv)
+// when the default policy needs them, refuses a code without the
+// fingerprint, and never fills the fingerprint in itself; totp enroll
+// asks for the passphrase and the CURRENT seed's code the same way.
+func TestDecideReadsTheCodeAndFingerprintFromStdinAndTOTPReenrollThePassphrase(t *testing.T) {
 	seed := trust.NewTOTPSeed()
 	w := newCLIWorld(t, func(ag *trust.Agent, v *trust.Vault) {
 		v.Update(func(d *trust.VaultData) error { d.TOTP = &trust.TOTPState{Seed: seed}; return nil })
-		ag.Policy = &trust.PolicyFile{RequireTOTP: true}
+		ag.Policy = nil // the default: a code and the fingerprint
 	})
 	now := time.Now()
 	if code, _, e := w.as(t, "owner.key", "correct horse\n"+trust.TOTPCode(seed, now.Add(-trust.TOTPStep))+"\n", "unlock"); code != 0 {
@@ -283,13 +288,25 @@ func TestDecideFreshAndTOTPReenrollReadTheCodeFromStdin(t *testing.T) {
 	os.WriteFile(script, []byte("true\n"), 0o644)
 	_, out, _ := w.as(t, "owner.key", "", "request", "run", "--host", "target", "--as", "nobody", "--script", script)
 	id := strings.TrimSpace(out)
-	if code, _, e := w.as(t, "owner.key", "", "decide", id, "approve"); code == 0 || !strings.Contains(e, "fresh") {
-		t.Fatalf("approve without a code under require_totp: %d %s", code, e)
+	if code, _, e := w.as(t, "owner.key", "", "decide", id, "approve"); code == 0 || !strings.Contains(e, "reading") {
+		t.Fatalf("approve with no code on stdin: %d %s", code, e)
 	}
-	if code, _, e := w.as(t, "owner.key", trust.TOTPCode(seed, now)+"\n", "decide", "--fresh", id, "approve"); code != 0 {
-		t.Fatal("decide --fresh with the code on stdin:", code, e)
+	_, out, _ = w.as(t, "owner.key", "", "pending")
+	fp := strings.TrimPrefix(strings.Fields(out)[0], "[")
+	fp = strings.TrimSuffix(fp, "]")
+	if len(fp) != trust.FingerprintLen {
+		t.Fatalf("pending does not lead with the fingerprint: %q", out)
 	}
-	code, out, e := w.as(t, "owner.key", trust.TOTPCode(seed, now.Add(trust.TOTPStep))+"\n000000\n", "totp", "enroll")
+	// A code alone: refused, and the code is not spent by the refusal.
+	c := trust.TOTPCode(seed, now)
+	if code, _, e := w.as(t, "owner.key", c+"\n", "decide", id, "approve"); code == 0 || !strings.Contains(e, "fingerprint") {
+		t.Fatalf("a code without the fingerprint approved: %d %s", code, e)
+	}
+	code, _, e := w.as(t, "owner.key", c[:3]+" "+c[3:]+"  "+strings.ToLower(fp)+"\n", "decide", id, "approve")
+	if code != 0 || !strings.Contains(e, "["+fp+"]") {
+		t.Fatal("decide with the code and fingerprint pasted on stdin:", code, e)
+	}
+	code, out, e = w.as(t, "owner.key", "correct horse\n"+trust.TOTPCode(seed, now.Add(trust.TOTPStep))+"\n000000\n", "totp", "enroll")
 	if !strings.HasPrefix(out, "otpauth://") {
 		t.Fatalf("re-enroll with the current code on stdin: %d %q %s", code, out, e)
 	}
@@ -354,5 +371,38 @@ func TestVerifyPermitWorksOfflineAndSaysItCannotCheckSingleUse(t *testing.T) {
 	code := runCLI([]string{"trust", "verify", "--keys", pubPath, "--permit", hdr, "--aud", "https://api.example", "--path", "/v1/x"}, strings.NewReader(""), &out, &errb)
 	if code != 0 || !strings.Contains(out.String(), `"nonce"`) || !strings.Contains(errb.String(), "single use cannot be checked offline") {
 		t.Fatalf("%d %s %s", code, out.String(), errb.String())
+	}
+}
+
+func TestServeWarnsThatTheAgentRunsAsTheUserItServesUnlessSilenced(t *testing.T) {
+	if w := sameUserWarning(&trust.Agent{}, AgentConfig{}); !strings.Contains(w, "The safe setup") || !strings.Contains(w, "same_user_ok") {
+		t.Fatalf("no warning, or one that names neither the setup nor the switch: %q", w)
+	}
+	if w := sameUserWarning(&trust.Agent{}, AgentConfig{SameUserOK: true}); w != "" {
+		t.Fatalf("same_user_ok did not silence it: %q", w)
+	}
+	if w := sameUserWarning(&trust.Agent{RequesterUIDs: []int{4242}}, AgentConfig{}); w != "" {
+		t.Fatalf("a separate-user agent was warned: %q", w)
+	}
+}
+
+// With the agent as another user (--agent-user, TRUST_AGENT_USER), the CLI
+// believes a socket directory only that user owns, and nobody else can
+// write: its own directory is not the agent's.
+func TestTheCLIRefusesASocketDirectoryTheAgentsUserDoesNotOwn(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root owns the directory either way")
+	}
+	w := newCLIWorld(t)
+	if code, _, e := w.as(t, "owner.key", "", "pending", "--agent-user", "0"); code == 0 || !strings.Contains(e, "not the agent's 0") {
+		t.Fatalf("a directory of uid %d believed for an agent of uid 0: %d %s", os.Getuid(), code, e)
+	}
+	for in, want := range map[string]int{"0": 0, "root": 0, strconv.Itoa(os.Getuid()): os.Getuid()} {
+		if got, err := agentUID(linkOpts{agentUser: in}, nil); err != nil || got != want {
+			t.Errorf("--agent-user %s: %d %v", in, got, err)
+		}
+	}
+	if _, err := agentUID(linkOpts{agentUser: "no-such-user-xyz"}, nil); err == nil {
+		t.Error("an unknown user name")
 	}
 }

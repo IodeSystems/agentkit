@@ -82,7 +82,7 @@ func TestAnApproveNeedsFreshProofWhenPolicySaysButADenyNever(t *testing.T) {
 	if err := w.a.Decide(t.Context(), p.ID, Decision{Verdict: Approve}); !errors.Is(err, ErrNeedFresh) {
 		t.Fatalf("an approve without fresh proof: %v", err)
 	}
-	if err := w.a.Decide(t.Context(), p.ID, Decision{Verdict: Approve, Fresh: true}); err != nil {
+	if err := w.a.Decide(t.Context(), p.ID, Decision{Verdict: Approve, Fresh: true, Fingerprint: p.Fingerprint}); err != nil {
 		t.Fatal(err)
 	}
 	_, p, _ = w.a.AskSecret(t.Context(), HostRequester(w.h), SecretAsk{Ref: "GITHUB/token", Ctx: ctxBox}, "")

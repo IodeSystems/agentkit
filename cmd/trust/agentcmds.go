@@ -41,6 +41,15 @@ type AgentConfig struct {
 	Listen  string `json:"listen,omitempty"`
 	TLSCert string `json:"tls_cert,omitempty"`
 	TLSKey  string `json:"tls_key,omitempty"`
+	// RequesterUIDs are the uids let through the socket besides the
+	// agent's own (trust.Agent.RequesterUIDs): set when the agent runs as
+	// a user of its own (docs/trust.md "The safe setup"). The socket is
+	// then 0666 in a 0755 directory, and its path must be one those uids
+	// can reach (not $XDG_RUNTIME_DIR: /run/trust/agent.sock).
+	RequesterUIDs []int `json:"requester_uids,omitempty"`
+	// SameUserOK silences the startup warning that the agent serves its
+	// own uid (no requester_uids). It changes nothing else.
+	SameUserOK bool `json:"same_user_ok,omitempty"`
 }
 
 func defaultVault() string { return filepath.Join(configDir(), "vault") }
@@ -49,7 +58,9 @@ func serveCmd() *command {
 	return &command{name: "serve", short: "run the local agent (locked until trust unlock)",
 		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
 			var cfgPath string
+			var sameUserOK bool
 			fs.StringVar(&cfgPath, "config", filepath.Join(configDir(), "agent.json"), "the agent's configuration file (missing: the defaults)")
+			fs.BoolVar(&sameUserOK, "same-user-ok", false, "do not warn that the agent runs as the user it serves (agent.json same_user_ok)")
 			return func(pos []string) error {
 				if err := nArgs(pos, 0, "no arguments"); err != nil {
 					return err
@@ -64,6 +75,7 @@ func serveCmd() *command {
 				} else if !errors.Is(err, os.ErrNotExist) {
 					return err
 				}
+				cfg.SameUserOK = cfg.SameUserOK || sameUserOK
 				return a.serve(cfg)
 			}
 		}}
@@ -76,8 +88,8 @@ func (a *app) serve(cfg AgentConfig) error {
 	if cfg.Socket == "" {
 		cfg.Socket = defaultSocket()
 	}
-	ag := &trust.Agent{VaultPath: cfg.Vault, AuditPath: cfg.Audit, OnNotify: func(v trust.View) {
-		fmt.Fprintf(a.stderr, "trust: %s %s from %s waits for you: trust pending, trust decide %s approve|deny\n", v.Kind, v.ID, esc(v.From), v.ID)
+	ag := &trust.Agent{VaultPath: cfg.Vault, AuditPath: cfg.Audit, RequesterUIDs: cfg.RequesterUIDs, OnNotify: func(v trust.View) {
+		fmt.Fprintf(a.stderr, "trust: [%s] %s %s from %s waits for you: trust pending, trust decide %s approve|deny\n", v.Fingerprint, v.Kind, v.ID, esc(v.From), v.ID)
 	}}
 	if cfg.Policy != "" {
 		p, err := trust.LoadPolicy(cfg.Policy)
@@ -99,6 +111,9 @@ func (a *app) serve(cfg AgentConfig) error {
 	ln, err := ag.Listen(cfg.Socket)
 	if err != nil {
 		return err
+	}
+	if w := sameUserWarning(ag, cfg); w != "" {
+		fmt.Fprintln(a.stderr, w)
 	}
 	ctx, stop := signal.NotifyContext(a.ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -131,6 +146,15 @@ func (a *app) serve(cfg AgentConfig) error {
 		return nil
 	}
 	return err
+}
+
+// sameUserWarning is serve's one warning when the agent serves its own
+// uid only (no requester_uids) and same_user_ok is not set; "" otherwise.
+func sameUserWarning(ag *trust.Agent, cfg AgentConfig) string {
+	if !ag.SameUser() || cfg.SameUserOK {
+		return ""
+	}
+	return fmt.Sprintf("trust: warning: the agent runs as uid %d, the user it serves: a process of that user (an AI agent) can read the owner's client key, stop this agent and serve its own socket in its place, or edit the policy. Fresh codes with fingerprints still stop it approving with the key alone. The safe setup runs the agent as a user of its own with requester_uids (docs/trust.md \"The safe setup\"); same_user_ok in agent.json, or --same-user-ok, silences this", os.Getuid())
 }
 
 func enrollCmd() *command {
@@ -360,7 +384,7 @@ func initCmd() *command {
 				defer v.Close()
 				fmt.Fprintf(a.stderr, "vault %s\n", vault)
 				a.printIdentity(v.KeysInfo())
-				fmt.Fprintln(a.stderr, "next: trust serve, trust unlock, trust totp enroll")
+				fmt.Fprintln(a.stderr, "next: trust serve, trust unlock, trust totp enroll (until a seed is enrolled, every approval a person makes is refused: each needs a fresh code)")
 				return nil
 			}
 		}}
@@ -410,10 +434,17 @@ func unlockCmd() *command {
 					return err
 				}
 				fmt.Fprintln(a.stderr, "unlocked")
+				var st trust.AgentStatus
+				if err := c.Call(a.ctx, trust.MAgentStatus, struct{}{}, &st); err == nil && !st.TOTP {
+					fmt.Fprintln(a.stderr, noTOTPHint)
+				}
 				return nil
 			}
 		}}
 }
+
+// noTOTPHint is what unlock says with no seed enrolled.
+const noTOTPHint = `no TOTP seed is enrolled: every approval that needs a fresh code (by default, all of them) is refused until one is. Enroll one: trust totp enroll. Or opt classes out in the policy file ("fresh": {"no_code": [...]}), giving up what docs/trust.md "Approving with a code" says`
 
 func ownerCall(name, short string, method string) *command {
 	return &command{name: name, short: short, flags: func(a *app, fs *flag.FlagSet) func([]string) error {
@@ -479,7 +510,17 @@ func secretCmds() []*command {
 					return err
 				}
 				var s trust.VaultSecret
-				if err := call(a, o, trust.MSecretGet, trust.SecretParams{Name: pos[0]}, &s); err != nil {
+				p := trust.SecretParams{Name: pos[0]}
+				err := call(a, o, trust.MSecretGet, p, &s)
+				if errors.Is(err, trust.ErrNeedPassphrase) {
+					// The policy gates reading a value by the passphrase
+					// (a pasted code is not enough to read the vault).
+					if p.Passphrase, err = a.readLine("passphrase: ", true); err != nil {
+						return err
+					}
+					err = call(a, o, trust.MSecretGet, p, &s)
+				}
+				if err != nil {
 					return err
 				}
 				if asJSON {
@@ -531,7 +572,7 @@ func errCodeInArgv(flagName string) error {
 }
 
 func totpEnrollCmd() *command {
-	return &command{name: "enroll", short: "enroll a TOTP seed: asks for a current code (to replace one), shows an otpauth:// URI, then asks for a code",
+	return &command{name: "enroll", short: "enroll a TOTP seed: asks for the passphrase and a current code (to replace one), shows an otpauth:// URI, then asks for a code",
 		flags: func(a *app, fs *flag.FlagSet) func([]string) error {
 			var o linkOpts
 			var account, code string
@@ -551,6 +592,10 @@ func totpEnrollCmd() *command {
 				if err := c.Call(a.ctx, trust.MAgentStatus, struct{}{}, &st); err != nil {
 					return err
 				}
+				pass, err := a.readLine("passphrase: ", true)
+				if err != nil {
+					return err
+				}
 				var cur string
 				if st.TOTP {
 					if cur, err = a.readLine("a code from the CURRENT seed: ", true); err != nil {
@@ -558,7 +603,7 @@ func totpEnrollCmd() *command {
 					}
 				}
 				var res trust.TOTPEnrollResult
-				if err := c.Call(a.ctx, trust.MTOTPEnroll, trust.TOTPEnrollParams{Account: account, Code: cur}, &res); err != nil {
+				if err := c.Call(a.ctx, trust.MTOTPEnroll, trust.TOTPEnrollParams{Account: account, Code: cur, Passphrase: pass}, &res); err != nil {
 					return err
 				}
 				fmt.Fprintln(a.stdout, res.URI)
@@ -693,8 +738,8 @@ func decideCmd() *command {
 			var narrow listFlag
 			o.flags(fs)
 			fs.StringVar(&reason, "reason", "", "why (needed for resubmit: what to change)")
-			fs.StringVar(&code, "code", "", "refused: use --fresh, which reads the code from the terminal or stdin")
-			fs.BoolVar(&fresh, "fresh", false, "ask for a TOTP code (terminal or stdin): makes the decision fresh (policy may need it)")
+			fs.StringVar(&code, "code", "", "refused: the code is read from the terminal or stdin, never argv")
+			fs.BoolVar(&fresh, "fresh", false, "ask for a TOTP code even when the request does not need one (an approval that needs one always asks)")
 			fs.Var(&narrow, "narrow", "DIMENSION=VALUE: approve less than asked (repeat)")
 			return func(pos []string) error {
 				if err := nArgs(pos, 2, "ID and approve|deny|resubmit"); err != nil {
@@ -724,16 +769,25 @@ func decideCmd() *command {
 					return err
 				}
 				defer c.Close()
+				// The request as trust shows it, fingerprint first: the
+				// person approves what is printed here, never what anyone
+				// says it is.
+				var shown trust.View
+				if p.Verdict == trust.Approve || len(narrow) > 0 {
+					if shown, err = c.Status(a.ctx, p.ID); err != nil {
+						return err
+					}
+				}
+				if p.Verdict == trust.Approve {
+					printPending(a.stderr, shown)
+				}
 				if len(narrow) > 0 {
 					// A narrowing restates the ask (its Kind and Ask) beside
 					// what is approved: the authority refuses one that does
 					// not, so a narrowing can never be read against a
 					// different ask than the person saw. They come from the
 					// request itself (View.Asked).
-					v, err := c.Status(a.ctx, p.ID)
-					if err != nil {
-						return err
-					}
+					v := shown
 					for _, n := range narrow {
 						dim, val, _ := strings.Cut(n, "=")
 						i := slices.IndexFunc(v.Asked, func(c trust.Change) bool { return c.Dimension == dim })
@@ -749,8 +803,20 @@ func decideCmd() *command {
 						p.Narrowed = append(p.Narrowed, ch)
 					}
 				}
-				if fresh {
-					if p.Code, err = a.readLine("TOTP code: ", true); err != nil {
+				if p.Verdict == trust.Approve && (fresh || shown.Fresh != "") {
+					// Never filled in from the request: the fingerprint is
+					// the person's word that they read it beside the request
+					// above. An agent driving this CLI with a code pasted to
+					// it must give the fingerprint that came with the code.
+					prompt := fmt.Sprintf("approve [%s] above: TOTP code and fingerprint (123456 %s): ", shown.Fingerprint, shown.Fingerprint)
+					if shown.Fresh == trust.FreshCodeOnly {
+						prompt = "TOTP code: "
+					}
+					line, err := a.readLine(prompt, true)
+					if err != nil {
+						return err
+					}
+					if p.Code, p.Fingerprint, err = trust.ParseCodeAndFingerprint(line); err != nil {
 						return err
 					}
 				}
@@ -822,7 +888,9 @@ func escList(l []string) string {
 // "\r\x1b[2K" hid a command from the person), its unusual characters
 // counted, and Explain's warnings.
 func printPending(w io.Writer, v trust.View) {
-	fmt.Fprintf(w, "%s %s from %s, waits until %s", v.ID, v.Kind, esc(v.From), v.Expires)
+	// The fingerprint leads the line: it is what a person gives with a code
+	// (fingerprint.go), so it sits beside exactly what that approves.
+	fmt.Fprintf(w, "[%s] %s %s from %s, waits until %s", esc(v.Fingerprint), v.ID, v.Kind, esc(v.From), v.Expires)
 	switch v.Kind {
 	case trust.KindRun:
 		fmt.Fprintf(w, ": run on %s as %s, sha256 %s, args %s, secrets %s\n", esc(v.Host), esc(v.RunAs), v.ScriptSHA256, escList(v.Args), escList(v.Secrets))

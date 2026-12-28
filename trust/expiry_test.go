@@ -400,7 +400,7 @@ func TestExtendOverTheAgentSocketIsTheOwnersOnly(t *testing.T) {
 	}
 	// Enrolled now, the host is still no owner.
 	aw.clk.add(TOTPStep)
-	if err := oc.Call(t.Context(), MAgentDecide, DecideParams{ID: ev.ID, Verdict: Approve, Code: aw.code()}, nil); err != nil {
+	if err := oc.Call(t.Context(), MAgentDecide, DecideParams{ID: ev.ID, Verdict: Approve, Code: aw.code(), Fingerprint: ev.Fingerprint}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := hc.Call(t.Context(), MRequestExtend, ExtendParams{ID: ev.ID, ExpiresIn: Seconds(time.Hour)}, nil); !errors.Is(err, ErrForbidden) {
