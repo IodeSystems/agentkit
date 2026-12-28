@@ -195,7 +195,7 @@ func ViewOf(r Request, url string) View {
 // View is request r as its asker sees it. An unclaimed run is HostKeyed
 // when an enrolled host answers to its host name (Hosts.LookupName).
 func (a *Authority) View(r Request) View {
-	v := ViewOf(r, a.url(r.ID))
+	v := ViewOf(r, a.url(r))
 	if r.Kind == KindRun && r.ClaimedBy == "" {
 		_, err := a.h.Hosts.LookupName(context.Background(), r.Run.Host)
 		v.HostKeyed = err == nil

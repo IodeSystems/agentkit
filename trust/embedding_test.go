@@ -98,7 +98,7 @@ func TestDecideCallsNoHookUnderTheStoresLock(t *testing.T) {
 		h.Policy = lockingPolicy{h.Policy.(*policy), h.Store}
 	})
 	n := hostRec(t, "newhost")
-	r, err := w.a.Enroll(t.Context(), n.Pub, n.Name, nil, false)
+	r, err := w.a.Enroll(t.Context(), n.Pub, n.Name, nil, false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,10 @@ func TestDecideRechecksByVersionWhenTheRequestChangedAfterItsChecks(t *testing.T
 
 // 3. The pending and grant lifetimes are the embedder's.
 func TestPendingAndGrantLifetimesComeFromTheHooks(t *testing.T) {
-	w := newHookedWorld(t, func(h *Hooks) { h.PendingTTL, h.GrantTTL = 5*time.Minute, 2*time.Minute })
+	w := newHookedWorld(t, func(h *Hooks) {
+		h.GrantTTL = 2 * time.Minute
+		h.PendingTTLFor = func(Kind) (time.Duration, time.Duration) { return 5 * time.Minute, 0 }
+	})
 	r := w.approvedRun(t, LiftAsk{Host: "hz", RunAs: "deploy", Script: "true"})
 	got, _ := w.a.Get(t.Context(), r.ID)
 	if got.Expires.Sub(got.Created) != 5*time.Minute || got.GrantExpires.Sub(got.Decided) != 2*time.Minute {

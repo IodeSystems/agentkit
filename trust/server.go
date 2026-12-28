@@ -407,7 +407,7 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 			return nil, fmt.Errorf("%w: this key is enrolled already", ErrConflict)
 		}
 		// The key is the link's, never the body's.
-		r, err := a.Enroll(ctx, pub, q.Name, q.Names, q.Replace)
+		r, err := a.Enroll(ctx, pub, q.Name, q.Names, q.Replace, time.Duration(q.ExpiresIn))
 		if err != nil {
 			return nil, err
 		}

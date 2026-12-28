@@ -91,11 +91,16 @@ type SignAsk struct {
 	// every verifier. One line (tabs allowed), at most MaxSignComment
 	// bytes; the product's rules (ProductSigners.Check) say what it may
 	// say.
-	Comment    string    `json:"comment"`
-	Reason     string    `json:"reason,omitempty"`
-	ResubmitOf string    `json:"resubmit_of,omitempty"`
-	Ctx        Context   `json:"context"`
-	OnPending  OnPending `json:"-"`
+	Comment    string  `json:"comment"`
+	Reason     string  `json:"reason,omitempty"`
+	ResubmitOf string  `json:"resubmit_of,omitempty"`
+	Ctx        Context `json:"context"`
+	// ExpiresIn is how long it may wait for a person (0: SignPendingTTL,
+	// 7 days; at most SignPendingCap, 30 days, or the embedder's
+	// Hooks.PendingTTLFor: expiry.go). A release job files it and exits
+	// (trust-sign request --no-wait), and fetches the signature later.
+	ExpiresIn Seconds   `json:"expires_in,omitempty"`
+	OnPending OnPending `json:"-"`
 }
 
 // SignSpec is a sign request's content, as the Store keeps it and the
@@ -341,7 +346,7 @@ func (a *Authority) AskSign(ctx context.Context, who Requester, q SignAsk, reque
 			return ProductSignature{}, Pending{}, checkRefusal(spec.Product, err)
 		}
 	}
-	r, p, err := a.ask(ctx, who, Request{Kind: KindSign, Sign: &spec, Reason: q.Reason, ResubmitOf: q.ResubmitOf, Ctx: q.Ctx}, request)
+	r, p, err := a.ask(ctx, who, Request{Kind: KindSign, Sign: &spec, Reason: q.Reason, ResubmitOf: q.ResubmitOf, Ctx: q.Ctx}, q.ExpiresIn, request)
 	if err != nil || p.ID != "" {
 		return ProductSignature{}, p, err
 	}

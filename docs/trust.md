@@ -144,7 +144,8 @@ running, and finished once (run). The rules (lessons from trust):
 - **Enrollment squatting.** An unenrolled key (with `AllowEnroll`) can
   fill the enrollment slots, or file an enrollment under a name a real
   host is about to take: the second of a name is refused while the first
-  waits. That is denial of service for `PendingTTL` at a time, never an
+  waits. That is denial of service for an enrollment's wait at a time (24
+  hours by default, up to its 7-day cap if the squatter asks), never an
   enrollment: the person sees each one's key fingerprint beside its name
   (`View.Enroll`, `trust pending`, the `ENROLL` line) and approves only
   the fingerprint the host itself prints (`trust exec --init`).
@@ -202,10 +203,12 @@ running, and finished once (run). The rules (lessons from trust):
   agents asked is worse), so a run's output is no secret from anyone who
   asked for the same run; secrets, permits and grants never merge across
   requesters or boxes.
-- **Expiry** is flow-aware: pending 30m, claim window 10m, a run's grant
-  10m, a result 2h. A timeout is "expired", never "denied". An approved
-  sign request has no claim window: its stored signature is the outcome
-  (below).
+- **Expiry** is flow-aware: pending per kind (below, "How long a request
+  waits": a run 30m, a sign request 7 days, an enrollment 24 hours, each
+  as the requester asks up to a cap, and an approver may extend), claim
+  window 10m, a run's grant 10m, a result 2h. A timeout is "expired",
+  never "denied". An approved sign request has no claim window: its
+  stored signature is the outcome (below).
 - **Waiters re-wait.** Pending requests live in the Store; a `Wait` is at most
   25s, and the loop (`OnPending` once) asks again until it is decided.
 - **Audit** records every step by ref only: no value ever reaches the Store
@@ -343,8 +346,10 @@ type SignAsk struct {
   regexps, default "begins with the product's name and a space"),
   `VerifyProductSignature`, and the `trust-sign` command (keygen, sign,
   verify, hash, request; `request --request ID` takes up an earlier
-  request with `ClaimSign`, and every ask sends the file's SHA-256 and
-  size; `verify` needs `-p KEY.pub` or `-P BASE64`, never reads
+  request with `ClaimSign`, waiting; `request --no-wait` files and prints
+  the id, `request --fetch ID` claims once without waiting (exit 5 while
+  it waits: "How long a request waits"); `--expires-in` asks for a wait;
+  every ask sends the file's SHA-256 and size; `verify` needs `-p KEY.pub` or `-P BASE64`, never reads
   ./minisign.pub, and accepts only a prehashed signature unless
   `-allow-legacy`). `cmd/trust`'s `sign` points there; `trust
   serve` sets no Signers, so an agent that signs is an embedder's
@@ -982,7 +987,7 @@ server's own keys may not sign (a root run, say). agentkit's side
   not_before, not_after, nonce; `Key` the covering key's id, which the
   canon names too). For a proposal it is the canon fixed at the ask. The window start and the nonce are fixed
   on the request at the FIRST call (`Request.GrantFrom`, `GrantNonce`), not
-  at filing: a request waits up to `PendingTTL` (30m) for a person and a
+  at filing: a run waits up to its pending wait (30m) for a person and a
   grant's window is `GrantTTL` (10m), so a window fixed at filing would have
   closed before a late approval, or would have to be 40 minutes wide for
   every run. Every later call derives the same bytes for the same
@@ -1210,6 +1215,75 @@ whose signed grant would still verify, never runs: the claim answers
 `ErrGone` and exec refuses (`TestExecRefusesARevokedRunWhoseGrantIsStillValid`).
 Revoke is as strong as the claim round trip, and nothing need be pushed
 to the host. (It cannot stop a run already claimed: that is `ErrTooLate`.)
+
+## How long a request waits
+
+A request waits for a person per KIND, with a default and a cap
+(trust/expiry.go; iodesystems/trust asked, Carl approved, 2026-12-27).
+One `PendingTTL` for every kind fit nothing: a release's sign request
+had to be approved within 30 minutes, though a signature is bound to the
+file's hash and its trusted comment and WHEN it is approved does not
+matter; a run's approval runs code as root shortly after, so it stays
+short.
+
+| Kind | Default | Cap |
+| --- | --- | --- |
+| `sign` | 7 days (`SignPendingTTL`) | 30 days (`SignPendingCap`) |
+| `enroll`, `replace` | 24 hours (`EnrollPendingTTL`) | 7 days (`EnrollPendingCap`) |
+| `run`, `secret`, `permit`, `grant`, `proposal` | 30 minutes (`PendingTTL`) | 30 minutes |
+
+Enrollments are longer (Carl): one is a key fingerprint and runs nothing
+on approval, and one that expires costs the host a second root run
+(`trust exec --init`). Proposals stay at 30 minutes until upstream
+decides.
+
+- **The requester asks.** Every ask has `ExpiresIn` (`SecretAsk`,
+  `PermitAsk`, `LiftAsk`, `GrantAsk`, `SignAsk`, `ProposalAsk`; for an
+  enrollment, `Authority.Enroll`'s and `Client.Enroll`'s `expiresIn`).
+  Its type is `trust.Seconds`: a `time.Duration` in Go, whole seconds on
+  the wire (`expires_in`, rounded up). No ask is the kind's default. An
+  ask past the cap is REFUSED, never cut to the cap: `ErrExpiryTooLong`
+  (it is `ErrInvalid` too; wire kind `expiry_too_long`, 400), and nothing
+  is filed. A negative ask is `ErrInvalid`, and so is an explicit
+  `"expires_in": 0` on the wire (leave the field out for the default).
+- **The embedder sets the table.** `Hooks.PendingTTLFor func(k Kind)
+  (def, ceiling time.Duration)`, read at every ask and Extend; nil, or a
+  0 for either, is the package's (`DefaultPendingTTL(k)`). `NewAuthority`
+  checks it for every request kind: a negative, or a default past its
+  cap, is ErrInvalid.
+- **Not indefinite.** A waiting request holds one of its requester's
+  slots (`WaitingLimiter` and the rest apply as before: a long-lived sign
+  request is meant to hold one), and an old one asks about a build or a
+  key that may be gone. A long cap gives near-indefinite to an embedder
+  that wants it.
+- **A merge keeps the deadline.** An identical ask that joins a waiting
+  request (a run from another host, the same sign ask again) does not
+  move its deadline, whatever it asked (its ask is still held to the
+  cap). Only an approver extends.
+- **`Authority.Extend(ctx, id, d, by) (Request, error)`**, the
+  APPROVER's (the embedder authenticates the person, as for `Decide`; `by`
+  is recorded): pending request `id` waits until now+d. The new deadline
+  must be later than the current one (to end it sooner, deny it:
+  ErrInvalid) and within the kind's cap measured from the FILING (so no
+  chain of extensions outlives it: `ErrExpiryTooLong`). One CAS
+  `Store.Update` that settles the deadline first: a request already past
+  it is expired by the Extend, not revived (`ErrExpired`). A decided
+  request is `ErrConflict`, a final one `ErrGone`. Audited `extend` with
+  `Event.Expires` (the new deadline; `asked` carries the first one);
+  waiters are woken. Unlike a decision it needs no TOTP code and no
+  `Decision.Fresh`: it approves nothing, only gives a person longer to
+  decide. Over the local agent's socket: `request.extend`
+  (`ExtendParams{ID, ExpiresIn}`, seconds), owner only; `trust extend ID
+  DURATION`.
+- **File now, fetch later.** `trust-sign request --no-wait` files a sign
+  request (`Client.AskSign`, one round), prints its id on stdout and exits
+  0; `trust-sign request --fetch ID -m FILE` claims it once without
+  waiting (`Client.ClaimSign`): 0 the signature is written, 5 still
+  waiting, 3 denied, 6 denied: refine, 4 expired. `--request ID` still
+  takes a request up and waits. `--expires-in` takes a Go duration or
+  whole days (`7d`; `trust.ParseExpiresIn`). In `trust`, `request run`
+  and `enroll` take `--expires-in` too, and both already file and exit
+  (`trust status ID` fetches: exit 5 while it waits).
 
 ## Runs and `trust exec`
 
@@ -1637,9 +1711,11 @@ What an embedder (iodesystems/trust is the first) can rely on and set:
   under its own lock (a key, name or alias held by another host,
   case-insensitively, or a replacement whose `Previous` is stale), and an
   enrollment it refuses ends `error`, not `claimed`.
-- **Lifetimes and limits.** `Hooks.PendingTTL`, `Hooks.GrantTTL` and
-  `Hooks.MaxWait` (0: the package's 30m, 10m, 25s; a negative is refused by
-  `NewAuthority`, ErrInvalid). Set MaxWait just under
+- **Lifetimes and limits.** `Hooks.PendingTTLFor(kind) (def, ceiling)`
+  is each kind's pending wait and its cap ("How long a request waits"; nil
+  or a 0: the package's table, `DefaultPendingTTL`). `Hooks.GrantTTL` and
+  `Hooks.MaxWait` (0: the package's 10m, 25s). A negative, or a default
+  past its cap, is refused by `NewAuthority` (ErrInvalid). Set MaxWait just under
   the transport's own wait (a socket's 60s, a proxy's cut), so one Wait is
   one round trip and the caller loops once per window. A Policy that is a
   `WaitingLimiter` sets each requester's waiting limit (one unix socket
@@ -1648,6 +1724,11 @@ What an embedder (iodesystems/trust is the first) can rely on and set:
   token per session, otherwise multiply the per-requester slots); one that
   is a `KindWaitingLimiter` caps one kind's (the sign pool, by default
   `DefaultMaxWaitingSign`). A merge into a waiting run takes no slot.
+- **The decision page.** `Hooks.URL func(id string, k Kind) string` is
+  the link every "waits for a person" answer carries (`Pending.URL`,
+  `View.URL`, OnPending); it is told the kind, since an embedder's page
+  shows an enrollment at another path than a run (`?host=ID`, `?run=ID`).
+  nil: `trust:request/<id>`.
 - **Run secrets by link or out of band.** `Hooks.RunSecretsOutOfBand(ctx,
   run, name)`: true, that secret is neither fetched nor sent, and the
   claim names it in `RunClaim.OutOfBand` (exec reads it from its
@@ -2221,15 +2302,18 @@ trust keys publish --draft D [--sig S] [--override REASON] [--by WHO]
                                 the owner: publish it (no --sig: trust's server-held key signs)
 trust keys status [--json]      the owner: the list served, each host's reported version (* recent)
 trust keys show [--config F] [--json]  on a host: the effective pins, the accepted version
-trust enroll --name H           ask to enroll this client's key as host H
-trust request run ... [--wait [--keep]] | status ID | wait ID [--approved]
+trust enroll --name H [--expires-in D]  ask to enroll this client's key as host H
+trust request run ... [--expires-in D] [--wait [--keep]] | status ID | wait ID [--approved]
 trust withdraw ID               take back your own request (pending, or approved and unclaimed)
 trust revoke ID                 the owner: take back an approval before its claim
+trust extend ID DURATION        the owner: a waiting request waits DURATION from now (90m, 36h, 7d),
+                                up to its kind's cap from its filing
 trust exec ID | exec --init [--json] | exec --drain DIR | exec --watch DIR
                                 on the target, as root (--drain/--watch: the queue)
 trust verify --keys F --permit H --aud A --method M --path P | --grant B64 --signature B64
                                 (offline: single use is the service's to check)
-trust sign ...                  not here: trust-sign request (trust/minisign)
+trust sign ...                  not here: trust-sign request (trust/minisign):
+                                [--expires-in D] [--no-wait | --request ID | --fetch ID]
 ```
 
 Where the link comes from. Every command takes the link and its pins from

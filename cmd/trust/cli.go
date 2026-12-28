@@ -103,6 +103,17 @@ type app struct {
 	// onWait, for tests, sees the request just before --wait starts
 	// waiting on it (a test cancels ctx there: no real signal).
 	onWait func(trust.View)
+	// onRound, for tests, sees the request before each Wait round of
+	// enroll --wait; clock, for tests, is the CLI's now (nil: time.Now).
+	onRound func(trust.View)
+	clock   func() time.Time
+}
+
+func (a *app) now() time.Time {
+	if a.clock != nil {
+		return a.clock()
+	}
+	return time.Now()
 }
 
 type command struct {
@@ -121,9 +132,35 @@ func commands() []*command {
 		initCmd(), identityCmd(), unlockCmd(), lockCmd(),
 		{name: "secret", short: "the vault's secrets (the unlocked agent's owner)", sub: secretCmds()},
 		{name: "totp", short: "the second factor", sub: []*command{totpEnrollCmd()}},
-		verifyCmd(), decideCmd(), revokeCmd(), pendingCmd(),
+		verifyCmd(), decideCmd(), revokeCmd(), extendCmd(), pendingCmd(),
 		{name: "keys", short: "key rotation by a signed key list: draft, publish, status (the owner); show (a host)", sub: keysCmds()},
 	}
+}
+
+// expiresFlag is --expires-in: how long a request may wait for a person
+// (trust.ParseExpiresIn: 90m, 36h, 7d). Unset is the kind's default; the
+// cap is the server's to check, and an ask past it is refused, not cut.
+type expiresFlag time.Duration
+
+func (e *expiresFlag) String() string {
+	if *e == 0 {
+		return ""
+	}
+	return time.Duration(*e).String()
+}
+
+func (e *expiresFlag) Set(s string) error {
+	d, err := trust.ParseExpiresIn(s)
+	if err != nil {
+		return err
+	}
+	*e = expiresFlag(d)
+	return nil
+}
+
+// expiresHelp is --expires-in's usage, for kind's default and cap.
+func expiresHelp(def, ceiling string) string {
+	return "how long it may wait for approval: 90m, 36h, 7d (default " + def + "; past the cap, " + ceiling + " unless trust says otherwise, it is refused)"
 }
 
 // listFlag is a repeatable string flag.
@@ -406,7 +443,9 @@ func requestRunCmd() *command {
 			var script string
 			var wait, keep bool
 			var timeout time.Duration
+			var expires expiresFlag
 			o.flags(fs)
+			fs.Var(&expires, "expires-in", expiresHelp("30m", "30m"))
 			fs.StringVar(&in.Host, "host", "", "the host it runs on (as its trust exec knows itself: exec-link.json names)")
 			fs.StringVar(&in.RunAs, "as", "", "the user it runs as")
 			fs.StringVar(&script, "script", "", "the script (bash), shown and run byte for byte")
@@ -434,6 +473,7 @@ func requestRunCmd() *command {
 					return usage("%v", err)
 				}
 				in.ResubmitOf = co.resubmitOf
+				in.ExpiresIn = trust.Seconds(expires)
 				c, err := a.link(o.linkOpts)
 				if err != nil {
 					return usage("%v", err)
@@ -448,7 +488,7 @@ func requestRunCmd() *command {
 				}
 				if !o.json {
 					fmt.Fprintln(a.stdout, v.ID)
-					fmt.Fprintf(a.stderr, "run %s on %s as %s, script sha256 %s\n  approve: %s\n", script, v.Host, v.RunAs, v.ScriptSHA256, v.URL)
+					fmt.Fprintf(a.stderr, "run %s on %s as %s, script sha256 %s\n  approve: %s (waits until %s)\n", script, v.Host, v.RunAs, v.ScriptSHA256, v.URL, v.Expires)
 					if v.Merged {
 						// A run is host-wide: every merged asker sees its status
 						// and its output (docs/trust.md).

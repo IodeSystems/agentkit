@@ -288,6 +288,16 @@ func (c *Client) askGrant(ctx context.Context, q GrantAsk, id string) (Grant, Pe
 	return unwrap(r)
 }
 
+// AskSign is one round of a sign ask, as Authority.AskSign: with request
+// "", it files q (or joins an identical waiting one) and returns at once,
+// the signature or the Pending to fetch later; with a request id, the
+// follow-up claim of that id for the same q. Sign is the loop over it
+// that waits; a requester that files and exits (`trust-sign request
+// --no-wait`) calls this, and ClaimSign by the id alone later.
+func (c *Client) AskSign(ctx context.Context, q SignAsk, request string) (ProductSignature, Pending, error) {
+	return c.askSign(ctx, q, request)
+}
+
 func (c *Client) askSign(ctx context.Context, q SignAsk, id string) (ProductSignature, Pending, error) {
 	var r askResult[ProductSignature]
 	if err := c.Call(ctx, mSignAsk, askParams[SignAsk]{q, id}, &r); err != nil {
@@ -460,10 +470,12 @@ func (c *Client) KeyStatus(ctx context.Context) (KeyStatus, error) {
 
 // Enroll asks to enroll this client's key as host name (or, with
 // replace, to replace that name's key). The answer is a pending request
-// the person decides; Wait follows it.
-func (c *Client) Enroll(ctx context.Context, name string, names []string, replace bool) (View, error) {
+// the person decides; Wait follows it. expiresIn is how long it may wait
+// (0: EnrollPendingTTL, 24 hours; at most the kind's cap, 7 days by
+// default; sent as whole seconds, rounded up).
+func (c *Client) Enroll(ctx context.Context, name string, names []string, replace bool, expiresIn time.Duration) (View, error) {
 	var v View
-	return v, c.Call(ctx, mHostEnroll, enrollParams{Name: name, Names: names, Replace: replace}, &v)
+	return v, c.Call(ctx, mHostEnroll, enrollParams{Name: name, Names: names, Replace: replace, ExpiresIn: Seconds(expiresIn)}, &v)
 }
 
 // Keys is trust's public keys as the server states them.
