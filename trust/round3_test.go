@@ -110,7 +110,7 @@ func TestSweepKeepsOnlyALiveRefinementsImmediatePredecessorAndClearsItsLink(t *t
 	if gotC.ResubmitOf != "" || !gotC.OriginalRemoved {
 		t.Fatalf("C still names the swept B (or does not say its original is gone): %q %v", gotC.ResubmitOf, gotC.OriginalRemoved)
 	}
-	if v := w.a.View(gotC); v.ResubmitOf != "" || !v.OriginalRemoved {
+	if v := w.a.View(t.Context(), gotC); v.ResubmitOf != "" || !v.OriginalRemoved {
 		t.Fatalf("C's view: resubmit_of %q, original_removed %v", v.ResubmitOf, v.OriginalRemoved)
 	}
 	// Nothing left names a request that is gone.

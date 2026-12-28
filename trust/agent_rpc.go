@@ -191,7 +191,7 @@ func (ag *Agent) methods() map[string]Method {
 			}
 			out := make([]View, 0, len(rs))
 			for _, r := range rs {
-				out = append(out, a.View(r))
+				out = append(out, a.View(ctx, r))
 			}
 			return out, nil
 		}),
@@ -222,7 +222,7 @@ func (ag *Agent) methods() map[string]Method {
 			if err != nil {
 				return nil, err
 			}
-			return a.View(r), nil
+			return a.View(ctx, r), nil
 		}),
 		MSignSigned: owner(func(ctx context.Context, _ Peer, raw json.RawMessage) (any, error) {
 			q, err := decode[SignedParams](raw)
@@ -257,7 +257,7 @@ func (ag *Agent) methods() map[string]Method {
 			if err != nil {
 				return nil, err
 			}
-			return a.View(r), nil
+			return a.View(ctx, r), nil
 		}),
 		MRequestDraft: owner(func(ctx context.Context, _ Peer, raw json.RawMessage) (any, error) {
 			q, err := decode[DraftParams](raw)
@@ -308,7 +308,7 @@ func (ag *Agent) methods() map[string]Method {
 			if err != nil {
 				return nil, err
 			}
-			return a.View(r), nil
+			return a.View(ctx, r), nil
 		}),
 		MRequestRevoke: owner(func(ctx context.Context, _ Peer, raw json.RawMessage) (any, error) {
 			q, err := decode[RevokeParams](raw)
@@ -326,7 +326,7 @@ func (ag *Agent) methods() map[string]Method {
 			if err != nil {
 				return nil, err
 			}
-			return a.View(r), nil
+			return a.View(ctx, r), nil
 		}),
 		MRequestExtend: owner(func(ctx context.Context, _ Peer, raw json.RawMessage) (any, error) {
 			q, err := decode[ExtendParams](raw)
@@ -341,7 +341,7 @@ func (ag *Agent) methods() map[string]Method {
 			if err != nil {
 				return nil, err
 			}
-			return a.View(r), nil
+			return a.View(ctx, r), nil
 		}),
 		MSecretSet: owner(func(_ context.Context, _ Peer, raw json.RawMessage) (any, error) {
 			q, err := decode[SecretParams](raw)

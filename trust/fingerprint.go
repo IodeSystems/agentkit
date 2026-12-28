@@ -82,7 +82,7 @@ const (
 // ErrFingerprint is an approval that needs a fresh code but does not name
 // the request's fingerprint: the code was meant for another request, or
 // came without the fingerprint the person read beside the request.
-var ErrFingerprint = errors.New("trust: the fingerprint does not match this request: approve with the code AND the fingerprint trust shows beside the request (481902 K7Q2AB)")
+var ErrFingerprint = errors.New("trust: the fingerprint does not match this request")
 
 // errFingerprintTaken is CreateIf's check saying "draw again".
 var errFingerprintTaken = errors.New("trust: fingerprint taken")

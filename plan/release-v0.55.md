@@ -89,6 +89,19 @@ Started after v0.54.0 (not tagged when this was started). Items are added as wor
    (`PR_SET_DUMPABLE` 0), always. *Do:* nothing; the separate-user setup is in docs/trust.md. *Who:* local-agent
    users with an AI agent on the machine.
 
+11. **`Authority.View` takes a ctx; `Authority.FreshNeed(ctx, r)`; `ErrFingerprint` is short** (trust, rc.2, dun's
+   findings on rc.1). *Breaking:* `View(r)` is `View(ctx, r)`: the Policy (`NeedsFresh`, `CodeOnly`) and
+   `Hosts.LookupName` now run under the caller's ctx, not `context.Background()`. `FreshNeed(ctx, r)` returns what
+   `View.Fresh` would (`""`, `FreshCodeOnly`, `FreshCodeAndFingerprint`) from the Policy alone, with no host
+   lookup. `ErrFingerprint`'s text is now "trust: the fingerprint does not match this request"; the `trust decide`
+   CLI adds what to paste (`123456 FINGERPRINT`), so an embedder words its own. *Do:* pass a ctx to `View`; use
+   `FreshNeed` to label an approval prompt. *Who:* dun, iodesystems/trust.
+   **keypart reads the fingerprint from the request itself** (`trust/keypart` ceremony `Begin`): the one place an
+   approver does what call-out 9 tells an embedder not to. It is sound only because keypart's approval is bound by
+   construction: the challenge the person's device signs commits to the bytes drafted for that request (keypart
+   checks the signature before it decides), so no proof can be redirected to another request. An embedder without such a binding must
+   pass the fingerprint the PERSON gave, never `Request.Fingerprint`.
+
 ## Also in this release (no action)
 
 - `trust pending` and the `request run` / `enroll` lines print each request's deadline ("waits until ...");

@@ -31,7 +31,7 @@ func TestARevokeAfterTheApprovalStopsTheClaim(t *testing.T) {
 		t.Fatalf("a claim after the revoke: %v", err)
 	}
 	got, _ := w.a.Get(t.Context(), r.ID)
-	if got.State != StateRevoked || got.RevokedBy != "carl" || w.a.View(got).RevokedBy != "carl" {
+	if got.State != StateRevoked || got.RevokedBy != "carl" || w.a.View(t.Context(), got).RevokedBy != "carl" {
 		t.Fatalf("%s %q", got.State, got.RevokedBy)
 	}
 	if !strings.Contains(strings.Join(w.audit.actions(), " "), "run:revoke") {

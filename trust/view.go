@@ -207,20 +207,31 @@ func ViewOf(r Request, url string) View {
 }
 
 // View is request r as its asker sees it. An unclaimed run is HostKeyed
-// when an enrolled host answers to its host name (Hosts.LookupName).
-func (a *Authority) View(r Request) View {
+// when an enrolled host answers to its host name (Hosts.LookupName). ctx
+// reaches the embedder's hooks (Policy for Fresh, Hosts for HostKeyed): an
+// embedder's hook may do I/O, and it should run under the caller's deadline.
+func (a *Authority) View(ctx context.Context, r Request) View {
 	v := ViewOf(r, a.url(r))
 	if r.State == StatePending {
-		switch fresh, bound := a.freshNeed(context.Background(), r); {
-		case bound:
-			v.Fresh = FreshCodeAndFingerprint
-		case fresh:
-			v.Fresh = FreshCodeOnly
-		}
+		v.Fresh = a.FreshNeed(ctx, r)
 	}
 	if r.Kind == KindRun && r.ClaimedBy == "" {
-		_, err := a.h.Hosts.LookupName(context.Background(), r.Run.Host)
+		_, err := a.h.Hosts.LookupName(ctx, r.Run.Host)
 		v.HostKeyed = err == nil
 	}
 	return v
+}
+
+// FreshNeed is what a person's Approve of pending r needs, as View.Fresh
+// says it: "" (no code), FreshCodeOnly, or FreshCodeAndFingerprint. It asks
+// only the Policy (no host lookup), so an approval UI can label its prompt
+// without building a whole View (dun asked, v0.55.0-rc.1).
+func (a *Authority) FreshNeed(ctx context.Context, r Request) string {
+	switch fresh, bound := a.freshNeed(ctx, r); {
+	case bound:
+		return FreshCodeAndFingerprint
+	case fresh:
+		return FreshCodeOnly
+	}
+	return ""
 }

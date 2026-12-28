@@ -199,7 +199,7 @@ func TestANameOrAliasHeldByAnotherHostIsRefusedAndNewNamesAreAReplacement(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v := w.a.View(w.note(t)); v.Enroll == nil || strings.Join(v.Enroll.Names, ",") != "laptop,lt" {
+	if v := w.a.View(t.Context(), w.note(t)); v.Enroll == nil || strings.Join(v.Enroll.Names, ",") != "laptop,lt" {
 		t.Fatalf("the enroll view must show every name: %+v", v.Enroll)
 	}
 	w.a.Decide(t.Context(), r.ID, Decision{Verdict: Approve})
@@ -329,7 +329,7 @@ func TestATokenRequesterIsShownAsAProposerKeyedApartAndCannotClaimARun(t *testin
 	_, p, _ := w.a.AskSecret(t.Context(), tokenReq(t, ViaProposer, "t2", "hz"), SecretAsk{Ref: "GITHUB", Ctx: ctxBox}, "")
 	<-w.notes
 	r := mustGet(t, w, p.ID)
-	if v := w.a.View(r); v.From != "proposer: hz" {
+	if v := w.a.View(t.Context(), r); v.From != "proposer: hz" {
 		t.Fatalf("view: %q", v.From)
 	}
 	if _, err := w.a.Status(t.Context(), HostRequester(w.h), r.ID); !errors.Is(err, ErrNotFound) {

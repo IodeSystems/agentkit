@@ -682,7 +682,7 @@ func TestARunIsClaimedByItsHostOnceAndFinishedOnce(t *testing.T) {
 	if err := <-done; err != nil || res.ExitCode != 3 || res.Stdout != "a b\n" {
 		t.Fatal(res, err)
 	}
-	if v := w.a.View(mustGet(t, w, r.ID)); v.State != StateFailed || v.ApprovedBy != "carl" || v.ClaimedFrom != "hz" {
+	if v := w.a.View(t.Context(), mustGet(t, w, r.ID)); v.State != StateFailed || v.ApprovedBy != "carl" || v.ClaimedFrom != "hz" {
 		t.Fatalf("%+v", v)
 	}
 	if len(w.runner.runs) != 1 {

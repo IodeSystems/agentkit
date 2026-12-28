@@ -302,6 +302,15 @@ func TestDecideReadsTheCodeAndFingerprintFromStdinAndTOTPReenrollThePassphrase(t
 	if code, _, e := w.as(t, "owner.key", c+"\n", "decide", id, "approve"); code == 0 || !strings.Contains(e, "fingerprint") {
 		t.Fatalf("a code without the fingerprint approved: %d %s", code, e)
 	}
+	// Another request's fingerprint: refused, and the CLI (not the library's
+	// sentinel) says what to paste, naming the one printed above.
+	other := "AAAAAA"
+	if fp == other {
+		other = "BBBBBB"
+	}
+	if code, _, e := w.as(t, "owner.key", c+" "+other+"\n", "decide", id, "approve"); code == 0 || !strings.Contains(e, "(123456 "+fp+")") {
+		t.Fatalf("a wrong fingerprint: %d %s", code, e)
+	}
 	code, _, e := w.as(t, "owner.key", c[:3]+" "+c[3:]+"  "+strings.ToLower(fp)+"\n", "decide", id, "approve")
 	if code != 0 || !strings.Contains(e, "["+fp+"]") {
 		t.Fatal("decide with the code and fingerprint pasted on stdin:", code, e)

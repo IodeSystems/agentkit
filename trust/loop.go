@@ -139,14 +139,14 @@ func (r hostReq) requestRun(ctx context.Context, q LiftAsk) (View, error) {
 	if err != nil {
 		return View{}, err
 	}
-	return r.a.View(req), nil
+	return r.a.View(ctx, req), nil
 }
 func (r hostReq) wait(ctx context.Context, id string, from State, within time.Duration) (View, error) {
 	req, err := r.a.Wait(ctx, r.h, id, from, within)
 	if err != nil {
 		return View{}, err
 	}
-	return r.a.View(req), nil
+	return r.a.View(ctx, req), nil
 }
 
 // Host is an in-process Trust whose asks are host h's: an embedded

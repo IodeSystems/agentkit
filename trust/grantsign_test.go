@@ -59,7 +59,7 @@ func TestGrantedWithAGoodSignatureOverTheStoredCanonApprovesExactlyOnce(t *testi
 		t.Fatal(err)
 	}
 	got, _ := w.a.Get(t.Context(), r.ID)
-	if !bytes.Equal(got.GrantCanon, canon) || !bytes.Equal(w.a.View(got).GrantDraft, canon) || got.State != StatePending {
+	if !bytes.Equal(got.GrantCanon, canon) || !bytes.Equal(w.a.View(t.Context(), got).GrantDraft, canon) || got.State != StatePending {
 		t.Fatalf("the drafted bytes are not stored and shown: %q", got.GrantCanon)
 	}
 	again, _ := w.grantBytes(t.Context(), r.ID, approve)
@@ -71,7 +71,7 @@ func TestGrantedWithAGoodSignatureOverTheStoredCanonApprovesExactlyOnce(t *testi
 		t.Fatal(err)
 	}
 	got, _ = w.a.Get(t.Context(), r.ID)
-	if got.State != StateApproved || !bytes.Equal(got.GrantCanon, canon) || !bytes.Equal(got.GrantSig, sig) || w.a.View(got).GrantDraft != nil {
+	if got.State != StateApproved || !bytes.Equal(got.GrantCanon, canon) || !bytes.Equal(got.GrantSig, sig) || w.a.View(t.Context(), got).GrantDraft != nil {
 		t.Fatalf("%s %q", got.State, got.GrantCanon)
 	}
 	if err := w.a.ApproveSigned(t.Context(), r.ID, approve, canon, sig); !errors.Is(err, ErrConflict) {
