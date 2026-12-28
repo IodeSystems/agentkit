@@ -587,6 +587,14 @@ go run ./examples/agentkit-demo notify
 - Keep the consumers in mind — **autowork3** (first; drives `Session` over
   Postgres event streams) and **dun** (a coding-agent harness; `../dun`, uses a
   `replace` directive). Additive changes only unless the plan says otherwise.
-  Behavior changes to shared paths need a call-out. dun is the useful second
-  opinion on the contract: where it had to write a wrapper, the seam was
-  probably in the right place; where it had to reach around one, it wasn't.
+  dun is the useful second opinion on the contract: where it had to write a
+  wrapper, the seam was probably in the right place; where it had to reach
+  around one, it wasn't.
+- **A behaviour change on a shared path gets a call-out IN THE SAME COMMIT**, in
+  the current `plan/release-vX.md` (the newest one not yet released): what
+  changed, who notices (aw4, dun, any `llm`/`agent`/`trust` caller), and whether
+  it is on by default. A shared path is a default, a limit, a timeout, a wire
+  field or error, a refusal, or anything a host sees without opting in. When in
+  doubt, write it: a needless call-out costs a line, a missing one costs a
+  consumer a debugging session. Releases are cut from `dev`; never push `main`
+  or tags.
