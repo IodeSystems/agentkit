@@ -9,7 +9,7 @@ require (
 	github.com/bytemare/secret-sharing v0.8.1-0.20260608010144-f8126702fd4d
 	github.com/fxamacker/cbor/v2 v2.10.0
 	github.com/go-webauthn/webauthn v0.18.2
-	github.com/iodesystems/agentkit v0.0.0-00010101000000-000000000000
+	github.com/iodesystems/agentkit v0.55.0-rc.2
 )
 
 require (
@@ -28,5 +28,3 @@ require (
 	golang.org/x/crypto v0.62.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 )
-
-replace github.com/iodesystems/agentkit => ../..
