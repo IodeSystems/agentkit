@@ -165,6 +165,7 @@ func enrollCmd() *command {
 			var names listFlag
 			var wait, replace bool
 			var expires expiresFlag
+			o.exec = true // the enrollment records which exec this is
 			o.flags(fs)
 			o.envFlag(fs)
 			fs.Var(&expires, "expires-in", expiresHelp("24h", "7d"))

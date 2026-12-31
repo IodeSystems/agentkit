@@ -1633,14 +1633,14 @@ of the JSON:
 - `trust.ParseExecConfig(b)`: strict (`DisallowUnknownFields`), one JSON
   value, no defaults, no checks; the JSON is the one exec always read.
 - `(*ExecConfig).Defaults(hostname)`: the legacy pin path (with no `keys`),
-  `used`, `host_key`, `key_list` beside it, `timeout` 15m, `max_output`
+  `used`, `host_key`, `key_list` beside it, `unreported` beside `used`, `timeout` 15m, `max_output`
   clamped to 64 KiB, and `names` from the hostname given (full and short).
   It reads nothing of the machine: a setup checking a file for another host
   passes that host's name.
 - `(ExecConfig).Validate(trust.ExecValidation{Hostname, RequireQueue})`:
   `url`; `connect_to` (below); `trust_link` a 32-byte hex key; the pin shape (not both `keys`
   and `trust_pub`, not an empty `keys`); `timeout` a positive duration;
-  `names` non-empty; `queue` absolute; `allow` (`ExecAllow.Validate`). It
+  `names` non-empty; `queue` absolute; `unreported` absolute when set; `allow` (`ExecAllow.Validate`). It
   checks a COPY with `Defaults(Hostname)` applied and never changes the
   config: a writer validates the exact file it will write, defaults left
   out, and the answer is the same before Defaults and after (there is no
@@ -1767,6 +1767,64 @@ version a box is, not that it is the newest. A rotation must therefore
 retire the old value at its source (revoke the old token), not only reseal;
 `SecretVersions` makes a run that used a stale version visible.
 
+### Exec versions and the claim policy
+
+Every `trust exec` from v0.56 names itself on each `run.claim` and at
+`host.enroll`: `"exec": {"version": "v0.56.0", "arch": "amd64"}`
+(`trust.ExecInfo`; `trust.ExecVersion`, a constant in the source, and
+`runtime.GOARCH`). The version is the exact tag on a tagged commit and
+`<tag>-dev` between tags; it is not read from the build, because embedders
+build from `git archive`, which carries no VCS info (`-ldflags "-X
+main.version=..."` still overrides it where a build sets flags). An exec
+before v0.56 sends neither, which the Authority reads as `ExecInfo{}`:
+version "", honestly. `trust enroll` sends it too (the same binary), and the
+host record keeps it (`HostRecord.Exec`, the version AT ENROLLMENT); `View`
+shows it on `host_keys[].exec`.
+
+`Hooks.ClaimPolicy(ctx, host, exec, run) error` (optional; nil allows all)
+is the embedder's say over which execs may claim. It runs after the run is
+found, is the host's, and is approved (an id that is not the host's learns
+nothing through it) and BEFORE any secret is read or any state changes. Its
+error refuses the claim as `ErrUnsupportedExec` (wire `unsupported_exec`,
+426) with the hook's text, which the host reads (write it for the operator:
+"update trust exec on HOST"); it is audited as `claim_refused`. Nothing is
+spent and the run stays claimable, so the same run succeeds once the host
+is updated. The hook gets the whole `Request`, so a policy that retires old
+execs can still let one claim exactly the run that updates it (match its
+script or id). exec's outcome then says plainly that trust does not accept
+this exec, that nothing ran, and the hook's text. A vouched claim
+(`ClaimRunVouched`, the hz cut-over) does not consult the hook: it has no
+host record, its exec is the old one by definition, and the embedder that
+calls it has decided already.
+
+`ExecInfo` is the host's own word, over an authenticated link: the link
+proves WHICH host says it, not that it is true. A host's root can claim any
+version and run what it likes anyway, so this is hygiene (retiring builds
+with known bugs), never a security boundary.
+
+### Compatibility: what every supported exec can always do
+
+A claim policy that lets an old exec claim its update run is only useful if
+the old exec can still complete that run. So, for a run with NO secrets,
+these are frozen for every exec version still supported:
+
+- the `run.claim` request `{id, pins}` (pins optional);
+- the `RunClaim` fields `grant`, `signature`, `script`, `result_token`,
+  `key_lists`;
+- the v2 grant body (`v`, `kind`, `key`, `id`, `script_sha256`, `host`,
+  `run_as`, `args`, `secrets`, `not_before`, `not_after`, `nonce`) and its
+  signature;
+- `run.report` `{id, token, result, pins}`.
+
+New fields are additive and optional: an old exec ignores what it does not
+know in a claim, and the Authority treats a field an old exec does not send
+as its zero value (no `exec`: `ExecInfo{}`; no `sealed`: no boxes, a run with
+a sealed secret refused). Breaking any of the frozen items needs a
+deprecation cycle of its own: a release that announces it, a policy that
+stops old execs first, then the change. `TestAnOldExecsClaimAndReportOfANoSecretRunStillWork`
+holds committed golden JSON of the old requests and decodes the claim as an
+old exec does; it is never regenerated from today's types.
+
 ### `trust exec --init --json`
 
 `--init` makes the host key (O_EXCL, root's directory) or reads it, and
@@ -1848,6 +1906,48 @@ cost is that a writer can make root claim ids, a link round trip each.
 
 **`--serve`** (trust pushing approved runs to the host over the link,
 with no queue at all) needs a new RPC and is deferred (plan/plan.md).
+
+### When trust cannot take the result: the retry and the spool
+
+A script that ran has a result trust must hear, or the run sits `running`
+until its result wait ends and the person never learns how it went. So exec
+(cmd/trust/unreported.go):
+
+- **retries the report** on a transient failure (anything that is not a
+  definite answer: a dropped link, an internal error, a locked vault, too
+  many requests), waiting 1s, doubling to 60s, plus an additive jitter of up
+  to a quarter (never less than the backoff), for a budget of 10 minutes,
+  each try bounded to a minute. A definite refusal (`forbidden`: a token that
+  is not the claim's; `conflict`/`gone`/`expired`/`claimed`: the run is not
+  running any more or was reported; `not_found`, `invalid`, `unknown`,
+  denied) is not retried: the same bytes get the same answer. It is logged
+  and dropped.
+- **spools it** when the budget runs out: one file per grant id in
+  exec-link.json's `"unreported"` (absolute; default `unreported` beside the
+  used record, `/var/lib/trust/unreported`), the directory made 0700 and
+  checked like the used record's (the expected owner's, not a link, every
+  directory above it safe), the file 0600 holding `{id, result_token,
+  result}`, written to a dot-named temp file in the same directory, fsynced,
+  renamed, the directory fsynced. The result is the one exec would have
+  sent: its output masked by the run (`TRUST_SECRET_*` values are `***`),
+  and masked again with the run's values just before it is sent or spooled,
+  so no path puts a secret value in the spool. A token in it lets its
+  holder report that run's result, once, while it runs: nothing else.
+- **resends what is spooled** at every start that dials trust: `trust exec
+  ID` before its claim, `--drain` before its first pass, and so each
+  `--watch` pass, even with nothing queued. ONE try each: sent, or definitely
+  refused (logged), and the file is removed; a transient failure keeps it
+  for the next start, so a trust that is still down does not hold new runs
+  up by a retry budget. Entries are read as queue entries are: a name that
+  is a grant id (dot-named temp files are skipped), Lstat a regular file,
+  opened `O_NOFOLLOW|O_NONBLOCK` and fstat the same file, at most 1 MiB (one
+  RPC line: a report bigger could not have been sent), strict JSON naming
+  its own id. Anything else is refused, logged and left in place.
+
+Every retry, spool and resend writes one line on stderr; under systemd (a
+`--watch` service, a path unit's `--drain`) those lines are in the journal,
+so `journalctl -u trust-exec` shows a result that was kept and when it went
+out.
 
 ## The local agent and the vault
 

@@ -892,6 +892,9 @@ type execDeps struct {
 	lookup func(string) (*user.User, error)
 	run    func(runSpec) trust.LiftResult
 	now    func() time.Time
+	// sleep waits between report retries (time.Sleep; tests advance a
+	// fake clock instead, so they never sleep).
+	sleep func(time.Duration)
 	// events watches a queue directory for --watch (nil: newQueueEvents).
 	events func(dir string) (queueEvents, error)
 }
@@ -904,15 +907,16 @@ func realDeps() execDeps {
 			// regardless).
 			return trust.Dial(ctx, cfg.URL, me, pin, execDialOptions(cfg))
 		},
-		lookup: user.Lookup, run: runScript, now: time.Now, events: newQueueEvents,
+		lookup: user.Lookup, run: runScript, now: time.Now, sleep: time.Sleep, events: newQueueEvents,
 	}
 }
 
 // execDialOptions is how exec reaches trust: with connect_to, every dial
 // (the first and each reconnect) goes to that address, and the url keeps
-// naming trust for TLS and the Host header (ExecConfig.ConnectTo).
+// naming trust for TLS and the Host header (ExecConfig.ConnectTo). Every
+// claim says which exec this is (execInfo: Hooks.ClaimPolicy's input).
 func execDialOptions(cfg trust.ExecConfig) trust.DialOptions {
-	o := trust.DialOptions{Timeout: 30 * time.Second}
+	o := trust.DialOptions{Timeout: 30 * time.Second, Exec: execInfo()}
 	if to := cfg.ConnectTo; to != "" {
 		o.WS.Dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, network, to)
@@ -921,8 +925,64 @@ func execDialOptions(cfg trust.ExecConfig) trust.DialOptions {
 	return o
 }
 
+// execLink is exec's link to trust, and what execGrant needs beside it:
+// the key ring the pins came from, the host key, the script timeout, and
+// the ctx every call runs under (the timeout plus a minute).
+type execLink struct {
+	cl      claimer
+	ring    *trust.KeyRing
+	hk      securelink.Keypair
+	timeout time.Duration
+	ctx     context.Context
+	cancel  context.CancelFunc
+}
+
+// close ends the link (a *trust.Client's Close) and its ctx.
+func (l execLink) close() {
+	if c, ok := l.cl.(io.Closer); ok {
+		c.Close()
+	}
+	l.cancel()
+}
+
+// openLink reads the pins, the key list, trust's link key, the timeout and
+// the host key, and dials trust.
+func openLink(cfg trust.ExecConfig, d execDeps) (execLink, error) {
+	var l execLink
+	boot, legacy, err := execPins(cfg)
+	if err != nil {
+		return l, err
+	}
+	if legacy {
+		sayLegacyOnce(cfg)
+	}
+	if l.ring, err = loadRing(cfg, boot); err != nil {
+		return l, err
+	}
+	link, err := hex.DecodeString(cfg.TrustLink)
+	if err != nil || len(link) != 32 {
+		return l, errors.New("trust_link: not a hex X25519 key")
+	}
+	if l.timeout, err = time.ParseDuration(cfg.Timeout); err != nil || l.timeout <= 0 {
+		return l, fmt.Errorf("timeout %q: not a duration", cfg.Timeout)
+	}
+	if l.hk, err = readHostKey(cfg.HostKey); err != nil {
+		return l, fmt.Errorf("the host key: %v (trust exec --init makes it)", err)
+	}
+	pin := trust.TrustKeys{Ring: l.ring}
+	copy(pin.X25519[:], link)
+	l.ctx, l.cancel = context.WithTimeout(context.Background(), l.timeout+time.Minute)
+	if l.cl, err = d.dial(l.ctx, cfg, l.hk, pin); err != nil {
+		l.cancel()
+		return l, fmt.Errorf("trust is not reachable at %s: %v", cfg.URL, err)
+	}
+	return l, nil
+}
+
 // execGrant claims, checks and runs grant id; the outcome's state is ok,
-// failed or error.
+// failed or error. Before the claim it resends what an earlier run could
+// not report (resendSpooled); after the run it reports, retried, and
+// spools what trust would not take in time (reportOrSpool).
 func execGrant(cfg trust.ExecConfig, id string, d execDeps) execOutcome {
 	fail := func(f string, a ...any) execOutcome {
 		return execOutcome{ID: id, State: "error", LiftResult: trust.LiftResult{ExitCode: -1, Error: fmt.Sprintf(f, a...)}}
@@ -930,47 +990,32 @@ func execGrant(cfg trust.ExecConfig, id string, d execDeps) execOutcome {
 	if !trust.GrantIDRE.MatchString(id) {
 		return fail("%q is not a grant id", id)
 	}
-	boot, legacy, err := execPins(cfg)
+	l, err := openLink(cfg, d)
 	if err != nil {
 		return fail("%v", err)
 	}
-	if legacy {
-		sayLegacyOnce(cfg)
-	}
-	ring, err := loadRing(cfg, boot)
-	if err != nil {
-		return fail("%v", err)
-	}
-	link, err := hex.DecodeString(cfg.TrustLink)
-	if err != nil || len(link) != 32 {
-		return fail("trust_link: not a hex X25519 key")
-	}
-	timeout, err := time.ParseDuration(cfg.Timeout)
-	if err != nil || timeout <= 0 {
-		return fail("timeout %q: not a duration", cfg.Timeout)
-	}
-	hk, err := readHostKey(cfg.HostKey)
-	if err != nil {
-		return fail("the host key: %v (trust exec --init makes it)", err)
-	}
-	pin := trust.TrustKeys{Ring: ring}
-	copy(pin.X25519[:], link)
-	ctx, cancel := context.WithTimeout(context.Background(), timeout+time.Minute)
-	defer cancel()
-	cl, err := d.dial(ctx, cfg, hk, pin)
-	if err != nil {
-		return fail("trust is not reachable at %s: %v", cfg.URL, err)
-	}
+	defer l.close()
+	ctx, cl, ring, hk, timeout := l.ctx, l.cl, l.ring, l.hk, l.timeout
+	resendSpooled(ctx, cfg, cl)
 
 	// Claim it: the grant, the script, the result token, the secrets.
 	c, err := cl.ClaimRun(ctx, id)
+	if errors.Is(err, trust.ErrUnsupportedExec) {
+		// trust's policy retired this build: nothing was spent, the run
+		// is still claimable by an exec it supports. Say so plainly; the
+		// text after is the embedder's (what to update, and how).
+		ei := execInfo()
+		return fail("trust does not accept this trust exec (version %q, %s): nothing ran, the run is still claimable once exec is updated: %v", ei.Version, ei.Arch, err)
+	}
 	if err != nil {
 		return fail("claiming the grant: %v", err)
 	}
+	// secrets is the run's values once they are known: the report masks
+	// them again (maskResult) before it is sent or spooled.
+	var secrets map[string]string
 	report := func(o execOutcome) execOutcome {
-		if err := cl.ReportRun(context.WithoutCancel(ctx), id, c.ResultToken, o.LiftResult); err != nil {
-			fmt.Fprintf(os.Stderr, "trust exec: reporting the result to trust: %v\n", err)
-		}
+		o.LiftResult = maskResult(o.LiftResult, secrets)
+		reportOrSpool(context.WithoutCancel(ctx), cfg, cl, d, id, c.ResultToken, o.LiftResult)
 		return o
 	}
 
@@ -989,6 +1034,7 @@ func execGrant(cfg trust.ExecConfig, id string, d execDeps) execOutcome {
 	}
 	secrets, versions, err := claimSecrets(g, c, cfg.SecretsDir, hk)
 	if err != nil {
+		secrets = nil
 		return report(fail("refused: %v", err))
 	}
 	if err := secretNamesOK(secrets); err != nil {

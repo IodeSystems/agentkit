@@ -118,15 +118,19 @@ type View struct {
 // HostKeyView is a host's link key: its enrolled name, securelink.KeyID
 // (SealedSecret.KeyID's form) and securelink.Fingerprint (what a person
 // compares). OldKeyID is set on View.ReplaceKey only: the key replaced.
+// Exec is the host's trust exec as it said at enrollment (HostRecord.Exec;
+// absent: before v0.56), for a page that shows which hosts need an update:
+// self-reported, so a label, never a check.
 type HostKeyView struct {
-	Host        string `json:"host"`
-	KeyID       string `json:"key_id"`
-	Fingerprint string `json:"fingerprint"`
-	OldKeyID    string `json:"old_key_id,omitempty"`
+	Host        string   `json:"host"`
+	KeyID       string   `json:"key_id"`
+	Fingerprint string   `json:"fingerprint"`
+	OldKeyID    string   `json:"old_key_id,omitempty"`
+	Exec        ExecInfo `json:"exec,omitzero"`
 }
 
 func hostKeyView(h HostRecord) HostKeyView {
-	return HostKeyView{Host: h.Name, KeyID: securelink.KeyID(h.Pub[:]), Fingerprint: h.Fingerprint()}
+	return HostKeyView{Host: h.Name, KeyID: securelink.KeyID(h.Pub[:]), Fingerprint: h.Fingerprint(), Exec: h.Exec}
 }
 
 // AskerView is one asker as a page shows it.
