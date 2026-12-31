@@ -157,7 +157,9 @@ cmd/trust/       the trust program: `trust exec` (iodesystems/trust's exec.go po
                  line by line, over the link; root reads /etc/trust/exec-link.json only, beside
                  trust's exec.json; its `allow` block is trust's host caps, checked after the pin's
                  scope; `--drain DIR`/`--watch DIR`, queue.go: root claims each queued id
-                 for a requester with no sudo, as root DIR = exec-link.json `queue` only),
+                 for a requester with no sudo, as root DIR = exec-link.json `queue` only;
+                 unreported.go: the report retried 1s..60s for 10m, then spooled 0600 per id in
+                 exec-link.json `unreported` (default beside the used record), resent once at each start),
                  the requester CLI (cli.go's flags and
                  exit codes 0-6, stdlib flag), the agent's commands.
 cmd/box-agent/   isolation's agent binary: `box-agent box`, the first process in a

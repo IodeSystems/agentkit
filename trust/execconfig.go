@@ -95,6 +95,13 @@ type ExecConfig struct {
 	// only: a sudo caller naming another directory of root's (/etc) would
 	// have exec remove what it found there that is not an entry.
 	Queue string `json:"queue,omitempty"`
+	// Unreported is where exec keeps a run's report that trust would not
+	// take within the retry budget, one 0600 file per grant id, resent at
+	// exec's next start (docs/trust.md "When trust cannot take the
+	// result"). An absolute path; default "unreported" beside the used
+	// record (/var/lib/trust/unreported). Root's, 0700, in a directory
+	// that is root's all the way up, like the used record.
+	Unreported string `json:"unreported,omitempty"`
 	// Allow is this host's own limit on what any grant may do here, checked
 	// after the signature and the pin's scope: a valid grant from trust
 	// still cannot go past it. iodesystems/trust's exec.json "allow", the
@@ -135,8 +142,9 @@ func ParseExecConfig(b []byte) (ExecConfig, error) {
 
 // Defaults fills what the file leaves out, as exec reads it: the legacy pin
 // path (only when there are no keys), the used record, the host key, the
-// key list beside it, the timeout, max_output clamped to MaxOutput, and the
-// names from hostname (full and short) when none are given. hostname is
+// key list beside it, the unreported spool beside the used record, the
+// timeout, max_output clamped to MaxOutput, and the names from hostname
+// (full and short) when none are given. hostname is
 // the caller's: exec passes os.Hostname, a setup checking a file for
 // another machine passes that machine's, or "" to leave names empty (then
 // Validate refuses it). It reads nothing, and running it twice changes
@@ -152,6 +160,7 @@ func (c *ExecConfig) Defaults(hostname string) {
 		c.HostKey = ExecDefaultHostKey
 	}
 	c.KeyList = c.KeyListPath()
+	c.Unreported = c.UnreportedPath()
 	if c.Timeout == "" {
 		c.Timeout = ExecDefaultTimeout
 	}
@@ -183,7 +192,8 @@ type ExecValidation struct {
 // what it says: no url; trust_link not a hex X25519 key; both pin forms or
 // an empty key list (PinsShape); a timeout that is not a positive duration;
 // no names; a queue that is not an absolute path (or none, with
-// RequireQueue); a bad allow block (ExecAllow.Validate).
+// RequireQueue); an unreported spool that is not an absolute path; a bad
+// allow block (ExecAllow.Validate).
 //
 // It checks a COPY with Defaults(v.Hostname) applied and never changes c:
 // a writer validates exactly the bytes it will write, defaults left out of
@@ -192,6 +202,9 @@ type ExecValidation struct {
 // read the legacy trust_pub file nor check who owns anything: cmd/trust
 // does.
 func (c ExecConfig) Validate(v ExecValidation) error {
+	if c.Unreported != "" && !filepath.IsAbs(c.Unreported) { // the file's own value: the default is derived
+		return fmt.Errorf("unreported %q: an absolute path", c.Unreported)
+	}
 	c.Defaults(v.Hostname) // c is a copy; Defaults writes no shared slice or pointer
 	if c.URL == "" {
 		return errors.New("url: trust's link address")
@@ -247,6 +260,19 @@ func (c ExecConfig) KeyListPath() string {
 		hk = ExecDefaultHostKey
 	}
 	return filepath.Join(filepath.Dir(hk), "keylist.json")
+}
+
+// UnreportedPath is Unreported, or its default: "unreported" beside the
+// used record.
+func (c ExecConfig) UnreportedPath() string {
+	if c.Unreported != "" {
+		return c.Unreported
+	}
+	used := c.Used
+	if used == "" {
+		used = ExecDefaultUsed
+	}
+	return filepath.Join(filepath.Dir(used), "unreported")
 }
 
 // Validate refuses an allow block that could not mean what it says, at
