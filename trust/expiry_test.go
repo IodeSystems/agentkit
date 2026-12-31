@@ -32,7 +32,7 @@ func TestEachKindWaitsItsOwnDefaultNotOneTTLForAll(t *testing.T) {
 		t.Fatal(err)
 	}
 	nk := hostRec(t, "laptop")
-	enr, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nil, false, 0)
+	enr, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nil, false, 0, ExecInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestAnAskPastItsKindsCapIsRefusedNotCut(t *testing.T) {
 		t.Fatalf("a run ask for 31 minutes: %v", err)
 	}
 	nk := hostRec(t, "laptop")
-	if _, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nil, false, 8*24*time.Hour); !errors.Is(err, ErrExpiryTooLong) {
+	if _, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nil, false, 8*24*time.Hour, ExecInfo{}); !errors.Is(err, ErrExpiryTooLong) {
 		t.Fatalf("an enrollment for 8 days: %v", err)
 	}
 	if rs, _ := w.a.List(t.Context(), Filter{}); len(rs) != 0 {
@@ -352,7 +352,7 @@ func TestTheURLHookIsToldTheKind(t *testing.T) {
 		h.URL = func(id string, k Kind) string { return "https://trust.example/?" + string(k) + "=" + id }
 	})
 	nk := hostRec(t, "laptop")
-	enr, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nil, false, 0)
+	enr, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nil, false, 0, ExecInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}

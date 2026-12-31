@@ -1539,14 +1539,24 @@ type ClaimOptions struct {
 	// whatever file sits there, unversioned, reported as a success. Fail
 	// closed instead, and update the host before it gets sealed secrets.
 	OpenSealed bool
+	// Exec is what the claiming exec says it is (wire run.claim "exec";
+	// trust exec sends ExecVersion and its GOARCH): Hooks.ClaimPolicy
+	// decides by it. ExecInfo{} is an exec from before v0.56, which sent
+	// none. Refused (ErrInvalid) when it is not a short label.
+	Exec ExecInfo
 }
 
 // ClaimRun is the target's claim of run id: h must answer to the run's
 // host (its securelink key is enrolled under that name), the run approved
 // and its grant unexpired; it becomes running, once. The result token goes
 // only to the claimer.
-// o says what the claimer can open (ClaimOptions).
+// o says what the claimer can open and which exec it is (ClaimOptions):
+// Hooks.ClaimPolicy, when set, decides by o.Exec before anything is spent
+// (ErrUnsupportedExec).
 func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string, o ClaimOptions) (RunClaim, error) {
+	if err := o.Exec.check(); err != nil {
+		return RunClaim{}, err
+	}
 	who := HostRequester(h)
 	// The values first, so a claim that cannot have them claims nothing;
 	// they are held only here and in the reply.
@@ -1596,7 +1606,8 @@ func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string, o Cla
 		}
 		return secrets, nil
 	}
-	c, err := a.claimRun(ctx, h.Name, h.answersTo, "", fetch, id)
+	policy := func(pre Request) error { return a.claimPolicy(ctx, h, o.Exec, pre) }
+	c, err := a.claimRun(ctx, h.Name, h.answersTo, "", policy, fetch, id)
 	if err != nil {
 		return c, err
 	}
@@ -1693,6 +1704,13 @@ func vouchedMarker(how string) (string, error) {
 // SecretStore (SecretsOutOfBand): the old exec reads its own secrets and
 // matches them against the signed grant, so a SecretStore that cannot
 // supply a run's secrets does not block a vouched claim.
+//
+// Hooks.ClaimPolicy is NOT called: a vouched claim has no HostRecord to
+// hand it (a made-up one is what the paragraph above refuses), and its
+// exec is by definition the old one, ExecInfo{}, so a policy retiring
+// pre-v0.56 execs would refuse every cut-over claim. The embedder calling
+// this has already decided, in its own code, that this host may claim:
+// that decision is the policy here.
 func (a *Authority) ClaimRunVouched(ctx context.Context, name string, names []string, how string, id string) (RunClaim, error) {
 	marker, err := vouchedMarker(how)
 	if err != nil {
@@ -1710,7 +1728,7 @@ func (a *Authority) ClaimRunVouched(ctx context.Context, name string, names []st
 		}
 	}
 	answers := HostRecord{Name: name, Names: slices.Clone(names)}.answersTo
-	c, err := a.claimRun(ctx, name, answers, marker, nil, id)
+	c, err := a.claimRun(ctx, name, answers, marker, nil, nil, id)
 	if err != nil {
 		return RunClaim{}, err
 	}
@@ -1720,12 +1738,16 @@ func (a *Authority) ClaimRunVouched(ctx context.Context, name string, names []st
 
 // claimRun is both claims: claimer is the name recorded as ClaimedBy,
 // answers whether it answers to a run's host, vouched the marker of a
-// vouched claim ("" for a securelink one), fetch the secret values (nil:
-// none are sent). The host match is checked twice: before fetch, so a
-// stranger's claim never reads a secret, and inside the Update, so the
-// check and the claim are one compare-and-swap.
+// vouched claim ("" for a securelink one), policy the embedder's say
+// (Hooks.ClaimPolicy; nil: none), fetch the secret values (nil: none are
+// sent). The host match is checked twice: before fetch, so a stranger's
+// claim never reads a secret, and inside the Update, so the check and the
+// claim are one compare-and-swap. policy runs between the checks of the
+// run as read and fetch: it learns of no run that is not this host's
+// approved one, and its refusal comes before a secret is read or a state
+// changes.
 func (a *Authority) claimRun(ctx context.Context, claimer string, answers func(string) bool, vouched string,
-	fetch func(Request) (map[string]string, error), id string) (RunClaim, error) {
+	policy func(Request) error, fetch func(Request) (map[string]string, error), id string) (RunClaim, error) {
 	pre, err := a.get(ctx, id)
 	if err != nil || pre.Kind != KindRun {
 		return RunClaim{}, ErrNotFound
@@ -1735,6 +1757,11 @@ func (a *Authority) claimRun(ctx context.Context, claimer string, answers func(s
 	}
 	if pre.State != StateApproved {
 		return RunClaim{}, claimStateErr(id, pre.State)
+	}
+	if policy != nil {
+		if err := policy(pre); err != nil {
+			return RunClaim{}, err
+		}
 	}
 	var secrets map[string]string
 	if fetch != nil {
@@ -1909,8 +1936,13 @@ func (a *Authority) finish(ctx context.Context, id string, res LiftResult, check
 // REPLACEMENT of the old fingerprint and names, never a quiet enrollment.
 // The key is the link's authenticated static key, never a field a body
 // could set. A key or a name (or alias) held by another host is refused,
-// now and again at approval.
-func (a *Authority) Enroll(ctx context.Context, linkPub [32]byte, name string, names []string, replace bool, expiresIn time.Duration) (Request, error) {
+// now and again at approval. exec is what the enrolling trust exec says
+// it is (ExecInfo{}: an exec before v0.56, or a caller that is no exec),
+// kept on the record (HostRecord.Exec) for a page to show.
+func (a *Authority) Enroll(ctx context.Context, linkPub [32]byte, name string, names []string, replace bool, expiresIn time.Duration, exec ExecInfo) (Request, error) {
+	if err := exec.check(); err != nil {
+		return Request{}, err
+	}
 	if !ValidHostName(name) || !HostNameRE.MatchString(name) {
 		return Request{}, fmt.Errorf("%w: host name %q", ErrInvalid, name)
 	}
@@ -1922,7 +1954,7 @@ func (a *Authority) Enroll(ctx context.Context, linkPub [32]byte, name string, n
 			return Request{}, fmt.Errorf("%w: host name %q", ErrInvalid, n)
 		}
 	}
-	rec := HostRecord{Name: name, Names: slices.Clone(names), Pub: linkPub} // never an owner over a link
+	rec := HostRecord{Name: name, Names: slices.Clone(names), Pub: linkPub, Exec: exec} // never an owner over a link
 	if replace {
 		old, err := a.h.Hosts.LookupName(ctx, name)
 		if err != nil || old.Name != name {

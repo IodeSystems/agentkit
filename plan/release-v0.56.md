@@ -33,3 +33,21 @@
    Update exec on a host before
    sealing secrets for it. *Who:* `trust exec` hosts, embedders of the Authority (iodesystems/trust,
    dun), any page reading `View`. docs/trust.md "Sealed run secrets".
+
+3. **Exec versions and a claim policy** (trust/version.go; for iodesystems/trust, whose policy lets an
+   unsupported exec claim exactly its update run). `trust.ExecVersion` ("v0.56.0-dev"; the exact tag on a tagged
+   commit, `<tag>-dev` after; cmd/trust's `version`, overridable by `-ldflags "-X main.version=..."`, never
+   ReadBuildInfo). `trust.ExecInfo{Version, Arch}` rides on wire `run.claim` and `host.enroll` as `"exec"`
+   (`DialOptions.Exec`, which exec and `trust enroll` set; absent = an exec before v0.56 = `ExecInfo{}`).
+   `HostRecord.Exec` (`json:"exec,omitzero"`) is set by Enroll; `HostKeyView.Exec` shows it.
+   `Hooks.ClaimPolicy(ctx, host, exec, run) error` runs after the run is checked to be the host's and approved,
+   before any secret read or state change; its error is the new sentinel `ErrUnsupportedExec` (wire
+   `unsupported_exec`, 426) with the hook's text, audited `claim_refused`, nothing spent, the run still
+   claimable. Not called for `ClaimRunVouched`. docs/trust.md "Exec versions and the claim policy" and
+   "Compatibility: what every supported exec can always do" (the frozen no-secret install path, golden-tested).
+   *Behaviour change:* none by default: the hook is opt-in (nil allows every exec), the wire fields are
+   additive and optional, an ExecInfo that is not a short printable label is refused (`ErrInvalid`).
+   *API change:* `Authority.Enroll` takes an `ExecInfo` last (pass `ExecInfo{}` for a caller that is no exec);
+   `ClaimOptions` gains `Exec`. *Who:* embedders of the Authority (iodesystems/trust, dun): an embedder
+   persisting `HostRecord` keeps the new `exec` field; any page reading `View` sees `host_keys[].exec`.
+   `trust exec` hosts: nothing to do.

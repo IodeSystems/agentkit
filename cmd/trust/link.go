@@ -174,6 +174,11 @@ func linkConfig() (map[string]string, error) {
 // ~/.config/trust/client.key), never to the environment or a CWD file.
 type linkOpts struct {
 	env, socket, url, trustLink, pub, key, agentUser string
+	// exec: the link says which trust exec this binary is (execInfo), as
+	// `trust enroll` does: the host's enrollment records it
+	// (HostRecord.Exec). The enrolling CLI is the same binary as the
+	// host's exec, so its version is the exec's.
+	exec bool
 }
 
 func (o *linkOpts) flags(fs *flag.FlagSet) {
@@ -247,6 +252,9 @@ func dialLink(a *app, o linkOpts) (*trust.Client, error) {
 		return nil, err
 	}
 	opts := trust.DialOptions{Timeout: 30 * time.Second}
+	if o.exec {
+		opts.Exec = execInfo()
+	}
 	u := o.url
 	if u == "" && o.socket == "" {
 		u = cfg["TRUST_URL"]

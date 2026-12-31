@@ -65,6 +65,20 @@ type Hooks struct {
 	// (Secrets refuses everything) answers true and still serves claims
 	// over the link.
 	RunSecretsOutOfBand func(ctx context.Context, r Request, name string) bool
+	// ClaimPolicy, when set, decides whether host h's trust exec, which
+	// says it is exec (ClaimOptions.Exec; ExecInfo{} for an exec before
+	// v0.56), may claim run: nil error, it may. It runs after the run is
+	// found, is h's, and is approved (so an id that is not the host's
+	// learns nothing through it), and BEFORE any secret is fetched or any
+	// state changes: a refusal spends nothing, the run stays claimable,
+	// and the host reads ErrUnsupportedExec with the hook's text (write it
+	// for the host's operator: "update trust exec on HOST"), audited as
+	// "claim_refused". It gets the whole Request, so a policy that retires
+	// old execs can still let one claim exactly the run that updates it
+	// (match its script or its ID). exec is the host's own word: hygiene,
+	// not a boundary (version.go). Not called for ClaimRunVouched. Do not
+	// modify r.
+	ClaimPolicy func(ctx context.Context, h HostRecord, exec ExecInfo, run Request) error
 	// MaxPendingEnrolls bounds the pending enroll and replace requests of
 	// every requester together (0: MaxPendingEnrolls, 3; negative: no
 	// cap). A key is free to make, so the cap is global, not per key, and
@@ -236,6 +250,13 @@ type HostRecord struct {
 	// check (Previous is the compare-and-swap's).
 	PreviousKeyID string    `json:"previous_key_id,omitempty"`
 	Enrolled      time.Time `json:"enrolled,omitzero"`
+	// Exec is what the host's trust exec said about itself when it filed
+	// this enrollment or replacement (host.enroll "exec"; zero: an exec
+	// from before v0.56, or a host enrolled by other means). It is the
+	// version AT ENROLLMENT, shown by View: the claim's own ExecInfo is
+	// what Hooks.ClaimPolicy decides by. Self-reported (version.go).
+	// An embedder that persists HostRecord keeps it.
+	Exec ExecInfo `json:"exec,omitzero"`
 }
 
 // Fingerprint is the host key's, in securelink's format.

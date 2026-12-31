@@ -408,7 +408,7 @@ func TestViewNamesTheRunsHostKeyAndWarnsOfASecretNotSealedToIt(t *testing.T) {
 func TestAReplacementsViewNamesTheNewKeyAndTheOldKeyID(t *testing.T) {
 	w := newWorld(t)
 	nk, _ := securelink.GenerateKeypair()
-	r, err := w.a.Enroll(t.Context(), nk.PublicKey(), "hz", nil, true, 0)
+	r, err := w.a.Enroll(t.Context(), nk.PublicKey(), "hz", nil, true, 0, ExecInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}

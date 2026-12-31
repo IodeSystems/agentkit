@@ -98,7 +98,7 @@ func TestDecideCallsNoHookUnderTheStoresLock(t *testing.T) {
 		h.Policy = lockingPolicy{h.Policy.(*policy), h.Store}
 	})
 	n := hostRec(t, "newhost")
-	r, err := w.a.Enroll(t.Context(), n.Pub, n.Name, nil, false, 0)
+	r, err := w.a.Enroll(t.Context(), n.Pub, n.Name, nil, false, 0, ExecInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}

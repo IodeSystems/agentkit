@@ -701,7 +701,7 @@ func mustGet(t *testing.T, w *world, id string) Request {
 func TestEnrollmentAndReplacementGoThroughTheApprover(t *testing.T) {
 	w := newWorld(t)
 	nk := hostRec(t, "laptop")
-	r, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nk.Names, false, 0)
+	r, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nk.Names, false, 0, ExecInfo{})
 	if err != nil || r.Kind != KindEnroll || r.State != StatePending {
 		t.Fatal(r, err)
 	}
@@ -715,14 +715,14 @@ func TestEnrollmentAndReplacementGoThroughTheApprover(t *testing.T) {
 	if got, err := w.hosts.Lookup(t.Context(), nk.Pub); err != nil || got.Name != "laptop" {
 		t.Fatal(got, err)
 	}
-	if _, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nk.Names, false, 0); !errors.Is(err, ErrConflict) {
+	if _, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nk.Names, false, 0, ExecInfo{}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("an enrolled key again: %v", err)
 	}
 	nk2 := hostRec(t, "laptop")
-	if _, err := w.a.Enroll(t.Context(), nk2.Pub, nk2.Name, nk2.Names, false, 0); !errors.Is(err, ErrConflict) {
+	if _, err := w.a.Enroll(t.Context(), nk2.Pub, nk2.Name, nk2.Names, false, 0, ExecInfo{}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("an enrolled name with a new key, as an enrollment: %v", err)
 	}
-	r, err = w.a.Enroll(t.Context(), nk2.Pub, nk2.Name, nk2.Names, true, 0)
+	r, err = w.a.Enroll(t.Context(), nk2.Pub, nk2.Name, nk2.Names, true, 0, ExecInfo{})
 	if err != nil || r.Kind != KindReplace || r.Enroll.Previous != nk.Fingerprint() {
 		t.Fatal(r, err)
 	}
@@ -733,7 +733,7 @@ func TestEnrollmentAndReplacementGoThroughTheApprover(t *testing.T) {
 	}
 	owner := hostRec(t, "sneaky")
 	owner.Owner = true
-	r, _ = w.a.Enroll(t.Context(), owner.Pub, owner.Name, owner.Names, false, 0)
+	r, _ = w.a.Enroll(t.Context(), owner.Pub, owner.Name, owner.Names, false, 0, ExecInfo{})
 	w.note(t)
 	w.a.Decide(t.Context(), r.ID, Decision{Verdict: Approve})
 	if got, _ := w.hosts.Lookup(t.Context(), owner.Pub); got.Owner {

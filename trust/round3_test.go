@@ -46,7 +46,7 @@ func TestAnEnrollmentStillFilesWhenTheOverallCapIsFullOfRuns(t *testing.T) {
 		t.Fatalf("a run past the overall cap: %v", err)
 	}
 	nk := hostRec(t, "laptop")
-	if r, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nk.Names, false, 0); err != nil || r.State != StatePending {
+	if r, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nk.Names, false, 0, ExecInfo{}); err != nil || r.State != StatePending {
 		t.Fatalf("an enrollment with the overall cap full of runs: %+v, %v", r, err)
 	}
 	// And a waiting enrollment does not take a run's slot either.

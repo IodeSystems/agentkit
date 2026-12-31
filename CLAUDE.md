@@ -97,6 +97,10 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  Validate(ExecValidation{Hostname, RequireQueue}) checks a defaulted COPY, never
                  mutates; `ExecInit` is `exec --init --json`); ownership and root paths stay
                  in cmd/trust.
+                 Exec versions (version.go): ExecVersion (a source constant, the tag on a tagged commit,
+                 <tag>-dev after), ExecInfo{Version, Arch} on run.claim/host.enroll "exec" (absent = pre-v0.56
+                 = zero), HostRecord.Exec, Hooks.ClaimPolicy → ErrUnsupportedExec (unsupported_exec) before any
+                 secret read or state change; the no-secret install path is frozen (docs/trust.md "Compatibility").
                  Revoke (owner, approved+unclaimed run/secret/permit/grant -> revoked, wire
                  `run.revoke`) and Withdraw (requester's own pending or unclaimed -> withdrawn,
                  `request.withdraw`; merged refused): revoke.go. Enforced at the claim: exec

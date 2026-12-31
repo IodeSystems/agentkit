@@ -910,9 +910,10 @@ func realDeps() execDeps {
 
 // execDialOptions is how exec reaches trust: with connect_to, every dial
 // (the first and each reconnect) goes to that address, and the url keeps
-// naming trust for TLS and the Host header (ExecConfig.ConnectTo).
+// naming trust for TLS and the Host header (ExecConfig.ConnectTo). Every
+// claim says which exec this is (execInfo: Hooks.ClaimPolicy's input).
 func execDialOptions(cfg trust.ExecConfig) trust.DialOptions {
-	o := trust.DialOptions{Timeout: 30 * time.Second}
+	o := trust.DialOptions{Timeout: 30 * time.Second, Exec: execInfo()}
 	if to := cfg.ConnectTo; to != "" {
 		o.WS.Dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, network, to)
@@ -964,6 +965,13 @@ func execGrant(cfg trust.ExecConfig, id string, d execDeps) execOutcome {
 
 	// Claim it: the grant, the script, the result token, the secrets.
 	c, err := cl.ClaimRun(ctx, id)
+	if errors.Is(err, trust.ErrUnsupportedExec) {
+		// trust's policy retired this build: nothing was spent, the run
+		// is still claimable by an exec it supports. Say so plainly; the
+		// text after is the embedder's (what to update, and how).
+		ei := execInfo()
+		return fail("trust does not accept this trust exec (version %q, %s): nothing ran, the run is still claimable once exec is updated: %v", ei.Version, ei.Arch, err)
+	}
 	if err != nil {
 		return fail("claiming the grant: %v", err)
 	}

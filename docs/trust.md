@@ -1767,6 +1767,64 @@ version a box is, not that it is the newest. A rotation must therefore
 retire the old value at its source (revoke the old token), not only reseal;
 `SecretVersions` makes a run that used a stale version visible.
 
+### Exec versions and the claim policy
+
+Every `trust exec` from v0.56 names itself on each `run.claim` and at
+`host.enroll`: `"exec": {"version": "v0.56.0", "arch": "amd64"}`
+(`trust.ExecInfo`; `trust.ExecVersion`, a constant in the source, and
+`runtime.GOARCH`). The version is the exact tag on a tagged commit and
+`<tag>-dev` between tags; it is not read from the build, because embedders
+build from `git archive`, which carries no VCS info (`-ldflags "-X
+main.version=..."` still overrides it where a build sets flags). An exec
+before v0.56 sends neither, which the Authority reads as `ExecInfo{}`:
+version "", honestly. `trust enroll` sends it too (the same binary), and the
+host record keeps it (`HostRecord.Exec`, the version AT ENROLLMENT); `View`
+shows it on `host_keys[].exec`.
+
+`Hooks.ClaimPolicy(ctx, host, exec, run) error` (optional; nil allows all)
+is the embedder's say over which execs may claim. It runs after the run is
+found, is the host's, and is approved (an id that is not the host's learns
+nothing through it) and BEFORE any secret is read or any state changes. Its
+error refuses the claim as `ErrUnsupportedExec` (wire `unsupported_exec`,
+426) with the hook's text, which the host reads (write it for the operator:
+"update trust exec on HOST"); it is audited as `claim_refused`. Nothing is
+spent and the run stays claimable, so the same run succeeds once the host
+is updated. The hook gets the whole `Request`, so a policy that retires old
+execs can still let one claim exactly the run that updates it (match its
+script or id). exec's outcome then says plainly that trust does not accept
+this exec, that nothing ran, and the hook's text. A vouched claim
+(`ClaimRunVouched`, the hz cut-over) does not consult the hook: it has no
+host record, its exec is the old one by definition, and the embedder that
+calls it has decided already.
+
+`ExecInfo` is the host's own word, over an authenticated link: the link
+proves WHICH host says it, not that it is true. A host's root can claim any
+version and run what it likes anyway, so this is hygiene (retiring builds
+with known bugs), never a security boundary.
+
+### Compatibility: what every supported exec can always do
+
+A claim policy that lets an old exec claim its update run is only useful if
+the old exec can still complete that run. So, for a run with NO secrets,
+these are frozen for every exec version still supported:
+
+- the `run.claim` request `{id, pins}` (pins optional);
+- the `RunClaim` fields `grant`, `signature`, `script`, `result_token`,
+  `key_lists`;
+- the v2 grant body (`v`, `kind`, `key`, `id`, `script_sha256`, `host`,
+  `run_as`, `args`, `secrets`, `not_before`, `not_after`, `nonce`) and its
+  signature;
+- `run.report` `{id, token, result, pins}`.
+
+New fields are additive and optional: an old exec ignores what it does not
+know in a claim, and the Authority treats a field an old exec does not send
+as its zero value (no `exec`: `ExecInfo{}`; no `sealed`: no boxes, a run with
+a sealed secret refused). Breaking any of the frozen items needs a
+deprecation cycle of its own: a release that announces it, a policy that
+stops old execs first, then the change. `TestAnOldExecsClaimAndReportOfANoSecretRunStillWork`
+holds committed golden JSON of the old requests and decodes the claim as an
+old exec does; it is never regenerated from today's types.
+
 ### `trust exec --init --json`
 
 `--init` makes the host key (O_EXCL, root's directory) or reads it, and
