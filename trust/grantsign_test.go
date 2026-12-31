@@ -82,7 +82,7 @@ func TestGrantedWithAGoodSignatureOverTheStoredCanonApprovesExactlyOnce(t *testi
 	}
 	// What the target receives is the stored canon, byte for byte, and it
 	// parses under the grant key.
-	c, err := w.a.ClaimRun(t.Context(), w.h, r.ID)
+	c, err := w.a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

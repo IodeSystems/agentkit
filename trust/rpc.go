@@ -252,6 +252,9 @@ type idParams struct {
 	WithinMS int64  `json:"within_ms,omitempty"`
 	// Pins is a run claim's pin report (rotation.go), when the host sends one.
 	Pins *PinReport `json:"pins,omitempty"`
+	// Sealed is a run claim's ClaimOptions.OpenSealed: the claimer opens
+	// sealed boxes. Absent (an exec from before them): no box is handed out.
+	Sealed bool `json:"sealed,omitempty"`
 }
 
 type reportParams struct {

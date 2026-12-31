@@ -162,7 +162,7 @@ func TestALiftIsANormalRunRequestThatEndsWithItsReport(t *testing.T) {
 		t.Fatalf("the run: %+v %+v", r, r.Run)
 	}
 	// trust exec on hz: claim, run, report.
-	c, err := w.a.ClaimRun(t.Context(), w.host, r.ID)
+	c, err := w.a.ClaimRun(t.Context(), w.host, r.ID, trust.ClaimOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

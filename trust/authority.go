@@ -1528,11 +1528,25 @@ type RunClaim struct {
 	KeyLists *KeyChain `json:"key_lists,omitempty"`
 }
 
+// ClaimOptions is what the claimer says it can do.
+type ClaimOptions struct {
+	// OpenSealed: the claimer opens sealed boxes (RunClaim.Sealed). trust
+	// exec sends it (wire run.claim "sealed": true) from the build that
+	// learned them. A claim without it is never handed a box: a run with a
+	// sealed secret is refused (ErrConflict, "update trust exec"), because
+	// an exec from before boxes, handed one with no plaintext beside it,
+	// takes the claim for the old value-less one and reads secrets_dir:
+	// whatever file sits there, unversioned, reported as a success. Fail
+	// closed instead, and update the host before it gets sealed secrets.
+	OpenSealed bool
+}
+
 // ClaimRun is the target's claim of run id: h must answer to the run's
 // host (its securelink key is enrolled under that name), the run approved
 // and its grant unexpired; it becomes running, once. The result token goes
 // only to the claimer.
-func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string) (RunClaim, error) {
+// o says what the claimer can open (ClaimOptions).
+func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string, o ClaimOptions) (RunClaim, error) {
 	who := HostRequester(h)
 	// The values first, so a claim that cannot have them claims nothing;
 	// they are held only here and in the reply.
@@ -1552,6 +1566,9 @@ func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string) (RunC
 				box, ok, err := a.sealedFor(ctx, ss, id, name, who, hostKey)
 				if err != nil {
 					return nil, err
+				}
+				if ok && !o.OpenSealed {
+					return nil, fmt.Errorf("%w: run %s: secret %s is sealed, and this host's trust exec does not say it can open sealed secrets: update trust exec on %s", ErrConflict, id, name, h.Name)
 				}
 				if ok {
 					if sealed == nil {

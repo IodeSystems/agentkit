@@ -24,9 +24,12 @@
    replacement, plus a warning per run secret with no box for the target; `HostRecord.PreviousKeyID` is set by a
    replacement's Enroll. *Behaviour change:* none unless the embedder's SecretStore implements `GetSealed`; with it,
    runs carry boxes instead of values. A report with `secret_versions` naming a secret the run lacks is now
-   refused (`ErrInvalid`). *Older exec:* RunClaim gains `sealed`; an exec before v0.56 ignores the field and
-   refuses such a claim on names ("exactly the grant's"), reported as an error, nothing run; except when EVERY
-   secret of the run is sealed and the host has `secrets_dir`: the claim then looks like the old valueless claim
-   and the old exec reads the grant's names from `secrets_dir` (the cut-over path). Update exec on a host before
+   refused (`ErrInvalid`). *Older exec: fails closed.* The new exec says on its claim that it opens boxes (wire `run.claim`
+   `"sealed": true`, `trust.ClaimOptions{OpenSealed}`); a claim without it is never handed a box, and a run with a
+   sealed secret is refused (`ErrConflict`, "update trust exec on HOST"), nothing spent, the run still claimable.
+   Without this, an exec before v0.56 handed only boxes would take the claim for the old valueless one and run
+   with whatever `secrets_dir` held, unversioned, reporting success. *API change:* `Authority.ClaimRun` takes a
+   `ClaimOptions` (pass `{OpenSealed: true}` only for a claimer that opens boxes); `Client.ClaimRun` sends it.
+   Update exec on a host before
    sealing secrets for it. *Who:* `trust exec` hosts, embedders of the Authority (iodesystems/trust,
    dun), any page reading `View`. docs/trust.md "Sealed run secrets".

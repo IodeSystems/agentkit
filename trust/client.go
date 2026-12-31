@@ -413,10 +413,12 @@ func (c *Client) report() *PinReport {
 
 // ClaimRun is trust exec's claim of an approved run, carrying the ring's
 // pin report. The claim's KeyLists is the caller's to accept
-// (KeyRing.AcceptChain).
+// (KeyRing.AcceptChain). It says the caller opens sealed boxes
+// (ClaimOptions.OpenSealed): a caller handed RunClaim.Sealed opens each
+// with OpenSecret and its link key, or refuses the run.
 func (c *Client) ClaimRun(ctx context.Context, id string) (RunClaim, error) {
 	var r RunClaim
-	return r, c.Call(ctx, mRunClaim, idParams{ID: id, Pins: c.report()}, &r)
+	return r, c.Call(ctx, mRunClaim, idParams{ID: id, Pins: c.report(), Sealed: true}, &r)
 }
 
 // ReportRun is trust exec's result, carrying the ring's pin report as it

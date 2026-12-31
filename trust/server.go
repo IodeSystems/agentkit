@@ -355,7 +355,7 @@ func (s *Server) call(ctx context.Context, pub [32]byte, nc net.Conn, method str
 			return nil, err
 		}
 		s.reportPins(ctx, a, p.Host, q.Pins)
-		return a.ClaimRun(ctx, p.Host, q.ID)
+		return a.ClaimRun(ctx, p.Host, q.ID, ClaimOptions{OpenSealed: q.Sealed})
 	case mRunReport:
 		q, err := decode[reportParams](raw)
 		if err != nil {

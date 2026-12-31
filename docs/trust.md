@@ -1729,6 +1729,16 @@ host's old key OLD; reseal it to KEY". Any other error fails the claim as a
 hook failure. `Secrets`, `Sealed` and `OutOfBand` are disjoint and together
 the grant's names exactly.
 
+**Only a claimer that opens boxes gets them.** exec says so on its claim
+(wire `run.claim` `"sealed": true`; `Authority.ClaimRun`'s
+`ClaimOptions{OpenSealed}`, which `Client.ClaimRun` sets). A claim without
+it is never handed a box: a run with a sealed secret is refused
+(`ErrConflict`, "update trust exec on HOST"), nothing is spent, and the run
+stays claimable. This fails closed on purpose. An exec from before boxes,
+handed only boxes, would read the claim as the old value-less one and run
+with whatever `secrets_dir` holds, unversioned, reporting success. Update
+exec on a host before sealing secrets for it.
+
 **exec's order.** exec opens every box with its host key in the same step
 that checks the names (a name sent two ways, or not in the grant, is
 refused), BEFORE the used record is written: a box that will not open is a

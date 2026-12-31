@@ -537,14 +537,14 @@ func TestEveryWaitingStateExpires(t *testing.T) {
 	w.note(t)
 	w.a.Decide(t.Context(), r.ID, Decision{Verdict: Approve})
 	w.clk.add(GrantTTL + time.Second)
-	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID); !errors.Is(err, ErrExpired) {
+	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{}); !errors.Is(err, ErrExpired) {
 		t.Fatalf("claiming an expired grant: %v", err)
 	}
 	// A run claimed and never reported.
 	r, _ = w.a.RequestRun(t.Context(), HostRequester(w.h), LiftAsk{Host: "hz", RunAs: "root", Script: "true\n", Ctx: ctxBox})
 	w.note(t)
 	w.a.Decide(t.Context(), r.ID, Decision{Verdict: Approve})
-	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID); err != nil {
+	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	w.clk.add(ResultWait + time.Second)
@@ -651,10 +651,10 @@ func TestARunIsClaimedByItsHostOnceAndFinishedOnce(t *testing.T) {
 	if err := w.a.Decide(t.Context(), r.ID, Decision{Verdict: Approve, By: "carl"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.a.ClaimRun(t.Context(), w.h2, r.ID); !errors.Is(err, ErrForbidden) {
+	if _, err := w.a.ClaimRun(t.Context(), w.h2, r.ID, ClaimOptions{}); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("a claim by a host the run is not for: %v", err)
 	}
-	c, err := w.a.ClaimRun(t.Context(), w.h, r.ID)
+	c, err := w.a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -664,7 +664,7 @@ func TestARunIsClaimedByItsHostOnceAndFinishedOnce(t *testing.T) {
 	if err != nil || g.ID != r.ID || g.Host != "hz" || g.Args[0] != "a b" || ScriptSHA256(c.Script) != g.ScriptSHA256 {
 		t.Fatalf("%+v %v", g, err)
 	}
-	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID); !errors.Is(err, ErrClaimed) {
+	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{}); !errors.Is(err, ErrClaimed) {
 		t.Fatalf("a second claim: %v", err)
 	}
 	if err := w.a.ReportRun(t.Context(), w.h, r.ID, "not-the-token", LiftResult{}); !errors.Is(err, ErrForbidden) {

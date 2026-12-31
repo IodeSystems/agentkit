@@ -369,7 +369,7 @@ func TestAClaimCarriesTheRunsSecretValuesWhichNeverReachTheStoreOrAudit(t *testi
 	}
 	w.note(t)
 	a.Decide(t.Context(), r.ID, Decision{Verdict: Approve})
-	c, err := a.ClaimRun(t.Context(), w.h, r.ID)
+	c, err := a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,7 +387,7 @@ func TestAClaimCarriesTheRunsSecretValuesWhichNeverReachTheStoreOrAudit(t *testi
 	r2, _ := a.RequestRun(t.Context(), HostRequester(w.h2), LiftAsk{Host: "hz", RunAs: "root", Script: "true", Secrets: []string{"MISSING"}})
 	w.note(t)
 	a.Decide(t.Context(), r2.ID, Decision{Verdict: Approve})
-	if _, err := a.ClaimRun(t.Context(), w.h, r2.ID); err == nil {
+	if _, err := a.ClaimRun(t.Context(), w.h, r2.ID, ClaimOptions{}); err == nil {
 		t.Fatal("a claim without its secret's value")
 	}
 	if got := mustGet(t, w, r2.ID); got.State != StateApproved {

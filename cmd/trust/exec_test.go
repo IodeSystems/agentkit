@@ -89,7 +89,7 @@ func (c authClaimer) report(ctx context.Context) {
 
 func (c authClaimer) ClaimRun(ctx context.Context, id string) (trust.RunClaim, error) {
 	c.report(ctx)
-	return c.a.ClaimRun(ctx, c.h, id)
+	return c.a.ClaimRun(ctx, c.h, id, trust.ClaimOptions{OpenSealed: true}) // the exec under test opens boxes, as the real Client says
 }
 func (c authClaimer) ReportRun(ctx context.Context, id, token string, res trust.LiftResult) error {
 	c.report(ctx)

@@ -300,7 +300,7 @@ func TestAClaimCarriesASealedBoxForTheHostAndThePlaintextFallbackBesideIt(t *tes
 	}
 	ss.box["NPM"] = box
 	r := sealedRun(t, w, a, "NPM", "TOKEN")
-	c, err := a.ClaimRun(t.Context(), w.h, r.ID)
+	c, err := a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{OpenSealed: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,7 +353,7 @@ func TestABoxTheHostCannotOpenFailsTheClaimAndLeavesTheGrantApproved(t *testing.
 		"BROKEN":    "the secret store could not answer",
 	} {
 		r := sealedRun(t, w, a, name)
-		_, err := a.ClaimRun(t.Context(), w.h, r.ID)
+		_, err := a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{OpenSealed: true})
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v; want it to say %q", name, err, want)
 		}
@@ -374,7 +374,7 @@ func TestAReportsSecretVersionsMayNameOnlyTheRunsSecretsAndShortVersions(t *test
 		"a long version": {"TOKEN": strings.Repeat("v", MaxSealedVersion+1)},
 	} {
 		r := sealedRun(t, w, a, "TOKEN")
-		c, err := a.ClaimRun(t.Context(), w.h, r.ID)
+		c, err := a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{OpenSealed: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -419,5 +419,41 @@ func TestAReplacementsViewNamesTheNewKeyAndTheOldKeyID(t *testing.T) {
 	}
 	if ViewOf(r, "").ReplaceKey == nil {
 		t.Fatal("ViewOf drops the replacement's key")
+	}
+}
+
+// An exec from before boxes sends no "sealed" on its claim. Handed boxes
+// and no plaintext, it would take the claim for the old value-less one and
+// run with whatever secrets_dir holds, unversioned, reporting success. So
+// a claim that does not say it opens boxes gets none: the run is refused,
+// spends nothing, and stays claimable by an exec that does.
+func TestAClaimThatCannotOpenBoxesIsRefusedAndTheRunStaysClaimable(t *testing.T) {
+	ss := &sealedSecrets{box: map[string]SealedSecret{}}
+	w, a, _ := sealedWorld(t, ss)
+	box, err := SealSecret(w.h.Pub, "NPM", "v1", []byte("v"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss.box["NPM"] = box
+	r := sealedRun(t, w, a, "NPM")
+	if _, err := a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{}); !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "update trust exec") {
+		t.Fatalf("an old exec's claim: %v", err)
+	}
+	c, err := a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{OpenSealed: true})
+	if err != nil || c.Sealed["NPM"] != box {
+		t.Fatalf("a new exec's claim after the refusal: %+v, %v", c.Sealed, err)
+	}
+}
+
+// The wire carries the claimer's word: the Client says it opens boxes, a
+// bare run.claim (an older exec) does not.
+func TestTheClientsClaimSaysItOpensSealedBoxes(t *testing.T) {
+	b, err := json.Marshal(idParams{ID: "x", Sealed: true})
+	if err != nil || !strings.Contains(string(b), `"sealed":true`) {
+		t.Fatalf("%s %v", b, err)
+	}
+	var q idParams
+	if err := json.Unmarshal([]byte(`{"id":"x"}`), &q); err != nil || q.Sealed {
+		t.Fatalf("an old claim decoded as %+v, %v", q, err)
 	}
 }
