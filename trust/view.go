@@ -7,7 +7,11 @@ package trust
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
+
+	"github.com/iodesystems/agentkit/securelink"
 )
 
 // View is the asker's view of a request.
@@ -93,9 +97,36 @@ type View struct {
 	// summary (escaped already), and the bytes its approval signs. The
 	// call is Aud, Method and Path above.
 	Proposal *ProposalView `json:"proposal,omitempty"`
+	// HostKeys is a run's target host's link key as the Authority knows
+	// it (Authority.View, when an enrolled host answers to the run's
+	// host; ViewOf has no Hosts): the key a page seals the run's secrets
+	// to (SealSecret). A page pins it trust-on-first-use and accepts a
+	// change only through an approved replacement naming it (ReplaceKey):
+	// a lying trust could hand the page its own key here.
+	HostKeys []HostKeyView `json:"host_keys,omitempty"`
+	// ReplaceKey is a replacement's (KindReplace) NEW key, with the key id
+	// it replaces (OldKeyID): what a page that pinned the old key matches
+	// an approved replacement against.
+	ReplaceKey *HostKeyView `json:"replace_key,omitempty"`
 	// Warnings is Explain: where the requester's claims disagree with
-	// what is authenticated.
+	// what is authenticated. Authority.View adds one per run secret a
+	// SealedSecretStore has no box of for the target host (a warning
+	// only: the value may be sealed after the approval).
 	Warnings []string `json:"warnings,omitempty"`
+}
+
+// HostKeyView is a host's link key: its enrolled name, securelink.KeyID
+// (SealedSecret.KeyID's form) and securelink.Fingerprint (what a person
+// compares). OldKeyID is set on View.ReplaceKey only: the key replaced.
+type HostKeyView struct {
+	Host        string `json:"host"`
+	KeyID       string `json:"key_id"`
+	Fingerprint string `json:"fingerprint"`
+	OldKeyID    string `json:"old_key_id,omitempty"`
+}
+
+func hostKeyView(h HostRecord) HostKeyView {
+	return HostKeyView{Host: h.Name, KeyID: securelink.KeyID(h.Pub[:]), Fingerprint: h.Fingerprint()}
 }
 
 // AskerView is one asker as a page shows it.
@@ -193,6 +224,11 @@ func ViewOf(r Request, url string) View {
 	if r.Enroll != nil {
 		v.Enroll = &EnrollView{Name: r.Enroll.Name, Names: append([]string{r.Enroll.Name}, r.Enroll.Names...),
 			Fingerprint: r.Enroll.Fingerprint(), Previous: r.Enroll.Previous}
+		if r.Kind == KindReplace {
+			k := hostKeyView(*r.Enroll)
+			k.OldKeyID = r.Enroll.PreviousKeyID
+			v.ReplaceKey = &k
+		}
 	}
 	if r.Sign != nil {
 		s := r.Sign
@@ -215,11 +251,47 @@ func (a *Authority) View(ctx context.Context, r Request) View {
 	if r.State == StatePending {
 		v.Fresh = a.FreshNeed(ctx, r)
 	}
-	if r.Kind == KindRun && r.ClaimedBy == "" {
-		_, err := a.h.Hosts.LookupName(ctx, r.Run.Host)
-		v.HostKeyed = err == nil
+	if r.Kind == KindRun && r.Run != nil {
+		rec, err := a.h.Hosts.LookupName(ctx, r.Run.Host)
+		if r.ClaimedBy == "" {
+			v.HostKeyed = err == nil
+		}
+		if err == nil {
+			v.HostKeys = []HostKeyView{hostKeyView(rec)}
+			if r.State == StatePending || r.State == StateApproved {
+				v.Warnings = append(v.Warnings, a.unsealedWarnings(ctx, r, rec)...)
+			}
+		}
 	}
 	return v
+}
+
+// unsealedWarnings is a warning per secret of run r that the
+// SealedSecretStore (if Hooks.Secrets is one) holds no box of for host
+// rec's key: its claim would send the plaintext value, or fail on an old
+// box. Only a warning, never a refusal: the page may seal it after the
+// approval. A secret sent out of band, or a store error, warns nothing.
+func (a *Authority) unsealedWarnings(ctx context.Context, r Request, rec HostRecord) []string {
+	ss, ok := a.h.Secrets.(SealedSecretStore)
+	if !ok {
+		return nil
+	}
+	var out []string
+	who := HostRequester(rec)
+	for _, name := range r.Run.Secrets {
+		if a.h.RunSecretsOutOfBand != nil && a.h.RunSecretsOutOfBand(ctx, r, name) {
+			continue
+		}
+		_, err := ss.GetSealed(ctx, name, who)
+		var old *SealedToOldKeyError
+		switch {
+		case errors.Is(err, ErrSecretNotSealed):
+			out = append(out, fmt.Sprintf("secret %s is not sealed to %s's key %s: a claim now gets the plaintext value from the secret store, if it has one", name, rec.Name, securelink.KeyID(rec.Pub[:])))
+		case errors.As(err, &old):
+			out = append(out, fmt.Sprintf("%s: a claim now fails", old.Error()))
+		}
+	}
+	return out
 }
 
 // FreshNeed is what a person's Approve of pending r needs, as View.Fresh

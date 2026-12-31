@@ -537,7 +537,7 @@ func TestAnOutOfBandSecretIsReadFromSecretsDirAndOnlyForTheGrantsNames(t *testin
 	g := trust.RunGrant{Secrets: []string{"TOKEN", "NPM"}}
 	dir := tdir(t)
 	os.WriteFile(filepath.Join(dir, "NPM"), []byte("npm-from-dir\n"), 0o600)
-	got, err := claimSecrets(g, trust.RunClaim{Secrets: map[string]string{"TOKEN": "t"}, OutOfBand: []string{"NPM"}}, dir)
+	got, _, err := claimSecrets(g, trust.RunClaim{Secrets: map[string]string{"TOKEN": "t"}, OutOfBand: []string{"NPM"}}, dir, nil)
 	if err != nil || got["TOKEN"] != "t" || got["NPM"] != "npm-from-dir" {
 		t.Fatal(got, err)
 	}
@@ -545,11 +545,11 @@ func TestAnOutOfBandSecretIsReadFromSecretsDirAndOnlyForTheGrantsNames(t *testin
 		"an added name": {Secrets: map[string]string{"TOKEN": "t"}, OutOfBand: []string{"NPM", "OTHER"}},
 		"both ways":     {Secrets: map[string]string{"TOKEN": "t", "NPM": "x"}, OutOfBand: []string{"NPM"}},
 	} {
-		if _, err := claimSecrets(g, c, dir); err == nil {
+		if _, _, err := claimSecrets(g, c, dir, nil); err == nil {
 			t.Errorf("%s accepted", name)
 		}
 	}
-	if _, err := claimSecrets(g, trust.RunClaim{Secrets: map[string]string{"TOKEN": "t"}, OutOfBand: []string{"NPM"}}, ""); err == nil {
+	if _, _, err := claimSecrets(g, trust.RunClaim{Secrets: map[string]string{"TOKEN": "t"}, OutOfBand: []string{"NPM"}}, "", nil); err == nil {
 		t.Fatal("out of band with no secrets_dir")
 	}
 }

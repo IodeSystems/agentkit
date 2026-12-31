@@ -1619,7 +1619,8 @@ line:
   masked (`secretmask`: "***", where trust printed "[secret NAME]").
 
 Secrets reach exec with the claim (`RunClaim.Secrets`, fetched from the
-SecretStore for the claiming host at claim time, never stored). The old
+SecretStore for the claiming host at claim time, never stored), or sealed
+to the host's key (`RunClaim.Sealed`, "Sealed run secrets" below). The old
 `secrets_dir` (a root 0600 file per name) is read only when configured and
 the claim carries none: the cut-over path, to be deleted after.
 
@@ -1679,6 +1680,82 @@ the carrier sees ciphertext and cannot claim, alter or forge a run. It can
 drop the link or delay it, and so choose WHEN a claim happens inside the
 grant's window (`allow.max_grant_life` bounds that window). It can also
 withhold a result report. That is all it can do.
+
+### Sealed run secrets
+
+A run secret can be held by the Authority only SEALED to the target host's
+securelink link key, never in plaintext: the approver's page (the
+embedder's) encrypts each value to each consumer host's X25519 link public
+key, trust stores and forwards the box, and only `trust exec` on that host,
+holding the key, opens it (trust/sealed.go).
+
+**The format.** Suite `hpke-x25519-sha256-aes256gcm-v1`: RFC 9180 HPKE, base
+mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM, one single-shot
+seal. The recipient key is the host's link public key (`HostRecord.Pub`).
+HPKE's info and the AEAD's aad are the same bytes:
+
+```
+"trust-run-secret-v1" 0x00
+u16be(len) key_id    securelink.KeyID(host pub): "key:" + 64 hex
+u16be(len) name      the secret's name, as the grant names it
+u16be(len) version   opaque, 0..64 bytes, may be empty
+```
+
+so a box opens only as the host, name and version it was sealed for. On
+the wire (`trust.SealedSecret`):
+
+```json
+{"suite": "hpke-x25519-sha256-aes256gcm-v1", "key_id": "key:…",
+ "version": "2026-12-31", "enc": "<base64 std, 32 bytes>", "ct": "<base64 std>"}
+```
+
+`trust.SealSecret(hostPub, name, version, value)` and
+`trust.OpenSecret(id securelink.Identity, name, box)` are Go's half;
+OpenSecret needs only `PublicKey` and `DH`, so the key may stay in a vault.
+`trust/testdata/sealed-vectors.json` is the contract for the other half:
+fixed boxes that open, and refusals (another key, a relabelled name or
+version, a cut ciphertext, an unknown suite) that must not.
+
+**The hook.** `Hooks.Secrets` may also implement
+`trust.SealedSecretStore` (`GetSealed(ctx, name, who) (SealedSecret,
+error)`), used for runs only. At a claim, for every run secret not out of
+band, ClaimRun asks it first: a box goes into `RunClaim.Sealed`, after trust
+checks it is well formed and names the CLAIMING host's key id (else the
+claim fails and the grant stays approved). `ErrSecretNotSealed` falls back
+to the plaintext `Get`, as today. A `*trust.SealedToOldKeyError` (the box
+was sealed to the host's old key: only the store knows which key a box was
+sealed to) fails the claim with its text: "secret NAME is sealed to this
+host's old key OLD; reseal it to KEY". Any other error fails the claim as a
+hook failure. `Secrets`, `Sealed` and `OutOfBand` are disjoint and together
+the grant's names exactly.
+
+**exec's order.** exec opens every box with its host key in the same step
+that checks the names (a name sent two ways, or not in the grant, is
+refused), BEFORE the used record is written: a box that will not open is a
+refused claim, reported, never a spent run. An opened value is then like any
+other: `TRUST_SECRET_<NAME>`, masked in the output.
+
+**Versions.** exec reports each sealed secret's version in
+`LiftResult.SecretVersions` (name to version; plaintext secrets are not
+listed). The Authority refuses a report naming a secret the run does not
+have, or a version over 64 bytes, and records the map on the result and in
+the run's `finished` audit event (`Event.SecretVersions`): names and
+versions, never a value.
+
+**What the page must not take on trust's word.** The page learns host keys
+from trust, so a lying trust could hand it trust's OWN key and read every
+box sealed to it. The page must pin each host's key trust-on-first-use and
+accept a change only through an approved replacement naming it. `View`
+carries both: `host_keys` (`[{host, key_id, fingerprint}]`, the run's
+target host as the Authority knows it) and, for a `replace` request,
+`replace_key` (`{host, key_id, fingerprint, old_key_id}`: the new key and
+the key id it replaces; `HostRecord.PreviousKeyID` keeps the old id after
+the approval). `View` also warns, without refusing, about a run secret the
+store has no box of for the target (the value may be sealed after the
+approval). And trust can still hand out an OLD box: the AEAD proves which
+version a box is, not that it is the newest. A rotation must therefore
+retire the old value at its source (revoke the old token), not only reseal;
+`SecretVersions` makes a run that used a stale version visible.
 
 ### `trust exec --init --json`
 
