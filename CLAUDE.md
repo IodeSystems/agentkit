@@ -108,6 +108,10 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  path.lock, a second opener ErrStoreBusy; MemStore.Import seeds an
                  empty one; OpenFileStoreReadOnly reads with no lock, per call.
                  DialOptions.Conn: Dial over a securelink.Conn.
+                 Sealed run secrets (sealed.go): HPKE X25519 boxes to a host's link key (info = aad =
+                 key id + name + version; testdata/sealed-vectors.json is the JS contract), from an optional
+                 SealedSecretStore on Hooks.Secrets into RunClaim.Sealed; exec opens them before the used
+                 record and reports LiftResult.SecretVersions. View: host_keys, replace_key (TOFU pins).
 trust/internal/minisig/  the ONE strict .minisig/key-line parser (stdlib), used by trust
                  (Signed) and by trust/minisign and trust/keypart across the module line
                  (internal is by path).

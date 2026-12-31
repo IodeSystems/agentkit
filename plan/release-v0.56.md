@@ -11,3 +11,22 @@
    (`DisallowUnknownFields`). *Do:* nothing unless a host needs a tunnel; then update exec before the file.
    *Who:* `trust exec` hosts, and anyone writing exec-link.json with `trust.ExecConfig` (dun's setup).
    docs/trust.md "Reaching trust through a tunnel".
+
+2. **Sealed run secrets** (trust/sealed.go; for iodesystems/trust, whose approver page seals each run
+   secret to the target host's link key). `trust.SealSecret`/`OpenSecret` (HPKE X25519/HKDF-SHA256/AES-256-GCM,
+   info = aad binding key id, name and version; `trust/testdata/sealed-vectors.json` is the JS side's contract).
+   An optional `trust.SealedSecretStore` on `Hooks.Secrets` hands ClaimRun a box per run secret
+   (`RunClaim.Sealed`, checked to name the claiming host's key); `ErrSecretNotSealed` falls back to plaintext
+   `Get`; `*SealedToOldKeyError` and any other error fail the claim, the grant stays approved. exec opens every box
+   with its host key before the used record, sets it as `TRUST_SECRET_<NAME>` (masked), and reports
+   `LiftResult.SecretVersions`, which the Authority checks (run's names, <= 64 bytes) and records in the
+   `finished` event (`Event.SecretVersions`). `View` gains `host_keys` for a run and `replace_key` for a
+   replacement, plus a warning per run secret with no box for the target; `HostRecord.PreviousKeyID` is set by a
+   replacement's Enroll. *Behaviour change:* none unless the embedder's SecretStore implements `GetSealed`; with it,
+   runs carry boxes instead of values. A report with `secret_versions` naming a secret the run lacks is now
+   refused (`ErrInvalid`). *Older exec:* RunClaim gains `sealed`; an exec before v0.56 ignores the field and
+   refuses such a claim on names ("exactly the grant's"), reported as an error, nothing run; except when EVERY
+   secret of the run is sealed and the host has `secrets_dir`: the claim then looks like the old valueless claim
+   and the old exec reads the grant's names from `secrets_dir` (the cut-over path). Update exec on a host before
+   sealing secrets for it. *Who:* `trust exec` hosts, embedders of the Authority (iodesystems/trust,
+   dun), any page reading `View`. docs/trust.md "Sealed run secrets".

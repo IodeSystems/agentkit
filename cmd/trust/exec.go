@@ -549,54 +549,86 @@ func (v verifier) verify(id string, c trust.RunClaim) (trust.RunGrant, *user.Use
 	return g, u, nil
 }
 
-// claimSecrets is the run's secrets: the claim's values, plus the names
-// trust sent out of band (RunClaim.OutOfBand, or all of them with
-// SecretsOutOfBand, or the old cut-over claim with none and secrets_dir
-// set) read from secrets_dir. The two together must be the grant's names
-// exactly, and disjoint: a server cannot add an environment variable,
-// nor make exec read a file the grant does not name.
-func claimSecrets(g trust.RunGrant, c trust.RunClaim, secretsDir string) (map[string]string, error) {
+// claimSecrets is the run's secrets: the claim's values, the claim's
+// sealed boxes opened with the host's link key hk (versions: each box's
+// version, by name), plus the names trust sent out of band
+// (RunClaim.OutOfBand, or all of them with SecretsOutOfBand, or the old
+// cut-over claim with none and secrets_dir set) read from secrets_dir. The
+// three together must be the grant's names exactly, and disjoint: a server
+// cannot add an environment variable, nor make exec read a file the grant
+// does not name. It runs before recordUse, so a box that will not open is
+// a refused claim, reported, never a spent run.
+func claimSecrets(g trust.RunGrant, c trust.RunClaim, secretsDir string, hk securelink.Identity) (secrets, versions map[string]string, err error) {
 	oob := slices.Clone(c.OutOfBand)
-	if c.SecretsOutOfBand && len(c.Secrets) == 0 && len(oob) == 0 {
+	none := len(c.Secrets) == 0 && len(c.Sealed) == 0 && len(oob) == 0
+	if c.SecretsOutOfBand && none {
 		oob = slices.Clone(g.Secrets)
-	}
-	if len(c.Secrets) == 0 && len(oob) == 0 && secretsDir != "" {
+	} else if none && secretsDir != "" {
 		oob = slices.Clone(g.Secrets) // the old claim, with no values: secrets_dir
 	}
-	names := make([]string, 0, len(c.Secrets)+len(oob))
-	for n := range c.Secrets {
+	names := make([]string, 0, len(c.Secrets)+len(c.Sealed)+len(oob))
+	seen := map[string]string{}
+	add := func(n, how string) error {
+		if was, dup := seen[n]; dup {
+			return fmt.Errorf("trust sent secret %s both %s and %s", n, was, how)
+		}
+		seen[n] = how
 		names = append(names, n)
+		return nil
 	}
-	for _, n := range oob {
-		if _, dup := c.Secrets[n]; dup {
-			return nil, fmt.Errorf("trust sent secret %s both with the claim and out of band", n)
+	for n := range c.Secrets {
+		if err := add(n, "with the claim"); err != nil {
+			return nil, nil, err
 		}
 	}
-	names = append(names, oob...)
+	for n := range c.Sealed {
+		if err := add(n, "sealed"); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, n := range oob {
+		if err := add(n, "out of band"); err != nil {
+			return nil, nil, err
+		}
+	}
 	sort.Strings(names)
 	want := slices.Clone(g.Secrets)
 	sort.Strings(want)
 	if !slices.Equal(names, want) {
-		return nil, fmt.Errorf("trust sent secrets %v; the grant names %v: exactly the grant's are set", names, want)
+		return nil, nil, fmt.Errorf("trust sent secrets %v; the grant names %v: exactly the grant's are set", names, want)
 	}
 	out := maps.Clone(c.Secrets)
 	if out == nil {
 		out = map[string]string{}
 	}
+	for n, box := range c.Sealed {
+		if hk == nil {
+			return nil, nil, fmt.Errorf("secret %s is sealed, and there is no host key to open it", n)
+		}
+		v, err := trust.OpenSecret(hk, n, box)
+		if err != nil {
+			return nil, nil, err
+		}
+		out[n] = string(v)
+		if versions == nil {
+			versions = map[string]string{}
+		}
+		versions[n] = box.Version
+	}
 	if len(oob) > 0 {
 		if secretsDir == "" {
-			return nil, fmt.Errorf("secrets %v come out of band, and this host has no secrets_dir", oob)
+			return nil, nil, fmt.Errorf("secrets %v come out of band, and this host has no secrets_dir", oob)
 		}
 		src := dirSecrets(secretsDir)
 		for _, n := range oob {
 			val, err := src(n)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			out[n] = val
 		}
 	}
-	return out, nil
+	return out, versions, nil
 }
 
 // ── the used record ──
@@ -955,7 +987,7 @@ func execGrant(cfg trust.ExecConfig, id string, d execDeps) execOutcome {
 	if err != nil {
 		return report(fail("refused: %v", err))
 	}
-	secrets, err := claimSecrets(g, c, cfg.SecretsDir)
+	secrets, versions, err := claimSecrets(g, c, cfg.SecretsDir, hk)
 	if err != nil {
 		return report(fail("refused: %v", err))
 	}
@@ -969,6 +1001,7 @@ func execGrant(cfg trust.ExecConfig, id string, d execDeps) execOutcome {
 		return report(fail("refused: %v", err))
 	}
 	res := d.run(runSpec{g: g, script: c.Script, u: u, secrets: secrets, timeout: timeout, keep: cfg.MaxOutput})
+	res.SecretVersions = versions
 	o := execOutcome{ID: id, State: "ok", LiftResult: res}
 	switch {
 	case res.Error != "" && res.ExitCode == -1:

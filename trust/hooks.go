@@ -228,8 +228,14 @@ type HostRecord struct {
 	// CLI identity). A remote host is never an owner.
 	Owner bool `json:"owner,omitempty"`
 	// Previous is the replaced key's fingerprint, after a replacement.
-	Previous string    `json:"previous,omitempty"`
-	Enrolled time.Time `json:"enrolled,omitzero"`
+	Previous string `json:"previous,omitempty"`
+	// PreviousKeyID is the replaced key's securelink.KeyID, beside
+	// Previous: a page holding sealed secrets pins hosts by key id and
+	// matches an approved replacement to the key change it saw
+	// (View.ReplaceKey). Set by Authority.Enroll; informational, never a
+	// check (Previous is the compare-and-swap's).
+	PreviousKeyID string    `json:"previous_key_id,omitempty"`
+	Enrolled      time.Time `json:"enrolled,omitzero"`
 }
 
 // Fingerprint is the host key's, in securelink's format.
@@ -440,6 +446,10 @@ type Event struct {
 	Product string `json:"product,omitempty"`
 	Version string `json:"version,omitempty"`
 	Prehash string `json:"prehash,omitempty"`
+	// SecretVersions is a finished run's LiftResult.SecretVersions: which
+	// version of each sealed secret it used (names and versions, never a
+	// value), on "finished" only.
+	SecretVersions map[string]string `json:"secret_versions,omitempty"`
 	// Expires is the pending deadline, on "asked" (as filed) and
 	// "extend" (as extended) only.
 	Expires time.Time `json:"expires,omitzero"`
