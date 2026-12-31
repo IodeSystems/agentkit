@@ -69,6 +69,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"os"
 	"os/exec"
 	"os/user"
@@ -869,10 +870,23 @@ func realDeps() execDeps {
 			// No proxy from the environment: as root, nothing but
 			// exec-link.json decides where it connects (the link is pinned
 			// regardless).
-			return trust.Dial(ctx, cfg.URL, me, pin, trust.DialOptions{Timeout: 30 * time.Second})
+			return trust.Dial(ctx, cfg.URL, me, pin, execDialOptions(cfg))
 		},
 		lookup: user.Lookup, run: runScript, now: time.Now, events: newQueueEvents,
 	}
+}
+
+// execDialOptions is how exec reaches trust: with connect_to, every dial
+// (the first and each reconnect) goes to that address, and the url keeps
+// naming trust for TLS and the Host header (ExecConfig.ConnectTo).
+func execDialOptions(cfg trust.ExecConfig) trust.DialOptions {
+	o := trust.DialOptions{Timeout: 30 * time.Second}
+	if to := cfg.ConnectTo; to != "" {
+		o.WS.Dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, to)
+		}
+	}
+	return o
 }
 
 // execGrant claims, checks and runs grant id; the outcome's state is ok,

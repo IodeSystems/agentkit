@@ -178,3 +178,34 @@ func TestExecConfigRequireQueueRefusesAConfigWithNone(t *testing.T) {
 		t.Fatalf("a relative queue: %v", err)
 	}
 }
+
+// connect_to changes only where exec dials, so it must not be a name a
+// resolver could answer for, nor sit beside a url it does not apply to.
+func TestExecConfigConnectToTakesALiteralAddressBesideAWSSURLOnly(t *testing.T) {
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	one := Pins{{Pub: pub, Scope: KindScope(ScopeRun)}}
+	cfg := func(url, to string) ExecConfig {
+		return ExecConfig{URL: url, ConnectTo: to, TrustLink: testLink, Keys: &one, Names: []string{"h"}}
+	}
+	const wss = "wss://trust.example.com/link"
+	for _, to := range []string{"127.0.0.1:18443", "[::1]:18443", "localhost:18443", ""} {
+		if err := cfg(wss, to).Validate(ExecValidation{}); err != nil {
+			t.Errorf("%q: %v", to, err)
+		}
+	}
+	for to, want := range map[string]string{
+		"trust.example.com:443": "literal IP or localhost",
+		"evil.localhost:443":    "literal IP or localhost",
+		"127.0.0.1":             "host:port",
+		"127.0.0.1:0":           "1..65535",
+		"127.0.0.1:65536":       "1..65535",
+		"127.0.0.1:https":       "1..65535",
+	} {
+		if err := cfg(wss, to).Validate(ExecValidation{}); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: want %q, got %v", to, want, err)
+		}
+	}
+	if err := cfg("unix:///run/trust.sock", "127.0.0.1:18443").Validate(ExecValidation{}); err == nil || !strings.Contains(err.Error(), "wss://") {
+		t.Errorf("unix url with connect_to: %v", err)
+	}
+}

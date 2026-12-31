@@ -24,8 +24,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -43,6 +46,16 @@ const (
 type ExecConfig struct {
 	// URL is trust's link: wss://trust.example.com/link, or unix:///path.
 	URL string `json:"url"`
+	// ConnectTo, set, is the "host:port" exec dials instead of the url's
+	// own (curl --connect-to): only the TCP address changes. The url still
+	// names trust in the TLS SNI, the certificate check and the Host
+	// header, and the trust_link pin still checks the link end to end. For
+	// a host that reaches trust only through a tunnel (an agent's ssh -R
+	// 127.0.0.1:18443:trust.example.com:443). The host must be a literal IP
+	// or "localhost", so an edit cannot point exec at a name some resolver
+	// answers for: a wss:// url only (docs/trust.md "Reaching trust
+	// through a tunnel").
+	ConnectTo string `json:"connect_to,omitempty"`
 	// TrustLink is trust's pinned X25519 link key (hex, `trust identity`).
 	TrustLink string `json:"trust_link"`
 	// Keys is the signing keys exec honours, each with the scope it
@@ -183,6 +196,9 @@ func (c ExecConfig) Validate(v ExecValidation) error {
 	if c.URL == "" {
 		return errors.New("url: trust's link address")
 	}
+	if err := checkConnectTo(c.URL, c.ConnectTo); err != nil {
+		return err
+	}
 	if c.TrustLink == "" {
 		return errors.New("trust_link: trust's pinned link key (trust identity)")
 	}
@@ -309,4 +325,27 @@ type ExecInit struct {
 	LinkKey     string   `json:"link_key"`
 	Fingerprint string   `json:"fingerprint"`
 	Queue       string   `json:"queue,omitempty"`
+}
+
+// checkConnectTo refuses a connect_to that is not "host:port" with a
+// literal IP or "localhost" and a port 1..65535, or one beside a url it
+// would not apply to (anything but wss:// or ws://).
+func checkConnectTo(rawURL, ct string) error {
+	if ct == "" {
+		return nil
+	}
+	if u, err := url.Parse(rawURL); err != nil || (u.Scheme != "wss" && u.Scheme != "ws") {
+		return fmt.Errorf("connect_to %q: only for a wss:// url, not %q", ct, rawURL)
+	}
+	host, port, err := net.SplitHostPort(ct)
+	if err != nil {
+		return fmt.Errorf("connect_to %q: host:port, such as 127.0.0.1:18443", ct)
+	}
+	if host != "localhost" && net.ParseIP(host) == nil {
+		return fmt.Errorf("connect_to %q: the host must be a literal IP or localhost, not a name", ct)
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("connect_to %q: port %q is not 1..65535", ct, port)
+	}
+	return nil
 }
