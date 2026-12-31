@@ -1637,7 +1637,7 @@ of the JSON:
   It reads nothing of the machine: a setup checking a file for another host
   passes that host's name.
 - `(ExecConfig).Validate(trust.ExecValidation{Hostname, RequireQueue})`:
-  `url`; `trust_link` a 32-byte hex key; the pin shape (not both `keys`
+  `url`; `connect_to` (below); `trust_link` a 32-byte hex key; the pin shape (not both `keys`
   and `trust_pub`, not an empty `keys`); `timeout` a positive duration;
   `names` non-empty; `queue` absolute; `allow` (`ExecAllow.Validate`). It
   checks a COPY with `Defaults(Hostname)` applied and never changes the
@@ -1653,6 +1653,32 @@ of the JSON:
 - What stays in cmd/trust is what makes the file root's word: the file and
   every directory above it owned and not writable by others, the root-only
   config path, reading the legacy trust.pub (`execPins`).
+
+### Reaching trust through a tunnel: `connect_to`
+
+A host that cannot reach trust's name (no public DNS, off the LAN and VPN)
+can reach it through a tunnel someone else carries, for example the agent's
+`ssh -R 127.0.0.1:18443:trust.example.com:443`. exec-link.json then says:
+
+```json
+{"url": "wss://trust.example.com/link", "connect_to": "127.0.0.1:18443", ...}
+```
+
+`connect_to` works like curl's `--connect-to`: it changes only the TCP
+address exec dials, on the first dial and on every reconnect. The url still
+names trust in the TLS SNI, the certificate check and the Host header (no
+port, so a proxy routing by Host sees the name it expects). The host must be
+a literal IP or `localhost` and the port 1..65535, beside a `wss://` (or
+`ws://`) url only. A name is refused, so an edit to the file cannot point
+exec at whatever a resolver answers for it. TLS would refuse a wrong
+endpoint anyway; this refuses it at load, with a clearer error.
+
+**What the tunnel's carrier can do.** TLS runs end to end inside the tunnel,
+and the link inside TLS is Noise with trust's key pinned (`trust_link`), so
+the carrier sees ciphertext and cannot claim, alter or forge a run. It can
+drop the link or delay it, and so choose WHEN a claim happens inside the
+grant's window (`allow.max_grant_life` bounds that window). It can also
+withhold a result report. That is all it can do.
 
 ### `trust exec --init --json`
 
