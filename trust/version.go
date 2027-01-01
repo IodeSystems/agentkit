@@ -34,7 +34,7 @@ import (
 // build from between tags never claims to be a release. cmd/trust's
 // `version` variable starts as this and -ldflags "-X main.version=..." may
 // still override it where a build does set one.
-const ExecVersion = "v0.56.0-rc.1-dev"
+const ExecVersion = "v0.56.0"
 
 // ExecInfo is what a trust exec says about itself: on every run.claim
 // (ClaimOptions.Exec, what Hooks.ClaimPolicy sees) and at host.enroll
