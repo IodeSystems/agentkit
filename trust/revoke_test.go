@@ -27,7 +27,7 @@ func TestARevokeAfterTheApprovalStopsTheClaim(t *testing.T) {
 	if err := w.a.Revoke(t.Context(), r.ID, "carl"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID); !errors.Is(err, ErrGone) {
+	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{}); !errors.Is(err, ErrGone) {
 		t.Fatalf("a claim after the revoke: %v", err)
 	}
 	got, _ := w.a.Get(t.Context(), r.ID)
@@ -45,7 +45,7 @@ func TestARevokeAfterTheApprovalStopsTheClaim(t *testing.T) {
 func TestARevokeAfterTheClaimIsTooLateAndAPendingOneIsDecides(t *testing.T) {
 	w := newWorld(t)
 	r := w.approvedRunOf(t, "echo hi\n")
-	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID); err != nil {
+	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.a.Revoke(t.Context(), r.ID, "carl"); !errors.Is(err, ErrTooLate) {
@@ -69,7 +69,7 @@ func TestAConcurrentRevokeAndClaimLetExactlyOneWin(t *testing.T) {
 		var rerr, cerr error
 		wg.Add(2)
 		go func() { defer wg.Done(); rerr = w.a.Revoke(t.Context(), r.ID, "carl") }()
-		go func() { defer wg.Done(); _, cerr = w.a.ClaimRun(t.Context(), w.h, r.ID) }()
+		go func() { defer wg.Done(); _, cerr = w.a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{}) }()
 		wg.Wait()
 		switch {
 		case rerr == nil && errors.Is(cerr, ErrGone):
@@ -125,12 +125,12 @@ func TestWithdrawIsTheRequestersOwnBeforeTheClaim(t *testing.T) {
 	if err := w.a.Withdraw(t.Context(), me, a.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.a.ClaimRun(t.Context(), w.h, a.ID); !errors.Is(err, ErrGone) {
+	if _, err := w.a.ClaimRun(t.Context(), w.h, a.ID, ClaimOptions{}); !errors.Is(err, ErrGone) {
 		t.Fatalf("a claim after the withdraw: %v", err)
 	}
 	// Claimed: too late.
 	c := w.approvedRunOf(t, "echo c\n")
-	if _, err := w.a.ClaimRun(t.Context(), w.h, c.ID); err != nil {
+	if _, err := w.a.ClaimRun(t.Context(), w.h, c.ID, ClaimOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.a.Withdraw(t.Context(), me, c.ID); !errors.Is(err, ErrTooLate) {
@@ -196,14 +196,14 @@ func TestARevokeLandingInsideAClaimsReadAndWriteWinsAndTheClaimIsRefused(t *test
 	rs.mu.Lock()
 	rs.before = func() { rerr = w.a.Revoke(t.Context(), r.ID, "carl") }
 	rs.mu.Unlock()
-	_, cerr := w.a.ClaimRun(t.Context(), w.h, r.ID) // its read saw approved; the revoke lands before its write
+	_, cerr := w.a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{}) // its read saw approved; the revoke lands before its write
 	if rerr != nil || !errors.Is(cerr, ErrGone) {
 		t.Fatalf("revoke %v, claim %v", rerr, cerr)
 	}
 	// The other order: a claim lands inside a revoke.
 	r2 := w.approvedRunOf(t, "echo race 2\n")
 	rs.mu.Lock()
-	rs.before = func() { _, cerr = w.a.ClaimRun(t.Context(), w.h, r2.ID) }
+	rs.before = func() { _, cerr = w.a.ClaimRun(t.Context(), w.h, r2.ID, ClaimOptions{}) }
 	rs.mu.Unlock()
 	rerr = w.a.Revoke(t.Context(), r2.ID, "carl")
 	if cerr != nil || !errors.Is(rerr, ErrTooLate) {

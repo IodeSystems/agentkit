@@ -72,6 +72,11 @@ type DialOptions struct {
 	// securelink.Conn has no socket to ask, so a caller that wants the
 	// check runs it on its own socket before it returns the Conn.
 	Conn func(ctx context.Context) (securelink.Conn, error)
+	// Exec is what this client says it is on run.claim and host.enroll
+	// (ClaimOptions.Exec, HostRecord.Exec): trust exec sets its
+	// ExecVersion and GOARCH. Zero: nothing is sent, as before v0.56 (a
+	// requester CLI, which claims no run, has no exec to name).
+	Exec ExecInfo
 }
 
 // Client is a Trust over a link, plus the requester and target calls the
@@ -413,10 +418,13 @@ func (c *Client) report() *PinReport {
 
 // ClaimRun is trust exec's claim of an approved run, carrying the ring's
 // pin report. The claim's KeyLists is the caller's to accept
-// (KeyRing.AcceptChain).
+// (KeyRing.AcceptChain). It says the caller opens sealed boxes
+// (ClaimOptions.OpenSealed): a caller handed RunClaim.Sealed opens each
+// with OpenSecret and its link key, or refuses the run. It carries
+// DialOptions.Exec, the exec's word about itself (Hooks.ClaimPolicy).
 func (c *Client) ClaimRun(ctx context.Context, id string) (RunClaim, error) {
 	var r RunClaim
-	return r, c.Call(ctx, mRunClaim, idParams{ID: id, Pins: c.report()}, &r)
+	return r, c.Call(ctx, mRunClaim, idParams{ID: id, Pins: c.report(), Sealed: true, Exec: c.opts.Exec.wire()}, &r)
 }
 
 // ReportRun is trust exec's result, carrying the ring's pin report as it
@@ -472,10 +480,11 @@ func (c *Client) KeyStatus(ctx context.Context) (KeyStatus, error) {
 // replace, to replace that name's key). The answer is a pending request
 // the person decides; Wait follows it. expiresIn is how long it may wait
 // (0: EnrollPendingTTL, 24 hours; at most the kind's cap, 7 days by
-// default; sent as whole seconds, rounded up).
+// default; sent as whole seconds, rounded up). It carries DialOptions.Exec
+// (HostRecord.Exec).
 func (c *Client) Enroll(ctx context.Context, name string, names []string, replace bool, expiresIn time.Duration) (View, error) {
 	var v View
-	return v, c.Call(ctx, mHostEnroll, enrollParams{Name: name, Names: names, Replace: replace, ExpiresIn: Seconds(expiresIn)}, &v)
+	return v, c.Call(ctx, mHostEnroll, enrollParams{Name: name, Names: names, Replace: replace, ExpiresIn: Seconds(expiresIn), Exec: c.opts.Exec.wire()}, &v)
 }
 
 // Keys is trust's public keys as the server states them.

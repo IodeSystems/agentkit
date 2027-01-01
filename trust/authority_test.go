@@ -537,14 +537,14 @@ func TestEveryWaitingStateExpires(t *testing.T) {
 	w.note(t)
 	w.a.Decide(t.Context(), r.ID, Decision{Verdict: Approve})
 	w.clk.add(GrantTTL + time.Second)
-	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID); !errors.Is(err, ErrExpired) {
+	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{}); !errors.Is(err, ErrExpired) {
 		t.Fatalf("claiming an expired grant: %v", err)
 	}
 	// A run claimed and never reported.
 	r, _ = w.a.RequestRun(t.Context(), HostRequester(w.h), LiftAsk{Host: "hz", RunAs: "root", Script: "true\n", Ctx: ctxBox})
 	w.note(t)
 	w.a.Decide(t.Context(), r.ID, Decision{Verdict: Approve})
-	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID); err != nil {
+	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	w.clk.add(ResultWait + time.Second)
@@ -651,10 +651,10 @@ func TestARunIsClaimedByItsHostOnceAndFinishedOnce(t *testing.T) {
 	if err := w.a.Decide(t.Context(), r.ID, Decision{Verdict: Approve, By: "carl"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.a.ClaimRun(t.Context(), w.h2, r.ID); !errors.Is(err, ErrForbidden) {
+	if _, err := w.a.ClaimRun(t.Context(), w.h2, r.ID, ClaimOptions{}); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("a claim by a host the run is not for: %v", err)
 	}
-	c, err := w.a.ClaimRun(t.Context(), w.h, r.ID)
+	c, err := w.a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -664,7 +664,7 @@ func TestARunIsClaimedByItsHostOnceAndFinishedOnce(t *testing.T) {
 	if err != nil || g.ID != r.ID || g.Host != "hz" || g.Args[0] != "a b" || ScriptSHA256(c.Script) != g.ScriptSHA256 {
 		t.Fatalf("%+v %v", g, err)
 	}
-	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID); !errors.Is(err, ErrClaimed) {
+	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{}); !errors.Is(err, ErrClaimed) {
 		t.Fatalf("a second claim: %v", err)
 	}
 	if err := w.a.ReportRun(t.Context(), w.h, r.ID, "not-the-token", LiftResult{}); !errors.Is(err, ErrForbidden) {
@@ -701,7 +701,7 @@ func mustGet(t *testing.T, w *world, id string) Request {
 func TestEnrollmentAndReplacementGoThroughTheApprover(t *testing.T) {
 	w := newWorld(t)
 	nk := hostRec(t, "laptop")
-	r, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nk.Names, false, 0)
+	r, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nk.Names, false, 0, ExecInfo{})
 	if err != nil || r.Kind != KindEnroll || r.State != StatePending {
 		t.Fatal(r, err)
 	}
@@ -715,14 +715,14 @@ func TestEnrollmentAndReplacementGoThroughTheApprover(t *testing.T) {
 	if got, err := w.hosts.Lookup(t.Context(), nk.Pub); err != nil || got.Name != "laptop" {
 		t.Fatal(got, err)
 	}
-	if _, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nk.Names, false, 0); !errors.Is(err, ErrConflict) {
+	if _, err := w.a.Enroll(t.Context(), nk.Pub, nk.Name, nk.Names, false, 0, ExecInfo{}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("an enrolled key again: %v", err)
 	}
 	nk2 := hostRec(t, "laptop")
-	if _, err := w.a.Enroll(t.Context(), nk2.Pub, nk2.Name, nk2.Names, false, 0); !errors.Is(err, ErrConflict) {
+	if _, err := w.a.Enroll(t.Context(), nk2.Pub, nk2.Name, nk2.Names, false, 0, ExecInfo{}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("an enrolled name with a new key, as an enrollment: %v", err)
 	}
-	r, err = w.a.Enroll(t.Context(), nk2.Pub, nk2.Name, nk2.Names, true, 0)
+	r, err = w.a.Enroll(t.Context(), nk2.Pub, nk2.Name, nk2.Names, true, 0, ExecInfo{})
 	if err != nil || r.Kind != KindReplace || r.Enroll.Previous != nk.Fingerprint() {
 		t.Fatal(r, err)
 	}
@@ -733,7 +733,7 @@ func TestEnrollmentAndReplacementGoThroughTheApprover(t *testing.T) {
 	}
 	owner := hostRec(t, "sneaky")
 	owner.Owner = true
-	r, _ = w.a.Enroll(t.Context(), owner.Pub, owner.Name, owner.Names, false, 0)
+	r, _ = w.a.Enroll(t.Context(), owner.Pub, owner.Name, owner.Names, false, 0, ExecInfo{})
 	w.note(t)
 	w.a.Decide(t.Context(), r.ID, Decision{Verdict: Approve})
 	if got, _ := w.hosts.Lookup(t.Context(), owner.Pub); got.Owner {

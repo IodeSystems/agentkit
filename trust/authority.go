@@ -347,6 +347,9 @@ func (a *Authority) audit(ctx context.Context, r Request, action string, d *Deci
 	if r.Sign != nil {
 		e.Product, e.Version, e.Prehash = r.Sign.Product, r.Sign.Version, r.Sign.Prehash
 	}
+	if action == "finished" && r.Result != nil {
+		e.SecretVersions = r.Result.SecretVersions
+	}
 	if action == "asked" || action == "extend" {
 		e.Expires = r.Expires // what the wait is: asked, defaulted or extended
 	}
@@ -1497,6 +1500,13 @@ type RunClaim struct {
 	// securelink link and never touch the Store or Audit; trust exec
 	// refuses a claim whose names differ from the signed grant's.
 	Secrets map[string]string `json:"secrets,omitempty"`
+	// Sealed is the run's secrets the SecretStore holds sealed to the
+	// claiming host's link key (SealedSecretStore, sealed.go): boxes trust
+	// cannot open, checked here to name that host's key; trust exec opens
+	// each with its key before it records the grant as used. Secrets,
+	// Sealed and OutOfBand are disjoint, and together the grant's names
+	// exactly, which exec checks.
+	Sealed map[string]SealedSecret `json:"sealed,omitempty"`
 	// SecretsOutOfBand says the claim carries NO secret values on purpose:
 	// a vouched claim (ClaimRunVouched), whose target is the old exec that
 	// reads its own secrets_dir and matches the names against the signed
@@ -1518,22 +1528,65 @@ type RunClaim struct {
 	KeyLists *KeyChain `json:"key_lists,omitempty"`
 }
 
+// ClaimOptions is what the claimer says it can do.
+type ClaimOptions struct {
+	// OpenSealed: the claimer opens sealed boxes (RunClaim.Sealed). trust
+	// exec sends it (wire run.claim "sealed": true) from the build that
+	// learned them. A claim without it is never handed a box: a run with a
+	// sealed secret is refused (ErrConflict, "update trust exec"), because
+	// an exec from before boxes, handed one with no plaintext beside it,
+	// takes the claim for the old value-less one and reads secrets_dir:
+	// whatever file sits there, unversioned, reported as a success. Fail
+	// closed instead, and update the host before it gets sealed secrets.
+	OpenSealed bool
+	// Exec is what the claiming exec says it is (wire run.claim "exec";
+	// trust exec sends ExecVersion and its GOARCH): Hooks.ClaimPolicy
+	// decides by it. ExecInfo{} is an exec from before v0.56, which sent
+	// none. Refused (ErrInvalid) when it is not a short label.
+	Exec ExecInfo
+}
+
 // ClaimRun is the target's claim of run id: h must answer to the run's
 // host (its securelink key is enrolled under that name), the run approved
 // and its grant unexpired; it becomes running, once. The result token goes
 // only to the claimer.
-func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string) (RunClaim, error) {
+// o says what the claimer can open and which exec it is (ClaimOptions):
+// Hooks.ClaimPolicy, when set, decides by o.Exec before anything is spent
+// (ErrUnsupportedExec).
+func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string, o ClaimOptions) (RunClaim, error) {
+	if err := o.Exec.check(); err != nil {
+		return RunClaim{}, err
+	}
 	who := HostRequester(h)
 	// The values first, so a claim that cannot have them claims nothing;
 	// they are held only here and in the reply.
 	var oob []string
+	var sealed map[string]SealedSecret
+	ss, _ := a.h.Secrets.(SealedSecretStore)
+	hostKey := securelink.KeyID(h.Pub[:])
 	fetch := func(pre Request) (map[string]string, error) {
 		secrets := map[string]string{}
-		oob = nil
+		oob, sealed = nil, nil
 		for _, name := range pre.Run.Secrets {
 			if a.h.RunSecretsOutOfBand != nil && a.h.RunSecretsOutOfBand(ctx, pre, name) {
 				oob = append(oob, name) // the target has it: no value is fetched or sent
 				continue
+			}
+			if ss != nil {
+				box, ok, err := a.sealedFor(ctx, ss, id, name, who, hostKey)
+				if err != nil {
+					return nil, err
+				}
+				if ok && !o.OpenSealed {
+					return nil, fmt.Errorf("%w: run %s: secret %s is sealed, and this host's trust exec does not say it can open sealed secrets: update trust exec on %s", ErrConflict, id, name, h.Name)
+				}
+				if ok {
+					if sealed == nil {
+						sealed = map[string]SealedSecret{}
+					}
+					sealed[name] = box
+					continue
+				}
 			}
 			vals, _, err := a.h.Secrets.Get(ctx, name, who, "")
 			if err != nil {
@@ -1553,14 +1606,49 @@ func (a *Authority) ClaimRun(ctx context.Context, h HostRecord, id string) (RunC
 		}
 		return secrets, nil
 	}
-	c, err := a.claimRun(ctx, h.Name, h.answersTo, "", fetch, id)
+	policy := func(pre Request) error { return a.claimPolicy(ctx, h, o.Exec, pre) }
+	c, err := a.claimRun(ctx, h.Name, h.answersTo, "", policy, fetch, id)
 	if err != nil {
 		return c, err
 	}
 	c.OutOfBand = oob
-	c.SecretsOutOfBand = len(oob) > 0 && len(c.Secrets) == 0
+	c.Sealed = sealed
+	c.SecretsOutOfBand = len(oob) > 0 && len(c.Secrets) == 0 && len(sealed) == 0
 	c.KeyLists = a.claimList(ctx, who)
 	return c, nil
+}
+
+// sealedFor is run id's secret name sealed for the claiming host (ok), or
+// not sealed for it (!ok: the caller fetches plaintext), or the claim's
+// failure. A box must name the claimer's link key hostKey and be well
+// formed: trust cannot open it, but it can refuse to hand a host a box
+// that host cannot open, before the claim spends anything. An old-key box
+// is the store's word (SealedToOldKeyError) and its text reaches the host:
+// it says what the person must do. Any other failure is audited in full
+// and answered as hookFailure.
+func (a *Authority) sealedFor(ctx context.Context, ss SealedSecretStore, id, name string, who Requester, hostKey string) (SealedSecret, bool, error) {
+	box, err := ss.GetSealed(ctx, name, who)
+	var old *SealedToOldKeyError
+	switch {
+	case errors.Is(err, ErrSecretNotSealed):
+		return SealedSecret{}, false, nil
+	case errors.As(err, &old):
+		a.recordInternal(ctx, who, "run "+id+": secret "+name, err)
+		return SealedSecret{}, false, fmt.Errorf("%w: run %s: %s", ErrConflict, id, old.Error())
+	case err != nil:
+		a.recordInternal(ctx, who, "run "+id+": sealed secret "+name, err)
+		return SealedSecret{}, false, hookFailure(err, "run "+id+": secret "+name+": the secret store could not answer")
+	}
+	if box.KeyID != hostKey {
+		err = fmt.Errorf("%w: run %s: secret %s is sealed to %s, not to this host's key %s", ErrConflict, id, name, box.KeyID, hostKey)
+	} else if _, _, cerr := box.check(); cerr != nil {
+		err = fmt.Errorf("%w: run %s: secret %s: %v", ErrConflict, id, name, cerr)
+	}
+	if err != nil {
+		a.recordInternal(ctx, who, "run "+id+": sealed secret "+name, err) // the store handed out a box this host cannot open
+		return SealedSecret{}, false, err
+	}
+	return box, true, nil
 }
 
 // claimStateErr is why run id in state st cannot be claimed, as one of
@@ -1616,6 +1704,13 @@ func vouchedMarker(how string) (string, error) {
 // SecretStore (SecretsOutOfBand): the old exec reads its own secrets and
 // matches them against the signed grant, so a SecretStore that cannot
 // supply a run's secrets does not block a vouched claim.
+//
+// Hooks.ClaimPolicy is NOT called: a vouched claim has no HostRecord to
+// hand it (a made-up one is what the paragraph above refuses), and its
+// exec is by definition the old one, ExecInfo{}, so a policy retiring
+// pre-v0.56 execs would refuse every cut-over claim. The embedder calling
+// this has already decided, in its own code, that this host may claim:
+// that decision is the policy here.
 func (a *Authority) ClaimRunVouched(ctx context.Context, name string, names []string, how string, id string) (RunClaim, error) {
 	marker, err := vouchedMarker(how)
 	if err != nil {
@@ -1633,7 +1728,7 @@ func (a *Authority) ClaimRunVouched(ctx context.Context, name string, names []st
 		}
 	}
 	answers := HostRecord{Name: name, Names: slices.Clone(names)}.answersTo
-	c, err := a.claimRun(ctx, name, answers, marker, nil, id)
+	c, err := a.claimRun(ctx, name, answers, marker, nil, nil, id)
 	if err != nil {
 		return RunClaim{}, err
 	}
@@ -1643,12 +1738,16 @@ func (a *Authority) ClaimRunVouched(ctx context.Context, name string, names []st
 
 // claimRun is both claims: claimer is the name recorded as ClaimedBy,
 // answers whether it answers to a run's host, vouched the marker of a
-// vouched claim ("" for a securelink one), fetch the secret values (nil:
-// none are sent). The host match is checked twice: before fetch, so a
-// stranger's claim never reads a secret, and inside the Update, so the
-// check and the claim are one compare-and-swap.
+// vouched claim ("" for a securelink one), policy the embedder's say
+// (Hooks.ClaimPolicy; nil: none), fetch the secret values (nil: none are
+// sent). The host match is checked twice: before fetch, so a stranger's
+// claim never reads a secret, and inside the Update, so the check and the
+// claim are one compare-and-swap. policy runs between the checks of the
+// run as read and fetch: it learns of no run that is not this host's
+// approved one, and its refusal comes before a secret is read or a state
+// changes.
 func (a *Authority) claimRun(ctx context.Context, claimer string, answers func(string) bool, vouched string,
-	fetch func(Request) (map[string]string, error), id string) (RunClaim, error) {
+	policy func(Request) error, fetch func(Request) (map[string]string, error), id string) (RunClaim, error) {
 	pre, err := a.get(ctx, id)
 	if err != nil || pre.Kind != KindRun {
 		return RunClaim{}, ErrNotFound
@@ -1658,6 +1757,11 @@ func (a *Authority) claimRun(ctx context.Context, claimer string, answers func(s
 	}
 	if pre.State != StateApproved {
 		return RunClaim{}, claimStateErr(id, pre.State)
+	}
+	if policy != nil {
+		if err := policy(pre); err != nil {
+			return RunClaim{}, err
+		}
 	}
 	var secrets map[string]string
 	if fetch != nil {
@@ -1755,6 +1859,29 @@ const MaxOutput = 64 << 10
 // to put megabytes into the Store.
 const MaxResultError = 4 << 10
 
+// checkSecretVersions refuses a report's SecretVersions that names a
+// secret the run does not have, or a version longer than a box may carry:
+// the map is stored and audited, so it is held to what exec could have
+// opened.
+func checkSecretVersions(r Request, vs map[string]string) error {
+	if len(vs) == 0 {
+		return nil
+	}
+	var names []string
+	if r.Run != nil {
+		names = r.Run.Secrets
+	}
+	for n, v := range vs {
+		if !slices.Contains(names, n) {
+			return fmt.Errorf("%w: secret_versions names %q, not a secret of run %s", ErrInvalid, n, r.ID)
+		}
+		if len(v) > MaxSealedVersion {
+			return fmt.Errorf("%w: secret_versions: %s's version is over %d bytes", ErrInvalid, n, MaxSealedVersion)
+		}
+	}
+	return nil
+}
+
 func (a *Authority) finish(ctx context.Context, id string, res LiftResult, check func(*Request) error) error {
 	var out Request
 	err := a.h.Store.Update(ctx, id, func(r *Request) error {
@@ -1774,6 +1901,9 @@ func (a *Authority) finish(ctx context.Context, id string, res LiftResult, check
 		}
 		if len(res.Stderr) > MaxOutput {
 			res.Stderr, res.Truncated = res.Stderr[len(res.Stderr)-MaxOutput:], true
+		}
+		if err := checkSecretVersions(*r, res.SecretVersions); err != nil {
+			return err
 		}
 		if len(res.Error) > MaxResultError {
 			res.Error = strings.ToValidUTF8(res.Error[:MaxResultError], "") + " (cut)"
@@ -1806,8 +1936,13 @@ func (a *Authority) finish(ctx context.Context, id string, res LiftResult, check
 // REPLACEMENT of the old fingerprint and names, never a quiet enrollment.
 // The key is the link's authenticated static key, never a field a body
 // could set. A key or a name (or alias) held by another host is refused,
-// now and again at approval.
-func (a *Authority) Enroll(ctx context.Context, linkPub [32]byte, name string, names []string, replace bool, expiresIn time.Duration) (Request, error) {
+// now and again at approval. exec is what the enrolling trust exec says
+// it is (ExecInfo{}: an exec before v0.56, or a caller that is no exec),
+// kept on the record (HostRecord.Exec) for a page to show.
+func (a *Authority) Enroll(ctx context.Context, linkPub [32]byte, name string, names []string, replace bool, expiresIn time.Duration, exec ExecInfo) (Request, error) {
+	if err := exec.check(); err != nil {
+		return Request{}, err
+	}
 	if !ValidHostName(name) || !HostNameRE.MatchString(name) {
 		return Request{}, fmt.Errorf("%w: host name %q", ErrInvalid, name)
 	}
@@ -1819,13 +1954,13 @@ func (a *Authority) Enroll(ctx context.Context, linkPub [32]byte, name string, n
 			return Request{}, fmt.Errorf("%w: host name %q", ErrInvalid, n)
 		}
 	}
-	rec := HostRecord{Name: name, Names: slices.Clone(names), Pub: linkPub} // never an owner over a link
+	rec := HostRecord{Name: name, Names: slices.Clone(names), Pub: linkPub, Exec: exec} // never an owner over a link
 	if replace {
 		old, err := a.h.Hosts.LookupName(ctx, name)
 		if err != nil || old.Name != name {
 			return Request{}, fmt.Errorf("%w: %s is not enrolled: nothing to replace", ErrNotFound, name)
 		}
-		rec.Previous = old.Fingerprint()
+		rec.Previous, rec.PreviousKeyID = old.Fingerprint(), securelink.KeyID(old.Pub[:])
 		if old.Pub == linkPub && slices.Equal(old.Names, rec.Names) {
 			return Request{}, fmt.Errorf("%w: %s has this key and these names already", ErrConflict, name)
 		}

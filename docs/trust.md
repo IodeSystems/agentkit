@@ -1619,7 +1619,8 @@ line:
   masked (`secretmask`: "***", where trust printed "[secret NAME]").
 
 Secrets reach exec with the claim (`RunClaim.Secrets`, fetched from the
-SecretStore for the claiming host at claim time, never stored). The old
+SecretStore for the claiming host at claim time, never stored), or sealed
+to the host's key (`RunClaim.Sealed`, "Sealed run secrets" below). The old
 `secrets_dir` (a root 0600 file per name) is read only when configured and
 the claim carries none: the cut-over path, to be deleted after.
 
@@ -1632,14 +1633,14 @@ of the JSON:
 - `trust.ParseExecConfig(b)`: strict (`DisallowUnknownFields`), one JSON
   value, no defaults, no checks; the JSON is the one exec always read.
 - `(*ExecConfig).Defaults(hostname)`: the legacy pin path (with no `keys`),
-  `used`, `host_key`, `key_list` beside it, `timeout` 15m, `max_output`
+  `used`, `host_key`, `key_list` beside it, `unreported` beside `used`, `timeout` 15m, `max_output`
   clamped to 64 KiB, and `names` from the hostname given (full and short).
   It reads nothing of the machine: a setup checking a file for another host
   passes that host's name.
 - `(ExecConfig).Validate(trust.ExecValidation{Hostname, RequireQueue})`:
-  `url`; `trust_link` a 32-byte hex key; the pin shape (not both `keys`
+  `url`; `connect_to` (below); `trust_link` a 32-byte hex key; the pin shape (not both `keys`
   and `trust_pub`, not an empty `keys`); `timeout` a positive duration;
-  `names` non-empty; `queue` absolute; `allow` (`ExecAllow.Validate`). It
+  `names` non-empty; `queue` absolute; `unreported` absolute when set; `allow` (`ExecAllow.Validate`). It
   checks a COPY with `Defaults(Hostname)` applied and never changes the
   config: a writer validates the exact file it will write, defaults left
   out, and the answer is the same before Defaults and after (there is no
@@ -1653,6 +1654,176 @@ of the JSON:
 - What stays in cmd/trust is what makes the file root's word: the file and
   every directory above it owned and not writable by others, the root-only
   config path, reading the legacy trust.pub (`execPins`).
+
+### Reaching trust through a tunnel: `connect_to`
+
+A host that cannot reach trust's name (no public DNS, off the LAN and VPN)
+can reach it through a tunnel someone else carries, for example the agent's
+`ssh -R 127.0.0.1:18443:trust.example.com:443`. exec-link.json then says:
+
+```json
+{"url": "wss://trust.example.com/link", "connect_to": "127.0.0.1:18443", ...}
+```
+
+`connect_to` works like curl's `--connect-to`: it changes only the TCP
+address exec dials, on the first dial and on every reconnect. The url still
+names trust in the TLS SNI, the certificate check and the Host header (no
+port, so a proxy routing by Host sees the name it expects). The host must be
+a literal IP or `localhost` and the port 1..65535, beside a `wss://` (or
+`ws://`) url only. A name is refused, so an edit to the file cannot point
+exec at whatever a resolver answers for it. TLS would refuse a wrong
+endpoint anyway; this refuses it at load, with a clearer error.
+
+**What the tunnel's carrier can do.** TLS runs end to end inside the tunnel,
+and the link inside TLS is Noise with trust's key pinned (`trust_link`), so
+the carrier sees ciphertext and cannot claim, alter or forge a run. It can
+drop the link or delay it, and so choose WHEN a claim happens inside the
+grant's window (`allow.max_grant_life` bounds that window). It can also
+withhold a result report. That is all it can do.
+
+### Sealed run secrets
+
+A run secret can be held by the Authority only SEALED to the target host's
+securelink link key, never in plaintext: the approver's page (the
+embedder's) encrypts each value to each consumer host's X25519 link public
+key, trust stores and forwards the box, and only `trust exec` on that host,
+holding the key, opens it (trust/sealed.go).
+
+**The format.** Suite `hpke-x25519-sha256-aes256gcm-v1`: RFC 9180 HPKE, base
+mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM, one single-shot
+seal. The recipient key is the host's link public key (`HostRecord.Pub`).
+HPKE's info and the AEAD's aad are the same bytes:
+
+```
+"trust-run-secret-v1" 0x00
+u16be(len) key_id    securelink.KeyID(host pub): "key:" + 64 hex
+u16be(len) name      the secret's name, as the grant names it
+u16be(len) version   opaque, 0..64 bytes, may be empty
+```
+
+so a box opens only as the host, name and version it was sealed for. On
+the wire (`trust.SealedSecret`):
+
+```json
+{"suite": "hpke-x25519-sha256-aes256gcm-v1", "key_id": "key:…",
+ "version": "2026-12-31", "enc": "<base64 std, 32 bytes>", "ct": "<base64 std>"}
+```
+
+`trust.SealSecret(hostPub, name, version, value)` and
+`trust.OpenSecret(id securelink.Identity, name, box)` are Go's half;
+OpenSecret needs only `PublicKey` and `DH`, so the key may stay in a vault.
+`trust/testdata/sealed-vectors.json` is the contract for the other half:
+fixed boxes that open, and refusals (another key, a relabelled name or
+version, a cut ciphertext, an unknown suite) that must not.
+
+**The hook.** `Hooks.Secrets` may also implement
+`trust.SealedSecretStore` (`GetSealed(ctx, name, who) (SealedSecret,
+error)`), used for runs only. At a claim, for every run secret not out of
+band, ClaimRun asks it first: a box goes into `RunClaim.Sealed`, after trust
+checks it is well formed and names the CLAIMING host's key id (else the
+claim fails and the grant stays approved). `ErrSecretNotSealed` falls back
+to the plaintext `Get`, as today. A `*trust.SealedToOldKeyError` (the box
+was sealed to the host's old key: only the store knows which key a box was
+sealed to) fails the claim with its text: "secret NAME is sealed to this
+host's old key OLD; reseal it to KEY". Any other error fails the claim as a
+hook failure. `Secrets`, `Sealed` and `OutOfBand` are disjoint and together
+the grant's names exactly.
+
+**Only a claimer that opens boxes gets them.** exec says so on its claim
+(wire `run.claim` `"sealed": true`; `Authority.ClaimRun`'s
+`ClaimOptions{OpenSealed}`, which `Client.ClaimRun` sets). A claim without
+it is never handed a box: a run with a sealed secret is refused
+(`ErrConflict`, "update trust exec on HOST"), nothing is spent, and the run
+stays claimable. This fails closed on purpose. An exec from before boxes,
+handed only boxes, would read the claim as the old value-less one and run
+with whatever `secrets_dir` holds, unversioned, reporting success. Update
+exec on a host before sealing secrets for it.
+
+**exec's order.** exec opens every box with its host key in the same step
+that checks the names (a name sent two ways, or not in the grant, is
+refused), BEFORE the used record is written: a box that will not open is a
+refused claim, reported, never a spent run. An opened value is then like any
+other: `TRUST_SECRET_<NAME>`, masked in the output.
+
+**Versions.** exec reports each sealed secret's version in
+`LiftResult.SecretVersions` (name to version; plaintext secrets are not
+listed). The Authority refuses a report naming a secret the run does not
+have, or a version over 64 bytes, and records the map on the result and in
+the run's `finished` audit event (`Event.SecretVersions`): names and
+versions, never a value.
+
+**What the page must not take on trust's word.** The page learns host keys
+from trust, so a lying trust could hand it trust's OWN key and read every
+box sealed to it. The page must pin each host's key trust-on-first-use and
+accept a change only through an approved replacement naming it. `View`
+carries both: `host_keys` (`[{host, key_id, fingerprint}]`, the run's
+target host as the Authority knows it) and, for a `replace` request,
+`replace_key` (`{host, key_id, fingerprint, old_key_id}`: the new key and
+the key id it replaces; `HostRecord.PreviousKeyID` keeps the old id after
+the approval). `View` also warns, without refusing, about a run secret the
+store has no box of for the target (the value may be sealed after the
+approval). And trust can still hand out an OLD box: the AEAD proves which
+version a box is, not that it is the newest. A rotation must therefore
+retire the old value at its source (revoke the old token), not only reseal;
+`SecretVersions` makes a run that used a stale version visible.
+
+### Exec versions and the claim policy
+
+Every `trust exec` from v0.56 names itself on each `run.claim` and at
+`host.enroll`: `"exec": {"version": "v0.56.0", "arch": "amd64"}`
+(`trust.ExecInfo`; `trust.ExecVersion`, a constant in the source, and
+`runtime.GOARCH`). The version is the exact tag on a tagged commit and
+`<tag>-dev` between tags; it is not read from the build, because embedders
+build from `git archive`, which carries no VCS info (`-ldflags "-X
+main.version=..."` still overrides it where a build sets flags). An exec
+before v0.56 sends neither, which the Authority reads as `ExecInfo{}`:
+version "", honestly. `trust enroll` sends it too (the same binary), and the
+host record keeps it (`HostRecord.Exec`, the version AT ENROLLMENT); `View`
+shows it on `host_keys[].exec`.
+
+`Hooks.ClaimPolicy(ctx, host, exec, run) error` (optional; nil allows all)
+is the embedder's say over which execs may claim. It runs after the run is
+found, is the host's, and is approved (an id that is not the host's learns
+nothing through it) and BEFORE any secret is read or any state changes. Its
+error refuses the claim as `ErrUnsupportedExec` (wire `unsupported_exec`,
+426) with the hook's text, which the host reads (write it for the operator:
+"update trust exec on HOST"); it is audited as `claim_refused`. Nothing is
+spent and the run stays claimable, so the same run succeeds once the host
+is updated. The hook gets the whole `Request`, so a policy that retires old
+execs can still let one claim exactly the run that updates it (match its
+script or id). exec's outcome then says plainly that trust does not accept
+this exec, that nothing ran, and the hook's text. A vouched claim
+(`ClaimRunVouched`, the hz cut-over) does not consult the hook: it has no
+host record, its exec is the old one by definition, and the embedder that
+calls it has decided already.
+
+`ExecInfo` is the host's own word, over an authenticated link: the link
+proves WHICH host says it, not that it is true. A host's root can claim any
+version and run what it likes anyway, so this is hygiene (retiring builds
+with known bugs), never a security boundary.
+
+### Compatibility: what every supported exec can always do
+
+A claim policy that lets an old exec claim its update run is only useful if
+the old exec can still complete that run. So, for a run with NO secrets,
+these are frozen for every exec version still supported:
+
+- the `run.claim` request `{id, pins}` (pins optional);
+- the `RunClaim` fields `grant`, `signature`, `script`, `result_token`,
+  `key_lists`;
+- the v2 grant body (`v`, `kind`, `key`, `id`, `script_sha256`, `host`,
+  `run_as`, `args`, `secrets`, `not_before`, `not_after`, `nonce`) and its
+  signature;
+- `run.report` `{id, token, result, pins}`.
+
+New fields are additive and optional: an old exec ignores what it does not
+know in a claim, and the Authority treats a field an old exec does not send
+as its zero value (no `exec`: `ExecInfo{}`; no `sealed`: no boxes, a run with
+a sealed secret refused). Breaking any of the frozen items needs a
+deprecation cycle of its own: a release that announces it, a policy that
+stops old execs first, then the change. `TestAnOldExecsClaimAndReportOfANoSecretRunStillWork`
+holds committed golden JSON of the old requests and decodes the claim as an
+old exec does; it is never regenerated from today's types.
 
 ### `trust exec --init --json`
 
@@ -1735,6 +1906,48 @@ cost is that a writer can make root claim ids, a link round trip each.
 
 **`--serve`** (trust pushing approved runs to the host over the link,
 with no queue at all) needs a new RPC and is deferred (plan/plan.md).
+
+### When trust cannot take the result: the retry and the spool
+
+A script that ran has a result trust must hear, or the run sits `running`
+until its result wait ends and the person never learns how it went. So exec
+(cmd/trust/unreported.go):
+
+- **retries the report** on a transient failure (anything that is not a
+  definite answer: a dropped link, an internal error, a locked vault, too
+  many requests), waiting 1s, doubling to 60s, plus an additive jitter of up
+  to a quarter (never less than the backoff), for a budget of 10 minutes,
+  each try bounded to a minute. A definite refusal (`forbidden`: a token that
+  is not the claim's; `conflict`/`gone`/`expired`/`claimed`: the run is not
+  running any more or was reported; `not_found`, `invalid`, `unknown`,
+  denied) is not retried: the same bytes get the same answer. It is logged
+  and dropped.
+- **spools it** when the budget runs out: one file per grant id in
+  exec-link.json's `"unreported"` (absolute; default `unreported` beside the
+  used record, `/var/lib/trust/unreported`), the directory made 0700 and
+  checked like the used record's (the expected owner's, not a link, every
+  directory above it safe), the file 0600 holding `{id, result_token,
+  result}`, written to a dot-named temp file in the same directory, fsynced,
+  renamed, the directory fsynced. The result is the one exec would have
+  sent: its output masked by the run (`TRUST_SECRET_*` values are `***`),
+  and masked again with the run's values just before it is sent or spooled,
+  so no path puts a secret value in the spool. A token in it lets its
+  holder report that run's result, once, while it runs: nothing else.
+- **resends what is spooled** at every start that dials trust: `trust exec
+  ID` before its claim, `--drain` before its first pass, and so each
+  `--watch` pass, even with nothing queued. ONE try each: sent, or definitely
+  refused (logged), and the file is removed; a transient failure keeps it
+  for the next start, so a trust that is still down does not hold new runs
+  up by a retry budget. Entries are read as queue entries are: a name that
+  is a grant id (dot-named temp files are skipped), Lstat a regular file,
+  opened `O_NOFOLLOW|O_NONBLOCK` and fstat the same file, at most 1 MiB (one
+  RPC line: a report bigger could not have been sent), strict JSON naming
+  its own id. Anything else is refused, logged and left in place.
+
+Every retry, spool and resend writes one line on stderr; under systemd (a
+`--watch` service, a path unit's `--drain`) those lines are in the journal,
+so `journalctl -u trust-exec` shows a result that was kept and when it went
+out.
 
 ## The local agent and the vault
 

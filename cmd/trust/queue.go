@@ -178,10 +178,13 @@ func readEntry(dir, name string) (string, error) {
 // good one to execGrant, each outcome to report. A pass reads the
 // directory, removes each entry and runs the ones that are grant ids; it
 // passes again until one removes nothing, so entries added during a run
-// are taken before it returns. A refused entry's outcome has no ID and the
+// are taken before it returns. Before the first pass it resends the
+// reports an earlier run spooled (resendBeforeDrain), so each --watch pass
+// does too. A refused entry's outcome has no ID and the
 // reason in Error, its name quoted. The error is the directory's, not a
 // run's: a refused or failed run is an outcome.
 func drainQueue(cfg trust.ExecConfig, dir string, d execDeps, report func(execOutcome)) error {
+	resendBeforeDrain(cfg, d) // what trust could not take before, first (unreported.go)
 	for {
 		if err := checkQueueDir(dir); err != nil {
 			return err

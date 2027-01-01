@@ -61,6 +61,7 @@ var errKinds = []struct {
 	{ErrBadSignature, "bad_signature", 400}, {ErrSignExternal, "sign_external", 409}, {ErrKeyRotated, "key_rotated", 409},
 	{ErrExternal, "external", 409}, {ErrDraftStale, "draft_stale", 409}, {ErrNoKey, "no_key", 409}, {ErrTooLate, "too_late", 409},
 	{ErrRollback, "rollback", 409}, {ErrRotation, "rotation", 409},
+	{ErrUnsupportedExec, "unsupported_exec", 426},
 }
 
 func toRPCError(err error) *rpcError {
@@ -252,6 +253,12 @@ type idParams struct {
 	WithinMS int64  `json:"within_ms,omitempty"`
 	// Pins is a run claim's pin report (rotation.go), when the host sends one.
 	Pins *PinReport `json:"pins,omitempty"`
+	// Sealed is a run claim's ClaimOptions.OpenSealed: the claimer opens
+	// sealed boxes. Absent (an exec from before them): no box is handed out.
+	Sealed bool `json:"sealed,omitempty"`
+	// Exec is a run claim's ClaimOptions.Exec: the claiming exec's version
+	// and arch. Absent (an exec from before v0.56): ExecInfo{}.
+	Exec *ExecInfo `json:"exec,omitempty"`
 }
 
 type reportParams struct {
@@ -268,6 +275,9 @@ type enrollParams struct {
 	Replace bool     `json:"replace,omitempty"`
 	// ExpiresIn is the enrollment's asked wait (0: EnrollPendingTTL).
 	ExpiresIn Seconds `json:"expires_in,omitempty"`
+	// Exec is the enrolling exec's word about itself (HostRecord.Exec).
+	// Absent: ExecInfo{}.
+	Exec *ExecInfo `json:"exec,omitempty"`
 }
 
 // KeysInfo is trust's public keys, as trust.keys answers: the link key,

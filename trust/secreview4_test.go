@@ -237,7 +237,7 @@ func TestMaxPendingEnrollsIsAHook(t *testing.T) {
 		n := 0
 		for i := range 7 {
 			k := hostRec(t, "x")
-			_, err := a.Enroll(t.Context(), k.Pub, fmt.Sprintf("new%d", i), nil, false, 0)
+			_, err := a.Enroll(t.Context(), k.Pub, fmt.Sprintf("new%d", i), nil, false, 0, ExecInfo{})
 			if err == nil {
 				n++
 			} else if !errors.Is(err, ErrTooMany) {

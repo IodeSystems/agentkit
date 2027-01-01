@@ -77,7 +77,7 @@ func TestAVouchedRunIsClaimedOnceWhicheverPathComesSecond(t *testing.T) {
 	if _, err := w.a.ClaimRunVouched(t.Context(), "hz", nil, how, r.ID); !errors.Is(err, ErrClaimed) {
 		t.Fatalf("a second vouched claim: %v", err)
 	}
-	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID); !errors.Is(err, ErrClaimed) {
+	if _, err := w.a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{}); !errors.Is(err, ErrClaimed) {
 		t.Fatalf("a securelink claim after a vouched one: %v", err)
 	}
 }
@@ -98,7 +98,7 @@ func TestAVouchedClaimCarriesNoSecretValuesAndNeverAsksTheSecretStore(t *testing
 	// The contrast: a securelink claim of the same kind of run still
 	// refuses a grant whose secrets the store cannot supply.
 	r2 := approvedRun(t, w)
-	if _, err := w.a.ClaimRun(t.Context(), w.h, r2.ID); err == nil || sec.calls.Load() == 0 {
+	if _, err := w.a.ClaimRun(t.Context(), w.h, r2.ID, ClaimOptions{}); err == nil || sec.calls.Load() == 0 {
 		t.Fatalf("ClaimRun claimed a run whose secrets the store cannot supply: %v", err)
 	}
 	if mustGet(t, w, r2.ID).State != StateApproved {
@@ -186,7 +186,7 @@ func TestAVouchedClaimsReportLandsOnlyWithItsNameTokenAndHow(t *testing.T) {
 func TestReportRunVouchedRefusesASecurelinkClaim(t *testing.T) {
 	w := newWorld(t)
 	r := approvedRun(t, w)
-	c, err := w.a.ClaimRun(t.Context(), w.h, r.ID)
+	c, err := w.a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

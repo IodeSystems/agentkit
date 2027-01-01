@@ -65,7 +65,7 @@ func TestDecisionKeyChoosesBetweenTwoExternalKeysAndTheSameDecisionGivesTheSameB
 	if got.State != StateApproved || got.Decision.Key != idB {
 		t.Fatalf("%s %+v", got.State, got.Decision)
 	}
-	c, err := w.a.ClaimRun(t.Context(), w.h, r.ID)
+	c, err := w.a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

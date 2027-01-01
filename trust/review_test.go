@@ -117,22 +117,22 @@ func TestPendingEnrollmentsAreCappedAcrossAllKeysAndDedupedByName(t *testing.T) 
 	w := newWorld(t)
 	for i := range MaxPendingEnrolls {
 		k := hostRec(t, "new"+string(rune('a'+i)))
-		if _, err := w.a.Enroll(t.Context(), k.Pub, k.Name, nil, false, 0); err != nil {
+		if _, err := w.a.Enroll(t.Context(), k.Pub, k.Name, nil, false, 0, ExecInfo{}); err != nil {
 			t.Fatal(i, err)
 		}
 		w.note(t)
 	}
 	k := hostRec(t, "newz")
-	if _, err := w.a.Enroll(t.Context(), k.Pub, k.Name, nil, false, 0); !errors.Is(err, ErrTooMany) {
+	if _, err := w.a.Enroll(t.Context(), k.Pub, k.Name, nil, false, 0, ExecInfo{}); !errors.Is(err, ErrTooMany) {
 		t.Fatalf("a 4th pending enrollment from a 4th key: %v", err)
 	}
 	w2 := newWorld(t)
 	a, b := hostRec(t, "same"), hostRec(t, "same")
-	if _, err := w2.a.Enroll(t.Context(), a.Pub, a.Name, nil, false, 0); err != nil {
+	if _, err := w2.a.Enroll(t.Context(), a.Pub, a.Name, nil, false, 0, ExecInfo{}); err != nil {
 		t.Fatal(err)
 	}
 	w2.note(t)
-	if _, err := w2.a.Enroll(t.Context(), b.Pub, b.Name, nil, false, 0); !errors.Is(err, ErrConflict) {
+	if _, err := w2.a.Enroll(t.Context(), b.Pub, b.Name, nil, false, 0, ExecInfo{}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("a second key enrolling a waiting name: %v", err)
 	}
 }
@@ -159,7 +159,7 @@ func TestEnrollTakesTheKeyFromTheLinkNotTheBody(t *testing.T) {
 func TestAStaleEnrollmentOrReplacementIsRefusedAtApproval(t *testing.T) {
 	w := newWorld(t)
 	a := hostRec(t, "laptop")
-	ra, err := w.a.Enroll(t.Context(), a.Pub, a.Name, nil, false, 0)
+	ra, err := w.a.Enroll(t.Context(), a.Pub, a.Name, nil, false, 0, ExecInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func TestAStaleEnrollmentOrReplacementIsRefusedAtApproval(t *testing.T) {
 	}
 	// A replacement of hz's key, approved after hz's key changed again.
 	n1, n2 := hostRec(t, "hz"), hostRec(t, "hz")
-	r1, err := w.a.Enroll(t.Context(), n1.Pub, "hz", nil, true, 0)
+	r1, err := w.a.Enroll(t.Context(), n1.Pub, "hz", nil, true, 0, ExecInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,10 +192,10 @@ func TestAStaleEnrollmentOrReplacementIsRefusedAtApproval(t *testing.T) {
 func TestANameOrAliasHeldByAnotherHostIsRefusedAndNewNamesAreAReplacement(t *testing.T) {
 	w := newWorld(t)
 	k := hostRec(t, "laptop")
-	if _, err := w.a.Enroll(t.Context(), k.Pub, "laptop", []string{"box7"}, false, 0); !errors.Is(err, ErrConflict) {
+	if _, err := w.a.Enroll(t.Context(), k.Pub, "laptop", []string{"box7"}, false, 0, ExecInfo{}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("an alias that is box7's name: %v", err)
 	}
-	r, err := w.a.Enroll(t.Context(), k.Pub, "laptop", []string{"lt"}, false, 0)
+	r, err := w.a.Enroll(t.Context(), k.Pub, "laptop", []string{"lt"}, false, 0, ExecInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,11 +204,11 @@ func TestANameOrAliasHeldByAnotherHostIsRefusedAndNewNamesAreAReplacement(t *tes
 	}
 	w.a.Decide(t.Context(), r.ID, Decision{Verdict: Approve})
 	k2 := hostRec(t, "other")
-	if _, err := w.a.Enroll(t.Context(), k2.Pub, "lt", nil, false, 0); !errors.Is(err, ErrConflict) {
+	if _, err := w.a.Enroll(t.Context(), k2.Pub, "lt", nil, false, 0, ExecInfo{}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("enrolling as another host's alias: %v", err)
 	}
 	// The same key with new names is a replacement, shown as one.
-	rr, err := w.a.Enroll(t.Context(), k.Pub, "laptop", []string{"lt", "hz-backup"}, true, 0)
+	rr, err := w.a.Enroll(t.Context(), k.Pub, "laptop", []string{"lt", "hz-backup"}, true, 0, ExecInfo{})
 	if err != nil || rr.Kind != KindReplace {
 		t.Fatal(rr, err)
 	}
@@ -228,7 +228,7 @@ func TestAStandingPolicyIsNeverConsultedForEnrollment(t *testing.T) {
 		return Decision{Verdict: Approve}, true
 	}
 	k := hostRec(t, "laptop")
-	r, err := w.a.Enroll(t.Context(), k.Pub, k.Name, nil, false, 0)
+	r, err := w.a.Enroll(t.Context(), k.Pub, k.Name, nil, false, 0, ExecInfo{})
 	if err != nil || r.State != StatePending || asked {
 		t.Fatalf("an enrollment answered by standing policy: %+v %v (asked %v)", r.State, err, asked)
 	}
@@ -369,7 +369,7 @@ func TestAClaimCarriesTheRunsSecretValuesWhichNeverReachTheStoreOrAudit(t *testi
 	}
 	w.note(t)
 	a.Decide(t.Context(), r.ID, Decision{Verdict: Approve})
-	c, err := a.ClaimRun(t.Context(), w.h, r.ID)
+	c, err := a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,7 +387,7 @@ func TestAClaimCarriesTheRunsSecretValuesWhichNeverReachTheStoreOrAudit(t *testi
 	r2, _ := a.RequestRun(t.Context(), HostRequester(w.h2), LiftAsk{Host: "hz", RunAs: "root", Script: "true", Secrets: []string{"MISSING"}})
 	w.note(t)
 	a.Decide(t.Context(), r2.ID, Decision{Verdict: Approve})
-	if _, err := a.ClaimRun(t.Context(), w.h, r2.ID); err == nil {
+	if _, err := a.ClaimRun(t.Context(), w.h, r2.ID, ClaimOptions{}); err == nil {
 		t.Fatal("a claim without its secret's value")
 	}
 	if got := mustGet(t, w, r2.ID); got.State != StateApproved {
@@ -434,11 +434,11 @@ func TestTwoApprovalsRacingForOneAliasEnrollOneHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	x, y := hostRec(t, "build1"), hostRec(t, "build2")
-	rx, err := a.Enroll(t.Context(), x.Pub, x.Name, []string{"ci"}, false, 0)
+	rx, err := a.Enroll(t.Context(), x.Pub, x.Name, []string{"ci"}, false, 0, ExecInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ry, err := a.Enroll(t.Context(), y.Pub, y.Name, []string{"CI"}, false, 0)
+	ry, err := a.Enroll(t.Context(), y.Pub, y.Name, []string{"CI"}, false, 0, ExecInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}

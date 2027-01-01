@@ -55,7 +55,7 @@ func TestARunsSecretsCanTravelOutOfBandSoAClaimNeedsNoSecretStore(t *testing.T) 
 		h.RunSecretsOutOfBand = func(_ context.Context, r Request, name string) bool { return name == "TOKEN" }
 	})
 	r := w.approvedRun(t, LiftAsk{Host: "hz", RunAs: "deploy", Script: "true", Secrets: []string{"TOKEN"}})
-	c, err := w.a.ClaimRun(t.Context(), w.h, r.ID)
+	c, err := w.a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestDecideCallsNoHookUnderTheStoresLock(t *testing.T) {
 		h.Policy = lockingPolicy{h.Policy.(*policy), h.Store}
 	})
 	n := hostRec(t, "newhost")
-	r, err := w.a.Enroll(t.Context(), n.Pub, n.Name, nil, false, 0)
+	r, err := w.a.Enroll(t.Context(), n.Pub, n.Name, nil, false, 0, ExecInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +292,7 @@ func TestSweepDeletesOldFinalRequestsButNothingAFlowStillReferences(t *testing.T
 func TestAReportedErrorIsCapped(t *testing.T) {
 	w := newWorld(t)
 	r := w.approvedRun(t, LiftAsk{Host: "hz", RunAs: "deploy", Script: "true"})
-	c, err := w.a.ClaimRun(t.Context(), w.h, r.ID)
+	c, err := w.a.ClaimRun(t.Context(), w.h, r.ID, ClaimOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,23 +310,23 @@ func TestAClaimSaysNotYetClaimedOrGoneNotOneConflict(t *testing.T) {
 	w := newWorld(t)
 	pending, _ := w.a.RequestRun(t.Context(), HostRequester(w.h2), LiftAsk{Host: "hz", RunAs: "deploy", Script: "p"})
 	w.note(t)
-	if _, err := w.a.ClaimRun(t.Context(), w.h, pending.ID); !errors.Is(err, ErrNotYet) {
+	if _, err := w.a.ClaimRun(t.Context(), w.h, pending.ID, ClaimOptions{}); !errors.Is(err, ErrNotYet) {
 		t.Fatalf("pending: %v", err)
 	}
 	run := w.approvedRun(t, LiftAsk{Host: "hz", RunAs: "deploy", Script: "r"})
-	if _, err := w.a.ClaimRun(t.Context(), w.h, run.ID); err != nil {
+	if _, err := w.a.ClaimRun(t.Context(), w.h, run.ID, ClaimOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.a.ClaimRun(t.Context(), w.h, run.ID); !errors.Is(err, ErrClaimed) {
+	if _, err := w.a.ClaimRun(t.Context(), w.h, run.ID, ClaimOptions{}); !errors.Is(err, ErrClaimed) {
 		t.Fatalf("claimed: %v", err)
 	}
 	w.a.Decide(t.Context(), pending.ID, Decision{Verdict: Deny})
-	if _, err := w.a.ClaimRun(t.Context(), w.h, pending.ID); !errors.Is(err, ErrGone) {
+	if _, err := w.a.ClaimRun(t.Context(), w.h, pending.ID, ClaimOptions{}); !errors.Is(err, ErrGone) {
 		t.Fatalf("denied: %v", err)
 	}
 	exp := w.approvedRun(t, LiftAsk{Host: "hz", RunAs: "deploy", Script: "e"})
 	w.clk.add(GrantTTL + time.Minute)
-	if _, err := w.a.ClaimRun(t.Context(), w.h, exp.ID); !errors.Is(err, ErrGone) || !errors.Is(err, ErrExpired) {
+	if _, err := w.a.ClaimRun(t.Context(), w.h, exp.ID, ClaimOptions{}); !errors.Is(err, ErrGone) || !errors.Is(err, ErrExpired) {
 		t.Fatalf("expired: %v", err)
 	}
 	for _, e := range []error{ErrNotYet, ErrClaimed, ErrGone} {

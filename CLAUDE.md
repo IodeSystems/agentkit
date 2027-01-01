@@ -97,6 +97,10 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  Validate(ExecValidation{Hostname, RequireQueue}) checks a defaulted COPY, never
                  mutates; `ExecInit` is `exec --init --json`); ownership and root paths stay
                  in cmd/trust.
+                 Exec versions (version.go): ExecVersion (a source constant, the tag on a tagged commit,
+                 <tag>-dev after), ExecInfo{Version, Arch} on run.claim/host.enroll "exec" (absent = pre-v0.56
+                 = zero), HostRecord.Exec, Hooks.ClaimPolicy → ErrUnsupportedExec (unsupported_exec) before any
+                 secret read or state change; the no-secret install path is frozen (docs/trust.md "Compatibility").
                  Revoke (owner, approved+unclaimed run/secret/permit/grant -> revoked, wire
                  `run.revoke`) and Withdraw (requester's own pending or unclaimed -> withdrawn,
                  `request.withdraw`; merged refused): revoke.go. Enforced at the claim: exec
@@ -108,6 +112,10 @@ trust/           consent as a library (docs/trust.md): Trust (Secret/Permit/Lift
                  path.lock, a second opener ErrStoreBusy; MemStore.Import seeds an
                  empty one; OpenFileStoreReadOnly reads with no lock, per call.
                  DialOptions.Conn: Dial over a securelink.Conn.
+                 Sealed run secrets (sealed.go): HPKE X25519 boxes to a host's link key (info = aad =
+                 key id + name + version; testdata/sealed-vectors.json is the JS contract), from an optional
+                 SealedSecretStore on Hooks.Secrets into RunClaim.Sealed; exec opens them before the used
+                 record and reports LiftResult.SecretVersions. View: host_keys, replace_key (TOFU pins).
 trust/internal/minisig/  the ONE strict .minisig/key-line parser (stdlib), used by trust
                  (Signed) and by trust/minisign and trust/keypart across the module line
                  (internal is by path).
@@ -149,7 +157,9 @@ cmd/trust/       the trust program: `trust exec` (iodesystems/trust's exec.go po
                  line by line, over the link; root reads /etc/trust/exec-link.json only, beside
                  trust's exec.json; its `allow` block is trust's host caps, checked after the pin's
                  scope; `--drain DIR`/`--watch DIR`, queue.go: root claims each queued id
-                 for a requester with no sudo, as root DIR = exec-link.json `queue` only),
+                 for a requester with no sudo, as root DIR = exec-link.json `queue` only;
+                 unreported.go: the report retried 1s..60s for 10m, then spooled 0600 per id in
+                 exec-link.json `unreported` (default beside the used record), resent once at each start),
                  the requester CLI (cli.go's flags and
                  exit codes 0-6, stdlib flag), the agent's commands.
 cmd/box-agent/   isolation's agent binary: `box-agent box`, the first process in a

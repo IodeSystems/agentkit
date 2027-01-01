@@ -157,6 +157,13 @@ type LiftResult struct {
 	Error     string `json:"error,omitempty"` // exec refused or could not run it
 	Started   string `json:"started,omitempty"`
 	Finished  string `json:"finished,omitempty"`
+	// SecretVersions is each SEALED secret's version the run used
+	// (SealedSecret.Version), by name: exec fills it, the Authority keeps
+	// it on the result and in the "finished" audit event. Names and
+	// versions only, never a value. A box's AEAD proves its version, not
+	// that it is the newest, so this is how an old box handed out after a
+	// rotation becomes visible. Plaintext secrets are not listed.
+	SecretVersions map[string]string `json:"secret_versions,omitempty"`
 }
 
 // Denied is a person's (or a policy's) no. Resubmit says refine and ask

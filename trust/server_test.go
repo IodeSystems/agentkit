@@ -216,7 +216,7 @@ func TestAReplacedKeyStopsWorkingOnALinkAlreadyOpen(t *testing.T) {
 	l := newLinked(t, false)
 	c := l.dialUnix(t, l.hk)
 	nk, _ := securelink.GenerateKeypair()
-	r, err := l.a.Enroll(t.Context(), nk.PublicKey(), "hz", nil, true, 0)
+	r, err := l.a.Enroll(t.Context(), nk.PublicKey(), "hz", nil, true, 0, ExecInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}
